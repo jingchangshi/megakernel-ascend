@@ -70,6 +70,12 @@ public:
                                              hivm::TCoreType::VECTOR));
         return;
       }
+      if (llvm::is_contained(ASCEND::mixTypeList, externCallOp.getSymbol())) {
+        op->setAttr(hivm::TCoreTypeAttr::name,
+                    hivm::TCoreTypeAttr::get(op->getContext(),
+                                             hivm::TCoreType::CUBE_AND_VECTOR));
+        return;
+      }
     }
     auto coreType = existDotFlag ? hivm::TCoreType::CUBE_AND_VECTOR
                                  : hivm::TCoreType::VECTOR;
