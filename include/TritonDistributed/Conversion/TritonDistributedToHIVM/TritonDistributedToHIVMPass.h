@@ -33,6 +33,8 @@ template <typename T> class OperationPass;
 namespace triton {
 
 namespace ASCEND {
+static const llvm::SmallVector<std::string> mixTypeList = {
+    "aclshmem_barrier_all"};
 static const llvm::SmallVector<std::string> vecTypeList = {
     "aclshmemx_barrier_all_vec"};
 
