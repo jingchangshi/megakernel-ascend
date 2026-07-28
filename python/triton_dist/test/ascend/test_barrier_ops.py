@@ -50,13 +50,13 @@ def _increase_with_barrier_kernel(counter_ptr, team):
 def _increase_with_barrier_all_kernel(
     counter_ptr, my_rank: tl.constexpr, world_size: tl.constexpr
 ):
+    val = tl.load(counter_ptr)
+    libshmem_device.barrier_all()
     if sub_vec_id() == 0:
-        val = tl.load(counter_ptr)
-        libshmem_device.barrier_all()
         next_pe = (my_rank + 1) % world_size
         remote = libshmem_device.remote_ptr(counter_ptr, next_pe)
         tl.store(remote, val + 1)
-        libshmem_device.barrier_all()
+    libshmem_device.barrier_all()
 
 
 @triton.jit
