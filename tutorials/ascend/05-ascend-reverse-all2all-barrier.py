@@ -225,84 +225,85 @@ def run_test_distributed():
         )
 
     # Iterate over all shape combinations for verification
-    for case_idx, (S, H) in enumerate(test_cases):
-        dist.barrier()
-        if pe == 0:
-            print(
-                f"\n{BOLD}Test Case {case_idx + 1}/{total_cases}:{RESET} S={S}, H={H}, D={D} (Aligned and Non-aligned shapes)",
-                flush=True,
+    try:
+        for case_idx, (S, H) in enumerate(test_cases):
+            dist.barrier()
+            if pe == 0:
+                print(
+                    f"\n{BOLD}Test Case {case_idx + 1}/{total_cases}:{RESET} S={S}, H={H}, D={D} (Aligned and Non-aligned shapes)",
+                    flush=True,
+                )
+
+            dtype = torch.bfloat16
+            S_total = S * world_size
+
+            COMM_BLOCK_S = 64
+            COMM_BLOCK_D = 128
+            buffer_num = 2
+
+            peer_mem_size = COMM_BLOCK_S * (H * world_size) * D * buffer_num
+            peer_mem = ash.aclshmem_create_tensor(
+                [peer_mem_size],
+                dtype=dtype,
+                device_id=pe,
             )
 
-        dtype = torch.bfloat16
-        S_total = S * world_size
+            A_local = torch.randn([S_total, H, D], dtype=dtype).npu()
+            C_local = torch.zeros([S, H * world_size, D], dtype=dtype).npu()
 
-        COMM_BLOCK_S = 64
-        COMM_BLOCK_D = 128
-        buffer_num = 2
-
-        peer_mem_size = COMM_BLOCK_S * (H * world_size) * D * buffer_num
-        peer_mem = ash.aclshmem_create_tensor(
-            [peer_mem_size],
-            dtype=dtype,
-            device_id=pe,
-        )
-
-        A_local = torch.randn([S_total, H, D], dtype=dtype).npu()
-        C_local = torch.zeros([S, H * world_size, D], dtype=dtype).npu()
-
-        # Run reference communication
-        C_golden = torch_reverse_a2a(A_local, world_size)
-        dist.barrier()
-
-        # Run Triton pipeline kernel
-        hccl_reverse_a2a_kernel_launcher(
-            A_local,
-            C_local,
-            peer_mem,
-            pe,
-            world_size,
-            buffer_num,
-            COMM_BLOCK_S,
-            COMM_BLOCK_D,
-        )
-        dist.barrier()
-
-        # Numerical accuracy check (with rtol/atol tolerance)
-        passed = torch.tensor([1], dtype=torch.int32).npu()
-        error_msg = ""
-        try:
-            torch.testing.assert_close(C_golden, C_local, rtol=1e-3, atol=1e-3)
-        except AssertionError as e:
-            passed[0] = 0
-            error_msg = str(e)
-
-        all_passed = [
-            torch.zeros(1, dtype=torch.int32).npu() for _ in range(world_size)
-        ]
-        dist.all_gather(all_passed, passed)
-
-        dist.barrier()
-        for rank_id in range(world_size):
-            if pe == rank_id:
-                if all_passed[rank_id].item() == 1:
-                    print(
-                        f"  {GREEN}[PASS]{RESET} Rank {pe}: S={S}, H={H} matches golden.",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"  {RED}[FAIL]{RESET} Rank {pe}: S={S}, H={H} failed. Details:\n{error_msg}",
-                        flush=True,
-                    )
+            # Run reference communication
+            C_golden = torch_reverse_a2a(A_local, world_size)
             dist.barrier()
 
-        # Release temporary symmetric memory resources
-        ash.aclshmem_free_tensor(peer_mem)
+            # Run Triton pipeline kernel
+            hccl_reverse_a2a_kernel_launcher(
+                A_local,
+                C_local,
+                peer_mem,
+                pe,
+                world_size,
+                buffer_num,
+                COMM_BLOCK_S,
+                COMM_BLOCK_D,
+            )
+            dist.barrier()
 
-        if any(r.item() == 0 for r in all_passed):
-            raise AssertionError(f"Parameter Sweep failed at case: S={S}, H={H}")
+            # Numerical accuracy check (with rtol/atol tolerance)
+            passed = torch.tensor([1], dtype=torch.int32).npu()
+            error_msg = ""
+            try:
+                torch.testing.assert_close(C_golden, C_local, rtol=1e-3, atol=1e-3)
+            except AssertionError as e:
+                passed[0] = 0
+                error_msg = str(e)
 
-    _ = ash.aclshmem_finialize()
+            all_passed = [
+                torch.zeros(1, dtype=torch.int32).npu() for _ in range(world_size)
+            ]
+            dist.all_gather(all_passed, passed)
+
+            dist.barrier()
+            for rank_id in range(world_size):
+                if pe == rank_id:
+                    if all_passed[rank_id].item() == 1:
+                        print(
+                            f"  {GREEN}[PASS]{RESET} Rank {pe}: S={S}, H={H} matches golden.",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"  {RED}[FAIL]{RESET} Rank {pe}: S={S}, H={H} failed. Details:\n{error_msg}",
+                            flush=True,
+                        )
+                dist.barrier()
+
+            # Release temporary symmetric memory resources
+            ash.aclshmem_free_tensor(peer_mem)
+
+            if any(r.item() == 0 for r in all_passed):
+                raise AssertionError(f"Parameter Sweep failed at case: S={S}, H={H}")
+    finally:
+        _ = ash.aclshmem_finalize()
 
 
 if __name__ == "__main__":
