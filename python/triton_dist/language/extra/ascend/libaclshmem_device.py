@@ -3,11 +3,28 @@
 from triton.language import core
 import triton.language as tl
 from triton_dist.language.core import extern_call
+from triton_dist.language.extra.ascend.aclshmem_constants import (
+    ACLSHMEMCmpOp,
+    ACLSHMEMSignalOp,
+)
 
 pi_u64_t = tl.core.pointer_type(tl.core.dtype("uint64"))
 pi_i32_t = tl.core.pointer_type(tl.core.dtype("int32"))
 
 void_ptr = core.pointer_type(core.void)
+
+def _check_enum_value(value, enum_cls: type, param_name: str, op_name: str) -> None:
+    # Triton's `constexpr` wraps the actual Python value;
+    # dict lookup would miss it. if constexpr, unwrap first.
+    raw = value.value if isinstance(value, core.constexpr) else value
+    try:
+        enum_cls(raw)
+    except ValueError:
+        valid = ", ".join(f"{m.name}={m.value}" for m in enum_cls)
+        raise ValueError(
+            f"{op_name}: parameter '{param_name}' got invalid value {raw!r} "
+            f"(type {type(raw).__name__}). Valid values are: {valid}."
+        ) from None
 
 # The subset of dtypes supported by Ascend SHMEM RMA ops.
 RMA_DTYPES = ["fp16", "fp32", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "bf16"]
@@ -262,6 +279,7 @@ def putmem_nbi(dest, source, bytes, pe, qp_id=0, _semantic=None):
 
 @core.extern
 def _putmem_signal_impl(dest, source, nbytes, sig_addr, signal, sig_op, pe, op: core.constexpr, _semantic=None):
+    _check_enum_value(sig_op, ACLSHMEMSignalOp, "sig_op", op.value)
     return extern_call(
         "libshmem_device",
         "",
@@ -306,6 +324,7 @@ def putmem_signal_nbi(dest, source, nbytes, sig_addr, signal, sig_op, pe, _seman
 
 @core.extern
 def signal_op(sig_addr, signal, sig_op, pe, _semantic=None):
+    _check_enum_value(sig_op, ACLSHMEMSignalOp, "sig_op", "signal_op")
     return extern_call(
         "libshmem_device",
         "",
@@ -328,6 +347,7 @@ def signal_op(sig_addr, signal, sig_op, pe, _semantic=None):
 
 @core.extern
 def signal_wait_until(sig_addr, cmp_, cmp_val, _semantic=None):
+    _check_enum_value(cmp_, ACLSHMEMCmpOp, "cmp_", "signal_wait_until")
     return extern_call(
         "libshmem_device",
         "",
@@ -338,7 +358,7 @@ def signal_wait_until(sig_addr, cmp_, cmp_val, _semantic=None):
         ],
         {
             (
-                core.pointer_type(core.dtype(core_dtype)), 
+                core.pointer_type(core.dtype(core_dtype)),
                 tl.int32,
                 tl.int32,
              ): (
@@ -363,7 +383,7 @@ def quiet(_semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
-    
+
 @core.extern
 def fence(_semantic=None):
     return extern_call(

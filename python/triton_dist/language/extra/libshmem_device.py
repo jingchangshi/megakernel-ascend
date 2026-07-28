@@ -25,6 +25,11 @@
 import sys
 from .utils import ModuleProxy
 from triton_dist.utils import is_ascend, is_cuda, is_rocshmem, is_mori_shmem, is_maca
+from triton_dist.language.extra.ascend.aclshmem_constants import (
+    ACLSHMEMCmpOp,
+    ACLSHMEMSignalOp,
+    ACLSHMEMTeam,
+)
 
 proxy_list = []
 if is_cuda():
@@ -523,19 +528,18 @@ MORI_AMO_SWAP = 20
 MORI_AMO_COMPARE_SWAP = 21
 MORI_AMO_OP_SENTINEL = sys.maxsize
 
-
 # aclshmem_team_t
-ACLSHMEM_TEAM_INVALID = -1
-ACLSHMEM_TEAM_WORLD = 0
+ACLSHMEM_TEAM_INVALID = ACLSHMEMTeam.INVALID
+ACLSHMEM_TEAM_WORLD = ACLSHMEMTeam.WORLD
 
 # aclshmem_cmp_op_type_t
-ACLSHMEM_CMP_EQ = 0
-ACLSHMEM_CMP_NE = 1
-ACLSHMEM_CMP_GT = 2
-ACLSHMEM_CMP_GE = 3
-ACLSHMEM_CMP_LT = 4
-ACLSHMEM_CMP_LE = 5
+ACLSHMEM_CMP_EQ = ACLSHMEMCmpOp.EQ
+ACLSHMEM_CMP_NE = ACLSHMEMCmpOp.NE
+ACLSHMEM_CMP_GT = ACLSHMEMCmpOp.GT
+ACLSHMEM_CMP_GE = ACLSHMEMCmpOp.GE
+ACLSHMEM_CMP_LT = ACLSHMEMCmpOp.LT
+ACLSHMEM_CMP_LE = ACLSHMEMCmpOp.LE
 
 # aclshmem_signal_op_type_t
-ACLSHMEM_SIGNAL_SET = 0
-ACLSHMEM_SIGNAL_ADD = 1
+ACLSHMEM_SIGNAL_SET = ACLSHMEMSignalOp.SET
+ACLSHMEM_SIGNAL_ADD = ACLSHMEMSignalOp.ADD
