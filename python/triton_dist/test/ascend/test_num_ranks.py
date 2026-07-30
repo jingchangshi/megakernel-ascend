@@ -1,8 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+import os
+
 import pytest
-import torch
 import shmem as ash
+import torch
 import torch.distributed as dist
+
 import triton
 import triton.language as tl
 import triton_dist.language as dl
@@ -10,7 +13,12 @@ from triton.language.extra.cann.extension import sub_vec_id
 
 g_ash_size = 1024 * 1024 * 1024
 g_malloc_size = 8 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8666"
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
 
 
 def torch_num_ranks(x0, world_size, ncore):
@@ -41,7 +49,7 @@ def run_test_distributed(rank, world_size):
     attributes.my_rank = rank
     attributes.n_ranks = world_size
     attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
+    attributes.ip_port = _get_ash_ip_port()
     attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
     ret = ash.aclshmem_init(attributes)
     if ret != 0:

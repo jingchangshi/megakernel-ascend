@@ -1,9 +1,13 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import os
-import torch
+
+import pytest
 import shmem as ash
+import torch
 import torch.distributed as dist
-import triton.language as tl
+
 import triton
+import triton.language as tl
 from triton_dist.language.extra import libshmem_device
 
 G_ASH_SIZE = 1024 * 1024 * 1024
@@ -12,12 +16,6 @@ def _get_ash_ip_port():
     ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
     ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
     return f"tcp://{ash_addr}:{ash_port}"
-
-
-def _is_local_ash_master_addr():
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1").strip()
-    return ash_addr in {"localhost", "127.0.0.1", "::1"}
-
 
 def _init_aclshmem(rank, world_size):
     ret = ash.set_conf_store_tls(False, "")
@@ -175,37 +173,6 @@ def run_test_distributed(rank, world_size):
     _ = ash.aclshmem_finalize()
 
 
-def main():
-    rank = int(os.environ.get("RANK", "0"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-
-    if world_size < 2:
-        raise RuntimeError(
-            f"This test requires at least 2 ranks, but WORLD_SIZE={world_size}. "
-            "Launch with torchrun."
-        )
-
-    if _is_local_ash_master_addr():
-        torch.npu.set_device(rank)
-    else:
-        torch.npu.set_device(local_rank)
-
-    dist.init_process_group(        backend="hccl",
-        init_method="env://",
-        device_id=torch.device(f"npu:{torch.npu.current_device()}"),
-    )
-
-    dist.barrier()
-
-    try:
-        run_test_distributed(rank, world_size)
-        if local_rank == 0:
-            print(f"Test signal_op/signal_wait_until passed for {world_size} ranks!")
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
-
-
-if __name__ == "__main__":
-    main()
+@pytest.mark.dist
+def test_signal_op(dist_test):
+    dist_test(run_test_distributed, world_size=2)

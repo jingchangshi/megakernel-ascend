@@ -1,16 +1,23 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+import os
+
 import pytest
-import torch
 import shmem as ash
+import torch
 import torch.distributed as dist
+
 import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
 
 G_ASH_SIZE = 1024 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8666"
 
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
 
 def _init_aclshmem(rank, world_size):
     ret = ash.set_conf_store_tls(False, "")
@@ -20,7 +27,7 @@ def _init_aclshmem(rank, world_size):
     attributes.my_rank = rank
     attributes.n_ranks = world_size
     attributes.local_mem_size = G_ASH_SIZE
-    attributes.ip_port = G_IP_PORT
+    attributes.ip_port = _get_ash_ip_port()
     attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
     ret = ash.aclshmem_init(attributes)
     if ret != 0:
@@ -29,12 +36,15 @@ def _init_aclshmem(rank, world_size):
 
 @triton.jit
 def _increase_with_barrier_kernel(counter_ptr, team):
-    if sub_vec_id() == 0:
-        team_rank = libshmem_device.team_my_pe(team)
-        if team_rank >= 0:
-            team_size = libshmem_device.team_n_pes(team)
-            val = tl.load(counter_ptr)
-            libshmem_device.barrier(team)
+    team_rank = libshmem_device.team_my_pe(team)
+
+    if team_rank >= 0:
+        team_size = libshmem_device.team_n_pes(team)
+        val = tl.load(counter_ptr)
+
+        libshmem_device.barrier(team)
+
+        if sub_vec_id() == 0:
             next_team_rank = (team_rank + 1) % team_size
             next_pe = libshmem_device.team_translate_pe(
                 team,
@@ -43,7 +53,8 @@ def _increase_with_barrier_kernel(counter_ptr, team):
             )
             remote = libshmem_device.remote_ptr(counter_ptr, next_pe)
             tl.store(remote, val + 1)
-            libshmem_device.barrier(team)
+
+        libshmem_device.barrier(team)
 
 
 @triton.jit
@@ -51,7 +62,9 @@ def _increase_with_barrier_all_kernel(
     counter_ptr, my_rank: tl.constexpr, world_size: tl.constexpr
 ):
     val = tl.load(counter_ptr)
+
     libshmem_device.barrier_all()
+
     if sub_vec_id() == 0:
         next_pe = (my_rank + 1) % world_size
         remote = libshmem_device.remote_ptr(counter_ptr, next_pe)
@@ -61,12 +74,15 @@ def _increase_with_barrier_all_kernel(
 
 @triton.jit
 def _increase_with_barrier_vec_kernel(counter_ptr, team):
-    if sub_vec_id() == 0:
-        team_rank = libshmem_device.team_my_pe(team)
-        if team_rank >= 0:
-            team_size = libshmem_device.team_n_pes(team)
-            val = tl.load(counter_ptr)
-            libshmem_device.barrier_vec(team)
+    team_rank = libshmem_device.team_my_pe(team)
+
+    if team_rank >= 0:
+        team_size = libshmem_device.team_n_pes(team)
+        val = tl.load(counter_ptr)
+
+        libshmem_device.barrier_vec(team)
+
+        if sub_vec_id() == 0:
             next_team_rank = (team_rank + 1) % team_size
             next_pe = libshmem_device.team_translate_pe(
                 team,
@@ -75,20 +91,24 @@ def _increase_with_barrier_vec_kernel(counter_ptr, team):
             )
             remote = libshmem_device.remote_ptr(counter_ptr, next_pe)
             tl.store(remote, val + 1)
-            libshmem_device.barrier_vec(team)
+
+        libshmem_device.barrier_vec(team)
 
 
 @triton.jit
 def _increase_with_barrier_all_vec_kernel(
     counter_ptr, my_rank: tl.constexpr, world_size: tl.constexpr
 ):
+    val = tl.load(counter_ptr)
+
+    libshmem_device.barrier_all_vec()
+
     if sub_vec_id() == 0:
-        val = tl.load(counter_ptr)
-        libshmem_device.barrier_all_vec()
         next_pe = (my_rank + 1) % world_size
         remote = libshmem_device.remote_ptr(counter_ptr, next_pe)
         tl.store(remote, val + 1)
-        libshmem_device.barrier_all_vec()
+
+    libshmem_device.barrier_all_vec()
 
 
 def _run_team_increase_test(rank, kernel_fn, team, expected):
@@ -99,9 +119,9 @@ def _run_team_increase_test(rank, kernel_fn, team, expected):
         kernel_fn[(1, 1, 1)](counter, team)
         dist.barrier()
         actual = counter.cpu().item()
-        assert actual == expected, (
-            f"Rank {rank}: expected counter {expected}, got {actual}"
-        )
+        assert (
+            actual == expected
+        ), f"Rank {rank}: expected counter {expected}, got {actual}"
     finally:
         ash.aclshmem_free_tensor(counter)
 
@@ -137,9 +157,7 @@ def _test_team_world_barriers(rank, world_size):
     _run_world_increase_test(rank, world_size, _increase_with_barrier_all_kernel)
     print(f"Rank {rank}: aclshmem_barrier_all OK")
 
-    _run_team_increase_test(
-        rank, _increase_with_barrier_vec_kernel, team, expected=1
-    )
+    _run_team_increase_test(rank, _increase_with_barrier_vec_kernel, team, expected=1)
     print(f"Rank {rank}: aclshmemx_barrier_vec (TEAM_WORLD) OK")
 
     _run_world_increase_test(rank, world_size, _increase_with_barrier_all_vec_kernel)
@@ -152,9 +170,7 @@ def _test_odd_sub_team_barriers(rank, world_size):
         # Odd ranks are members of team_split_strided(TEAM_WORLD, 1, 2, world_size // 2).
         expected = 1 if rank % 2 == 1 else 0
 
-        _run_team_increase_test(
-            rank, _increase_with_barrier_kernel, team_odd, expected
-        )
+        _run_team_increase_test(rank, _increase_with_barrier_kernel, team_odd, expected)
         print(
             f"Rank {rank}: aclshmem_barrier (odd sub-team) "
             f"{'OK' if expected else 'skipped (not in team)'}"
