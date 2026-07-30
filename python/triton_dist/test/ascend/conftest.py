@@ -6,20 +6,30 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "dist: mark distributed Ascend tests")
+
+
 def _worker_wrapper(rank, world_size, backend, fn, args, error_queue):
     """
-    每个 worker 进程的通用入口。
-    成功时正常退出，失败时把异常推入 error_queue。
+    Common entry point for each worker process.
+    Exits normally on success; on failure, pushes the exception into error_queue.
     """
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = "29500"
+    os.environ.setdefault("MASTER_ADDR", "localhost")
+    os.environ.setdefault("MASTER_PORT", "29510")
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
     try:
         torch.npu.set_device(rank)
         dist.init_process_group(
             backend=backend,
+            init_method="env://",
             rank=rank,
             world_size=world_size,
+            device_id=torch.device(f"npu:{torch.npu.current_device()}"),
         )
+        dist.barrier()
         fn(rank, world_size, *args)
     except Exception as e:
         error_queue.put((rank, e))
@@ -30,8 +40,8 @@ def _worker_wrapper(rank, world_size, backend, fn, args, error_queue):
 
 def run_dist_test(fn, world_size=2, backend="hccl", args=()):
     """
-    在 world_size 个进程里执行 fn(rank, world_size, *args)。
-    任意 rank 抛异常，测试失败并展示原始错误。
+    Executes fn(rank, world_size, *args) across world_size processes.
+    If any rank raises an exception, the test fails and the original error is shown.
     """
     ctx = mp.get_context("spawn")
     error_queue = ctx.Queue()
@@ -43,20 +53,20 @@ def run_dist_test(fn, world_size=2, backend="hccl", args=()):
         join=True,
     )
 
-    # 收集所有 rank 的错误
+    # Collect errors from all ranks
     errors = []
     while not error_queue.empty():
         errors.append(error_queue.get())
 
     if errors:
         msgs = "\n".join(f"[rank {r}] {e}" for r, e in errors)
-        pytest.fail(f"分布式 worker 报错:\n{msgs}")
+        pytest.fail(f"Distributed worker error:\n{msgs}")
 
 
 @pytest.fixture
 def dist_test():
     """
-    用法:
+    Usage:
         def test_xxx(dist_test):
             dist_test(my_worker_fn, world_size=2)
     """
