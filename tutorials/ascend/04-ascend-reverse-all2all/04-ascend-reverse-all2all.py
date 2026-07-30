@@ -224,6 +224,7 @@ def hccl_reverse_a2a_kernel_launcher(
         C.stride(2),
         COMM_BLOCK_S=COMM_BLOCK_S,
         COMM_BLOCK_D=COMM_BLOCK_D,
+        sync_solver=False,
     )
 
 
@@ -290,9 +291,9 @@ def run_test_distributed():
             dtype = torch.bfloat16
             S_total = S * world_size
 
-            COMM_BLOCK_S = 64
+            COMM_BLOCK_S = 128
             COMM_BLOCK_D = 128
-            buffer_num = 2
+            buffer_num = 16
 
             peer_mem_size = COMM_BLOCK_S * (H * world_size) * D * buffer_num
             peer_mem = ash.aclshmem_create_tensor(
@@ -310,20 +311,26 @@ def run_test_distributed():
             A_local = torch.ones([S_total, H, D], dtype=dtype).npu()
             C_local = torch.zeros([S, H * world_size, D], dtype=dtype).npu()
 
-            C_golden = torch_reverse_a2a(A_local, world_size)
-            dist.barrier()
-            hccl_reverse_a2a_kernel_launcher(
-                A_local,
-                C_local,
-                peer_mem,
-                signal_mem,
-                pe,
-                world_size,
-                buffer_num,
-                COMM_BLOCK_S,
-                COMM_BLOCK_D,
-            )
-            dist.barrier()
+            # Golden: 50 iters for profiling
+            for _ in range(50):
+                C_golden = torch_reverse_a2a(A_local, world_size)
+                dist.barrier()
+            # Kernel: 50 iters for profiling
+            for _ in range(50):
+                signal_mem.fill_(0)
+                dist.barrier()
+                hccl_reverse_a2a_kernel_launcher(
+                    A_local,
+                    C_local,
+                    peer_mem,
+                    signal_mem,
+                    pe,
+                    world_size,
+                    buffer_num,
+                    COMM_BLOCK_S,
+                    COMM_BLOCK_D,
+                )
+                dist.barrier()
             # Numerical accuracy check (with rtol/atol tolerance)
             passed = torch.tensor([1], dtype=torch.int32).npu()
             error_msg = ""
