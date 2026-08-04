@@ -3,14 +3,15 @@
 # Dump the generated MEGA_TRITON_KERNEL Triton-DSL source for Qwen3
 # WITHOUT any GPU / NVSHMEM / real weights. Runs on pure CPU / NPU.
 #
-#   python dump_qwen3_dsl.py --out /tmp/qwen3.py
-#   python dump_qwen3_dsl.py --out /tmp/qwen3.py --model Qwen/Qwen3-32B --num-layers 2
+#   python -m triton_dist.mega_kernel_ascend.test.models.dump_qwen3_dsl --out /tmp/qwen3.py
+#   python -m triton_dist.mega_kernel_ascend.test.models.dump_qwen3_dsl --out /tmp/qwen3.py --model Qwen/Qwen3-32B --num-layers 2
+#   (or) python dump_qwen3_dsl.py --out /tmp/qwen3.py
 #
 # This file lives at:
-#   python/triton_dist/mega_kernel_ascend/test/dump_qwen3_dsl.py
+#   python/triton_dist/mega_kernel_ascend/test/models/dump_qwen3_dsl.py
 # and resolves the real repo codegen at:
 #   python/triton_dist/mega_triton_kernel/
-# via __file__ (two parents up), so it is path-portable: clone the repo, run
+# via __file__ (three parents up), so it is path-portable: clone the repo, run
 # from anywhere, no PYTHONPATH / env vars required.
 #
 # Strategy
@@ -48,13 +49,13 @@ import types
 
 # Resolve the repo `mega_triton_kernel` dir relative to THIS file so the script
 # is portable across machines / clones. This file is at:
-#   <repo>/python/triton_dist/mega_kernel_ascend/test/dump_qwen3_dsl.py
-# so the real codegen package is two parents up, then into mega_triton_kernel.
+#   <repo>/python/triton_dist/mega_kernel_ascend/test/models/dump_qwen3_dsl.py
+# so the real codegen package is three parents up, then into mega_triton_kernel.
 _HERE = os.path.dirname(os.path.abspath(__file__))
-REPO_MEGA = os.path.normpath(os.path.join(_HERE, "..", "..", "mega_triton_kernel"))
+REPO_MEGA = os.path.normpath(os.path.join(_HERE, "..", "..", "..", "mega_triton_kernel"))
 assert os.path.isdir(REPO_MEGA), (
     f"resolved REPO_MEGA={REPO_MEGA!r} does not exist; expected the repo "
-    f"mega_triton_kernel package two dirs above this file ({__file__})"
+    f"mega_triton_kernel package three dirs above this file ({__file__})"
 )
 
 
@@ -390,7 +391,7 @@ def main():
 
     builder = ModelBuilder(rank=0, world_size=args.world_size,
                            local_world_size=args.world_size,
-                           enable_dep_opt=False, enable_runtime_scheduler=False)
+                           enable_runtime_scheduler=False)
     model = DenseModel(batch_size=1, model_name=args.model, build_lm_head=True,
                       rank=0, world_size=args.world_size, builder=builder, max_length=132,
                       hf_config=cfg)  # noqa: F841
