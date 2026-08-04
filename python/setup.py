@@ -944,6 +944,8 @@ class plugin_bdist_wheel(bdist_wheel):
 
     def run(self):
         add_links(external_only=False, materialization=False)
+        self.distribution.package_data = get_package_data()
+        self.distribution.packages = get_packages()
         bdist_wheel.run(self)
 
 
@@ -951,6 +953,8 @@ class plugin_develop(develop):
 
     def run(self):
         add_links(external_only=True)
+        self.distribution.package_data = get_package_data()
+        self.distribution.packages = get_packages()
         super().run()
 
 
@@ -958,6 +962,8 @@ class plugin_editable_wheel(editable_wheel):
 
     def run(self):
         add_links(external_only=False)
+        self.distribution.package_data = get_package_data()
+        self.distribution.packages = get_packages()
         super().run()
 
 
@@ -965,6 +971,8 @@ class plugin_egg_info(egg_info):
 
     def run(self):
         add_links(external_only=True, materialization=False)
+        self.distribution.package_data = get_package_data()
+        self.distribution.packages = get_packages()
         super().run()
 
 
@@ -972,6 +980,8 @@ class plugin_install(install):
 
     def run(self):
         add_links(external_only=False)
+        self.distribution.package_data = get_package_data()
+        self.distribution.packages = get_packages()
         super().run()
 
 
@@ -984,14 +994,15 @@ class plugin_sdist(sdist):
         super().run()
 
 
-package_data = {
-    **{
-        f"triton/backends/{b.name}": [f"{os.path.relpath(p, b.backend_dir)}/*" for p, _, _, in os.walk(b.backend_dir)]
-        for b in backends
-    }, "triton/language/extra": sum(
-        ([f"{os.path.relpath(p, b.language_dir)}/*" for p, _, _, in os.walk(b.language_dir)] for b in backends), []),
-    '': ['*.so*', '*.a']
-}
+def get_package_data():
+    return {
+        **{
+            f"triton/backends/{b.name}": [f"{os.path.relpath(p, b.backend_dir)}/*" for p, _, _, in os.walk(b.backend_dir)]
+            for b in backends
+        }, "triton/language/extra": sum(
+            ([f"{os.path.relpath(p, b.language_dir)}/*" for p, _, _, in os.walk(b.language_dir)] for b in backends), []),
+        '': ['*.so*', '*.a']
+    }
 
 
 def get_extra_packages(extra_name):
@@ -1204,9 +1215,9 @@ setup(
     description="Triton language and compiler extension for distributed deep learning systems",
     long_description="",
     install_requires=["setuptools>=40.8.0", "importlib-metadata; python_version < '3.10'", "packaging"],
-    packages=get_packages(),
+    packages=[],
     entry_points=get_entry_points(),
-    package_data=package_data,
+    package_data={},
     include_package_data=True,
     ext_modules=ext_modules,
     cmdclass={
