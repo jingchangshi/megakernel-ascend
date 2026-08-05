@@ -1,6 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import pytest
 import torch
 
 import triton
@@ -126,22 +125,14 @@ def _dist_reference(
     data_col_loop_num = _cdiv(data_col_shape, tile_col_shape)
     data_loop_num = data_row_loop_num * data_col_loop_num
     rank_stride = rank_size // comm_npu_split
-    rank_loop_num = _cdiv(rank_size, comm_npu_split)
     rank_tile_idx = iter_id // (comm_npu_split * data_loop_num)
     data_rank_tile_idx = iter_id % (comm_npu_split * data_loop_num)
-    rank_tile_size = comm_npu_split
-    if rank_tile_idx == rank_loop_num - 1:
-        rank_tile_size = rank_size - comm_npu_split * rank_tile_idx
-    data_tile_idx = data_rank_tile_idx // rank_tile_size
+    data_tile_idx = data_rank_tile_idx // comm_npu_split
     rank_idx = rank_tile_idx * comm_npu_split
-    rank_idx += data_rank_tile_idx % rank_tile_size
-    rank_col_idx = rank_idx % comm_npu_split
-    rank_row_idx = rank_idx // comm_npu_split
-    rank_idx = (
-        rank_col_idx * rank_stride
-        + min(rank_col_idx, rank_size % comm_npu_split)
-        + rank_row_idx
-    )
+    rank_idx += data_rank_tile_idx % comm_npu_split
+    rank_group_idx = rank_idx // comm_npu_split
+    rank_in_group = rank_idx % comm_npu_split
+    rank_idx = rank_in_group * rank_stride + rank_group_idx
     rank_idx = (rank_idx + data_tile_idx) % rank_size
     data_row_idx = data_tile_idx // data_col_loop_num
     data_col_idx = data_tile_idx % data_col_loop_num
@@ -172,7 +163,7 @@ def _gemm_reference(
         n_tile_size = data_col_loop_num - swizzle_offset * n_tile_idx
     data_row_idx = m_n_tile_idx // n_tile_size
     data_col_idx = n_tile_idx * swizzle_offset + m_n_tile_idx % n_tile_size
-    if swizzle_offset > 1 and n_tile_idx % 2 == 1:
+    if n_tile_idx % 2 == 1:
         data_row_idx = data_row_loop_num - data_row_idx - 1
     return data_row_idx, data_col_idx
 
@@ -265,24 +256,16 @@ def test_dist_swizzle_default_rank_group():
         ]
 
 
-def test_dist_swizzle_rank_group_non_divisible():
-    args = (10, 5, 7, 4, 4, 3)
+def test_dist_swizzle_rank_group_divisible():
+    args = (8, 5, 7, 4, 4, 2)
     actual = _run_dist_swizzle(*args)
     expected = [_dist_reference(iter_id, *args) for iter_id in range(len(actual))]
 
     assert actual == expected
-    assert all(0 <= result[2] < args[0] for result in actual)
-    assert len({(row, col, rank) for row, col, rank, _, _ in actual}) == len(
-        actual
-    )
-    data_loop_num = _cdiv(args[1], args[3]) * _cdiv(args[2], args[4])
-    last_rank_tile = actual[-data_loop_num:]
-    assert [(result[0], result[1]) for result in last_rank_tile] == [
-        (0, 0),
-        (0, 1),
-        (1, 0),
-        (1, 1),
+    first_data_tile_ranks = [
+        rank for row, col, rank, _, _ in actual if row == 0 and col == 0
     ]
+    assert first_data_tile_ranks == [0, 4, 1, 5, 2, 6, 3, 7]
 
 
 def test_dist_swizzle_tail_block():
@@ -309,8 +292,8 @@ def test_dist_swizzle_tail_block():
 
 
 def test_dist_swizzle_rank_tile_bijection():
-    rank_size = 8
-    args = (rank_size, 45, 530, 20, 256, 2)
+    rank_size = 12
+    args = (rank_size, 45, 530, 20, 256, 3)
     actual = _run_dist_swizzle(*args)
     actual_tiles = {(row, col, rank) for row, col, rank, _, _ in actual}
     expected_tiles = {
@@ -382,4 +365,8 @@ def test_swizzle_extreme_min_shape():
     assert single_col == [(row, 0) for row in range(5)]
 
     offset_one = _run_gemm_swizzle(3, 4, 1, 1, 1)
-    assert offset_one == [(row, col) for col in range(4) for row in range(3)]
+    assert offset_one == [
+        (row if col % 2 == 0 else 2 - row, col)
+        for col in range(4)
+        for row in range(3)
+    ]

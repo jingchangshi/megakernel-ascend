@@ -19,22 +19,14 @@ def dist_swizzle2d_Nz(
     data_loop_num = data_row_loop_num * data_col_loop_num
     rank_stride = rank_size // comm_npu_split
     swizzle_offset = comm_npu_split
-    rank_loop_num = tl.cdiv(rank_size, swizzle_offset)
     rank_tile_idx = iter_id // (swizzle_offset * data_loop_num)
     data_rank_tile_idx = iter_id % (swizzle_offset * data_loop_num)
-    rank_tile_size = swizzle_offset
-    if rank_tile_idx == rank_loop_num - 1:
-        rank_tile_size = rank_size - swizzle_offset * rank_tile_idx
-    data_tile_idx = data_rank_tile_idx // rank_tile_size
-    rank_idx = rank_tile_idx * swizzle_offset + data_rank_tile_idx % rank_tile_size
-    # Transpose the possibly ragged rank grid and compact the short columns.
-    rank_col_idx = rank_idx % swizzle_offset
-    rank_row_idx = rank_idx // swizzle_offset
-    rank_idx = (
-        rank_col_idx * rank_stride
-        + tl.minimum(rank_col_idx, rank_size % swizzle_offset)
-        + rank_row_idx
-    )
+    data_tile_idx = data_rank_tile_idx // swizzle_offset
+    rank_idx = rank_tile_idx * swizzle_offset + data_rank_tile_idx % swizzle_offset
+    # Transpose the rectangular rank grid from row-major to column-major order.
+    rank_group_idx = rank_idx // swizzle_offset
+    rank_in_group = rank_idx % swizzle_offset
+    rank_idx = rank_in_group * rank_stride + rank_group_idx
     rank_idx = (rank_idx + data_tile_idx) % rank_size
     data_row_idx = data_tile_idx // data_col_loop_num
     data_col_idx = data_tile_idx % data_col_loop_num
@@ -67,7 +59,6 @@ def gemm_swizzle2d_Nz(
         n_tile_size = data_col_loop_num - swizzle_offset * n_tile_idx
     data_row_idx = m_n_tile_idx // n_tile_size
     data_col_idx = n_tile_idx * swizzle_offset + m_n_tile_idx % n_tile_size
-    # A unit-width group has no neighbouring columns to connect in a snake.
-    if swizzle_offset > 1 and n_tile_idx % 2 == 1:
+    if n_tile_idx % 2 == 1:
         data_row_idx = data_row_loop_num - data_row_idx - 1
     return data_row_idx, data_col_idx
