@@ -27,9 +27,14 @@ def dist_swizzle2d_Nz(
         rank_tile_size = rank_size - swizzle_offset * rank_tile_idx
     data_tile_idx = data_rank_tile_idx // rank_tile_size
     rank_idx = rank_tile_idx * swizzle_offset + data_rank_tile_idx % rank_tile_size
-    rank_idx = (rank_idx * rank_stride) % rank_stride + (
-        rank_idx * rank_stride
-    ) // rank_size
+    # Transpose the possibly ragged rank grid and compact the short columns.
+    rank_col_idx = rank_idx % swizzle_offset
+    rank_row_idx = rank_idx // swizzle_offset
+    rank_idx = (
+        rank_col_idx * rank_stride
+        + tl.minimum(rank_col_idx, rank_size % swizzle_offset)
+        + rank_row_idx
+    )
     rank_idx = (rank_idx + data_tile_idx) % rank_size
     data_row_idx = data_tile_idx // data_col_loop_num
     data_col_idx = data_tile_idx % data_col_loop_num
@@ -62,6 +67,7 @@ def gemm_swizzle2d_Nz(
         n_tile_size = data_col_loop_num - swizzle_offset * n_tile_idx
     data_row_idx = m_n_tile_idx // n_tile_size
     data_col_idx = n_tile_idx * swizzle_offset + m_n_tile_idx % n_tile_size
-    if n_tile_idx % 2 == 1:
+    # A unit-width group has no neighbouring columns to connect in a snake.
+    if swizzle_offset > 1 and n_tile_idx % 2 == 1:
         data_row_idx = data_row_loop_num - data_row_idx - 1
     return data_row_idx, data_col_idx
