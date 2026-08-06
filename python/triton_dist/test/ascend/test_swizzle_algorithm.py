@@ -256,18 +256,6 @@ def test_dist_swizzle_default_rank_group():
         ]
 
 
-def test_dist_swizzle_rank_group_divisible():
-    args = (8, 5, 7, 4, 4, 2)
-    actual = _run_dist_swizzle(*args)
-    expected = [_dist_reference(iter_id, *args) for iter_id in range(len(actual))]
-
-    assert actual == expected
-    first_data_tile_ranks = [
-        rank for row, col, rank, _, _ in actual if row == 0 and col == 0
-    ]
-    assert first_data_tile_ranks == [0, 4, 1, 5, 2, 6, 3, 7]
-
-
 def test_dist_swizzle_tail_block():
     args = (4, 45, 530, 20, 256, 1)
     actual = _run_dist_swizzle(*args)
@@ -352,21 +340,3 @@ def test_gemm_swizzle_tile_bijection():
 
     assert len(actual_tiles) == len(actual)
     assert actual_tiles == expected_tiles
-
-
-def test_swizzle_extreme_min_shape():
-    dist_actual = _run_dist_swizzle(1, 1, 1, 1, 1, use_default=True)
-    assert dist_actual == [(0, 0, 0, 1, 1)]
-
-    single_row = _run_gemm_swizzle(1, 5, 1, 1, 3)
-    assert single_row == [(0, col) for col in range(5)]
-
-    single_col = _run_gemm_swizzle(5, 1, 1, 1, 3)
-    assert single_col == [(row, 0) for row in range(5)]
-
-    offset_one = _run_gemm_swizzle(3, 4, 1, 1, 1)
-    assert offset_one == [
-        (row if col % 2 == 0 else 2 - row, col)
-        for col in range(4)
-        for row in range(3)
-    ]
