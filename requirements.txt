@@ -17,3 +17,4 @@ protobuf
 scipy
 requests
 absl-py
+transformers==5.14.1
