@@ -116,6 +116,7 @@ def kernel_gemm_reduce_scatter(
                 b = tl.load(b_ptrs, mask=(offs_k[:, None] < K) & msk_n, other=0.0)
                 # We accumulate along the K dimension.
                 accumulator += tl.dot(a, b)
+            tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
             c = accumulator
             # -----------------------------------------------------------
             # Write the block of the output matrix C with masks.
