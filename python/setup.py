@@ -789,6 +789,22 @@ class CMakeBuild(build_ext):
                     pass
             print(f"Copied triton-mlir-opt to {triton_mlir_opt_dst}")
 
+        # Copy triton-opt tool to extdir for runtime use
+        triton_opt_src = os.path.join(
+            cmake_dir, "3rdparty", "triton-ascend", "bin", "triton-opt"
+        )
+        if os.path.exists(triton_opt_src):
+            triton_opt_dst = os.path.join(extdir, "triton-opt")
+            shutil.copy2(triton_opt_src, triton_opt_dst)
+            if platform.system() != "Windows":
+                os.chmod(triton_opt_dst, 0o755)
+                try:
+                    subprocess.check_call(["strip", "--strip-all", triton_opt_dst])
+                except (subprocess.CalledProcessError, FileNotFoundError):
+                    pass
+            print(f"Copied triton-opt to {triton_opt_dst}")
+
+
 def download_and_copy_dependencies():
     nvidia_version_path = os.path.join(
         get_base_dir(),
