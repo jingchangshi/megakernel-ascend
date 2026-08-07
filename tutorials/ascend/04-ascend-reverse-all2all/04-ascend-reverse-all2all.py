@@ -224,7 +224,6 @@ def hccl_reverse_a2a_kernel_launcher(
         C.stride(2),
         COMM_BLOCK_S=COMM_BLOCK_S,
         COMM_BLOCK_D=COMM_BLOCK_D,
-        sync_solver=False,
     )
 
 
