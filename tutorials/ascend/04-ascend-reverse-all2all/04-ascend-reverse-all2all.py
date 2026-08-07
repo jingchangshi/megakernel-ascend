@@ -19,6 +19,10 @@ RED = "\033[91m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 
+# dl.notify requires an int32/uint32 signal pointer on Ascend.
+# aclshmem_wait walks barriers 64 bytes apart: 64 / sizeof(int32) = 16 elements.
+SIGNAL_SLOT_STRIDE = 16
+
 
 @triton.jit
 def kernel_hccl_reverse_a2a_pipelined(
@@ -40,6 +44,7 @@ def kernel_hccl_reverse_a2a_pipelined(
     stride_cd,
     COMM_BLOCK_S: tl.constexpr,
     COMM_BLOCK_D: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """
     Optimized HCCL Reverse All-to-All Triton kernel on Ascend AICore.
@@ -108,9 +113,9 @@ def kernel_hccl_reverse_a2a_pipelined(
                 remote_signal_ptr = dl.symm_at(signal_mem_ptr, target_rank)
                 token = dl.wait(
                     remote_signal_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * rank * 8
-                    + tmp * 8,
+                    + buffer_id * num_blocks_d * H * rank_size * SIGNAL_STRIDE
+                    + num_blocks_d * H * rank * SIGNAL_STRIDE
+                    + tmp * SIGNAL_STRIDE,
                     1,
                     "gpu",
                     "acquire",
@@ -127,9 +132,9 @@ def kernel_hccl_reverse_a2a_pipelined(
                 target_rank = (rank + rank_loop_id) % rank_size
                 dl.notify(
                     signal_mem_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * rank * 8
-                    + tmp * 8,
+                    + buffer_id * num_blocks_d * H * rank_size * SIGNAL_STRIDE
+                    + num_blocks_d * H * rank * SIGNAL_STRIDE
+                    + tmp * SIGNAL_STRIDE,
                     target_rank,
                 )
 
@@ -158,9 +163,9 @@ def kernel_hccl_reverse_a2a_pipelined(
                 )
                 token = dl.wait(
                     signal_mem_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * r * 8
-                    + tmp * 8,
+                    + buffer_id * num_blocks_d * H * rank_size * SIGNAL_STRIDE
+                    + num_blocks_d * H * r * SIGNAL_STRIDE
+                    + tmp * SIGNAL_STRIDE,
                     1,
                     "gpu",
                     "acquire",
@@ -187,9 +192,9 @@ def kernel_hccl_reverse_a2a_pipelined(
                 block_id_d = tmp // H
                 dl.notify(
                     signal_mem_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * r * 8
-                    + tmp * 8,
+                    + buffer_id * num_blocks_d * H * rank_size * SIGNAL_STRIDE
+                    + num_blocks_d * H * r * SIGNAL_STRIDE
+                    + tmp * SIGNAL_STRIDE,
                     rank,
                     0,
                 )
@@ -224,6 +229,7 @@ def hccl_reverse_a2a_kernel_launcher(
         C.stride(2),
         COMM_BLOCK_S=COMM_BLOCK_S,
         COMM_BLOCK_D=COMM_BLOCK_D,
+        SIGNAL_STRIDE=SIGNAL_SLOT_STRIDE,
     )
 
 
@@ -301,8 +307,8 @@ def run_test_distributed():
                 device_id=pe,
             )
             signal_mem = ash.aclshmem_create_tensor(
-                [H * world_size * buffer_num * 8],
-                dtype=torch.int64,
+                [H * world_size * buffer_num * SIGNAL_SLOT_STRIDE],
+                dtype=torch.int32,
                 device_id=pe,
             )
             signal_mem.fill_(0)

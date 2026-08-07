@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """QKV All2All with contiguous head-major peer tiles on every path.
 
 For one to four local heads, all ``(target rank, S block)`` tasks are flattened
@@ -34,6 +35,10 @@ RED = "\033[91m"
 RESET = "\033[0m"
 COMM_BLOCK_D = 128
 FLAT_HEAD_LIMIT = 4
+
+# dl.notify requires an int32/uint32 signal pointer on Ascend.
+# aclshmem_wait walks barriers 64 bytes apart: 64 / sizeof(int32) = 16 elements.
+SIGNAL_SLOT_STRIDE = 16
 
 
 def _aiv_role_counts(total_aiv_cores):
@@ -102,9 +107,9 @@ def workspace_sizes(
     peer_elements = (
         buffer_num * comm_block_s * rank_size * fused_heads * head_dim
     )
-    # SHMEM signal addressing uses byte offsets on an int64 tensor.
+    # SHMEM signal addressing uses element offsets on an int32 tensor.
     signal_elements = (
-        buffer_num * rank_size * _signal_groups(heads_per_rank) * 8
+        buffer_num * rank_size * _signal_groups(heads_per_rank) * SIGNAL_SLOT_STRIDE
     )
     return peer_elements, signal_elements, buffer_num
 
@@ -135,6 +140,7 @@ def kernel_qkv_fuse_a2a_block_flat(
     FUSED_HEADS: tl.constexpr,
     PRODUCER_CORES: tl.constexpr,
     CONSUMER_CORES: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """Flatten every small-head ``(target rank, S block)`` QKV task."""
     pid = tl.program_id(axis=0)
@@ -232,7 +238,7 @@ def kernel_qkv_fuse_a2a_block_flat(
                 libshmem_device.fence()
                 signal_slot = block_id * rank_size + rank
                 dl.notify(
-                    signal_mem_ptr + signal_slot * 8,
+                    signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                     target_rank,
                     1,
                 )
@@ -245,7 +251,7 @@ def kernel_qkv_fuse_a2a_block_flat(
             if source_rank != rank:
                 signal_slot = block_id * rank_size + source_rank
                 token = dl.wait(
-                    signal_mem_ptr + signal_slot * 8,
+                    signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                     1,
                     "gpu",
                     "acquire",
@@ -324,6 +330,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
     TOTAL_CORES: tl.constexpr,
     PRODUCER_CORES: tl.constexpr,
     CONSUMER_CORES: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """Low-overhead path for at most four heads per destination rank."""
     pid = tl.program_id(axis=0)
@@ -454,7 +461,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
                         (block_id % buffer_num) * rank_size + rank
                     )
                     dl.notify(
-                        signal_mem_ptr + signal_slot * 8,
+                        signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         target_rank,
                         1,
                     )
@@ -485,7 +492,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
                         (block_id % buffer_num) * rank_size + source_rank
                     )
                     token = dl.wait(
-                        signal_mem_ptr + signal_slot * 8,
+                        signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
                         "gpu",
                         "acquire",
@@ -564,6 +571,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
     TOTAL_CORES: tl.constexpr,
     PRODUCER_CORES: tl.constexpr,
     CONSUMER_CORES: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """Parallelize bounded non-interleaved head groups across AIV cores."""
     pid = tl.program_id(axis=0)
@@ -704,7 +712,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                         + head_group
                     )
                     dl.notify(
-                        signal_mem_ptr + signal_slot * 8,
+                        signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         target_rank,
                         1,
                     )
@@ -739,7 +747,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                         + head_group
                     )
                     token = dl.wait(
-                        signal_mem_ptr + signal_slot * 8,
+                        signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
                         "gpu",
                         "acquire",
@@ -894,6 +902,7 @@ def qkv_fuse_a2a(
             FUSED_HEADS=3 * heads_per_rank,
             PRODUCER_CORES=producer_cores,
             CONSUMER_CORES=consumer_cores,
+            SIGNAL_STRIDE=SIGNAL_SLOT_STRIDE,
         )
     else:
         head_groups = math.ceil(heads_per_rank / group_size)
@@ -908,6 +917,7 @@ def qkv_fuse_a2a(
             TOTAL_CORES=vec_num,
             PRODUCER_CORES=producer_cores,
             CONSUMER_CORES=consumer_cores,
+            SIGNAL_STRIDE=SIGNAL_SLOT_STRIDE,
         )
 
 
@@ -1010,7 +1020,7 @@ def run_hccl_benchmark():
                     [peer_elements], dtype=q.dtype, device_id=rank
                 )
                 signal_mem = ash.aclshmem_create_tensor(
-                    [signal_elements], dtype=torch.int64, device_id=rank
+                    [signal_elements], dtype=torch.int32, device_id=rank
                 )
                 peer_mem.zero_()
                 signal_mem.zero_()
