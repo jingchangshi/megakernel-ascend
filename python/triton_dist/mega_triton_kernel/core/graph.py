@@ -98,12 +98,29 @@ class OutputTensor:
         return f"OutputTensor(node={self.node}, idx={self.idx}, buf={self.buf})"
 
 
+@dataclass
+class DeclaredTensor:
+    """OpGraph export annotation for a physical buffer (name / pool / addr / id order)."""
+    tensor: torch.Tensor
+    name: str
+    pool_hint: int = 0
+    external_addr: int = 0
+
+
 class Graph:
 
     def __init__(self):
         self._logger = logger
         self._nodes: List[Node] = []
         self.tensor_mapping: Dict[Buffer, OutputTensor] = {}
+        self._declared_tensors: List[DeclaredTensor] = []
+
+    def declare_tensor(self, tensor: torch.Tensor, name: str, pool_hint: int = 0,
+                       external_addr: int = 0) -> None:
+        """Pre-declare a tensor for OpGraph export metadata and id order."""
+        self._declared_tensors.append(
+            DeclaredTensor(tensor=tensor, name=name, pool_hint=int(pool_hint),
+                           external_addr=int(external_addr)))
 
     def find_producer(self, cur_tensor: torch.Tensor) -> OutputTensor:
         tensor_buffer = Buffer(ptr=cur_tensor.data_ptr(), nbytes=cur_tensor.nbytes)
