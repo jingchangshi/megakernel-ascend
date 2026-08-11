@@ -37,7 +37,6 @@ static const llvm::SmallVector<std::string> mixTypeList = {
     "aclshmem_barrier_all"};
 static const llvm::SmallVector<std::string> vecTypeList = {
     "aclshmemx_barrier_all_vec"};
-
 static const llvm::DenseMap<llvm::StringRef, hivm::PIPE> pipeMap;
 static const int distributedDialectPrefixLen = 12;
 void populateDistributedOpToHIVMPatterns(RewritePatternSet &patterns,

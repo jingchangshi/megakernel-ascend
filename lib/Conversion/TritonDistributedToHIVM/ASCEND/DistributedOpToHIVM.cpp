@@ -23,6 +23,7 @@
 #include "TritonDistributed/Dialect/Distributed/IR/Dialect.h"
 #include "ascend/include/Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -83,78 +84,133 @@ public:
                 hivm::TCoreTypeAttr::get(op->getContext(), coreType));
   }
 
-  std::string getTypeName(Type type) const {
+  LogicalResult getTypeName(Type type, std::string &typeName) const {
     if (auto fpTy = llvm::dyn_cast<FloatType>(type)) {
       if (fpTy.isBF16()) {
-        return "bfloat16";
+        typeName = "bfloat16";
+        return success();
       } else if (fpTy.isF16()) {
-        return "half";
+        typeName = "half";
+        return success();
       } else if (fpTy.isF32()) {
-        return "float";
+        typeName = "float";
+        return success();
       }
     }
     if (auto intTy = llvm::dyn_cast<IntegerType>(type)) {
       switch (intTy.getWidth()) {
       case 8:
-        return "int8";
+        typeName = "int8";
+        return success();
       case 16:
-        return "int16";
+        typeName = "int16";
+        return success();
       case 32:
-        return "int32";
+        typeName = "int32";
+        return success();
       case 64:
-        return "int64";
+        typeName = "int64";
+        return success();
       }
     }
     if (auto pointerTy = llvm::dyn_cast<PointerType>(type)) {
-      return getTypeName(pointerTy.getPointeeType()) + "_ptr_1d";
+      std::string pointeeTypeName;
+      if (failed(getTypeName(pointerTy.getPointeeType(), pointeeTypeName))) {
+        return failure();
+      }
+      typeName = pointeeTypeName + "_ptr_1d";
+      return success();
     }
     if (auto tensorTy = llvm::dyn_cast<RankedTensorType>(type)) {
-      auto pointerTy = llvm::cast<PointerType>(tensorTy.getElementType());
-      return getTypeName(pointerTy.getPointeeType()) + "_ptr_" +
-             char('0' + tensorTy.getRank()) + "d";
+      auto pointerTy = llvm::dyn_cast<PointerType>(tensorTy.getElementType());
+      if (!pointerTy) {
+        return failure();
+      }
+      std::string pointeeTypeName;
+      if (failed(getTypeName(pointerTy.getPointeeType(), pointeeTypeName))) {
+        return failure();
+      }
+      typeName =
+          pointeeTypeName + "_ptr_" + std::to_string(tensorTy.getRank()) + "d";
+      return success();
     }
-    assert(false && "unsupport type");
+    return failure();
   }
 
   LogicalResult matchAndRewrite(DistOp op,
                                 PatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
+    // Validate before mutating anything so a failed match leaves the IR intact.
+    if constexpr (std::is_same_v<DistOp, distributed::NotifyOp>) {
+      // aclshmemx_signal_op only supports an `int32_t *` signal ptr.
+      auto sigPtrTy =
+          llvm::cast<triton::PointerType>(op.getSigAddr().getType());
+      auto sigElemTy = llvm::dyn_cast<IntegerType>(sigPtrTy.getPointeeType());
+      if (!sigElemTy || sigElemTy.getWidth() != 32) {
+        return rewriter.notifyMatchFailure(
+            op, "aclshmemx_signal_op requires a 32-bit integer signal pointer");
+      }
+    }
     inferCoreType(op);
     std::string symbolName;
     if (auto sym = op->template getAttrOfType<StringAttr>("symbol")) {
       symbolName = sym.str();
     }
     bool hasSideEffect = !mlir::isMemoryEffectFree(op.getOperation());
+    bool unsupportedTypeForSymbol = false;
 
     llvm::TypeSwitch<Operation *, void>(op)
         .Case([&](distributed::SymmAtOp) {
           auto elemTy =
               llvm::cast<triton::PointerType>(op->getOperand(0).getType())
                   .getPointeeType();
-          symbolName = "aclshmem_ptr_" + getTypeName(elemTy);
+          std::string typeName;
+          if (failed(getTypeName(elemTy, typeName))) {
+            unsupportedTypeForSymbol = true;
+            return;
+          }
+          symbolName = "aclshmem_ptr_" + typeName;
         })
         .Case([&](distributed::GetRankOp) { symbolName = "aclshmem_my_pe"; })
         .Case(
             [&](distributed::GetNumRanksOp) { symbolName = "aclshmem_n_pes"; })
-        .Case([&](distributed::NotifyOp notifyOp) {
-          auto typeName = getTypeName(notifyOp.getSignalVal().getType());
-          symbolName = "aclshmem_" + typeName + "_p";
-        })
+        .Case(
+            [&](distributed::NotifyOp) { symbolName = "aclshmemx_signal_op"; })
         .Case([&](distributed::ConsumeTokenOp consumeTokenOp) {
-          auto typeName = getTypeName(consumeTokenOp.getInput().getType());
+          std::string typeName;
+          if (failed(
+                  getTypeName(consumeTokenOp.getInput().getType(), typeName))) {
+            unsupportedTypeForSymbol = true;
+            return;
+          }
           symbolName = "aclshmem_consume_token_" + typeName;
         })
         .Case([&](distributed::WaitOp waitOp) {
-          auto typeName = getTypeName(
-              llvm::cast<PointerType>(waitOp.getBarrierPtr().getType())
-                  .getPointeeType());
+          std::string typeName;
+          if (failed(getTypeName(
+                  llvm::cast<PointerType>(waitOp.getBarrierPtr().getType())
+                      .getPointeeType(),
+                  typeName))) {
+            unsupportedTypeForSymbol = true;
+            return;
+          }
           symbolName = "aclshmem_wait_" + typeName;
         });
+
+    if (unsupportedTypeForSymbol) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported type when deriving distributed symbol");
+    }
 
     if (symbolName == "aclshmem_ptr") {
       auto elemTy = llvm::cast<triton::PointerType>(op->getOperand(0).getType())
                         .getPointeeType();
-      symbolName = "aclshmem_ptr_" + getTypeName(elemTy);
+      std::string typeName;
+      if (failed(getTypeName(elemTy, typeName))) {
+        return rewriter.notifyMatchFailure(
+            op, "failed to derive aclshmem_ptr type suffix");
+      }
+      symbolName = "aclshmem_ptr_" + typeName;
     }
 
     if (symbolName.empty()) {
@@ -163,9 +219,23 @@ public:
     }
     std::string customName = customPrefix + "." + symbolName;
     ValueRange operands = op->getOperands();
+    SmallVector<Value> operandStorage;
     if (symbolName == "aclshmem_my_pe" || symbolName == "aclshmem_n_pes") {
       // TODO: Support device mesh
       operands = ValueRange();
+    } else if constexpr (std::is_same_v<DistOp, distributed::NotifyOp>) {
+      auto notifyOp = llvm::cast<distributed::NotifyOp>(op);
+      auto i32Ty = rewriter.getI32Type();
+      Value signal =
+          rewriter.create<arith::TruncIOp>(loc, i32Ty, notifyOp.getSignalVal());
+      // ACLSHMEM_SIGNAL_SET = 0, ACLSHMEM_SIGNAL_ADD = 1
+      int32_t aclSigOp =
+          notifyOp.getSigOp() == distributed::SignalOp::ADD ? 1 : 0;
+      Value sigOpVal = rewriter.create<arith::ConstantOp>(
+          loc, i32Ty, rewriter.getI32IntegerAttr(aclSigOp));
+      operandStorage = {notifyOp.getSigAddr(), signal, sigOpVal,
+                        notifyOp.getRank()};
+      operands = ValueRange(operandStorage);
     }
     llvm::SmallVector<Value> customResults;
     for (auto res : op->getResults()) {

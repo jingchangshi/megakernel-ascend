@@ -19,6 +19,10 @@ RED = "\033[91m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 
+# dl.notify requires an int32/uint32 signal pointer on Ascend.
+# aclshmem_wait walks barriers 64 bytes apart: 64 / sizeof(int32) = 16 elements.
+SIGNAL_SLOT_STRIDE = 16
+
 # Shape sweep (189 cases): S_RANGES x H_LIST, head_dim fixed to 128, dsp_size=8.
 S_RANGES = (
     list(range(2040, 2049))
@@ -60,6 +64,7 @@ def kernel_hccl_transpose_a2a(
     COMM_BLOCK_S: tl.constexpr,
     COMM_BLOCK_D: tl.constexpr,
     H: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """
     Fused Transpose-All2All kernel.
@@ -107,7 +112,7 @@ def kernel_hccl_transpose_a2a(
     # One signal per (source_rank, chunk).  The producer for (target, chunk)
     # notifies the target at offset rank*rank_stride + chunk*8; the target's
     # consumer waits at the symmetric offset source_rank*rank_stride + chunk*8.
-    signal_slot_stride = 8
+    signal_slot_stride = SIGNAL_STRIDE
     signal_rank_stride = num_chunks * signal_slot_stride
 
     offs_d_full = tl.arange(0, COMM_BLOCK_D)
@@ -233,6 +238,7 @@ def hccl_transpose_a2a_kernel_launcher(
         COMM_BLOCK_S=COMM_BLOCK_S,
         COMM_BLOCK_D=COMM_BLOCK_D,
         H=H,
+        SIGNAL_STRIDE=SIGNAL_SLOT_STRIDE,
     )
 
 
@@ -296,8 +302,8 @@ def run_test_distributed():
                 device_id=pe,
             )
             signal_mem = ash.aclshmem_create_tensor(
-                [buffer_num * world_size * num_blocks_d * H],
-                dtype=torch.int64,
+                [buffer_num * world_size * num_blocks_d * H * SIGNAL_SLOT_STRIDE],
+                dtype=torch.int32,
                 device_id=pe,
             )
             signal_mem.fill_(0)

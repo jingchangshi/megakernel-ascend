@@ -25,6 +25,7 @@
 from triton.language import core as tlc
 from triton.language.core import builtin
 from triton._C.libtriton.distributed import ir
+from triton_dist.utils import is_ascend
 
 
 def _str_to_dist_signal_op(sig_op):
@@ -118,7 +119,18 @@ def symm_at(ptr, rank, _semantic=None):
 @builtin
 def notify(ptr, rank, signal=1, sig_op="set", comm_scope="inter_node", _semantic=None):
     assert not ptr.type.is_block() and ptr.type.is_ptr(), "only support scalar pointer"
-    assert ptr.dtype.element_ty == tlc.uint64 or ptr.dtype.element_ty == tlc.int64, "the dtype of signal ptr should be uint64"
+    # The required signal width is backend specific: aclshmemx_signal_op takes an
+    # `int32_t *` signal word, while nvshmem/rocshmem signals are 64-bit. Using the
+    # wrong width makes `notify` and `wait` disagree on how many bytes to touch.
+    elem_ty = ptr.dtype.element_ty
+    if is_ascend():
+        assert (
+            elem_ty == tlc.uint32 or elem_ty == tlc.int32
+        ), f"the dtype of signal ptr should be int32/uint32 on Ascend, got {elem_ty}"
+    else:
+        assert (
+            elem_ty == tlc.uint64 or elem_ty == tlc.int64
+        ), f"the dtype of signal ptr should be int64/uint64, got {elem_ty}"
 
     rank = _semantic._convert_elem_to_ir_value(rank, require_i64=False)
     signal = _semantic._convert_elem_to_ir_value(signal, require_i64=True)
