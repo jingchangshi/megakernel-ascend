@@ -107,6 +107,7 @@ def kernel_gemm_allreduce(
                 # We accumulate along the K dimension.
                 accumulator += tl.dot(a, b)
             c = accumulator
+            tl.extra.cann.extension.compile_hint(c, "matmul_at_least_once")
             # -----------------------------------------------------------
             # Write the block of the output matrix C with masks.
             offs_peer_mem_m = (
