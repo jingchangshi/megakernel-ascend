@@ -248,46 +248,6 @@ class ModelBuilder:
         assert oM == M and oN == N
         self._convert_op("linear", layer_id, [[input, weight], [output]])
 
-    def declare_tensor(self, tensor: torch.Tensor, name: str, pool_hint: int = 0,
-                       external_addr: int = 0) -> None:
-        """Pre-declare a tensor for :meth:`build_opgraph` export metadata."""
-        self._graph.declare_tensor(tensor, name, pool_hint=pool_hint,
-                                   external_addr=external_addr)
-
-    def make_matmul(self, a: torch.Tensor, b: torch.Tensor, output: torch.Tensor,
-                    layer_id: int = 0, op_name: str = "Matmul") -> None:
-        """Register ``output = a @ b`` (no transpose).
-
-        Execution uses the existing ``linear`` kernel (``a @ b.T`` with
-        ``b.T`` as ``[N, K]``). The Graph / OpGraph node records semantic
-        Matmul I/O ``[[a, b], [output]]`` with ``op_type="Matmul"`` so the
-        serialized wire matches Ascend-side Matmul dumps.
-        """
-        check_tensor_dim(a, 2)
-        check_tensor_dim(b, 2)
-        check_tensor_dim(output, 2)
-        M, K = a.shape
-        Kb, N = b.shape
-        oM, oN = output.shape
-        assert K == Kb and oM == M and oN == N
-        check_contiguous([a, b, output])
-        check_alignment([a, b, output])
-        w = b.transpose(0, 1).contiguous()
-        builder_cls = self.get_task_builder("linear")
-        tasks = builder_cls.build_tasks(
-            device_prop=self.device_prop, layer_id=layer_id,
-            dependency=self.last_dependency, io_tensors=[[a, w], [output]],
-            extra_params={})
-        self._update_tasks(tasks)
-        self._update_metrics("Matmul", [[a, b], [output]], {})
-        self._graph.new_node(
-            tasks=tasks, op_type="Matmul", io_tensors=[[a, b], [output]],
-            extra_params={
-                "opgraph_op_name": op_name,
-                "opgraph_omit_attrs": True,
-                "opgraph_omit_deps": True,
-            })
-
     def make_flash_decode(self, query, key_cache: torch.Tensor, value_cache: torch.Tensor, block_tables: torch.Tensor,
                           kv_lens: torch.Tensor, output: torch.Tensor, sm_scale=None, soft_cap=0.0, layer_id: int = 0):
         """
@@ -637,50 +597,3 @@ class ModelBuilder:
     def finalize(self):
         for ten in self.all_symm_tensors:
             nvshmem_free_tensor_sync(ten)
-
-    def build_tilegraph(self) -> bytes:
-        """Build a tile-level :class:`TileGraph` from the registered tasks and
-        return it in the binary wire format consumed by the C++ reader in
-        ``include/TritonDistributed/TileGraph.h``.
-
-        Task selection mirrors :meth:`compile`: when ``enable_dep_opt`` is set
-        the producer/consumer graph is used (``self._graph.to_tasks()``),
-        otherwise the builder-registered ``self.megakernel_tasks`` are used.
-        Safe to call before or instead of :meth:`compile` for topology export.
-        """
-        from ..core.tile_graph import build_tilegraph_from_tasks, serialize_tilegraph
-        if self._enable_dep_opt:
-            tasks = self._graph.to_tasks()
-        else:
-            tasks = self.megakernel_tasks
-        tg = build_tilegraph_from_tasks(tasks, self._enable_dep_opt)
-        return serialize_tilegraph(tg)
-
-    def build_opgraph(self) -> bytes:
-        """Build an op-level :class:`OpGraph` from ``self._graph`` and return
-        it in the binary wire format consumed by the C++ reader in
-        ``include/TritonDistributed/OpGraph.h``.
-
-        Unlike :meth:`build_tilegraph`, the op-level structure is independent
-        of ``enable_dep_opt`` (``Graph.new_node`` is always called by
-        ``_convert_op``), so ``self._graph._nodes`` is used directly.
-        """
-        from ..core.op_graph import build_opgraph_from_graph, serialize_opgraph
-        og = build_opgraph_from_graph(self._graph)
-        return serialize_opgraph(og)
-
-    def save_opgraph(self, path: str) -> None:
-        """Build the op-level OpGraph and write wire bytes to ``path``."""
-        from ..core.op_graph import build_opgraph_from_graph, save_opgraph_to_file
-        save_opgraph_to_file(build_opgraph_from_graph(self._graph), path)
-
-    def save_tilegraph(self, path: str) -> None:
-        """Build the tile-level TileGraph and write wire bytes to ``path``."""
-        from ..core.tile_graph import (
-            build_tilegraph_from_tasks, save_tilegraph_to_file)
-        if self._enable_dep_opt:
-            tasks = self._graph.to_tasks()
-        else:
-            tasks = self.megakernel_tasks
-        save_tilegraph_to_file(
-            build_tilegraph_from_tasks(tasks, self._enable_dep_opt), path)

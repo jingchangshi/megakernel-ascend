@@ -1,40 +1,71 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# NPU test: two chained matmuls via make_matmul (linear under the hood for
-# execution; OpGraph export uses Matmul + Ascend wire layout). Assert vs torch
-# and check OpGraph bytes against the checked-in Ascend-aligned expected blob.
-# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul
+# Blade megakernel test: two chained matmuls via make_matmul (no user dispatch).
+# OpGraph must match the checked-in golden **byte-for-byte** (no canonicalize).
+# op_id == Graph node index (0, 1); compile() emits if/elif -> matmul_compute.
+#
+# Numerical torch.matmul checks are intentionally not here yet: blade
+# ``ModelBuilder.run()`` is still a launch stub (no customOp wiring). Restore
+# assert_close against torch once run() executes the generated megakernel.
+#
+# Run (``-p`` is required):
+#   python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul -p A3
+#   python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul -p 950
 import argparse
 import os
 import tempfile
 
 import torch
-from triton_dist.mega_kernel_ascend import ModelBuilder
+from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
 
-_EXPECTED_OPGRAPH = os.path.join(os.path.dirname(__file__), "two_matmul_opgraph.expected.bin")
+_OPS_DIR = os.path.dirname(__file__)
+# Per-platform checked-in goldens; compare with ``actual == expected`` only.
+_EXPECTED_OPGRAPH = {
+    "A3": os.path.join(_OPS_DIR, "two_matmul_opgraph.expected.bin"),
+    "950": os.path.join(_OPS_DIR, "two_matmul_opgraph.950.expected.bin"),
+}
+_PLATFORM_OP_NAME = {"A3": "Matmul", "950": "matmulA5"}
 # Fixed External device address of `weight` in the Ascend reference OpGraph dump.
 _WEIGHT_EXTERNAL_ADDR = 0x12C0C0013000
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--profile", default=False, action="store_true", help="enable profiling")
-    parser.add_argument("--intra_kernel_profile", default=False, action="store_true",
-                        help="enable intra kernel profiling")
-    parser.add_argument("--enable_runtime_scheduler", default=False, action="store_true",
-                        help="enable runtime scheduler")
+    parser.add_argument(
+        "-p", "--platform",
+        required=True,
+        choices=sorted(_PLATFORM_OP_NAME),
+        help="Ascend platform: A3 exports Matmul; 950 exports matmulA5",
+    )
     return parser.parse_args()
+
+
+def expected_opgraph_bytes(platform: str) -> bytes:
+    """Load the checked-in golden for ``platform`` (no remapping)."""
+    path = _EXPECTED_OPGRAPH[platform]
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _first_diff(actual: bytes, expected: bytes) -> str:
+    n = min(len(actual), len(expected))
+    for i in range(n):
+        if actual[i] != expected[i]:
+            return f"first diff at offset {i}: actual=0x{actual[i]:02x} expected=0x{expected[i]:02x}"
+    if len(actual) != len(expected):
+        return f"length mismatch: actual={len(actual)} expected={len(expected)}"
+    return "identical"
 
 
 if __name__ == "__main__":
     args = parse_args()
+    op_name = _PLATFORM_OP_NAME[args.platform]
     torch.npu.set_device(0)
     torch.use_deterministic_algorithms(True, warn_only=True)
     torch.manual_seed(0)
 
-    builder = ModelBuilder(enable_profiling=args.intra_kernel_profile,
-                           enable_runtime_scheduler=args.enable_runtime_scheduler)
+    builder = ModelBuilder()
     M, K, N1, N2 = 128, 256, 128, 256
     dtype = torch.bfloat16
 
@@ -55,11 +86,11 @@ if __name__ == "__main__":
     builder.declare_tensor(out, "Matmul1.out", pool_hint=int(MemoryPool.Recyclable),
                            external_addr=0)
 
-    builder.make_matmul(a, b, mid, layer_id=0)
-    builder.make_matmul(mid, weight, out, layer_id=1)
+    id0 = builder.make_matmul(a, b, mid, layer_id=0, op_name=op_name)
+    id1 = builder.make_matmul(mid, weight, out, layer_id=1, op_name=op_name)
+    assert (id0, id1) == (0, 1), f"op_id should be Graph node indices, got {id0}, {id1}"
 
-    with open(_EXPECTED_OPGRAPH, "rb") as f:
-        expected = f.read()
+    expected = expected_opgraph_bytes(args.platform)
     fd, actual_path = tempfile.mkstemp(suffix="_two_matmul_opgraph.bin")
     os.close(fd)
     try:
@@ -69,28 +100,18 @@ if __name__ == "__main__":
     finally:
         os.remove(actual_path)
     assert actual == expected, (
-        f"OpGraph bytes differ from {os.path.basename(_EXPECTED_OPGRAPH)}: "
-        f"got {len(actual)} vs expected {len(expected)}")
-    print(f"[OK] OpGraph matches {os.path.basename(_EXPECTED_OPGRAPH)} "
-          f"via save_opgraph ({len(actual)} bytes)")
+        f"OpGraph must match golden byte-for-byte ({args.platform}/{op_name}, "
+        f"{_EXPECTED_OPGRAPH[args.platform]}): {_first_diff(actual, expected)}")
+    print(f"[OK] OpGraph byte-identical to golden for -p {args.platform} "
+          f"(op={op_name}, {len(actual)} bytes)")
 
-    builder.compile()
+    src = builder.compile()
+    assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
+    assert "if op_id == 0:" in src
+    assert "elif op_id == 1:" in src
+    assert src.count("matmul_compute(") == 2
+    print(f"[OK] blade codegen: op_id 0/1 (Graph nodes) -> matmul_compute "
+          f"(-p {args.platform})")
 
-    def alloc_fn(size, alignment, stream):
-        return torch.empty(size, device="npu", dtype=torch.int8)
-    import triton
-    triton.set_allocator(alloc_fn)
-
-    for i in range(30):
-        tmp_a = torch.randn(a.shape, dtype=dtype, device="npu") / 10
-        a.copy_(tmp_a)
-        builder.run()
-
-        mid_ref = torch.matmul(a, b)
-        out_ref = torch.matmul(mid_ref, weight)
-        torch.testing.assert_close(mid_ref, mid, atol=0, rtol=0)
-        torch.testing.assert_close(out_ref, out, atol=0, rtol=0)
-
-    print("[OK] test_two_matmul passed: mega-kernel (A@B)@weight matches "
-          f"torch on NPU ({builder.device_prop.NUM_SMS} SMs, 30 iters).")
+    builder.run()
     builder.finalize()

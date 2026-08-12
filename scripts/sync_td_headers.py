@@ -12,17 +12,25 @@ Layout assumed::
           TileGraph.h
           WireEndian.h
           two_matmul_opgraph.expected.bin
-        examples/operators/matmul/matmul.cpp   # patched in-place
+        examples/operators/matmul/matmul.cpp      # patched when -p A3
+        examples/operators/matmulA5/matmulA5.cpp # patched when -p 950
 
 Transforms:
   1. Copy headers into TD/; ``namespace triton_dist`` -> ``namespace mk``
   2. ``#include <TritonDistributed/WireEndian.h>`` -> ``#include "WireEndian.h"``
   3. Strip host data-model types listed in ``TYPES_TO_STRIP``
-  4. Copy ``two_matmul_opgraph.expected.bin`` into TD/
-  5. In ``examples/operators/matmul/matmul.cpp``, replace
+  4. Copy the platform OpGraph golden into TD/ as ``two_matmul_opgraph.expected.bin``
+     (A3: Matmul golden; 950: matmulA5 golden)
+  5. Patch the platform matmul cpp: replace
      ``OpGraph graph = gb.buildOpGraph();`` with load-from-file + start/end logs.
+     A3: ``examples/operators/matmul/matmul.cpp``
+     950: ``examples/operators/matmulA5/matmulA5.cpp``
      The bin path embedded in the cpp is the resolved absolute path of
      ``TD/two_matmul_opgraph.expected.bin`` (cwd-independent for build outputs).
+     For 950 only, also switch the two-matmul verification path:
+     comment active ``GraphTensor input`` lines / uncomment commented ones,
+     ``mm1.id()`` -> ``mm2.id()`` in ``copyFromTensor(hostResult...)``,
+     and ``512.0f`` -> ``65536.0f`` in the hostResult check.
   6. Under ``examples/operators/**/CMakeLists.txt``, for each line containing
      ``/blade/runtime/include``, insert a sibling line below with that path
      segment replaced by ``/TD`` (idempotent).
@@ -30,26 +38,36 @@ Transforms:
 Usage::
 
     python scripts/sync_td_headers.py /path/to/other-ascend-project
-    python scripts/sync_td_headers.py ../my-ascend-app
+    python scripts/sync_td_headers.py ../my-ascend-app -p A3
+    python scripts/sync_td_headers.py ../my-ascend-app -p 950
 """
 from __future__ import annotations
 
 import argparse
 import re
-import shutil
 import sys
 from pathlib import Path
 
 HEADERS = ("OpGraph.h", "TileGraph.h", "WireEndian.h")
 
-OPGRAPH_EXPECTED_BIN = (
-    "python/triton_dist/mega_kernel_ascend/test/ops/two_matmul_opgraph.expected.bin"
-)
-MATMUL_CPP_REL = Path("examples/operators/matmul/matmul.cpp")
 OPERATORS_DIR_REL = Path("examples/operators")
 TD_OPGRAPH_BIN_NAME = "two_matmul_opgraph.expected.bin"
 BLADE_RUNTIME_INCLUDE = "/blade/runtime/include"
 TD_INCLUDE_SUFFIX = "/TD"
+
+# -p A3|950: which example cpp to patch, and which checked-in OpGraph golden.
+PLATFORM_MATMUL_CPP: dict[str, Path] = {
+    "A3": Path("examples/operators/matmul/matmul.cpp"),
+    "950": Path("examples/operators/matmulA5/matmulA5.cpp"),
+}
+PLATFORM_OP_NAME: dict[str, str] = {
+    "A3": "Matmul",
+    "950": "matmulA5",
+}
+PLATFORM_OPGRAPH_BIN: dict[str, str] = {
+    "A3": "python/triton_dist/mega_kernel_ascend/test/ops/two_matmul_opgraph.expected.bin",
+    "950": "python/triton_dist/mega_kernel_ascend/test/ops/two_matmul_opgraph.950.expected.bin",
+}
 
 BUILD_GRAPH_RE = re.compile(
     r"^([ \t]*)OpGraph\s+graph\s*=\s*gb\.buildOpGraph\s*\(\s*\)\s*;\s*$",
@@ -59,6 +77,19 @@ BUILD_GRAPH_RE = re.compile(
 LOAD_OPGRAPH_CALL_RE = re.compile(
     r'load_opgraph_from_file\s*\(\s*"([^"]+)"\s*\)',
 )
+# 950 matmulA5.cpp: active vs commented GraphTensor input declarations.
+_GRAPH_TENSOR_INPUT_ACTIVE_RE = re.compile(
+    r"^([ \t]*)(GraphTensor\b.*\binput\b.*)$"
+)
+_GRAPH_TENSOR_INPUT_COMMENTED_RE = re.compile(
+    r"^([ \t]*)//([ \t]*)(GraphTensor\b.*\binput\b.*)$"
+)
+_COPY_FROM_MM1 = "bufferManager.copyFromTensor(hostResult.data(), mm1.id())"
+_COPY_FROM_MM2 = "bufferManager.copyFromTensor(hostResult.data(), mm2.id())"
+_HOST_RESULT_EQ_512_RE = re.compile(
+    r"if\s*\(\s*\(\s*float\s*\)\s*hostResult\s*\[\s*i\s*\]\s*!=\s*512\.0f\s*\)"
+)
+_HOST_RESULT_EQ_65536 = "if ((float)hostResult[i] != 65536.0f)"
 
 # Host-project data model types (already defined outside this repo).
 # Strip these definitions from TD copies; keep wire I/O helpers only.
@@ -268,56 +299,131 @@ def _ensure_include(text: str, include_line: str) -> str:
     return include_line + "\n" + text
 
 
-def patch_matmul_cpp(dst_project: Path, bin_runtime: str) -> None:
+def patch_matmul_950_example(text: str) -> tuple[str, list[str]]:
+    """950-only verification-path edits for ``matmulA5.cpp`` (idempotent).
+
+    - Comment active ``GraphTensor input`` lines; uncomment commented ones
+      (only while unpatched markers ``mm1.id()`` / ``512.0f`` are still present).
+    - ``copyFromTensor(..., mm1.id())`` -> ``mm2.id()``
+    - ``hostResult[i] != 512.0f`` -> ``65536.0f``
+    """
+    notes: list[str] = []
+    # Swap GraphTensor input comment state only once (before mm1/512 are rewritten).
+    if _COPY_FROM_MM1 in text or "512.0f" in text:
+        out_lines: list[str] = []
+        n_commented = 0
+        n_uncommented = 0
+        for line in text.splitlines(keepends=True):
+            eol = ""
+            body = line
+            if body.endswith("\r\n"):
+                eol, body = "\r\n", body[:-2]
+            elif body.endswith("\n"):
+                eol, body = "\n", body[:-1]
+            m_c = _GRAPH_TENSOR_INPUT_COMMENTED_RE.match(body)
+            if m_c is not None:
+                out_lines.append(f"{m_c.group(1)}{m_c.group(3)}{eol}")
+                n_uncommented += 1
+                continue
+            m_a = _GRAPH_TENSOR_INPUT_ACTIVE_RE.match(body)
+            if m_a is not None:
+                out_lines.append(f"{m_a.group(1)}// {m_a.group(2)}{eol}")
+                n_commented += 1
+                continue
+            out_lines.append(line)
+        if n_commented or n_uncommented:
+            text = "".join(out_lines)
+            notes.append(
+                f"GraphTensor input: commented {n_commented}, "
+                f"uncommented {n_uncommented}"
+            )
+        else:
+            notes.append("GraphTensor input: no matching lines")
+
+    if _COPY_FROM_MM1 in text:
+        text = text.replace(_COPY_FROM_MM1, _COPY_FROM_MM2)
+        notes.append("copyFromTensor: mm1.id() -> mm2.id()")
+    elif _COPY_FROM_MM2 in text:
+        notes.append("copyFromTensor: mm2.id() already set")
+    else:
+        notes.append("copyFromTensor: mm1/mm2 pattern not found")
+
+    if _HOST_RESULT_EQ_512_RE.search(text):
+        text, n = _HOST_RESULT_EQ_512_RE.subn(_HOST_RESULT_EQ_65536, text, count=1)
+        if n:
+            notes.append("hostResult check: 512.0f -> 65536.0f")
+    elif "65536.0f" in text and "hostResult" in text:
+        notes.append("hostResult check: 65536.0f already set")
+    else:
+        notes.append("hostResult check: 512.0f pattern not found")
+
+    return text, notes
+
+
+def patch_matmul_cpp(
+    dst_project: Path, bin_runtime: str, matmul_cpp_rel: Path, platform: str = "A3"
+) -> None:
     """Replace gb.buildOpGraph() with load from absolute TD expected.bin + logs."""
-    path = dst_project / MATMUL_CPP_REL
+    path = dst_project / matmul_cpp_rel
     if not path.is_file():
-        raise SystemExit(f"matmul.cpp not found: {path}")
+        raise SystemExit(f"matmul cpp not found: {path}")
 
     # utf-8-sig strips BOM so ^#include matches on the first line.
     text = path.read_text(encoding="utf-8-sig")
+    changed = False
+    actions: list[str] = []
 
     m_load = LOAD_OPGRAPH_CALL_RE.search(text)
     if m_load is not None and not BUILD_GRAPH_RE.search(text):
         old = m_load.group(1)
-        if old == bin_runtime:
-            print(f"  skip {MATMUL_CPP_REL} (already patched)")
-            return
-        text = text.replace(
-            f'load_opgraph_from_file("{old}")',
-            f'load_opgraph_from_file("{bin_runtime}")',
+        if old != bin_runtime:
+            text = text.replace(
+                f'load_opgraph_from_file("{old}")',
+                f'load_opgraph_from_file("{bin_runtime}")',
+            )
+            text = text.replace(
+                f"[TD] start: deserialize OpGraph from {old}",
+                f"[TD] start: deserialize OpGraph from {bin_runtime}",
+            )
+            changed = True
+            actions.append(f"updated bin path -> {bin_runtime}")
+    else:
+        m = BUILD_GRAPH_RE.search(text)
+        if m is None:
+            raise SystemExit(
+                f"pattern not found in {path}: "
+                "OpGraph graph = gb.buildOpGraph();"
+            )
+
+        indent = m.group(1)
+        replacement = (
+            f'{indent}std::cout << "[TD] start: deserialize OpGraph from '
+            f'{bin_runtime}" << std::endl;\n'
+            f'{indent}OpGraph graph = load_opgraph_from_file("{bin_runtime}");\n'
+            f'{indent}std::cout << "[TD] end: deserialize OpGraph ok, tensors="\n'
+            f'{indent}          << graph.tensors.size() << " ops=" << graph.ops.size()\n'
+            f'{indent}          << std::endl;\n'
         )
-        text = text.replace(
-            f"[TD] start: deserialize OpGraph from {old}",
-            f"[TD] start: deserialize OpGraph from {bin_runtime}",
-        )
-        path.write_text(text, encoding="utf-8", newline="\n")
-        print(f"  updated bin path in {MATMUL_CPP_REL} -> {bin_runtime}")
+        text = BUILD_GRAPH_RE.sub(replacement, text, count=1)
+        text = _ensure_include(text, "#include <iostream>")
+        # Prefer TD OpGraph.h for load_opgraph_from_file (namespace mk types from host).
+        text = _ensure_include(text, '#include "OpGraph.h"')
+        changed = True
+        actions.append(f"load_opgraph_from_file (bin={bin_runtime})")
+
+    if platform == "950":
+        text2, notes_950 = patch_matmul_950_example(text)
+        if text2 != text:
+            changed = True
+        text = text2
+        actions.extend(notes_950)
+
+    if not changed:
+        print(f"  skip {matmul_cpp_rel} (already patched)")
         return
 
-    m = BUILD_GRAPH_RE.search(text)
-    if m is None:
-        raise SystemExit(
-            f"pattern not found in {path}: "
-            "OpGraph graph = gb.buildOpGraph();"
-        )
-
-    indent = m.group(1)
-    replacement = (
-        f'{indent}std::cout << "[TD] start: deserialize OpGraph from '
-        f'{bin_runtime}" << std::endl;\n'
-        f'{indent}OpGraph graph = load_opgraph_from_file("{bin_runtime}");\n'
-        f'{indent}std::cout << "[TD] end: deserialize OpGraph ok, tensors="\n'
-        f'{indent}          << graph.tensors.size() << " ops=" << graph.ops.size()\n'
-        f'{indent}          << std::endl;\n'
-    )
-    text = BUILD_GRAPH_RE.sub(replacement, text, count=1)
-    text = _ensure_include(text, "#include <iostream>")
-    # Prefer TD OpGraph.h for load_opgraph_from_file (namespace mk types from host).
-    text = _ensure_include(text, '#include "OpGraph.h"')
-
     path.write_text(text, encoding="utf-8", newline="\n")
-    print(f"  patched {MATMUL_CPP_REL} (bin={bin_runtime})")
+    print(f"  patched {matmul_cpp_rel}: " + "; ".join(actions))
 
 
 def patch_operators_cmake(dst_project: Path) -> None:
@@ -366,15 +472,19 @@ def patch_operators_cmake(dst_project: Path) -> None:
                 print(f"  skip {cmake.relative_to(dst_project)} (no {BLADE_RUNTIME_INCLUDE})")
 
 
-def sync(dst_project: Path) -> None:
+def sync(dst_project: Path, platform: str = "A3") -> None:
     src_inc = repo_root() / "include" / "TritonDistributed"
     if not src_inc.is_dir():
         raise SystemExit(f"source include dir not found: {src_inc}")
+    if platform not in PLATFORM_MATMUL_CPP:
+        raise SystemExit(f"unsupported platform: {platform}")
 
+    matmul_cpp_rel = PLATFORM_MATMUL_CPP[platform]
     typenames = set(TYPES_TO_STRIP)
     td = dst_project / "TD"
     td.mkdir(parents=True, exist_ok=True)
 
+    print(f"platform: {platform} (op={PLATFORM_OP_NAME[platform]}, cpp={matmul_cpp_rel})")
     print(f"types to strip ({len(typenames)}): {', '.join(sorted(typenames))}")
     print(f"dst: {td}")
 
@@ -389,16 +499,18 @@ def sync(dst_project: Path) -> None:
         print(f"  wrote {dst.relative_to(dst_project)} "
               f"({len(raw)} -> {len(out)} chars)")
 
-    bin_src = repo_root() / OPGRAPH_EXPECTED_BIN
+    bin_src = repo_root() / PLATFORM_OPGRAPH_BIN[platform]
     if not bin_src.is_file():
         raise SystemExit(f"missing expected bin: {bin_src}")
+    out_bin = bin_src.read_bytes()
     bin_dst = td / TD_OPGRAPH_BIN_NAME
-    shutil.copy2(bin_src, bin_dst)
-    print(f"  copied {bin_dst.relative_to(dst_project)} ({bin_src.stat().st_size} bytes)")
+    bin_dst.write_bytes(out_bin)
+    print(f"  copied {bin_dst.relative_to(dst_project)} "
+          f"from {bin_src.name} ({len(out_bin)} bytes)")
 
     bin_runtime = _as_cpp_path_literal(bin_dst)
     print(f"  runtime bin path (absolute): {bin_runtime}")
-    patch_matmul_cpp(dst_project, bin_runtime)
+    patch_matmul_cpp(dst_project, bin_runtime, matmul_cpp_rel, platform=platform)
     patch_operators_cmake(dst_project)
 
 
@@ -409,6 +521,15 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="path to the sibling Ascend project (TD/ will be created under it)",
     )
+    ap.add_argument(
+        "-p",
+        "--platform",
+        choices=sorted(PLATFORM_MATMUL_CPP),
+        default="A3",
+        help="target Ascend platform: A3 patches matmul/matmul.cpp; "
+             "950 patches matmulA5/matmulA5.cpp "
+             "(default: A3)",
+    )
     args = ap.parse_args(argv)
 
     dst = args.dst_project.expanduser().resolve()
@@ -416,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: dst project not a directory: {dst}", file=sys.stderr)
         return 2
 
-    sync(dst)
+    sync(dst, platform=args.platform)
     print("done")
     return 0
 
