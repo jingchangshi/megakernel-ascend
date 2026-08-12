@@ -70,12 +70,25 @@ class Node:
         self.input_producers[input_index] = (src_node, src_out_idx)
 
     def __repr__(self):
+        def _ids(node: "Node"):
+            if node.tasks:
+                return node.tasks[0].layer_id, node.tasks[0].task_id
+            return -1, -1
+
         input_producers_str = "{"
         for input_idx, (src_node, src_idx) in self.input_producers.items():
-            cur_kv = f"{input_idx}: ({src_idx}, Node(op_type = {src_node.op_type}, layer_id = {src_node.tasks[0].layer_id}, task_id = {src_node.tasks[0].task_id})), "
+            s_layer, s_task = _ids(src_node)
+            cur_kv = (
+                f"{input_idx}: ({src_idx}, Node(op_type = {src_node.op_type}, "
+                f"layer_id = {s_layer}, task_id = {s_task})), "
+            )
             input_producers_str += cur_kv
         input_producers_str += "}"
-        return f"Node(op_type = {self.op_type}, layer_id = {self.tasks[0].layer_id}, task_id = {self.tasks[0].task_id},  input_producers = {input_producers_str})"
+        layer_id, task_id = _ids(self)
+        return (
+            f"Node(op_type = {self.op_type}, layer_id = {layer_id}, "
+            f"task_id = {task_id},  input_producers = {input_producers_str})"
+        )
 
 
 @dataclass
