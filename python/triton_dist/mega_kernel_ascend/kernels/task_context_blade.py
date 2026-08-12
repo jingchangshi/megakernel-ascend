@@ -1,9 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# Aggregate classes for megakernel. 对标 GPU 的 task_context.py.
-#
-# GPU: TaskBaseInfo, Scoreboard, TensorDesc
-# Ascend: Context, LocalContext
+# Blade megakernel context aggregates (Context / Scoreboard / TaskBaseInfo / OpContext).
+# Stages and layouts follow aicore.cpp LocalContext / ring / handshake.
 
 import triton
 import triton.language as tl
@@ -106,10 +104,7 @@ class TaskBaseInfo:
 
 @tl.core._aggregate
 class Scoreboard:
-    """Alternative of GPU Scoreboard.
-    LocalContext: Abstraction of AicLocal.
-    SetStatus/GetStatus/fetch_task in aicore.cpp.
-    """
+    """LocalContext over AicLocal: status, fetch_task, handshake (aicore.cpp)."""
     v_ref: tl.tensor # uint8
 
     TASK_BASE_INFO_SIZE: tl.constexpr
@@ -203,13 +198,13 @@ class Scoreboard:
 
     @triton.jit
     def wait_deps(self, depend_info):
-        """alternative of GPU Scoreboard.wait_deps """
+        """Wait on depend_info via Ascend custom op."""
         # TODO: implementation of customop
         dl.ascend.wait_deps(depend_info)
 
     @triton.jit
     def release_tile(self, scoreboard_update, tile_id):
-        """alternative of GPU Scoreboard.release_tile """
+        """Notify tile done via Ascend custom op."""
         # TODO: implementation of customop
         dl.ascend.notify_tile_done(scoreboard_update, tile_id)
 
@@ -222,7 +217,7 @@ class Scoreboard:
 
     @triton.jit
     def set_lastInfo(self, val):
-        """对标 aicore.cpp:245-246. lctx->_lastInfo = val; dcci(...)"""
+        """Store lastInfo and flush (aicore.cpp LocalContext::_lastInfo)."""
         tl.store((self.v_ref + self.LAST_INFO_OFFSET).to(tl.pointer_type(tl.uint64)), val)
         # dcci(&lctx->_lastInfo, SINGLE_CACHE_LINE, CACHELINE_OUT)
 

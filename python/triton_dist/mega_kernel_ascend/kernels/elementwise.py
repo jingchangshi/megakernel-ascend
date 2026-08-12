@@ -1,7 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# Clean compute functions. No scheduling logic.
-# 对标 GPU kernels/elementwise.py 的 xxx_task_compute.
+# Named elementwise compute kernels for Blade megakernel (no scheduling).
 
 import triton
 import triton.language as tl
@@ -11,8 +10,8 @@ import triton.language as tl
 def add_compute(ios, args, tileid, tilecnt):
     """Clean add compute. No wait_deps, no notify, no set_cond.
 
-    Called by the megakernel with architect's convention:
-        f(ios, args, tileid, tilecnt)
+    Call site is generated from this function's own signature (any subset of
+    megakernel locals such as ios/args/tileid/tilecnt/op_id/...).
     ios: pointer to IO tensor pointer array (x1, x2, out)
     args: pointer to tiling data (n_elements)
     """
