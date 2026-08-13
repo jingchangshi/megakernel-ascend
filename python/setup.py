@@ -968,7 +968,7 @@ class plugin_bdist_wheel(bdist_wheel):
 class plugin_develop(develop):
 
     def run(self):
-        add_links(external_only=True)
+        add_links(external_only=False)
         self.distribution.package_data = get_package_data()
         self.distribution.packages = get_packages()
         super().run()
@@ -986,7 +986,7 @@ class plugin_editable_wheel(editable_wheel):
 class plugin_egg_info(egg_info):
 
     def run(self):
-        add_links(external_only=True, materialization=False)
+        add_links(external_only=False, materialization=False)
         self.distribution.package_data = get_package_data()
         self.distribution.packages = get_packages()
         super().run()
