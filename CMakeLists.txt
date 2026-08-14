@@ -185,6 +185,8 @@ if(TRITON_USE_ASCEND)
   include_directories(${PROJECT_BINARY_DIR}/3rdparty/triton-ascend/include) # Tablegen'd files
   include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party)
   include_directories(${PROJECT_BINARY_DIR}/3rdparty/triton-ascend/third_party) # Tablegen'd files
+  include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/ascend/include)
+  include_directories(${PROJECT_BINARY_DIR}/3rdparty/triton-ascend/third_party/ascend/include) # Tablegen'd files
   include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/ascend/AscendNPU-IR/bishengir/include)
   include_directories(${PROJECT_BINARY_DIR}/3rdparty/triton-ascend/third_party/ascend/AscendNPU-IR/bishengir/include) # Tablegen'd files
 else()
