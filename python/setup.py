@@ -91,6 +91,42 @@ def _is_maca_platform():
         return False
 
 
+def apply_upstream_ascend_patches(TA_dir):
+    """Apply the patches that triton-ascend ships for its own sources.
+
+    triton-ascend keeps a set of patches under `third_party/ascend/patch` that
+    its own `setup.py` applies at the start of its build (see
+    `apply_triton_ascend_patch` there). Those patches carry required Ascend
+    functionality, including the Ascend/buffer IR builder wiring in
+    `CodeGenerator.__init__` and changes to C++ sources we compile such as
+    `python/src/ir.cc` and `lib/Dialect/Triton/IR/Traits.cpp`.
+
+    We build from our own top-level CMakeLists rather than invoking
+    triton-ascend's setup.py, so those patches would otherwise never be
+    applied. Apply them here, in upstream's order (dev patch first), before
+    our own `triton-ascend.patch` goes on top.
+    """
+    patch_dir = Path(TA_dir) / "third_party" / "ascend" / "patch"
+    if not patch_dir.is_dir():
+        print(f"No upstream triton-ascend patch dir at {patch_dir}, skipping...")
+        return
+
+    # Order matters and mirrors upstream's apply_triton_ascend_patch().
+    for patch_name in ("triton-ascend-dev-3.6.0.patch", "triton-ascend-3.6.0.patch"):
+        patch_path = patch_dir / patch_name
+        if not patch_path.is_file():
+            print(f"Upstream patch {patch_name} not found, skipping...")
+            continue
+        if patch_path.stat().st_size == 0:
+            print(f"Upstream patch {patch_name} is empty, skipping...")
+            continue
+        print(f"Applying upstream triton-ascend patch {patch_name}...")
+        try:
+            subprocess.check_call(["git", "apply", str(patch_path)], cwd=TA_dir)
+        except Exception as e:
+            raise RuntimeError(f"Failed to apply upstream patch {patch_name}: {e}")
+
+
 @dataclass
 class Backend:
     name: str
@@ -139,6 +175,13 @@ class BackendInstaller:
                     cwd=TA_dir,
                 )
                 if not TA_dirty:
+                    # triton-ascend ships its own patches under
+                    # third_party/ascend/patch which its own setup.py would
+                    # normally apply. We drive the build from our own
+                    # CMakeLists, so upstream's setup.py never runs and we
+                    # must apply those patches ourselves before our own.
+                    apply_upstream_ascend_patches(TA_dir)
+
                     print("triton-ascend is clean, applying patch...")
                     # Check if patch file is not empty
                     if TA_patch.stat().st_size > 0:
@@ -769,40 +812,52 @@ class CMakeBuild(build_ext):
         subprocess.check_call(["cmake", "--build", "."] + build_args, cwd=cmake_dir)
         subprocess.check_call(["cmake", "--build", ".", "--target", "mlir-doc"], cwd=cmake_dir)
 
-        # Copy triton-mlir-opt tool to extdir for runtime use
-        # This tool is needed for converting MLIR to Bytecode
-        triton_mlir_opt_src = os.path.join(
-            cmake_dir, "3rdparty", "triton-ascend", "bin", "triton-mlir-opt"
-        )
-        if os.path.exists(triton_mlir_opt_src):
-            triton_mlir_opt_dst = os.path.join(extdir, "triton-mlir-opt")
-            shutil.copy2(triton_mlir_opt_src, triton_mlir_opt_dst)
+        # Copy the opt tools into extdir (triton/_C) for runtime use. The
+        # ascend backend resolves them from there via
+        # backend/utils.py:_get_tool_path, which raises if they are missing.
+        # triton-mlir-opt converts Linalg IR to MLIR Bytecode; triton-opt
+        # converts ttir to ttadapter.
+        #
+        # These do not all live in the same place: triton-ascend builds
+        # triton-mlir-opt from third_party/ascend/bin while triton-opt comes
+        # from its top-level bin, so search the known locations rather than
+        # assuming one. Missing tools are a hard error, since silently
+        # skipping the copy only defers the failure to runtime.
+        for tool_name in ("triton-mlir-opt", "triton-opt"):
+            candidates = [
+                os.path.join(
+                    cmake_dir,
+                    "3rdparty",
+                    "triton-ascend",
+                    "third_party",
+                    "ascend",
+                    "bin",
+                    tool_name,
+                ),
+                os.path.join(cmake_dir, "3rdparty", "triton-ascend", "bin", tool_name),
+                os.path.join(cmake_dir, "bin", tool_name),
+            ]
+            tool_src = next((c for c in candidates if os.path.exists(c)), None)
+            if tool_src is None:
+                raise RuntimeError(
+                    f"Could not find the built {tool_name} in any of: "
+                    + ", ".join(candidates)
+                    + f". The ascend backend requires {tool_name} in triton/_C/ at runtime."
+                )
+
+            tool_dst = os.path.join(extdir, tool_name)
+            shutil.copy2(tool_src, tool_dst)
             # Make it executable (Unix-like systems)
             if platform.system() != "Windows":
-                os.chmod(triton_mlir_opt_dst, 0o755)
+                os.chmod(tool_dst, 0o755)
                 # Strip debug symbols to reduce binary size (can reduce size by ~80%)
                 try:
-                    subprocess.check_call(["strip", "--strip-all", triton_mlir_opt_dst])
-                    print("Stripped triton-mlir-opt to reduce size")
+                    subprocess.check_call(["strip", "--strip-all", tool_dst])
+                    print(f"Stripped {tool_name} to reduce size")
                 except (subprocess.CalledProcessError, FileNotFoundError):
                     # strip command not available or failed, continue without stripping
                     pass
-            print(f"Copied triton-mlir-opt to {triton_mlir_opt_dst}")
-
-        # Copy triton-opt tool to extdir for runtime use
-        triton_opt_src = os.path.join(
-            cmake_dir, "3rdparty", "triton-ascend", "bin", "triton-opt"
-        )
-        if os.path.exists(triton_opt_src):
-            triton_opt_dst = os.path.join(extdir, "triton-opt")
-            shutil.copy2(triton_opt_src, triton_opt_dst)
-            if platform.system() != "Windows":
-                os.chmod(triton_opt_dst, 0o755)
-                try:
-                    subprocess.check_call(["strip", "--strip-all", triton_opt_dst])
-                except (subprocess.CalledProcessError, FileNotFoundError):
-                    pass
-            print(f"Copied triton-opt to {triton_opt_dst}")
+            print(f"Copied {tool_name} from {tool_src} to {tool_dst}")
 
 
 def download_and_copy_dependencies():
