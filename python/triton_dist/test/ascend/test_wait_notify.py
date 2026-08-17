@@ -14,10 +14,14 @@ from triton.language.extra.cann.extension import sub_vec_id
 g_ash_size = 1024 * 1024 * 1024
 g_malloc_size = 8 * 1024 * 1024
 
-# dl.notify requires an int32/uint32 signal pointer on Ascend.
+# dl.notify supports int32 signal pointers on Ascend for SET/ADD and
+# int64/uint64 signal pointers for SET.
 SIGNAL_DTYPE = torch.int32
 # aclshmem_wait walks barriers 64 bytes apart, i.e. 64 / sizeof(int32) elements.
 SIGNAL_STRIDE = 64 // 4
+I64_SIGNAL_DTYPE = torch.int64
+# aclshmem_wait walks barriers 64 bytes apart, i.e. 64 / sizeof(int64) elements.
+I64_SIGNAL_STRIDE = 64 // 8
 # "set" 1 then "add" 10 on the same signal word.
 SET_ADD_WAIT_VALUE = 11
 
@@ -199,6 +203,45 @@ def run_test_distributed_set_add(rank, world_size):
         assert torch.equal(output.cpu(), expected), "Consumer: output mismatch"
 
 
+def run_test_distributed_set_i64(rank, world_size):
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    _init_aclshmem(rank, world_size)
+
+    data_mem = ash.aclshmem_create_tensor([32], dtype=torch.int64, device_id=rank)
+    signal_mem = ash.aclshmem_create_tensor(
+        [(world_size - 1) * I64_SIGNAL_STRIDE],
+        dtype=I64_SIGNAL_DTYPE,
+        device_id=rank,
+    )
+
+    signal_mem.zero_()
+    data_mem.zero_()
+    torch.npu.synchronize()
+    # Zero-fill must land before the producer notifies, or it erases the signal.
+    dist.barrier()
+
+    output = None
+    try:
+        if rank == 0:
+            output = torch.zeros(32, dtype=torch.int64).npu()
+            _consumer_kernel[1, 1, 1](data_mem, signal_mem, output, rank, world_size)
+        else:
+            _producer_kernel[1, 1, 1](data_mem, signal_mem, rank, world_size)
+        torch.npu.synchronize()
+    finally:
+        # Barrier before teardown so a failing rank cannot leave its peer blocked.
+        dist.barrier()
+        ash.aclshmem_free_tensor(data_mem)
+        ash.aclshmem_free_tensor(signal_mem)
+        _ = ash.aclshmem_finalize()
+
+    if rank == 0:
+        expected = torch.zeros(32, dtype=torch.int64)
+        expected[0] = (world_size - 1) * 100
+        assert torch.equal(output.cpu(), expected), "Consumer: output mismatch"
+
+
 @pytest.mark.dist
 def test_wait_notify(dist_test):
     dist_test(run_test_distributed, world_size=2)
@@ -208,3 +251,8 @@ def test_wait_notify(dist_test):
 @pytest.mark.dist
 def test_wait_notify_set_add(dist_test):
     dist_test(run_test_distributed_set_add, world_size=2)
+
+
+@pytest.mark.dist
+def test_wait_notify_set_i64(dist_test):
+    dist_test(run_test_distributed_set_i64, world_size=2)

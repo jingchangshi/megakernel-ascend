@@ -142,13 +142,23 @@ public:
     auto loc = op.getLoc();
     // Validate before mutating anything so a failed match leaves the IR intact.
     if constexpr (std::is_same_v<DistOp, distributed::NotifyOp>) {
-      // aclshmemx_signal_op only supports an `int32_t *` signal ptr.
       auto sigPtrTy =
-          llvm::cast<triton::PointerType>(op.getSigAddr().getType());
-      auto sigElemTy = llvm::dyn_cast<IntegerType>(sigPtrTy.getPointeeType());
-      if (!sigElemTy || sigElemTy.getWidth() != 32) {
+          llvm::dyn_cast<triton::PointerType>(op.getSigAddr().getType());
+      auto sigElemTy =
+          sigPtrTy ? llvm::dyn_cast<IntegerType>(sigPtrTy.getPointeeType())
+                   : nullptr;
+      bool isSupportedSignalType =
+          sigElemTy &&
+          ((sigElemTy.getWidth() == 32 && !sigElemTy.isUnsigned()) ||
+           sigElemTy.getWidth() == 64);
+      if (!isSupportedSignalType) {
         return rewriter.notifyMatchFailure(
-            op, "aclshmemx_signal_op requires a 32-bit integer signal pointer");
+            op, "notify requires an i32, i64, or ui64 signal pointer");
+      }
+      if (sigElemTy.getWidth() == 64 &&
+          op.getSigOp() != distributed::SignalOp::SET) {
+        return rewriter.notifyMatchFailure(
+            op, "64-bit signal pointers only support SET semantics");
       }
     }
     inferCoreType(op);
@@ -174,8 +184,17 @@ public:
         .Case([&](distributed::GetRankOp) { symbolName = "aclshmem_my_pe"; })
         .Case(
             [&](distributed::GetNumRanksOp) { symbolName = "aclshmem_n_pes"; })
-        .Case(
-            [&](distributed::NotifyOp) { symbolName = "aclshmemx_signal_op"; })
+        .Case([&](distributed::NotifyOp notifyOp) {
+          auto sigPtrTy =
+              llvm::cast<triton::PointerType>(notifyOp.getSigAddr().getType());
+          auto sigElemTy = llvm::cast<IntegerType>(sigPtrTy.getPointeeType());
+          if (sigElemTy.getWidth() == 32) {
+            symbolName = "aclshmemx_signal_op";
+          } else {
+            symbolName = sigElemTy.isUnsigned() ? "aclshmem_uint64_p"
+                                                : "aclshmem_int64_p";
+          }
+        })
         .Case([&](distributed::ConsumeTokenOp consumeTokenOp) {
           std::string typeName;
           if (failed(
@@ -225,16 +244,24 @@ public:
       operands = ValueRange();
     } else if constexpr (std::is_same_v<DistOp, distributed::NotifyOp>) {
       auto notifyOp = llvm::cast<distributed::NotifyOp>(op);
-      auto i32Ty = rewriter.getI32Type();
-      Value signal =
-          rewriter.create<arith::TruncIOp>(loc, i32Ty, notifyOp.getSignalVal());
-      // ACLSHMEM_SIGNAL_SET = 0, ACLSHMEM_SIGNAL_ADD = 1
-      int32_t aclSigOp =
-          notifyOp.getSigOp() == distributed::SignalOp::ADD ? 1 : 0;
-      Value sigOpVal = rewriter.create<arith::ConstantOp>(
-          loc, i32Ty, rewriter.getI32IntegerAttr(aclSigOp));
-      operandStorage = {notifyOp.getSigAddr(), signal, sigOpVal,
-                        notifyOp.getRank()};
+      auto sigPtrTy =
+          llvm::cast<triton::PointerType>(notifyOp.getSigAddr().getType());
+      auto sigElemTy = llvm::cast<IntegerType>(sigPtrTy.getPointeeType());
+      if (sigElemTy.getWidth() == 64) {
+        operandStorage = {notifyOp.getSigAddr(), notifyOp.getSignalVal(),
+                          notifyOp.getRank()};
+      } else {
+        auto i32Ty = rewriter.getI32Type();
+        Value signal = rewriter.create<arith::TruncIOp>(
+            loc, i32Ty, notifyOp.getSignalVal());
+        // ACLSHMEM_SIGNAL_SET = 0, ACLSHMEM_SIGNAL_ADD = 1
+        int32_t aclSigOp =
+            notifyOp.getSigOp() == distributed::SignalOp::ADD ? 1 : 0;
+        Value sigOpVal = rewriter.create<arith::ConstantOp>(
+            loc, i32Ty, rewriter.getI32IntegerAttr(aclSigOp));
+        operandStorage = {notifyOp.getSigAddr(), signal, sigOpVal,
+                          notifyOp.getRank()};
+      }
       operands = ValueRange(operandStorage);
     }
     llvm::SmallVector<Value> customResults;
