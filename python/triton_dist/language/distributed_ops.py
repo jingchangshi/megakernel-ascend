@@ -119,14 +119,18 @@ def symm_at(ptr, rank, _semantic=None):
 @builtin
 def notify(ptr, rank, signal=1, sig_op="set", comm_scope="inter_node", _semantic=None):
     assert not ptr.type.is_block() and ptr.type.is_ptr(), "only support scalar pointer"
-    # The required signal width is backend specific: aclshmemx_signal_op takes an
-    # `int32_t *` signal word, while nvshmem/rocshmem signals are 64-bit. Using the
-    # wrong width makes `notify` and `wait` disagree on how many bytes to touch.
     elem_ty = ptr.dtype.element_ty
     if is_ascend():
-        assert (
-            elem_ty == tlc.uint32 or elem_ty == tlc.int32
-        ), f"the dtype of signal ptr should be int32/uint32 on Ascend, got {elem_ty}"
+        if elem_ty == tlc.int32:
+            pass
+        elif elem_ty == tlc.uint64 or elem_ty == tlc.int64:
+            assert (
+                sig_op == "set"
+            ), f"the dtype of signal ptr should use sig_op='set' for int64/uint64 on Ascend, got sig_op={sig_op}"
+        else:
+            raise AssertionError(
+                f"the dtype of signal ptr should be int32/int64/uint64 on Ascend, got {elem_ty}"
+            )
     else:
         assert (
             elem_ty == tlc.uint64 or elem_ty == tlc.int64

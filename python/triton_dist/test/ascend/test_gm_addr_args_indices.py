@@ -85,10 +85,13 @@ def _extract_gm_addr_indices(module_str):
 
 
 # An IR segment containing multiple distributed operators:
-#   %arg0 : !tt.ptr<f32>  -- function parameter, scalar pointer, used as sigAddr for notify, should be captured
+#   %arg0 : !tt.ptr<f32>  -- function parameter, scalar pointer, used by addptr
 #   %arg1 : i32           -- function parameter, non-pointer, should not be captured
 #   %arg2 : !tt.ptr<i32>  -- function parameter, scalar pointer, used as barrierPtr for wait, should be captured
 #   %arg3 : !tt.ptr<f32>  -- function parameter, scalar pointer, used as symmAddr for symm_at, should be captured
+#   %arg4 : !tt.ptr<i64>  -- function parameter, scalar pointer, used as sigAddr for 64-bit SET notify
+#   %arg5 : !tt.ptr<i32>  -- function parameter, scalar pointer, used as sigAddr for 32-bit ADD notify
+#   %arg6 : !tt.ptr<ui64> -- function parameter, scalar pointer, used as sigAddr for unsigned 64-bit SET notify
 #   %addptr               -- tt.addptr result, pointer but not a function parameter, used as input for consume_token,
 #                            should not be captured (verify non-parameter pointers are excluded).
 # Results of each operator are consumed by tt.store to avoid being removed by DCE.
@@ -97,7 +100,10 @@ module {
   tt.func public @kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                          %arg1: i32 {tt.divisibility = 16 : i32},
                          %arg2: !tt.ptr<i32> {tt.divisibility = 16 : i32},
-                         %arg3: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
+                         %arg3: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+                         %arg4: !tt.ptr<i64> {tt.divisibility = 16 : i32},
+                         %arg5: !tt.ptr<i32> {tt.divisibility = 16 : i32},
+                         %arg6: !tt.ptr<ui64> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
     %c1_i32 = arith.constant 1 : i32
     %c1_i64 = arith.constant 1 : i64
     %cst = arith.constant dense<0.000000e+00> : tensor<1xf32>
@@ -105,7 +111,9 @@ module {
     %tok = distributed.wait %arg2, %arg1, %c1_i32, scope = gpu semantic = acquire : !tt.ptr<i32>, i32, i32 -> i32
     %ct = distributed.consume_token %addptr, %tok, : !tt.ptr<f32>, i32 -> !tt.ptr<f32>
     %remote = distributed.symm_at %arg3, %arg1, : !tt.ptr<f32>
-    "distributed.notify"(%arg0, %c1_i64, %arg1) {sigOp = 1 : i32, commScope = 1 : i32} : (!tt.ptr<f32>, i64, i32) -> ()
+    "distributed.notify"(%arg4, %c1_i64, %arg1) {sigOp = 1 : i32, commScope = 1 : i32} : (!tt.ptr<i64>, i64, i32) -> ()
+    "distributed.notify"(%arg5, %c1_i64, %arg1) {sigOp = 2 : i32, commScope = 1 : i32} : (!tt.ptr<i32>, i64, i32) -> ()
+    "distributed.notify"(%arg6, %c1_i64, %arg1) {sigOp = 1 : i32, commScope = 1 : i32} : (!tt.ptr<ui64>, i64, i32) -> ()
     %p0 = tt.splat %ct : !tt.ptr<f32> -> tensor<1x!tt.ptr<f32>>
     tt.store %p0, %cst : tensor<1x!tt.ptr<f32>>
     %p1 = tt.splat %remote : !tt.ptr<f32> -> tensor<1x!tt.ptr<f32>>
@@ -143,10 +151,20 @@ def test_gm_addr_args_indices_wait_consume_notify():
         f"symm_at's gm_addr_args_indices should be [0], actual: "
         f"{by_symbol['aclshmem_ptr_float']}"
     )
-    # notify: operands (%arg0: ptr parameter, %c1_i64: i64, %arg1: i32), only %arg0 -> [0]
+    # 64-bit SET notify lowers to aclshmem_int64_p with (ptr, i64, rank).
     assert by_symbol["aclshmem_int64_p"] == [0], (
         f"notify's gm_addr_args_indices should be [0], actual: "
         f"{by_symbol['aclshmem_int64_p']}"
+    )
+    # 32-bit ADD notify lowers to aclshmemx_signal_op with (ptr, i32, sigOp, rank).
+    assert by_symbol["aclshmemx_signal_op"] == [0], (
+        f"32-bit notify's gm_addr_args_indices should be [0], actual: "
+        f"{by_symbol['aclshmemx_signal_op']}"
+    )
+    # Unsigned 64-bit SET notify selects the matching typed int_p function.
+    assert by_symbol["aclshmem_uint64_p"] == [0], (
+        f"unsigned notify's gm_addr_args_indices should be [0], actual: "
+        f"{by_symbol['aclshmem_uint64_p']}"
     )
 
 
