@@ -5,22 +5,27 @@
 Layout assumed::
 
     <parent>/
-      Triton-distributed-ascend/     # this repo (script lives under scripts/)
+      Triton-distributed-ascend/     # this repo
       <other-ascend-project>/        # destination project
         TD/                          # created if missing
           OpGraph.h
           TileGraph.h
           WireEndian.h
           two_matmul_opgraph.expected.bin
+          lmhead_opgraph.expected.bin
         examples/operators/matmul/matmul.cpp      # patched when -p A3
         examples/operators/matmulA5/matmulA5.cpp # patched when -p 950
+        examples/models/qwen3-30B/qwen3_model.cpp # buildLMHead merge TD bin
+        blade/builder/include/graph/graph.h      # GraphBuilder APIs
+        blade/builder/src/graph/graph.cpp
 
 Transforms:
   1. Copy headers into TD/; ``namespace triton_dist`` -> ``namespace mk``
   2. ``#include <TritonDistributed/WireEndian.h>`` -> ``#include "WireEndian.h"``
   3. Strip host data-model types listed in ``TYPES_TO_STRIP``
-  4. Copy the platform OpGraph golden into TD/ as ``two_matmul_opgraph.expected.bin``
-     (A3: Matmul golden; 950: matmulA5 golden)
+  4. Copy the platform OpGraph goldens into TD/:
+     - ``two_matmul_opgraph.expected.bin`` (matmul example)
+     - ``lmhead_opgraph.expected.bin`` (qwen buildLMHead)
   5. Patch the platform matmul cpp: replace
      ``OpGraph graph = gb.buildOpGraph();`` with load-from-file + start/end logs.
      A3: ``examples/operators/matmul/matmul.cpp``
@@ -31,15 +36,27 @@ Transforms:
      comment active ``GraphTensor input`` lines / uncomment commented ones,
      ``mm1.id()`` -> ``mm2.id()`` in ``copyFromTensor(hostResult...)``,
      and ``512.0f`` -> ``65536.0f`` in the hostResult check.
-  6. Under ``examples/operators/**/CMakeLists.txt``, for each line containing
+  6. Patch ``blade/builder/include/graph/graph.h`` +
+     ``blade/builder/src/graph/graph.cpp`` with ``loadOpGraph`` /
+     ``mergeOpGraph`` / lookup helpers (templates under ``td_patches/``).
+     ``mergeOpGraph`` calls ``inferOpTilingFromSchema`` for each appended op
+     (must be wired to the same schema tiling as ``ops::`` /
+     ``addOpWithShapeInfer`` — not naive ``shape.ndim``).
+  7. Patch ``examples/models/qwen3-30B/qwen3_model.cpp`` ``buildLMHead`` to
+     deserialize ``TD/lmhead_opgraph.expected.bin`` and ``mergeOpGraph``
+     (bin: add_rms_norm StaticOpResult<3> as y[M,H], x[M,H], rstd[M,1];
+     matmul consumes y). ranks>1 still runs Ascend ``ops::all_gather`` after
+     merge.
+  8. Under ``examples/operators/**``, ``examples/models/**``, and
+     ``blade/builder/**`` CMakeLists.txt, for each line containing
      ``/blade/runtime/include``, insert a sibling line below with that path
      segment replaced by ``/TD`` (idempotent).
 
 Usage::
 
-    python scripts/sync_td_headers.py /path/to/other-ascend-project
-    python scripts/sync_td_headers.py ../my-ascend-app -p A3
-    python scripts/sync_td_headers.py ../my-ascend-app -p 950
+    python -m triton_dist.mega_kernel_ascend.dev_tools.sync_td_headers /path/to/other-ascend-project
+    python -m triton_dist.mega_kernel_ascend.dev_tools.sync_td_headers ../my-ascend-app -p A3
+    python -m triton_dist.mega_kernel_ascend.dev_tools.sync_td_headers ../my-ascend-app -p 950
 """
 from __future__ import annotations
 
@@ -51,9 +68,19 @@ from pathlib import Path
 HEADERS = ("OpGraph.h", "TileGraph.h", "WireEndian.h")
 
 OPERATORS_DIR_REL = Path("examples/operators")
+MODELS_DIR_REL = Path("examples/models")
+BLADE_BUILDER_DIR_REL = Path("blade/builder")
 TD_OPGRAPH_BIN_NAME = "two_matmul_opgraph.expected.bin"
+TD_LMHEAD_BIN_NAME = "lmhead_opgraph.expected.bin"
 BLADE_RUNTIME_INCLUDE = "/blade/runtime/include"
 TD_INCLUDE_SUFFIX = "/TD"
+
+GRAPH_H_REL = Path("blade/builder/include/graph/graph.h")
+GRAPH_CPP_REL = Path("blade/builder/src/graph/graph.cpp")
+QWEN_MODEL_CPP_REL = Path("examples/models/qwen3-30B/qwen3_model.cpp")
+
+TD_MARKER_GRAPH = "[TD] GraphBuilder OpGraph install"
+TD_MARKER_LMHEAD = "[TD] buildLMHead from lmhead_opgraph"
 
 # -p A3|950: which example cpp to patch, and which checked-in OpGraph golden.
 PLATFORM_MATMUL_CPP: dict[str, Path] = {
@@ -67,6 +94,10 @@ PLATFORM_OP_NAME: dict[str, str] = {
 PLATFORM_OPGRAPH_BIN: dict[str, str] = {
     "A3": "python/triton_dist/mega_kernel_ascend/test/ops/two_matmul_opgraph.expected.bin",
     "950": "python/triton_dist/mega_kernel_ascend/test/ops/two_matmul_opgraph.950.expected.bin",
+}
+PLATFORM_LMHEAD_BIN: dict[str, str] = {
+    "A3": "python/triton_dist/mega_kernel_ascend/test/ops/lmhead_opgraph.expected.bin",
+    "950": "python/triton_dist/mega_kernel_ascend/test/ops/lmhead_opgraph.950.expected.bin",
 }
 
 BUILD_GRAPH_RE = re.compile(
@@ -90,6 +121,12 @@ _HOST_RESULT_EQ_512_RE = re.compile(
     r"if\s*\(\s*\(\s*float\s*\)\s*hostResult\s*\[\s*i\s*\]\s*!=\s*512\.0f\s*\)"
 )
 _HOST_RESULT_EQ_65536 = "if ((float)hostResult[i] != 65536.0f)"
+
+_BUILD_LMHEAD_FUNC_RE = re.compile(
+    r"(?ms)^([ \t]*)(?:static\s+)?GraphTensor\s+"
+    r"((?:[\w:]+::)?)buildLMHead\s*\(\s*const\s+GraphTensor\s*&\s*\w+\s*,"
+    r"\s*const\s+GraphTensor\s*&\s*\w+\s*\)\s*(?:const\s*)?\{"
+)
 
 # Host-project data model types (already defined outside this repo).
 # Strip these definitions from TD copies; keep wire I/O helpers only.
@@ -116,8 +153,20 @@ TYPES_TO_STRIP: frozenset[str] = frozenset({
 
 
 def repo_root() -> Path:
-    # scripts/sync_td_headers.py -> Triton-distributed-ascend/
-    return Path(__file__).resolve().parents[1]
+    # python/triton_dist/mega_kernel_ascend/dev_tools/sync_td_headers.py
+    # -> Triton-distributed-ascend/
+    return Path(__file__).resolve().parents[4]
+
+
+def patches_dir() -> Path:
+    return Path(__file__).resolve().parent / "td_patches"
+
+
+def _load_patch(name: str) -> str:
+    path = patches_dir() / name
+    if not path.is_file():
+        raise SystemExit(f"missing patch template: {path}")
+    return path.read_text(encoding="utf-8")
 
 
 def _as_cpp_path_literal(path: Path) -> str:
@@ -191,10 +240,6 @@ def remove_type_definitions(text: str, typenames: set[str]) -> str:
     pos = 0
     for m in pat.finditer(text):
         start = m.start()
-        # Only strip definitions that appear before `namespace detail` wire helpers,
-        # or anywhere in the data-model preamble. Safe to strip any matching
-        # top-level definition outside of detail:: function bodies — our data
-        # model types are only declared once at file scope.
         # Skip if this match is inside a previous removal (shouldn't happen).
         if start < pos:
             continue
@@ -220,7 +265,7 @@ def remove_type_definitions(text: str, typenames: set[str]) -> str:
                 # forward decl: struct Foo;
                 semi = text.find(";", i)
                 if semi < 0:
-                    raise ValueError(f"type without body/';: {m.group(0)!r}")
+                    raise ValueError(f"type without body/semi: {m.group(0)!r}")
                 end = semi + 1
             else:
                 after = _match_balanced(text, i, "{", "}")
@@ -270,7 +315,7 @@ def rewrite_header(text: str, typenames: set[str], *, is_wire_endian: bool) -> s
         text = remove_type_definitions(text, typenames)
         banner = (
             "// NOTE: Host data-model types (see TYPES_TO_STRIP in\n"
-            "// scripts/sync_td_headers.py) were stripped from this TD copy.\n"
+            "// mega_kernel_ascend/dev_tools/sync_td_headers.py) were stripped from this TD copy.\n"
             "// Provide them in namespace mk (or #include your project header)\n"
             "// before use. Kept: wire serialize/deserialize +\n"
             "// load_*_from_file / save_*_to_file.\n"
@@ -426,16 +471,15 @@ def patch_matmul_cpp(
     print(f"  patched {matmul_cpp_rel}: " + "; ".join(actions))
 
 
-def patch_operators_cmake(dst_project: Path) -> None:
-    """Insert /TD include lines next to /blade/runtime/include in CMakeLists.txt."""
-    root = dst_project / OPERATORS_DIR_REL
+def _patch_cmake_td_include(root: Path, dst_project: Path, label: str) -> None:
+    """Insert /TD include lines next to /blade/runtime/include under root."""
     if not root.is_dir():
-        print(f"  skip cmake patch: {OPERATORS_DIR_REL} not found")
+        print(f"  skip cmake patch ({label}): {root.relative_to(dst_project)} not found")
         return
 
     cmake_files = sorted(root.rglob("CMakeLists.txt"))
     if not cmake_files:
-        print(f"  skip cmake patch: no CMakeLists.txt under {OPERATORS_DIR_REL}")
+        print(f"  skip cmake patch ({label}): no CMakeLists.txt")
         return
 
     for cmake in cmake_files:
@@ -465,11 +509,248 @@ def patch_operators_cmake(dst_project: Path) -> None:
             rel = cmake.relative_to(dst_project)
             print(f"  patched {rel} (+{inserted} /TD include line(s))")
         else:
-            # Still report if file had blade lines (already patched) or none.
             if any(BLADE_RUNTIME_INCLUDE in ln for ln in lines):
                 print(f"  skip {cmake.relative_to(dst_project)} (TD include already present)")
             else:
                 print(f"  skip {cmake.relative_to(dst_project)} (no {BLADE_RUNTIME_INCLUDE})")
+
+
+def patch_cmake_td_includes(dst_project: Path) -> None:
+    for rel, label in (
+        (OPERATORS_DIR_REL, "operators"),
+        (MODELS_DIR_REL, "models"),
+        (BLADE_BUILDER_DIR_REL, "blade/builder"),
+    ):
+        _patch_cmake_td_include(dst_project / rel, dst_project, label)
+
+
+def _find_class_body(text: str, class_name: str) -> tuple[int, int] | None:
+    """Return [start, end) of ``class ClassName { ... };`` body braces content span.
+
+    ``start`` points at '{', ``end`` is just past matching '}'.
+    Skips forward declarations such as ``class GraphBuilder;``.
+    """
+    # Allow extra spaces: ``class  GraphBuilder`` (common in Ascend headers).
+    pat = re.compile(rf"(?m)^[ \t]*class\s+{re.escape(class_name)}\b")
+    for m in pat.finditer(text):
+        i = _skip_ws_and_comments(text, m.end())
+        # Forward decl: class Name;
+        if i < len(text) and text[i] == ";":
+            continue
+        # optional base clause: class Name : public Base {
+        if i < len(text) and text[i] == ":":
+            brace = text.find("{", i)
+            if brace < 0:
+                continue
+            i = brace
+        if i >= len(text) or text[i] != "{":
+            continue
+        end = _match_balanced(text, i, "{", "}")
+        return i, end
+    return None
+
+
+def _insert_before_private(class_body: str, public_block: str) -> str | None:
+    """Insert ``public_block`` just before the first ``private:`` in class body text.
+
+    ``class_body`` is the interior of ``{ ... }`` (without outer braces).
+    """
+    m = re.search(r"(?m)^[ \t]*private\s*:", class_body)
+    if m is None:
+        return None
+    insert = public_block
+    if not insert.endswith("\n"):
+        insert += "\n"
+    return class_body[: m.start()] + insert + class_body[m.start() :]
+
+
+def _insert_after_private(class_body: str, private_block: str) -> str | None:
+    m = re.search(r"(?m)^[ \t]*private\s*:", class_body)
+    if m is None:
+        return None
+    # after the private: line
+    line_end = class_body.find("\n", m.end())
+    if line_end < 0:
+        pos = len(class_body)
+    else:
+        pos = line_end + 1
+    insert = private_block
+    if not insert.endswith("\n"):
+        insert += "\n"
+    return class_body[:pos] + insert + class_body[pos:]
+
+
+def _append_graph_builder_methods(cpp_text: str, method_body: str) -> tuple[str, str]:
+    """Append out-of-line methods; wrap in ``namespace mk`` when the file uses it.
+
+    Returns ``(new_text, note)``. ``method_body`` must use ``GraphBuilder::`` (no ns).
+    """
+    body = method_body
+    if not body.endswith("\n"):
+        body += "\n"
+    if re.search(r"(?m)^[ \t]*namespace\s+mk\b", cpp_text):
+        # Keep types (OpGraph/Tensor/MemoryPool) resolved like the rest of the TU.
+        wrapped = "\nnamespace mk {\n\n" + body + "\n}  // namespace mk\n"
+        return cpp_text.rstrip() + "\n" + wrapped, "GraphBuilder (inside namespace mk)"
+    return cpp_text.rstrip() + "\n\n" + body, "GraphBuilder"
+
+
+def patch_graph_builder(dst_project: Path) -> None:
+    """Add loadOpGraph / mergeOpGraph to Ascend GraphBuilder (.h + .cpp)."""
+    h_path = dst_project / GRAPH_H_REL
+    cpp_path = dst_project / GRAPH_CPP_REL
+    if not h_path.is_file():
+        print(f"  skip {GRAPH_H_REL} (not found)")
+        return
+    if not cpp_path.is_file():
+        print(f"  skip {GRAPH_CPP_REL} (not found)")
+        return
+
+    public_inc = _load_patch("graph_builder_methods.h.inc").rstrip() + "\n"
+    private_inc = _load_patch("graph_builder_private.h.inc").rstrip() + "\n"
+    cpp_inc_tmpl = _load_patch("graph_builder_methods.cpp.inc")
+
+    # --- header ---
+    h_text = h_path.read_text(encoding="utf-8-sig")
+    if TD_MARKER_GRAPH in h_text and "loadOpGraph" in h_text:
+        print(f"  skip {GRAPH_H_REL} (already patched)")
+    else:
+        span = _find_class_body(h_text, "GraphBuilder")
+        if span is None:
+            raise SystemExit(f"class GraphBuilder not found in {h_path}")
+        brace_open, brace_end = span
+        interior = h_text[brace_open + 1 : brace_end - 1]
+        if "loadOpGraph" in interior:
+            print(f"  skip {GRAPH_H_REL} (loadOpGraph already present)")
+        else:
+            new_interior = _insert_before_private(interior, "\n" + public_inc)
+            if new_interior is None:
+                # no private: — append before closing
+                new_interior = interior.rstrip() + "\n\n" + public_inc + "\n"
+            else:
+                # private helpers
+                if "rebuildTensorNameIndex" not in new_interior:
+                    with_priv = _insert_after_private(new_interior, private_inc)
+                    if with_priv is not None:
+                        new_interior = with_priv
+            h_text = h_text[: brace_open + 1] + new_interior + h_text[brace_end - 1 :]
+            h_text = _ensure_include(h_text, "#include <unordered_map>")
+            h_text = _ensure_include(h_text, "#include <string>")
+            h_text = _ensure_include(h_text, "#include <vector>")
+            h_path.write_text(h_text, encoding="utf-8", newline="\n")
+            print(f"  patched {GRAPH_H_REL}: loadOpGraph/mergeOpGraph decls")
+
+    # --- cpp ---
+    cpp_text = cpp_path.read_text(encoding="utf-8-sig")
+    if TD_MARKER_GRAPH in cpp_text and "GraphBuilder::loadOpGraph" in cpp_text:
+        print(f"  skip {GRAPH_CPP_REL} (already patched)")
+        return
+    if re.search(r"\bGraphBuilder::loadOpGraph\b", cpp_text):
+        print(f"  skip {GRAPH_CPP_REL} (loadOpGraph already present)")
+        return
+
+    body = cpp_inc_tmpl.replace("__GB__", "GraphBuilder")
+    cpp_text, qual_note = _append_graph_builder_methods(cpp_text, body)
+    cpp_text = _ensure_include(cpp_text, "#include <stdexcept>")
+    cpp_text = _ensure_include(cpp_text, "#include <string>")
+    cpp_text = _ensure_include(cpp_text, "#include <unordered_map>")
+    cpp_text = _ensure_include(cpp_text, "#include <vector>")
+    cpp_path.write_text(cpp_text, encoding="utf-8", newline="\n")
+    print(f"  patched {GRAPH_CPP_REL}: loadOpGraph/mergeOpGraph defs ({qual_note})")
+
+
+def _replace_build_lmhead(text: str, new_func: str) -> tuple[str, bool]:
+    """Replace the first ``GraphTensor ... buildLMHead(...) { ... }`` with ``new_func``."""
+    m = _BUILD_LMHEAD_FUNC_RE.search(text)
+    if m is None:
+        return text, False
+    # m.start() is at indent; opening '{' is at end of match - 1
+    brace = text.find("{", m.start())
+    if brace < 0:
+        return text, False
+    end = _match_balanced(text, brace, "{", "}")
+    # include trailing whitespace/newlines lightly
+    while end < len(text) and text[end] in " \t":
+        end += 1
+    if end < len(text) and text[end] == "\r":
+        end += 1
+    if end < len(text) and text[end] == "\n":
+        end += 1
+    replacement = new_func
+    if not replacement.endswith("\n"):
+        replacement += "\n"
+    return text[: m.start()] + replacement + text[end:], True
+
+
+def patch_qwen_build_lmhead(dst_project: Path, bin_runtime: str) -> None:
+    """Rewrite ``buildLMHead`` in qwen3_model.cpp to merge TD lmhead OpGraph bin."""
+    path = dst_project / QWEN_MODEL_CPP_REL
+    if not path.is_file():
+        print(f"  skip {QWEN_MODEL_CPP_REL} (not found)")
+        return
+
+    text = path.read_text(encoding="utf-8-sig")
+    tmpl = _load_patch("buildLMHead.cpp.inc")
+
+    class_qual = ""
+    m_exist = _BUILD_LMHEAD_FUNC_RE.search(text)
+    if m_exist is not None and m_exist.group(2):
+        class_qual = m_exist.group(2).rstrip(":")
+    if not class_qual:
+        m2 = re.search(r"\b(\w+)::buildLMHead\b", text)
+        if m2 is not None:
+            class_qual = m2.group(1)
+    if not class_qual:
+        class_qual = "QwenModel"
+
+    new_func = (
+        tmpl.replace("__CLASS__", class_qual)
+        .replace("__LMHEAD_BIN_PATH__", bin_runtime)
+        .rstrip()
+        + "\n"
+    )
+
+    if (
+        TD_MARKER_LMHEAD in text
+        and "mergeOpGraph" in text
+        and 't0->name != "y"' in text
+        and "rstd must be rank-2" in text
+    ):
+        m_load = re.search(
+            r'const char\*\s*kLmHeadBin\s*=\s*"([^"]+)"\s*;', text
+        )
+        if m_load is not None and m_load.group(1) != bin_runtime:
+            text = text.replace(
+                f'const char* kLmHeadBin = "{m_load.group(1)}";',
+                f'const char* kLmHeadBin = "{bin_runtime}";',
+            )
+            text = text.replace(
+                f"[TD] start: deserialize OpGraph from {m_load.group(1)}",
+                f"[TD] start: deserialize OpGraph from {bin_runtime}",
+            )
+            path.write_text(text, encoding="utf-8", newline="\n")
+            print(f"  patched {QWEN_MODEL_CPP_REL}: updated lmhead bin path")
+        else:
+            print(f"  skip {QWEN_MODEL_CPP_REL} (already patched)")
+        return
+
+    # Replace original / older TD patches (ops:: dump or 1-output merge).
+    text2, ok = _replace_build_lmhead(text, new_func)
+    if not ok:
+        raise SystemExit(
+            f"buildLMHead function not found in {path}; "
+            "expected GraphTensor ...::buildLMHead(const GraphTensor&, const GraphTensor&)"
+        )
+    text2 = _ensure_include(text2, "#include <iostream>")
+    text2 = _ensure_include(text2, "#include <stdexcept>")
+    text2 = _ensure_include(text2, "#include <string>")
+    text2 = _ensure_include(text2, "#include <unordered_map>")
+    text2 = _ensure_include(text2, '#include "OpGraph.h"')
+    path.write_text(text2, encoding="utf-8", newline="\n")
+    print(
+        f"  patched {QWEN_MODEL_CPP_REL}: buildLMHead -> mergeOpGraph "
+        f"(class={class_qual}, bin={bin_runtime})"
+    )
 
 
 def sync(dst_project: Path, platform: str = "A3") -> None:
@@ -499,6 +780,7 @@ def sync(dst_project: Path, platform: str = "A3") -> None:
         print(f"  wrote {dst.relative_to(dst_project)} "
               f"({len(raw)} -> {len(out)} chars)")
 
+    # two_matmul golden
     bin_src = repo_root() / PLATFORM_OPGRAPH_BIN[platform]
     if not bin_src.is_file():
         raise SystemExit(f"missing expected bin: {bin_src}")
@@ -511,7 +793,22 @@ def sync(dst_project: Path, platform: str = "A3") -> None:
     bin_runtime = _as_cpp_path_literal(bin_dst)
     print(f"  runtime bin path (absolute): {bin_runtime}")
     patch_matmul_cpp(dst_project, bin_runtime, matmul_cpp_rel, platform=platform)
-    patch_operators_cmake(dst_project)
+
+    # lmhead golden
+    lm_src = repo_root() / PLATFORM_LMHEAD_BIN[platform]
+    if not lm_src.is_file():
+        raise SystemExit(f"missing lmhead expected bin: {lm_src}")
+    lm_bytes = lm_src.read_bytes()
+    lm_dst = td / TD_LMHEAD_BIN_NAME
+    lm_dst.write_bytes(lm_bytes)
+    print(f"  copied {lm_dst.relative_to(dst_project)} "
+          f"from {lm_src.name} ({len(lm_bytes)} bytes)")
+    lm_runtime = _as_cpp_path_literal(lm_dst)
+    print(f"  lmhead bin path (absolute): {lm_runtime}")
+
+    patch_graph_builder(dst_project)
+    patch_qwen_build_lmhead(dst_project, lm_runtime)
+    patch_cmake_td_includes(dst_project)
 
 
 def main(argv: list[str] | None = None) -> int:
