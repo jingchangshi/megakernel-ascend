@@ -24,7 +24,7 @@
 ################################################################################
 import os
 from pathlib import Path
-from typing import Dict, Optional, TypeVar, Callable, Union, Iterable
+from typing import Dict, Optional, Tuple, TypeVar, Callable, Union, Iterable
 import tempfile
 import subprocess
 import signal
@@ -96,6 +96,8 @@ def shmem_kernel_module_init_hook(*args, **kwargs) -> None:
         if "mxshmem" in kernel.asm['ttir']:
             import pymxshmem
             pymxshmem.mxshmemx_mcmodule_init(kernel_module)
+    elif is_ascend():
+        return
     else:
         raise ValueError("Unsupported device type for shmem kernel module init hook.")
 
@@ -140,7 +142,7 @@ def get_shmem_extern_lib() -> Dict[str, str]:
         mxshmem_lib = _get_mxshmem_libdevice()
         extern_libs = {"libshmem": str(mxshmem_lib)}
         return extern_libs
-    
+
     elif is_ascend():
         extern_libs = {"libshmem": str("")}
         return extern_libs
@@ -149,26 +151,59 @@ def get_shmem_extern_lib() -> Dict[str, str]:
         raise NotImplementedError("Unsupported device type to get shmem bitcode lib path.")
 
 
+def _normalize_core_ratio(core_ratio) -> Optional[Tuple[int, int]]:
+    """Validate a user supplied ``core_ratio`` and return it as a (cube, vector) pair.
+
+    Accepts a tuple such as ``(0, 1)``.
+    """
+    # Valid CV ratios that BiSheng backend accepts.
+    VALID_CORE_RATIOS = ((0, 1), (1, 0), (1, 1), (1, 2))
+
+    if core_ratio is None:
+        return None
+
+    if not isinstance(core_ratio, tuple):
+        raise TypeError(f"core_ratio must be a (cube, vector) pair, got {core_ratio!r}")
+
+    if len(core_ratio) != 2:
+        raise ValueError(f"core_ratio must have exactly 2 entries (cube, vector), got {core_ratio!r}")
+
+    try:
+        ratio = (int(core_ratio[0]), int(core_ratio[1]))
+    except (TypeError, ValueError):
+        raise ValueError(f"core_ratio entries must be integers, got {core_ratio!r}") from None
+
+    if ratio not in VALID_CORE_RATIOS:
+        raise ValueError(f"core_ratio {ratio[0]}:{ratio[1]} is not supported by the BiSheng backend.")
+
+    return ratio
+
+
 class TritonDistJITFunction(KernelInterface[T]):
     __triton_builtin__ = True
 
-    def __init__(self, fn: JITFunction[T]):
+    _OWN_ATTRS = ["_triton_jit_fn", "_extern_libs", "_core_ratio", "run", "warmup"]
+
+    def __init__(self, fn: JITFunction[T], core_ratio: Optional[Tuple[int, int]] = None):
         self._triton_jit_fn = fn
         self._extern_libs = get_shmem_extern_lib()
+        self._core_ratio = core_ratio
 
     def __getattribute__(self, name: str):
-        if name in ["_triton_jit_fn", "_extern_libs", "run", "warmup"]:
+        if name in TritonDistJITFunction._OWN_ATTRS:
             return super().__getattribute__(name)
         return getattr(super().__getattribute__('_triton_jit_fn'), name)
 
     def __setattr__(self, name: str, value):
-        if name in ["_triton_jit_fn", "_extern_libs", "run", "warmup"]:
+        if name in TritonDistJITFunction._OWN_ATTRS:
             super().__setattr__(name, value)
         else:
             setattr(self._triton_jit_fn, name, value)
 
     def run(self, *args, **kwargs):
         kwargs.setdefault('extern_libs', self._extern_libs)
+        if self._core_ratio is not None:
+            kwargs.setdefault("core_ratio", f"{self._core_ratio[0]}:{self._core_ratio[1]}")
         return self._triton_jit_fn.run(*args, **kwargs)
 
     def warmup(self, *args, grid, **kwargs):
@@ -286,6 +321,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
+    core_ratio: Optional[Tuple[int, int]] = None,
 ) -> Union[TritonDistJITFunction[T], Callable[[T], TritonDistJITFunction[T]]]:
     """
         Triton-distributed JIT decorator(The signature is the same as triton.jit)
@@ -303,6 +339,10 @@ def jit(
     """
 
     _install_triton_dist_hook()
+    normalized_core_ratio = _normalize_core_ratio(core_ratio)
+    if normalized_core_ratio is not None and not is_ascend():
+        warnings.warn("core_ratio is an Ascend-only option and is ignored on this backend.", stacklevel=2)
+        normalized_core_ratio = None
 
     def decorator(fn: T) -> TritonDistJITFunction[T]:
         triton_jit_fn = triton.jit(fn, version=version, repr=repr, launch_metadata=launch_metadata,
@@ -310,7 +350,7 @@ def jit(
                                    do_not_specialize_on_alignment=do_not_specialize_on_alignment, debug=debug,
                                    noinline=noinline)
         assert callable(triton_jit_fn)
-        return TritonDistJITFunction(triton_jit_fn)
+        return TritonDistJITFunction(triton_jit_fn, core_ratio=normalized_core_ratio)
 
     if fn is not None:
         return decorator(fn)

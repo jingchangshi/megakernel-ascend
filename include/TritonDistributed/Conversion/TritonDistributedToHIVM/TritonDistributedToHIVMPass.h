@@ -35,14 +35,12 @@ namespace triton {
 namespace ASCEND {
 static const llvm::SmallVector<std::string> mixTypeList = {
     "aclshmem_barrier_all"};
-static const llvm::SmallVector<std::string> vecTypeList = {
-    "aclshmemx_barrier_all_vec"};
+static const llvm::SmallVector<std::string> vecTypeList = {};
+
 static const llvm::DenseMap<llvm::StringRef, hivm::PIPE> pipeMap;
 static const int distributedDialectPrefixLen = 12;
 void populateDistributedOpToHIVMPatterns(RewritePatternSet &patterns,
                                          PatternBenefit benefit, bool existDot);
-std::unique_ptr<OperationPass<ModuleOp>>
-createConvertTritonDistributedToHIVMPass();
 } // namespace ASCEND
 
 } // namespace triton
