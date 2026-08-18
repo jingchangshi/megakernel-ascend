@@ -317,6 +317,30 @@ def is_linux_os(id):
     return False
 
 
+def get_llvm_patch_hash():
+    """Compute the hash of the LLVM patches used by triton-ascend."""
+    patch_dir = os.path.join(
+        get_base_dir(), "3rdparty", "triton-ascend", "third_party", "ascend", "patch"
+    )
+    if os.path.isdir(patch_dir):
+        patch_files = sorted(
+            f for f in os.listdir(patch_dir)
+            if f.startswith("llvm_patch_")
+            and f.endswith(".patch")
+            and os.path.isfile(os.path.join(patch_dir, f))
+        )
+    else:
+        patch_files = []
+    if not patch_files:
+        return "00000000"
+    import hashlib
+    digest = hashlib.sha256()
+    for patch_file in patch_files:
+        with open(os.path.join(patch_dir, patch_file), "rb") as f:
+            digest.update(f.read())
+    return digest.hexdigest()[:8]
+
+
 # llvm
 def get_llvm_package_info():
     system = platform.system()
@@ -362,10 +386,13 @@ def get_llvm_package_info():
     llvm_hash_path = os.path.join(get_base_dir(), "3rdparty", "triton-ascend", "cmake", "llvm-hash.txt")
     with open(llvm_hash_path, "r") as llvm_hash_file:
         rev = llvm_hash_file.read(8)
-    name = f"llvm-{rev}-{system_suffix}"
+    # Keep the package identity in sync with triton-ascend.  Its LLVM builds
+    # include a hash of the Ascend LLVM patch set.
+    patch_hash = get_llvm_patch_hash()
+    name = f"llvm-{rev}-{patch_hash}-{system_suffix}"
     # Create a stable symlink that doesn't include revision
     sym_name = f"llvm-{system_suffix}"
-    url = f"https://oaitriton.blob.core.windows.net/public/llvm-builds/{name}.tar.gz"
+    url = f"https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds/{name}.tar.gz"
     return Package("llvm", name, url, "LLVM_INCLUDE_DIRS", "LLVM_LIBRARY_DIR", "LLVM_SYSPATH", sym_name=sym_name)
 
 
