@@ -42,6 +42,23 @@ struct ConvertTritonDistributedToHIVM
           ConvertTritonDistributedToHIVM> {
   using ConvertTritonDistributedToHIVMBase::ConvertTritonDistributedToHIVMBase;
 
+  struct CVRatio {
+    unsigned cube;
+    unsigned vec;
+  };
+
+  FailureOr<CVRatio> parseCVRatio(ModuleOp mod) {
+    auto [cubeStr, vecStr] = StringRef(coreRatio).split(':');
+    CVRatio ratio;
+    if (cubeStr.getAsInteger(10, ratio.cube) ||
+        vecStr.getAsInteger(10, ratio.vec)) {
+      mod.emitError("invalid core-ratio '")
+          << coreRatio << "', expected \"<cube>:<vector>\"";
+      return failure();
+    }
+    return ratio;
+  }
+
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
@@ -59,9 +76,30 @@ struct ConvertTritonDistributedToHIVM
     RewritePatternSet patterns(context);
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
 
-    // Populate patterns to convert distributed ops to hivm.custom
-    mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(patterns, benefit,
-                                                              existDot);
+    // Get the CVRatio setting if any
+    bool hasCoreRatio = !coreRatio.empty();
+    if (hasCoreRatio) {
+      auto ratio = parseCVRatio(mod);
+      if (failed(ratio)) {
+        return signalPassFailure();
+      }
+      if (ratio->cube == 0 && existDot) {
+        mod.emitError("invalid core-ratio '") << coreRatio << "' with a MIX kernel";
+        return signalPassFailure();
+      }
+
+      auto ratioAttr = DenseI32ArrayAttr::get(
+          context, {static_cast<int32_t>(ratio->cube),
+          static_cast<int32_t>(ratio->vec)}
+          );
+      mod.walk([&](triton::FuncOp func) {
+          func->setAttr("hivm.core_ratio", ratioAttr);
+      });
+    }
+
+    // A core ratio always means a mix kernel.
+    mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(
+        patterns, benefit, /*existDot=*/existDot || hasCoreRatio);
 
     if (failed(applyPatternsGreedily(mod, std::move(patterns))))
       return signalPassFailure();
@@ -69,14 +107,3 @@ struct ConvertTritonDistributedToHIVM
 };
 
 } // anonymous namespace
-
-namespace mlir {
-namespace triton {
-
-std::unique_ptr<OperationPass<ModuleOp>>
-ASCEND::createConvertTritonDistributedToHIVMPass() {
-  return std::make_unique<ConvertTritonDistributedToHIVM>();
-}
-
-} // namespace triton
-} // namespace mlir

@@ -1,3 +1,39 @@
+diff --git a/third_party/ascend/backend/compiler.py b/third_party/ascend/backend/compiler.py
+index c33726c..8df9b1d 100644
+--- a/third_party/ascend/backend/compiler.py
++++ b/third_party/ascend/backend/compiler.py
+@@ -230,7 +230,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
+         pm = ir.pass_manager(mod.context)
+         pm.enable_debug()
+         if distributed is not None:
+-            distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
++            distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm, opt.core_ratio)
+         # ascend.passes.ttir.add_auto_blockify(pm, auto_blockify_size)
+ 
+         ascend.passes.ttir.add_triton_control_flow_opt(pm)
+@@ -1155,6 +1155,7 @@ class NPUOptions:
+     # When compile_mode is provided, it automatically sets other fields
+     compile_mode: str = "unstructured_in_simt"
+     mix_mode: str = ""
++    core_ratio: str = ""
+     simt_stack_limit: int = None
+     # use_bytecode:
+     # If True, the compilation flow is:
+diff --git a/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp b/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
+index 9a47d25..55dbd19 100644
+--- a/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
++++ b/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
+@@ -485,6 +485,10 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
+   if (autoBlockifyAttr)
+     funcFunc->setAttr("auto_blockify_size", autoBlockifyAttr);
+ 
++  auto coreRatioAttr = func->getAttr("hivm.core_ratio");
++  if (coreRatioAttr)
++    funcFunc->setAttr("hivm.core_ratio", coreRatioAttr);
++
+   auto &funcFuncBody = funcFunc.getBody();
+   auto &funcBody = func.getBody();
+ 
 diff --git a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/CMakeLists.txt b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/CMakeLists.txt
 index 80b387a..6242c5f 100644
 --- a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/CMakeLists.txt
@@ -5,7 +41,7 @@ index 80b387a..6242c5f 100644
 @@ -1,4 +1,4 @@
 -include_directories(${PROJECT_SOURCE_DIR}/third_party/amd/include)
 +include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/amd/include)
-
+ 
  add_triton_library(ProtonAMDGPUToLLVM
      TargetInfo.cpp
 diff --git a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt
@@ -15,6 +51,6 @@ index dc8ba18..a0f3a9d 100644
 @@ -1,4 +1,4 @@
 -include_directories(${PROJECT_SOURCE_DIR}/third_party/nvidia/include)
 +include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/nvidia/include)
-
+ 
  add_triton_library(ProtonNVIDIAGPUToLLVM
      TargetInfo.cpp

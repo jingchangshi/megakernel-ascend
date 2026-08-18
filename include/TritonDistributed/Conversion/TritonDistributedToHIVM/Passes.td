@@ -12,12 +12,14 @@ def ConvertTritonDistributedToHIVM : Pass<"convert-triton-distributed-to-hivm", 
     let description = [{
         This pass converts TritonDistributed Dialect operations to hivm.custom operations.
     }];
-    let constructor = "mlir::triton::ASCEND::createConvertTritonDistributedToHIVMPass()";
 
     let dependentDialects = ["hivm::HIVMDialect",
                              "triton::distributed::DistributedDialect"];
 
     let options = [
+        Option<"coreRatio", "core-ratio",
+               "std::string", /*default*/"",
+               "Cube:Vector core ratio for a mix kernel">,
         Option<"patternBenefitPrioritizeOverLLVMConversions", "pattern-benefit-prioritize-over-llvm-conversions",
                "int", /*default*/"10",
                "pattern benefit to prioritize over LLVM conversions">,

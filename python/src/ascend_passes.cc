@@ -32,9 +32,9 @@
 namespace py = pybind11;
 
 void init_triton_distributed_passes_ttgpuir_for_ascend(py::module &&m) {
-  using namespace mlir::triton::ASCEND;
-  ADD_PASS_WRAPPER_0("add_convert_triton_distributed_to_hivm",
-                     createConvertTritonDistributedToHIVMPass);
+  using namespace mlir::triton;
+  ADD_PASS_OPTION_WRAPPER_1("add_convert_triton_distributed_to_hivm",
+                     createConvertTritonDistributedToHIVM, std::string);
 }
 
 void init_triton_distributed_ascend_passes(py::module &&m) {
