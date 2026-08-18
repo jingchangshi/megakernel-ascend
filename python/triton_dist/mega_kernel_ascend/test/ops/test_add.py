@@ -5,7 +5,7 @@
 import argparse
 
 import torch
-from triton_dist.mega_kernel_ascend import ModelBuilder
+from triton_dist.mega_kernel_ascend import ScoreboardModelBuilder as ModelBuilder
 
 
 def parse_args():

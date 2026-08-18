@@ -14,3 +14,9 @@ def matmul_compute(ios, args, tileid, tilecnt):
     """
     # Keep the JIT happy with a trivial use of tile indices.
     _ = tileid + tilecnt
+
+
+@triton.jit
+def matmul_lmhead_compute(ios, args, tileid, tilecnt):
+    """Blade lm_head matmul tile compute (small-M path). Body placeholder."""
+    _ = tileid + tilecnt
