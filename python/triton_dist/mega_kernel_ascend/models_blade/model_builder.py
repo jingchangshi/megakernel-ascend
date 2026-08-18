@@ -1,110 +1,367 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# ModelBuilder for Blade megakernel route (independent of GPU scoreboard path).
+# Blade ModelBuilder: TD-compatible make_* surface without TaskBase/scoreboard.
 #
 # Relationship to ``mega_kernel_ascend.models.ModelBuilder``:
-# - ``models``: subclasses CUDA ``mega_triton_kernel`` builder (TaskBase +
-#   scoreboard + enque_tasks), with NPU device stubs.
-# - ``models_blade`` (this file): no TaskBase/scoreboard; make_* appends a Graph
-#   node (op_id = node index) and maps it to a named compute; compile() emits
-#   if/elif megakernel source for blade/customOp. Shares only Graph / OpGraph
-#   helpers with the upstream stack.
+# - ``models``: scoreboard / TaskBase NPU port.
+# - ``models_blade`` (this file): make_* appends a Graph node (op_id = node
+#   index) and maps it to a named compute; compile() emits if/elif megakernel
+#   source. Shares Graph / OpGraph helpers only.
 #
-# make_* appends a Graph node; op_id is that node's enumeration index.
-# compile() emits if/elif on op_id -> named compute; OpGraph export for Add/Matmul.
+# User scripts can call the same make_* / compile / run sequence; tensors are
+# auto-declared for OpGraph unless explicitly declare_tensor()'d.
 from __future__ import annotations
 
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional, Set
 
 import torch
 
 from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator
-from triton_dist.mega_kernel_ascend.kernels.elementwise import add_compute
-from triton_dist.mega_kernel_ascend.kernels.matmul import matmul_compute
+from triton_dist.mega_kernel_ascend.models_blade.op_registry import OP_REGISTRY, get_op_spec
 from triton_dist.mega_triton_kernel.core.graph import Graph
+from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
 
 
 class ModelBuilder:
     """Registers ops via make_*; compile() builds op_id -> compute dispatch.
 
-    ``op_id`` is the Graph node index (0-based enumeration), same as OpGraph
-    ``OpNode.id``. Each ``make_*`` call adds one node and one dispatch entry.
+    Constructor accepts the same keyword args as the scoreboard builder; blade
+    ignores scheduling/profiling flags that do not apply here.
     """
 
-    def __init__(self, num_warps: int = 4):
+    def __init__(
+        self,
+        rank: int = 0,
+        world_size: int = 1,
+        local_world_size: int = 1,
+        num_warps: int = 4,
+        enable_profiling: bool = False,
+        enable_dep_opt: bool = True,
+        enable_runtime_scheduler: bool = False,
+        auto_declare: bool = True,
+        platform: Optional[str] = None,
+    ):
+        del rank, world_size, local_world_size
+        del enable_profiling, enable_dep_opt, enable_runtime_scheduler
         self.num_warps = num_warps
+        self._auto_declare = auto_declare
+        # Optional default Matmul wire name override (e.g. "950" -> matmulA5).
+        self._platform = platform
         self._code_generator = CodeGenerator()
         self._op_table: Dict[int, Callable] = {}
         self._dsl_src: Optional[str] = None
         self._graph = Graph()
+        self._declared: Set[int] = set()
 
-    def _register_op(self, fn: Callable, op_type: str, io_tensors, extra_params) -> int:
-        """Append a Graph node and map its index to ``fn`` for megakernel dispatch."""
+    # ------------------------------------------------------------------ helpers
+    def declare_tensor(
+        self,
+        tensor: torch.Tensor,
+        name: str,
+        pool_hint: int = 0,
+        external_addr: int = 0,
+    ) -> None:
+        """Pin OpGraph wire metadata for ``tensor`` (name / pool / addr)."""
+        self._graph.declare_tensor(
+            tensor, name, pool_hint=pool_hint, external_addr=external_addr
+        )
+        self._declared.add(id(tensor))
+
+    def _ensure_declared(
+        self,
+        tensor: torch.Tensor,
+        *,
+        name: str,
+        pool_hint: int,
+    ) -> None:
+        if not self._auto_declare:
+            return
+        if id(tensor) in self._declared:
+            return
+        self.declare_tensor(tensor, name, pool_hint=pool_hint, external_addr=0)
+
+    def _declare_io(
+        self,
+        op_type: str,
+        inputs: List[torch.Tensor],
+        outputs: List[torch.Tensor],
+        *,
+        weight_input_indices: Optional[Set[int]] = None,
+    ) -> None:
+        weight_input_indices = weight_input_indices or set()
+        for i, t in enumerate(inputs):
+            pool = (
+                int(MemoryPool.Persistent)
+                if i in weight_input_indices
+                else int(MemoryPool.Recyclable)
+            )
+            self._ensure_declared(t, name=f"{op_type}.in{i}", pool_hint=pool)
+        for i, t in enumerate(outputs):
+            self._ensure_declared(
+                t, name=f"{op_type}.out{i}", pool_hint=int(MemoryPool.Recyclable)
+            )
+
+    def _register_op(
+        self,
+        op_type: str,
+        io_tensors,
+        *,
+        wire_op_name: Optional[str] = None,
+        weight_input_indices: Optional[Set[int]] = None,
+    ) -> int:
+        """Append a Graph node and map its index to the registered compute."""
+        spec = get_op_spec(op_type)
+        graph_op_type = wire_op_name or spec.wire_op_name or op_type
+        inputs, outputs = io_tensors
+        self._declare_io(
+            op_type,
+            list(inputs),
+            list(outputs),
+            weight_input_indices=weight_input_indices,
+        )
         self._graph.new_node(
             tasks=[],
-            op_type=op_type,
+            op_type=graph_op_type,
             io_tensors=io_tensors,
-            extra_params=extra_params,
-        )
-        op_id = len(self._graph._nodes) - 1
-        self._op_table[op_id] = fn
-        return op_id
-
-    def declare_tensor(self, tensor: torch.Tensor, name: str, pool_hint: int = 0,
-                       external_addr: int = 0) -> None:
-        """Pre-declare a tensor for :meth:`build_opgraph` export metadata."""
-        self._graph.declare_tensor(tensor, name, pool_hint=pool_hint,
-                                   external_addr=external_addr)
-
-    def make_add(self, lhs: torch.Tensor, rhs: torch.Tensor, out: torch.Tensor,
-                 block: int = 256, op_name: str = "Add") -> int:
-        """Register an add Graph node + blade dispatch entry.
-
-        Returns ``op_id`` (= Graph node index).
-        """
-        del block  # tiling schema TODO: wire into blade task/tiling buffers
-        assert lhs.shape == rhs.shape == out.shape
-        return self._register_op(
-            add_compute,
-            op_name,
-            [[lhs, rhs], [out]],
-            {
-                "opgraph_op_name": op_name,
-                "opgraph_omit_attrs": True,
-                "opgraph_omit_deps": True,
+            extra_params={
+                "opgraph_op_name": graph_op_type,
+                "opgraph_omit_attrs": spec.opgraph_omit_attrs,
+                "opgraph_omit_deps": spec.opgraph_omit_deps,
             },
         )
+        op_id = len(self._graph._nodes) - 1
+        self._op_table[op_id] = spec.compute
+        return op_id
 
-    def make_matmul(self, a: torch.Tensor, b: torch.Tensor, output: torch.Tensor,
-                    layer_id: int = 0, op_name: str = "Matmul") -> int:
-        """Register ``output = a @ b`` as a Graph node + blade dispatch entry.
+    def _default_matmul_wire_name(self, op_name: Optional[str] = None) -> str:
+        if op_name is not None:
+            return op_name
+        if self._platform in ("950", "A5"):
+            return "matmulA5"
+        return "Matmul"
 
-        Returns ``op_id`` (= Graph node index).
-        ``op_name`` is the wire op type/name (``Matmul`` / ``matmulA5``).
-        """
+    # ---------------------------------------------------------------- make_* API
+    def make_add(
+        self,
+        lhs: torch.Tensor,
+        rhs: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        block: int = 256,
+        op_name: str = "Add",
+    ) -> int:
+        del layer_id, block
+        assert lhs.shape == rhs.shape == output.shape
+        return self._register_op(
+            "add",
+            [[lhs, rhs], [output]],
+            wire_op_name=op_name,
+        )
+
+    def make_matmul(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        op_name: Optional[str] = None,
+    ) -> int:
         del layer_id
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
         assert output.shape[0] == a.shape[0] and output.shape[1] == b.shape[1]
         return self._register_op(
-            matmul_compute,
-            op_name,
+            "Matmul",
             [[a, b], [output]],
-            {
-                "opgraph_op_name": op_name,
-                "opgraph_omit_attrs": True,
-                "opgraph_omit_deps": True,
-            },
+            wire_op_name=self._default_matmul_wire_name(op_name),
+            weight_input_indices={1},
         )
 
+    def make_linear(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+    ) -> int:
+        del layer_id
+        assert input.ndim == 2 and weight.ndim == 2 and output.ndim == 2
+        M, K = input.shape
+        N, wK = weight.shape
+        assert K == wK and output.shape == (M, N)
+        return self._register_op(
+            "linear",
+            [[input, weight], [output]],
+            wire_op_name=self._default_matmul_wire_name(),
+            weight_input_indices={1},
+        )
+
+    def _make_fc(
+        self,
+        op_type: str,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+    ) -> int:
+        del layer_id
+        assert input.ndim == 2 and weight.ndim == 2 and output.ndim == 2
+        M, K = input.shape
+        N, wK = weight.shape
+        assert K == wK and output.shape == (M, N)
+        return self._register_op(
+            op_type,
+            [[input, weight], [output]],
+            wire_op_name=self._default_matmul_wire_name(),
+            weight_input_indices={1},
+        )
+
+    def make_fc1(self, input, weight, output, layer_id: int = 0) -> int:
+        return self._make_fc("mlp_fc1", input, weight, output, layer_id)
+
+    def make_fc2(self, input, weight, output, layer_id: int = 0) -> int:
+        return self._make_fc("mlp_fc2", input, weight, output, layer_id)
+
+    def make_qkv_proj(self, input, weight, output, layer_id: int = 0) -> int:
+        return self._make_fc("qkv_proj", input, weight, output, layer_id)
+
+    def make_o_proj(self, input, weight, output, layer_id: int = 0) -> int:
+        return self._make_fc("o_proj", input, weight, output, layer_id)
+
+    def make_silu_mul_up(self, fc1_out, act_out, layer_id: int = 0) -> int:
+        del layer_id
+        assert fc1_out.ndim == 2 and act_out.ndim == 2
+        M, N = fc1_out.shape
+        assert act_out.shape[0] == M and act_out.shape[1] * 2 == N
+        return self._register_op("silu_mul_up", [[fc1_out], [act_out]])
+
+    def make_add_rms_norm(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        gamma: torch.Tensor,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        rstd: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "add_rms_norm",
+    ) -> int:
+        """Fused add + rms_norm matching Ascend ``StaticOpResult<3>``.
+
+        Outputs (must match Ascend ``ops::add_rms_norm`` port names/shapes):
+          [0] ``y``    — rms_norm(x1+x2), same shape as x1  ``[M, H]``
+          [1] ``x``    — add result x1+x2, same shape as x1 ``[M, H]``
+          [2] ``rstd`` — ``[M, 1]`` (not ``[M]``)
+        """
+        del layer_id
+        assert x1.shape == x2.shape == y.shape == x.shape
+        assert gamma.ndim == 1 and gamma.shape[0] == x1.shape[-1]
+        assert rstd.ndim == 2 and rstd.shape[0] == x1.shape[0] and rstd.shape[1] == 1
+        return self._register_op(
+            "add_rms_norm",
+            [[x1, x2, gamma], [y, x, rstd]],
+            wire_op_name=op_name,
+            weight_input_indices={2},
+        )
+
+    def make_matmul_lmhead(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "matmul_lmhead",
+    ) -> int:
+        """LM head matmul: ``output = a @ b`` with ``b`` layout ``[H, V/ranks]``.
+
+        Matches Ascend ``ops::matmul_lmhead(normOutput, lmHeadWeight)``.
+        """
+        del layer_id
+        assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
+        assert a.shape[1] == b.shape[0]
+        assert output.shape == (a.shape[0], b.shape[1])
+        return self._register_op(
+            "matmul_lmhead",
+            [[a, b], [output]],
+            wire_op_name=op_name,
+            weight_input_indices={1},
+        )
+
+    def build_lm_head(
+        self,
+        mlp_output: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        rstd: torch.Tensor,
+        logits: torch.Tensor,
+        *,
+        ranks: int = 1,
+    ) -> tuple[int, int]:
+        """Register Ascend-shaped final_norm + lm_head subgraph (ranks==1).
+
+        ``add_rms_norm`` exports Ascend ``StaticOpResult<3>`` as ``y``, ``x``,
+        ``rstd`` (non-empty shapes). ``matmul_lmhead`` consumes ``y``
+        (= ``outputs[0]``). AllGather for ``ranks>1`` stays on Ascend after merge.
+        """
+        if ranks != 1:
+            raise NotImplementedError(
+                "blade OpGraph export for lm_head AllGather (ranks>1) is not ready"
+            )
+        id0 = self.make_add_rms_norm(
+            mlp_output, residual, norm_weight, y, x, rstd
+        )
+        id1 = self.make_matmul_lmhead(y, lm_head_weight, logits)
+        return id0, id1
+
+    def make_flash_decode(self, *args, **kwargs):
+        return self._unsupported("flash_decode")
+
+    def make_qkv_pack_flash_attn(self, *args, **kwargs):
+        return self._unsupported("qkv_pack_flash_attn")
+
+    def make_flash_attn(self, *args, **kwargs):
+        return self._unsupported("flash_attn")
+
+    def make_qk_norm_rope_update_kvcache(self, *args, **kwargs):
+        return self._unsupported("qk_norm_rope_update_kvcache")
+
+    def make_qkv_pack_qk_norm_rope_split_v(self, *args, **kwargs):
+        return self._unsupported("qkv_pack_qk_norm_rope_split_v")
+
+    def make_rms_norm(self, *args, **kwargs):
+        return self._unsupported("rms_norm")
+
+    def make_barrier_all_intra_node(self, *args, **kwargs):
+        return self._unsupported("barrier_all_intra_node")
+
+    def make_allreduce(self, *args, **kwargs):
+        return self._unsupported("allreduce")
+
+    def make_prefetch(self, *args, **kwargs):
+        return self._unsupported("prefetch")
+
+    def _unsupported(self, name: str):
+        supported = ", ".join(sorted(OP_REGISTRY))
+        raise NotImplementedError(
+            f"blade backend has no compute for {name!r}; supported: {supported}"
+        )
+
+    # ---------------------------------------------------------- compile / run
     def build_opgraph(self) -> bytes:
         from triton_dist.mega_triton_kernel.core.op_graph import (
-            build_opgraph_from_graph, serialize_opgraph)
+            build_opgraph_from_graph,
+            serialize_opgraph,
+        )
         return serialize_opgraph(build_opgraph_from_graph(self._graph))
 
     def save_opgraph(self, path: str) -> None:
         from triton_dist.mega_triton_kernel.core.op_graph import (
-            build_opgraph_from_graph, save_opgraph_to_file)
+            build_opgraph_from_graph,
+            save_opgraph_to_file,
+        )
         save_opgraph_to_file(build_opgraph_from_graph(self._graph), path)
 
     def compile(self) -> str:

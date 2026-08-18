@@ -15,7 +15,7 @@ class _Mock:
 sys.modules.setdefault("flashinfer", _Mock())
 
 import torch
-from triton_dist.mega_kernel_ascend import ModelBuilder
+from triton_dist.mega_kernel_ascend import ScoreboardModelBuilder as ModelBuilder
 from triton_dist.mega_triton_kernel.test.torch_impl_utils import torch_gate_silu_mul_up
 
 
