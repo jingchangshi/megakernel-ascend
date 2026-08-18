@@ -23,3 +23,15 @@ def add_compute(ios, args, tileid, tilecnt):
     offs = tileid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     tl.store(out_ptr + offs, tl.load(x1_ptr + offs, mask=mask) + tl.load(x2_ptr + offs, mask=mask), mask=mask)
+
+
+@triton.jit
+def silu_mul_up_compute(ios, args, tileid, tilecnt):
+    """Blade silu*up tile compute. Body placeholder until tiling is wired."""
+    _ = tileid + tilecnt
+
+
+@triton.jit
+def add_rms_norm_compute(ios, args, tileid, tilecnt):
+    """Blade fused add+rms_norm tile compute. Body placeholder until tiling is wired."""
+    _ = tileid + tilecnt
