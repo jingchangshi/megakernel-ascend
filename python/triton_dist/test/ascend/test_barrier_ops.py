@@ -201,6 +201,7 @@ def run_test_sub_team(rank, world_size):
     _ = ash.aclshmem_finalize()
 
 
+@pytest.mark.ci
 @pytest.mark.dist
 def test_barrier_ops_team_world(dist_test):
     dist_test(run_test_team_world, world_size=2)

@@ -173,6 +173,7 @@ def run_test_distributed(rank, world_size):
     _ = ash.aclshmem_finalize()
 
 
+@pytest.mark.ci
 @pytest.mark.dist
 def test_signal_op(dist_test):
     dist_test(run_test_distributed, world_size=2)
