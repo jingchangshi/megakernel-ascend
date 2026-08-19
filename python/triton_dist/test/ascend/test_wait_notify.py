@@ -242,17 +242,20 @@ def run_test_distributed_set_i64(rank, world_size):
         assert torch.equal(output.cpu(), expected), "Consumer: output mismatch"
 
 
+@pytest.mark.ci
 @pytest.mark.dist
 def test_wait_notify(dist_test):
     dist_test(run_test_distributed, world_size=2)
 
 
 # Single producer so the "add" accumulates onto its own "set", not a peer's.
+@pytest.mark.ci
 @pytest.mark.dist
 def test_wait_notify_set_add(dist_test):
     dist_test(run_test_distributed_set_add, world_size=2)
 
 
+@pytest.mark.ci
 @pytest.mark.dist
 def test_wait_notify_set_i64(dist_test):
     dist_test(run_test_distributed_set_i64, world_size=2)

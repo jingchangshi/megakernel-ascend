@@ -21,6 +21,7 @@ import os
 import re
 import tempfile
 
+import pytest
 from triton._C import libtriton
 
 
@@ -30,7 +31,9 @@ def _make_context():
     distributed = libtriton.distributed
     ascend = libtriton.ascend
     ctx = ir.context()
-    ctx.disable_multithreading()
+    disable_multithreading = getattr(ctx, "disable_multithreading", None)
+    if disable_multithreading is not None:
+        disable_multithreading()
     ir.load_dialects(ctx)  # triton + built-in dialect
     distributed.ir.load_dialects(ctx)  # distributed dialect
     ascend.ir.load_dialects(ctx)  # hivm + annotation + scope
@@ -53,9 +56,17 @@ def _run_pass(module, ctx):
     """Run the distributed -> hivm conversion pass on the module."""
     pm = libtriton.ir.pass_manager(ctx)
     libtriton.distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(
-        pm
+        pm, ""
     )
-    pm.run(module)
+    previous = os.environ.get("MLIR_DISABLE_MULTITHREADING")
+    os.environ["MLIR_DISABLE_MULTITHREADING"] = "1"
+    try:
+        pm.run(module, "")
+    finally:
+        if previous is None:
+            os.environ.pop("MLIR_DISABLE_MULTITHREADING", None)
+        else:
+            os.environ["MLIR_DISABLE_MULTITHREADING"] = previous
 
 
 def _extract_gm_addr_indices(module_str):
@@ -124,6 +135,8 @@ module {
 """
 
 
+@pytest.mark.ci
+@pytest.mark.dist
 def test_gm_addr_args_indices_wait_consume_notify():
     """Verify gm_addr_args_indices after wait/consume_token/symm_at/notify conversion."""
     ctx = _make_context()
@@ -188,6 +201,8 @@ module {
 """
 
 
+@pytest.mark.ci
+@pytest.mark.dist
 def test_gm_addr_args_indices_get_rank_empty():
     """get_rank/get_num_ranks have no pointer operands, gm_addr_args_indices should be empty."""
     ctx = _make_context()
@@ -237,6 +252,8 @@ module {
 """
 
 
+@pytest.mark.ci
+@pytest.mark.dist
 def test_gm_addr_args_indices_tensor_ptr_not_captured():
     """Tensor pointers (tensor<...x!tt.ptr<T>>) should not be captured by gm_addr_args_indices."""
     ctx = _make_context()
