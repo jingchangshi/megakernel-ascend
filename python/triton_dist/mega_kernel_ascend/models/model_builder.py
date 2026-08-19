@@ -123,9 +123,6 @@ def _ascend_get_shmem_extern_lib():
 _tdist_jit_mod.get_shmem_extern_lib = _ascend_get_shmem_extern_lib
 from triton_dist.mega_triton_kernel.models.model_builder import (  # noqa: E402
     ModelBuilder as _CudaModelBuilder,
-    check_alignment,
-    check_contiguous,
-    check_tensor_dim,
 )
 from triton_dist.mega_triton_kernel.core.scheduler import enque_tasks  # noqa: E402
 from triton_dist.mega_triton_kernel.core.task_base import DeviceProp, MAX_NUM_TENSOR_DIMS  # noqa: E402
@@ -137,8 +134,7 @@ def _npu_device():
 
 
 class ModelBuilder(_CudaModelBuilder):
-    """NPU ModelBuilder: overrides __init__ / compile / run / finalize, and
-    adds Ascend-facing Matmul / OpGraph / TileGraph export APIs."""
+    """NPU ModelBuilder: overrides __init__ / compile / run / finalize."""
 
     def __init__(self, rank=0, world_size=1, local_world_size=1, num_warps=4,
                  enable_profiling=False, enable_dep_opt=True,
@@ -239,78 +235,3 @@ class ModelBuilder(_CudaModelBuilder):
     def finalize(self):
         # nvshmem symm tensors never allocated in the single-process path
         self.all_symm_tensors = []
-
-    def declare_tensor(self, tensor: torch.Tensor, name: str, pool_hint: int = 0,
-                       external_addr: int = 0) -> None:
-        """Pre-declare a tensor for :meth:`build_opgraph` export metadata."""
-        self._graph.declare_tensor(tensor, name, pool_hint=pool_hint,
-                                   external_addr=external_addr)
-
-    def make_matmul(self, a: torch.Tensor, b: torch.Tensor, output: torch.Tensor,
-                    layer_id: int = 0, op_name: str = "Matmul") -> None:
-        """Register ``output = a @ b`` (no transpose).
-
-        Execution uses the existing ``linear`` kernel (``a @ b.T`` with
-        ``b.T`` as ``[N, K]``). The Graph / OpGraph node records semantic
-        Matmul I/O ``[[a, b], [output]]``; ``op_name`` (default ``Matmul``)
-        is used as both wire op type and op name (pass ``matmulA5`` for 950).
-        """
-        check_tensor_dim(a, 2)
-        check_tensor_dim(b, 2)
-        check_tensor_dim(output, 2)
-        M, K = a.shape
-        Kb, N = b.shape
-        oM, oN = output.shape
-        assert K == Kb and oM == M and oN == N
-        check_contiguous([a, b, output])
-        check_alignment([a, b, output])
-        w = b.transpose(0, 1).contiguous()
-        builder_cls = self.get_task_builder("linear")
-        tasks = builder_cls.build_tasks(
-            device_prop=self.device_prop, layer_id=layer_id,
-            dependency=self.last_dependency, io_tensors=[[a, w], [output]],
-            extra_params={})
-        self._update_tasks(tasks)
-        self._update_metrics(op_name, [[a, b], [output]], {})
-        self._graph.new_node(
-            tasks=tasks, op_type=op_name, io_tensors=[[a, b], [output]],
-            extra_params={
-                "opgraph_op_name": op_name,
-                "opgraph_omit_attrs": True,
-                "opgraph_omit_deps": True,
-            })
-
-    def build_tilegraph(self) -> bytes:
-        """Build a tile-level TileGraph and return C++ wire bytes."""
-        from triton_dist.mega_triton_kernel.core.tile_graph import (
-            build_tilegraph_from_tasks, serialize_tilegraph)
-        if self._enable_dep_opt:
-            tasks = self._graph.to_tasks()
-        else:
-            tasks = self.megakernel_tasks
-        tg = build_tilegraph_from_tasks(tasks, self._enable_dep_opt)
-        return serialize_tilegraph(tg)
-
-    def build_opgraph(self) -> bytes:
-        """Build an op-level OpGraph and return C++ wire bytes."""
-        from triton_dist.mega_triton_kernel.core.op_graph import (
-            build_opgraph_from_graph, serialize_opgraph)
-        og = build_opgraph_from_graph(self._graph)
-        return serialize_opgraph(og)
-
-    def save_opgraph(self, path: str) -> None:
-        """Build the op-level OpGraph and write wire bytes to ``path``."""
-        from triton_dist.mega_triton_kernel.core.op_graph import (
-            build_opgraph_from_graph, save_opgraph_to_file)
-        save_opgraph_to_file(build_opgraph_from_graph(self._graph), path)
-
-    def save_tilegraph(self, path: str) -> None:
-        """Build the tile-level TileGraph and write wire bytes to ``path``."""
-        from triton_dist.mega_triton_kernel.core.tile_graph import (
-            build_tilegraph_from_tasks, save_tilegraph_to_file)
-        if self._enable_dep_opt:
-            tasks = self._graph.to_tasks()
-        else:
-            tasks = self.megakernel_tasks
-        save_tilegraph_to_file(
-            build_tilegraph_from_tasks(tasks, self._enable_dep_opt), path)
