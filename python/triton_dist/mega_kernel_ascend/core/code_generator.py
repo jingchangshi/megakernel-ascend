@@ -22,20 +22,25 @@ import triton_dist
 import triton.language as tl
 import triton_dist.language as dl
 from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
-    Context, Scoreboard,
+    Context, Scoreboard, global_block_idx_mix,
     global_block_idx, query_ts_condition, wait_ts_ready,
     STAGE_START, STAGE_AICPU_HS, STAGE_READY, STAGE_START_LOOP,
     STAGE_QUIT, STAGE_QUIT_ACK,
     QUIT_OPCODE, TASK_RING_SIZE,
 )
 from triton_dist.mega_kernel_ascend.kernels import *
+import triton.language.extra.cann.extension as al
 
 @triton_dist.jit
 def kernel(ctxData):
     # === 1. Init ===
-    block_idx = global_block_idx()
+    block_idx = global_block_idx_mix()
     ctx = Context(ctxData)
     lctx = ctx.scoreboard_ref(block_idx)
+    lctx.set_core_id(block_idx)
+    lctx.set_block_id(global_block_idx())
+    lctx.set_sub_block_id(al.sub_vec_id())
+    lctx.set_global_block_id(block_idx)
     lctx.reset()
 
     # === 2. Handshake ===
@@ -49,7 +54,7 @@ def kernel(ctxData):
     # SetSyncBaseAddr (TODO)
 
     # === 4. Main loop ===
-    last_cond = 0
+    last_cond = tl.cast(0, tl.uint64)
     running = True
 
     while running:
@@ -73,10 +78,13 @@ def kernel(ctxData):
                 # lctx.wait_deps(depend_info)
 
                 ios = ctxData + opctx.args_offset()
-                if ring.get_data() != 0:
-                    args = ring.get_data()
+                data = ring.get_data()
+                # Use tl.uint64 to avoid the source and type check of tl.if
+                if data != 0:
+                    args = data
                 else:
-                    args = ctxData + opctx.tiling_offset()
+                    args = (ctxData + opctx.tiling_offset()).to(tl.uint64)
+
                 # TODO: replace op_id with task_type
                 {dispatch_code}
 
