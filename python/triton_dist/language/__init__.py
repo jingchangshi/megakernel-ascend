@@ -23,10 +23,15 @@
 #
 ################################################################################
 
-from .distributed_ops import wait, consume_token, rank, num_ranks, symm_at, notify
+from .distributed_ops import (
+    wait, consume_token, rank, num_ranks, symm_at, notify,
+)
 from .simt_ops import simt_exec_region, extract, insert, vector, make_vector, zeros_vector
 from .core import extern_call
 from .extra.language_extra import ld_vector, st_vector
+# Ascend-specific customOps live under `dl.ascend.*` (e.g. dl.ascend.wait_deps,
+# dl.ascend.query_ts_condition, dl.ascend.set_cond).
+from .extra import ascend
 
 __all__ = [
     # distributed ops
@@ -47,4 +52,6 @@ __all__ = [
     "st_vector",
     # core
     "extern_call",
+    # ascend-specific customOps namespace (dl.ascend.*)
+    "ascend",
 ]

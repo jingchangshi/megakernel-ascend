@@ -9,11 +9,11 @@ import triton_dist.language as dl
 
 # Stage constants (match aicore.cpp)
 STAGE_START = tl.constexpr(1)
-STAGE_AICPU_HS = tl.constexpr(3)
-STAGE_READY = tl.constexpr(4)
-STAGE_START_LOOP = tl.constexpr(5)
-STAGE_QUIT = tl.constexpr(6)
-STAGE_QUIT_ACK = tl.constexpr(7)
+STAGE_AICPU_HS = tl.constexpr(2)
+STAGE_READY = tl.constexpr(3)
+STAGE_START_LOOP = tl.constexpr(4)
+STAGE_QUIT = tl.constexpr(5)
+STAGE_QUIT_ACK = tl.constexpr(6)
 
 QUIT_OPCODE = tl.constexpr(0xFFFF)
 TASK_RING_SIZE = tl.constexpr(128)
@@ -46,9 +46,6 @@ def dcci(ptr, mode, data_cache_kind):
 @tl.core._aggregate
 class TaskBaseInfo:
     v_ref: tl.tensor #uint8
-    scoreboard_ref: tl.tensor
-    data_ref: tl.tensor # args ptr
-    depend_info_ref: tl.tensor
 
     TASK_BASE_INFO_SIZE: tl.constexpr
     OP_ID_OFFSET: tl.constexpr
@@ -74,26 +71,27 @@ class TaskBaseInfo:
     @triton.jit
     def get_opId(self):
         return tl.load(
-            (self.v_ref + self.OP_ID_OFFSET).to(tl.pointer_type(tl.uint16))
+            (self.v_ref.to(tl.uint64) + self.OP_ID_OFFSET).to(tl.pointer_type(tl.uint16))
         ).to(tl.int32)
 
     @triton.jit
     def get_tileid(self):
         return tl.load(
-            (self.v_ref + self.TILE_ID_OFFSET).to(tl.pointer_type(tl.uint16))
+            (self.v_ref.to(tl.uint64) + self.TILE_ID_OFFSET).to(tl.pointer_type(tl.uint16))
         ).to(tl.int32)
 
     @triton.jit
     def get_tilecnt(self):
         return tl.load(
-            (self.v_ref + self.TILE_COUNT_OFFSET).to(tl.pointer_type(tl.uint16))
+            (self.v_ref.to(tl.uint64) + self.TILE_COUNT_OFFSET).to(tl.pointer_type(tl.uint16))
         ).to(tl.int32)
 
     @triton.jit
     def get_data(self):
+        # return tl.uint64 instead of tl.pointer_type(tl.int64) because the value is used for condition
         return tl.load(
-            (self.v_ref + self.DATA_PTR_OFFSET).to(tl.pointer_type(tl.uint64))
-        ).to(tl.pointer_type(tl.uint8))
+            (self.v_ref.to(tl.uint64) + self.DATA_PTR_OFFSET).to(tl.pointer_type(tl.uint64))
+        )
 
     @triton.jit
     def scoreboard_ref(self):
@@ -134,55 +132,51 @@ class Scoreboard:
 
     @triton.jit
     def get_block_id(self):
-        return tl.load((self.v_ref + self.BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
+        return tl.load((self.v_ref.to(tl.uint64) + self.BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
 
     @triton.jit
     def set_block_id(self, val):
-        tl.store((self.v_ref + self.BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16)), val)
+        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.BLOCK_ID_OFFSET, tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_core_id(self):
-        return tl.load((self.v_ref + self.CORE_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
+        return tl.load((self.v_ref.to(tl.uint64) + self.CORE_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
 
     @triton.jit
     def set_core_id(self, val):
-        tl.store((self.v_ref + self.CORE_ID_OFFSET).to(tl.pointer_type(tl.uint16)), val)
+        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.CORE_ID_OFFSET, tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_sub_block_id(self):
-        return tl.load((self.v_ref + self.SUB_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
+        return tl.load((self.v_ref.to(tl.uint64) + self.SUB_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
 
     @triton.jit
     def set_sub_block_id(self, val):
-        tl.store((self.v_ref + self.SUB_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16)), val)
+        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.SUB_BLOCK_ID_OFFSET, tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_global_block_id(self):
-        return tl.load((self.v_ref + self.GLOBAL_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
+        return tl.load((self.v_ref.to(tl.uint64) + self.GLOBAL_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16))).to(tl.uint16)
 
     @triton.jit
     def set_global_block_id(self, val):
-        tl.store((self.v_ref + self.GLOBAL_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16)), val)
+        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.GLOBAL_BLOCK_ID_OFFSET, tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_status(self):
-        # TODO: implementation of customop
         dl.ascend.dcci(self.v_ref + self.DFX_STATUS_OFFSET, tl.constexpr(1), tl.constexpr(0))
-        return tl.load((self.v_ref + self.DFX_STATUS_OFFSET).to(tl.pointer_type(tl.uint32)))
+        return tl.load((self.v_ref.to(tl.uint64) + self.DFX_STATUS_OFFSET).to(tl.pointer_type(tl.uint32)))
 
     @triton.jit
     def set_status(self, val):
-        # TODO: implementation of customop
-        tl.store((self.v_ref + self.DFX_STATUS_OFFSET).to(tl.pointer_type(tl.uint32)), val)
-        dl.ascend.dcci(self.v_ref + self.DFX_STATUS_OFFSET, tl.constexpr(1), tl.constexpr(0))
-        # TODO: barrier
+        dl.ascend.set_status(self.v_ref.to(tl.uint64) + self.DFX_STATUS_OFFSET, tl.cast(val, tl.uint32))
 
     @triton.jit
     def reset(self):
         # reset register: set_cond(0)
         # TODO: implementation of customop
         dl.ascend.dcci(self.v_ref, tl.constexpr(1), tl.constexpr(0))
-        dl.ascend.set_cond(0)
+        dl.ascend.set_cond(tl.cast(0, tl.uint64))
 
     @triton.jit
     def wait(self):
@@ -217,9 +211,7 @@ class Scoreboard:
 
     @triton.jit
     def set_lastInfo(self, val):
-        """Store lastInfo and flush (aicore.cpp LocalContext::_lastInfo)."""
-        tl.store((self.v_ref + self.LAST_INFO_OFFSET).to(tl.pointer_type(tl.uint64)), val)
-        # dcci(&lctx->_lastInfo, SINGLE_CACHE_LINE, CACHELINE_OUT)
+        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.LAST_INFO_OFFSET, tl.cast(val, tl.uint64))
 
 @tl.core._aggregate
 class OpContext:
@@ -248,7 +240,10 @@ class OpContext:
 
     @triton.jit
     def addr(self):
-        return tl.load((self.ptr + self.ADDR_OFFSET).to(tl.pointer_type(tl.uint64))).to(tl.pointer_type(tl.uint8))
+        # return tl.uint64 instead of tl.pointer_type(tl.uint8) 
+        # because the value is recast as uint64 in set_lastInfo
+        return tl.load((self.ptr + self.ADDR_OFFSET).to(tl.pointer_type(tl.uint64)))
+
     @triton.jit
     def args_offset(self):
         return tl.load((self.ptr + self.ARGS_OFFSET).to(tl.pointer_type(tl.uint32)))
@@ -311,5 +306,4 @@ class Context:
     def opcontext_ref(self, op_idx):
         # opCtx[] array starts at OPCTX_OFFSET; each OpCtx is OPCTX_SIZE bytes.
         return OpContext(self.ctx_ptr + self.OPCTX_OFFSET + op_idx * self.OPCTX_SIZE)
-
 

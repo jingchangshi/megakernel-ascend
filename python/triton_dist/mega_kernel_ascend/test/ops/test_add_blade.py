@@ -24,15 +24,21 @@ def main():
 
     builder = ModelBuilder()
     builder.make_add(lhs, rhs, out, block=256)
-    src = builder.compile()
-    assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "add_compute(ios, args, tileid, tilecnt)" in src
-    assert "if op_id == 0:" in src
-    builder.run()
+    builder.compile()
+    assert "from triton_dist.mega_kernel_ascend.kernels import *" in builder._dsl_src
+    assert "add_compute(ios, args, tileid, tilecnt)" in builder._dsl_src
+    assert "if op_id == 0:" in builder._dsl_src
 
     # Numerical check requires blade launch in run(); keep shape wiring smoke for now.
     print(f"[OK] megakernel add codegen registered add_compute ({M}x{N}, bf16)")
-    print(src)
+    print(builder._dsl_src)
+
+    add_out = builder.run()
+
+    # torch reference
+    add_out_ref = lhs + rhs
+    torch.testing.assert_close(add_out_ref, add_out, atol=0, rtol=0)
+
 
 
 if __name__ == "__main__":
