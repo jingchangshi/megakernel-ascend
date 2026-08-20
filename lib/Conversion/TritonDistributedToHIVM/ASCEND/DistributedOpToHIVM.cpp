@@ -21,6 +21,7 @@
  */
 #include "TritonDistributed/Conversion/TritonDistributedToHIVM/TritonDistributedToHIVMPass.h"
 #include "TritonDistributed/Dialect/Distributed/IR/Dialect.h"
+#include "TritonDistributed/Dialect/DTile/IR/Dialect.h"
 #include "ascend/include/Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -177,6 +178,38 @@ public:
     if (failed(inferCoreType(op))) {
       return failure();
     }
+
+    // DcciOp lowers directly to hivm::DCCIOp
+    if (auto dcciOp = llvm::dyn_cast<dtile::DcciOp>(&op)) {
+      auto extractConstInt = [](Value v) -> int32_t {
+        if (auto constOp = v.getDefiningOp<mlir::arith::ConstantOp>())
+          return static_cast<int32_t>(
+              mlir::cast<IntegerAttr>(constOp.getValue()).getInt());
+        return 0;  // fallback if not a constant
+      };
+      int32_t modeVal = extractConstInt(dcciOp->getMode());
+      int32_t dataCacheKindVal = extractConstInt(dcciOp->getDataCacheKind());
+      hivm::DCCIMode hivmMode =
+          (modeVal == 1) ? hivm::DCCIMode::ALL_CACHE_LINES
+                         : hivm::DCCIMode::SINGLE_CACHE_LINE;
+      hivm::DataCacheKind hivmDCK;
+      switch (dataCacheKindVal) {
+      case 0: hivmDCK = hivm::DataCacheKind::ALL; break;
+      case 1: hivmDCK = hivm::DataCacheKind::UB; break;
+      case 2: hivmDCK = hivm::DataCacheKind::OUT; break;
+      case 3: hivmDCK = hivm::DataCacheKind::ATOMIC; break;
+      default: hivmDCK = hivm::DataCacheKind::OUT; break;
+      }
+      auto modeAttr = hivm::DCCIModeAttr::get(op->getContext(), hivmMode);
+      auto dckAttr = hivm::DataCacheKindAttr::get(op->getContext(), hivmDCK);
+      // ptr is Optional<AnyMemRef>. Pass nullptr for now (TODO: convert triton
+      // pointer to memref when needed).
+      rewriter.create<hivm::DCCIOp>(loc, modeAttr, dckAttr, /*ptr=*/Value());
+      rewriter.eraseOp(op);
+      return success();
+    }
+
+    inferCoreType(op);
     std::string symbolName;
     if (auto sym = op->template getAttrOfType<StringAttr>("symbol")) {
       symbolName = sym.str();
@@ -232,6 +265,41 @@ public:
             return;
           }
           symbolName = "aclshmem_wait_" + typeName;
+        })
+        .Case([&](dtile::WaitDepsOp) {
+          symbolName = "dtile_wait_deps";
+        })
+        .Case([&](dtile::NotifyTileDoneOp) {
+          symbolName = "dtile_notify_tile_done";
+        })
+        .Case([&](dtile::QueryTsConditionOp) {
+          symbolName = "dtile_query_ts_condition";
+        })
+        .Case([&](dtile::SetCondOp) {
+          symbolName = "dtile_set_cond";
+        })
+        .Case([&](dtile::GlobalBlockIdxMixOp) {
+          symbolName = "dtile_global_block_idx_mix";
+        })
+        .Case([&](dtile::StIOOp stioOp) {
+          auto valTy = stioOp.getVal().getType();
+          if (auto intTy = llvm::dyn_cast<mlir::IntegerType>(valTy)) {
+            unsigned width = intTy.getWidth();
+            if (width <= 16)
+              symbolName = "dtile_st_io_u16";
+            else if (width <= 32)
+              symbolName = "dtile_st_io_u32";
+            else
+              symbolName = "dtile_st_io_u64";
+          } else {
+            symbolName = "dtile_st_io_u64";
+          }
+        })
+        .Case([&](dtile::LdIOOp) {
+          symbolName = "dtile_ld_io";
+        })
+        .Case([&](dtile::SetStatusOp) {
+          symbolName = "dtile_set_status";
         });
 
     if (unsupportedTypeForSymbol) {
@@ -374,6 +442,14 @@ void mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(
   registerDistributedOpToHIVM<distributed::GetRankOp,
                               distributed::GetNumRanksOp, distributed::SymmAtOp,
                               distributed::WaitOp, distributed::ConsumeTokenOp,
-                              distributed::NotifyOp, distributed::ExternCallOp>(
+                              distributed::NotifyOp, distributed::ExternCallOp,
+                              dtile::WaitDepsOp,
+                              dtile::NotifyTileDoneOp,
+                              dtile::QueryTsConditionOp,
+                              dtile::SetCondOp,
+                              dtile::GlobalBlockIdxMixOp,
+                              dtile::DcciOp,
+                              dtile::StIOOp,
+                              dtile::SetStatusOp>(
       patterns, existDot, "dist", benefit);
 }

@@ -13,13 +13,49 @@
 from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional, Set
+import os
 
 import torch
+import triton
+import triton.language as tl
+import triton_dist
+import triton_dist.language as dl
+import tempfile
+import importlib.util
+from types import SimpleNamespace
+from triton.compiler import ASTSource
 
+from . import (
+        SchemaBuilder, dim, all,
+        ShapeDimExpr,
+        launchMegakernel,
+    )
+
+from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
+    Context, Scoreboard,
+    STAGE_START, STAGE_AICPU_HS, STAGE_READY, STAGE_START_LOOP,
+    STAGE_QUIT, STAGE_QUIT_ACK,
+    QUIT_OPCODE, TASK_RING_SIZE,
+)
 from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator
 from triton_dist.mega_kernel_ascend.models_blade.op_registry import OP_REGISTRY, get_op_spec
 from triton_dist.mega_triton_kernel.core.graph import Graph
 from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
+from .compiler import mega_target
+
+
+TRITON_FLAG = 0x100
+
+_BLADE_KERNEL_TYPE = {"aiv": 1, "mix": 2, "aic": 0}
+
+_KERNEL_TYPE_MAP = {
+    "add": 1 | TRITON_FLAG,
+    "matmul": 0 | TRITON_FLAG,
+    "linear": 0 | TRITON_FLAG,
+    "rmsnorm": 1 | TRITON_FLAG,
+    "silu_mul_up": 1 | TRITON_FLAG,
+    "flash_attn": 0 | TRITON_FLAG,
+}
 
 
 class ModelBuilder:
@@ -101,7 +137,7 @@ class ModelBuilder:
                 t, name=f"{op_type}.out{i}", pool_hint=int(MemoryPool.Recyclable)
             )
 
-    def _register_op(
+    def _convert_op(
         self,
         op_type: str,
         io_tensors,
@@ -148,11 +184,11 @@ class ModelBuilder:
         output: torch.Tensor,
         layer_id: int = 0,
         block: int = 256,
-        op_name: str = "Add",
+        op_name: str = "add",
     ) -> int:
         del layer_id, block
         assert lhs.shape == rhs.shape == output.shape
-        return self._register_op(
+        return self._convert_op(
             "add",
             [[lhs, rhs], [output]],
             wire_op_name=op_name,
@@ -170,7 +206,7 @@ class ModelBuilder:
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
         assert output.shape[0] == a.shape[0] and output.shape[1] == b.shape[1]
-        return self._register_op(
+        return self._convert_op(
             "Matmul",
             [[a, b], [output]],
             wire_op_name=self._default_matmul_wire_name(op_name),
@@ -364,16 +400,52 @@ class ModelBuilder:
         )
         save_opgraph_to_file(build_opgraph_from_graph(self._graph), path)
 
-    def compile(self) -> str:
-        """Generate megakernel source from registered make_* compute fns."""
+
+    def compile(self):
+        # 1. Generate + compile ONE megakernel
         self._dsl_src = self._code_generator.generate_code(self._op_table)
-        return self._dsl_src
+        with tempfile.NamedTemporaryFile(suffix='.py', delete=False) as tmp:
+            tmp.write(self._dsl_src.encode('utf-8'))
+            tmp_path = tmp.name
+
+        module_name = os.path.basename(tmp_path)[:-3]
+        spec = importlib.util.spec_from_file_location(module_name, tmp_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        for fn in self._op_table.values():
+            setattr(module, fn.__name__, fn)
+
+        kernel = module.kernel
+        sig = {"ctxData": "i64"}
+        compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
+                                  target=mega_target(),
+                                  options={'inject_barrier_all': True})
+
+        o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
+        print(f"[DEBUG] megakernel .o: {o_path}")
+        self._megakernel_o_path = o_path
+        self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
 
     def run(self, callback_path=None, block_dim=24, aicpu_block_dim=1, device_id=0):
-        # Launch / customOp wiring still TODO (blade runtime).
-        del callback_path, block_dim, aicpu_block_dim, device_id
-        if self._dsl_src is None:
-            raise RuntimeError("call compile() before run()")
+        mega_home = os.environ.get("MEGA_KERNEL_HOME", "")
+        if callback_path is None:
+            callback_path = os.path.join(mega_home, "libprint_callback.so") if mega_home \
+                else "./libprint_callback.so"
 
-    def finalize(self) -> None:
-        pass
+        megakernel_o_path = getattr(self, '_megakernel_o_path', None)
+
+        # Dump OpGraph bytes to a temp file (PR101 wire format).
+        fd, graph_path = tempfile.mkstemp(suffix="_opgraph.bin")
+        os.close(fd)
+        self.save_opgraph(graph_path)
+        print(f"[DEBUG] opgraph .bin: {graph_path}")
+
+        output_id = 0  # TODO: fix once launchMegakernel reads graph_path
+        print(f"[DEBUG] calling launchMegakernel(output_id={output_id}, "
+              f"megakernel_o={megakernel_o_path}, graph_path={graph_path})", flush=True)
+
+        return launchMegakernel(
+            output_id, callback_path, device_id, block_dim, aicpu_block_dim,
+            object_path=megakernel_o_path, graph_path=graph_path
+        )

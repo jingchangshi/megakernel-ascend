@@ -8,5 +8,6 @@ add_triton_library(TritonDistributedToHIVM
 
     LINK_LIBS PUBLIC
     DistributedIR
+    DTileIR
     BiShengIRHIVMDialect
 )
