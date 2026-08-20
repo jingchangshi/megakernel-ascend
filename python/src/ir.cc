@@ -39,6 +39,8 @@
 #include "TritonDistributed/Dialect/Distributed/IR/Dialect.h"
 #ifndef TRITON_USE_ASCEND
 #include "TritonDistributed/Dialect/SIMT/IR/Dialect.h"
+#else
+#include "TritonDistributed/Dialect/DTile/IR/Dialect.h"
 #endif
 
 #ifndef TRITON_USE_ASCEND
@@ -147,9 +149,11 @@ void init_triton_distributed_ir(py::module &&m) {
                 math::MathDialect, arith::ArithDialect, scf::SCFDialect,
                 tensor::TensorDialect, ::mlir::gpu::GPUDialect,
                 cf::ControlFlowDialect, ::mlir::triton::proton::ProtonDialect,
-                ::mlir::triton::distributed::DistributedDialect,
+                 ::mlir::triton::distributed::DistributedDialect,
 #ifndef TRITON_USE_ASCEND
-                ::mlir::triton::simt::SIMTDialect,
+                 ::mlir::triton::simt::SIMTDialect,
+#else
+                 ::mlir::triton::dtile::DTileDialect,
 #endif
                 LLVM::LLVMDialect, mlir::ub::UBDialect>();
     mlir::LLVM::registerInlinerInterface(registry);
@@ -314,7 +318,48 @@ void init_triton_distributed_ir(py::module &&m) {
               bool isPure) -> OpState {
              return self.create<mlir::triton::distributed::ExternCallOp>(
                  retTypes, argList, libName, libPath, symbol, isPure);
-           });
+           })
+#ifdef TRITON_USE_ASCEND
+       // DTile Ops
+        .def("create_wait_deps",
+            [](TritonOpBuilder &self, Value dependInfo) -> void {
+              self.create<mlir::triton::dtile::WaitDepsOp>(dependInfo);
+            })
+        .def("create_notify_tile_done",
+              [](TritonOpBuilder &self, Value scoreboard, Value tileId) -> void {
+                self.create<mlir::triton::dtile::NotifyTileDoneOp>(
+                    scoreboard, tileId);
+              })
+        .def("create_query_ts_condition",
+              [](TritonOpBuilder &self) -> Value {
+                return self.create<mlir::triton::dtile::QueryTsConditionOp>();
+              })
+        .def("create_set_cond",
+              [](TritonOpBuilder &self, Value cond) -> void {
+                self.create<mlir::triton::dtile::SetCondOp>(cond);
+              })
+        .def("create_global_block_idx_mix",
+              [](TritonOpBuilder &self) -> Value {
+                return self.create<mlir::triton::dtile::GlobalBlockIdxMixOp>();
+              })
+        .def("create_dcci",
+              [](TritonOpBuilder &self, Value ptr, Value mode, Value dataCacheKind) -> void {
+                self.create<mlir::triton::dtile::DcciOp>(ptr, mode, dataCacheKind);
+              })
+        .def("create_st_io",
+              [](TritonOpBuilder &self, Value ptr, Value val) -> void {
+                self.create<mlir::triton::dtile::StIOOp>(ptr, val);
+              })
+        .def("create_ld_io",
+              [](TritonOpBuilder &self, Value addr) -> Value {
+                return self.create<mlir::triton::dtile::LdIOOp>(addr);
+              })
+        .def("create_set_status",
+              [](TritonOpBuilder &self, Value addr, Value val) -> void {
+                self.create<mlir::triton::dtile::SetStatusOp>(addr, val);
+        })
+#endif
+       ;
 }
 
 void init_triton_distributed_env_vars(py::module &m) {

@@ -9,5 +9,6 @@ add_triton_library(TritonDistributedToHIVM
     LINK_LIBS PUBLIC
     TritonControlFlowOpt
     DistributedIR
+    DTileIR
     BiShengIRHIVMDialect
 )

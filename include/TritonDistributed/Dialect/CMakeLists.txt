@@ -1,4 +1,6 @@
 add_subdirectory(Distributed)
-if (NOT TRITON_USE_ASCEND)
+if (TRITON_USE_ASCEND)
+    add_subdirectory(DTile)
+else()
     add_subdirectory(SIMT)
 endif()

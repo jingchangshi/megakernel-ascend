@@ -90,6 +90,7 @@ Speculation::Speculatability ExternCallOp::getSpeculatability() {
     return Speculation::Speculatable;
   return Speculation::NotSpeculatable;
 }
+
 } // namespace distributed
 } // namespace triton
 } // namespace mlir
