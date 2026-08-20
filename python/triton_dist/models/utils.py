@@ -38,8 +38,10 @@ if torch.version.cuda:
     import flashinfer
 elif torch.version.hip:
     PLATFORM = 'amd'
+elif hasattr(torch, "npu"):
+    PLATFORM = 'ascend'
 else:
-    raise RuntimeError("Unsupported platform: neither CUDA nor HIP is available.")
+    raise RuntimeError("Unsupported platform: neither CUDA, HIP, nor NPU is available.")
 
 
 class MyLogger:
@@ -77,7 +79,11 @@ def seed_everything(seed):
     (some pytorch operation is non-deterministic like the backprop of grid_samples)
     '''
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+    npu = getattr(torch, "npu", None)
+    if npu is not None and getattr(npu, "is_available", lambda: False)():
+        npu.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
 
@@ -94,12 +100,13 @@ def sample_token(logits: torch.Tensor, temperature=0.6, top_p=0.95, top_k=-1):
             probs = logits.softmax(dim=-1)
             token = flashinfer.sampling.top_p_sampling_from_probs(probs=probs, top_p=top_p)
             token = token.unsqueeze(-1)
-    elif PLATFORM == 'amd':
+    elif PLATFORM in ('amd', 'ascend'):
         if temperature == 0.0:
             token = logits.argmax(dim=-1, keepdim=True)
         else:
             raise NotImplementedError(
-                "AMD platform does not support temperature sampling yet. Please use temperature=0.0 for argmax sampling."
+                f"{PLATFORM.upper()} platform does not support temperature sampling yet. "
+                "Please use temperature=0.0 for argmax sampling."
             )
     return token
 

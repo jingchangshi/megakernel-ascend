@@ -40,6 +40,11 @@ from ..core.scheduler import enque_tasks
 from triton_dist.models.utils import logger
 from triton_dist.tools.profiler import alloc_profiler_buffer, export_to_perfetto_trace, reset_profiler_buffer, parse_to_tracks
 
+# Side-effect import: @registry.register_task runs when tasks/*.py load.
+# Covers direct ``from ...models.model_builder import ModelBuilder`` (bypasses
+# package ``__getattr__``), e.g. Ascend scoreboard ModelBuilder.
+from .. import tasks as _tasks  # noqa: F401
+
 
 def is_multicast_ptr(tensor):
     """
