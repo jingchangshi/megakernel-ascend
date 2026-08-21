@@ -91,6 +91,58 @@ def _is_maca_platform():
         return False
 
 
+def _get_system_library_path(lib_name):
+    """Finds the true host system path for a library using ldconfig, bypassing Conda."""
+    # Temporarily remove Conda path overrides
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+
+    # Search for ldconfig across standard system locations safely
+    ldconfig_bin = "ldconfig"
+    for system_sbin in ["/sbin/ldconfig", "/usr/sbin/ldconfig"]:
+        if os.path.exists(system_sbin):
+            ldconfig_bin = system_sbin
+            break
+
+    try:
+        # Run system linker cache query
+        out = subprocess.check_output(
+            [ldconfig_bin, "-p"], env=env, text=True, stderr=subprocess.DEVNULL
+        )
+        for line in out.splitlines():
+            if lib_name in line and "=>" in line:
+                path = line.split("=>")[-1].strip()
+                # Ensure we avoid any paths bleeding in from Conda directories
+                if "conda" not in path.lower() and ".conda" not in path.lower():
+                    return path
+    except Exception:
+        pass
+    return None
+
+
+def _check_system_glibcxx_3_4_30():
+    """Checks the system's real libstdc++.so.6 for GLIBCXX_3.4.30 support."""
+    lib_path = _get_system_library_path("libstdc++.so.6")
+    if not lib_path:
+        return False
+
+    # GLIBCXX support is advertised by version strings in libstdc++.so.6.
+    # Looking for the version itself is more precise than probing an arbitrary
+    # mangled symbol (whose availability/name can vary between toolchains).
+    try:
+        out = subprocess.check_output(
+            ["strings", "-a", lib_path], text=True, stderr=subprocess.DEVNULL
+        )
+        return any(line.strip() == "GLIBCXX_3.4.30" for line in out.splitlines())
+    except (OSError, subprocess.SubprocessError):
+        # Fall back to scanning the ELF bytes when the strings utility is not
+        # available (or cannot execute in a minimal build environment).
+        try:
+            with open(lib_path, "rb") as f:
+                return b"GLIBCXX_3.4.30\0" in f.read()
+        except OSError:
+            return False
+
 def apply_upstream_ascend_patches(TA_dir):
     """Apply the patches that triton-ascend ships for its own sources.
 
@@ -342,21 +394,59 @@ def get_llvm_patch_hash():
 
 
 # llvm
+def user_configured_llvm(reason):
+    """Return a package descriptor for a locally installed LLVM.
+
+    Called when prebuilt LLVM archives are not available on every platform
+    and the user did not provide an LLVM_SYSPATH
+    Raise a runtime error to immediately report an error message
+    """
+    llvm_path = os.environ.get("LLVM_SYSPATH", "").strip()
+    if not llvm_path:
+        raise RuntimeError(
+            f"{reason} Set LLVM_SYSPATH to the root of a compatible LLVM "
+            "installation (containing include/ and lib/), or set "
+            "TRITON_LLVM_SYSTEM_SUFFIX to a supported prebuilt target."
+        )
+    llvm_path = os.path.abspath(os.path.expanduser(llvm_path))
+    missing = [
+        name
+        for name in ("include", "lib")
+        if not os.path.isdir(os.path.join(llvm_path, name))
+    ]
+    if missing:
+        raise RuntimeError(
+            f"LLVM_SYSPATH={llvm_path!r} is not a valid LLVM installation; "
+            f"missing {', '.join(missing)}/ directory."
+        )
+    print(f"Using user-configured LLVM at {llvm_path} ({reason})", file=sys.stderr)
+    return Package(
+        "llvm", "", "", "LLVM_INCLUDE_DIRS", "LLVM_LIBRARY_DIR", "LLVM_SYSPATH"
+    )
+
+
 def get_llvm_package_info():
     system = platform.system()
     try:
         arch = {"x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine()]
     except KeyError:
         arch = platform.machine()
-    if system == "Darwin":
+
+    env_system_suffix = os.environ.get("TRITON_LLVM_SYSTEM_SUFFIX", None)
+    if env_system_suffix:
+        system_suffix = env_system_suffix
+    elif system == "Darwin":
         system_suffix = f"macos-{arch}"
     elif system == "Linux":
-        if arch == 'arm64' and is_linux_os('almalinux'):
-            system_suffix = 'almalinux-arm64'
-        elif arch == 'arm64':
-            system_suffix = 'ubuntu-arm64'
-        elif arch == 'x64':
-            vglibc = tuple(map(int, platform.libc_ver()[1].split('.')))
+        has_glibcxx_3_4_30 = arch == "arm64" and _check_system_glibcxx_3_4_30()
+        if arch == "arm64" and is_linux_os("almalinux") and has_glibcxx_3_4_30:
+            # the prebuilt LLVM requires GLIBCXX_3.4.30 which is not available on older OS
+            # and will cause later linking errors. In such case, LLVM needs to be built manually and set LLVM_SYSPATH
+            system_suffix = "almalinux-arm64"
+        elif arch == "arm64" and has_glibcxx_3_4_30:
+            system_suffix = "ubuntu-arm64"
+        elif arch == "x64":
+            vglibc = tuple(map(int, platform.libc_ver()[1].split(".")))
             vglibc = vglibc[0] * 100 + vglibc[1]
             if vglibc > 228:
                 # Ubuntu 24 LTS (v2.39)
@@ -372,15 +462,17 @@ def get_llvm_package_info():
                 # CentOS 7 (v2.17)
                 system_suffix = "centos-x64"
         else:
-            print(
-                f"LLVM pre-compiled image is not available for {system}-{arch}. Proceeding with user-configured LLVM from source build."
+            reason = f"LLVM pre-compiled image is not available for {system}-{arch}."
+            if arch == "arm64" and not has_glibcxx_3_4_30:
+                reason += " The host does not provide GLIBCXX_3.4.30."
+            return user_configured_llvm(
+                reason + " Please prebuild patched LLVM manually."
             )
-            return Package("llvm", "LLVM-C.lib", "", "LLVM_INCLUDE_DIRS", "LLVM_LIBRARY_DIR", "LLVM_SYSPATH")
     else:
-        print(
-            f"LLVM pre-compiled image is not available for {system}-{arch}. Proceeding with user-configured LLVM from source build."
+        return user_configured_llvm(
+            f"LLVM pre-compiled image is not available for {system}-{arch}. "
+            "Please prebuild patched LLVM manually."
         )
-        return Package("llvm", "LLVM-C.lib", "", "LLVM_INCLUDE_DIRS", "LLVM_LIBRARY_DIR", "LLVM_SYSPATH")
     # use_assert_enabled_llvm = check_env_flag("TRITON_USE_ASSERT_ENABLED_LLVM", "False")
     # release_suffix = "assert" if use_assert_enabled_llvm else "release"
     llvm_hash_path = os.path.join(get_base_dir(), "3rdparty", "triton-ascend", "cmake", "llvm-hash.txt")
