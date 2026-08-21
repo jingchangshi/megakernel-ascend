@@ -1,91 +1,90 @@
 # Triton-distributed-ascend
 
-## 🎯 项目介绍
+<p align="center">
+<a href="README.md"><b>English</b></a> | <a href="README_zh.md"><b>中文</b></a>
+</p>
 
-Triton-distributed-ascend 是基于 Triton 语言扩展的分布式计算框架，专门为昇腾（Ascend）AI处理器优化。该项目提供了在昇腾NPU上进行高效分布式计算的能力，支持多种通信原语和计算-通信重叠优化，旨在提升大规模分布式训练和推理的性能。
+## 🎯 Introduction
 
-该项目利用 MLIR（Multi-Level Intermediate Representation）的多级抽象能力，为昇腾硬件提供完备的表达能力。通过编译优化，将 Triton 语言编写的分布式算子高效映射到昇腾AI处理器，同时提供细粒度的性能控制接口，支持对片上内存、流水同步等进行精准控制。
+Triton-distributed-ascend is a distributed computing framework extended from the Triton language and optimized specifically for Ascend AI processors. It enables efficient distributed computing on Ascend NPUs, supports a variety of communication primitives and computation-communication overlap optimizations, and aims to improve the performance of large-scale distributed training and inference.
 
-### 主要特性
+The project leverages the multi-level abstraction capabilities of MLIR (Multi-Level Intermediate Representation) to provide comprehensive expressiveness for Ascend hardware. Through compiler optimizations, distributed operators written in Triton are efficiently mapped to Ascend AI processors. Fine-grained performance control interfaces are also provided for precise control over on-chip memory, pipeline synchronization, and more.
 
-- **分布式通信原语支持**：提供 AllReduce、AllGather、ReduceScatter、All2All 等常用分布式通信操作
-- **计算-通信重叠优化**：支持计算与通信的重叠执行，提升整体性能
-- **基于 AscendNPU IR 的编译优化**：利用昇腾硬件特性进行深度优化
-- **Python 友好接口**：提供简洁的 Python API，易于集成到现有深度学习框架
+### Key Features
 
-## 🔍 仓库结构
+- **Distributed communication primitives**: Common distributed communication operations such as AllReduce, AllGather, ReduceScatter, and All2All
+- **Computation-communication overlap**: Overlapped execution of computation and communication for improved overall performance
+- **AscendNPU IR-based compiler optimizations**: In-depth optimizations leveraging Ascend hardware features
+- **Python-friendly interfaces**: Concise Python APIs that are easy to integrate into existing deep learning frameworks
 
-Triton-distributed-ascend 仓库关键目录如下所示：
+## 🔍 Repository Structure
+
+The key directories in the Triton-distributed-ascend repository are shown below:
 
 ```
-├── 3rdparty              // 第三方依赖
+├── 3rdparty              // Third-party dependencies
 │   └── triton-ascend     // Triton Ascend
-├── asset                 // 资源文件
-├── docs                  // 文档
-├── include               // 头文件
-├── lib                   // 库文件
-│   ├── Conversion        // 转换层实现
+├── asset                 // Assets
+├── docs                  // Documentation
+├── include               // Header files
+├── lib                   // Libraries
+│   ├── Conversion        // Conversion layer implementation
 │   │   └── TritonDistributedToFunc
-│   │       └── ASCEND   // 昇腾后端转换
-├── python                // Python 绑定和接口
-│   └── triton_dist       // 主要 Python 模块
-│       ├── language      // 语言扩展
+│   │       └── ASCEND   // Ascend backend conversion
+├── python                // Python bindings and interfaces
+│   └── triton_dist       // Main Python module
+│       ├── language      // Language extensions
 │       │   ├── distributed_ops.py
 │       │   └── extra
 │       │       └── ascend
-│       └── test          // 测试用例
-├── scripts               // 脚本工具
-├── tutorials             // 教程和示例
+│       └── test          // Tests
+├── scripts               // Utility scripts
+├── tutorials             // Tutorials and examples
 ├── CMakeLists.txt
 ├── LICENSE
 └── README.md
 ```
 
-## 📝 版本配套说明
+## 📝 Compatibility
 
-### 硬件要求
+### Hardware Requirements
 
-- 昇腾 AI 处理器（如 Ascend 910B、910C 等）
+- Ascend AI processors (such as Ascend 910B and 910C)
 
-### 软件要求
+### Software Requirements
 
-- **CANN 版本**：CANN 9.1.0 或更高版本
-  - 请参考 [CANN 社区版文档](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)
-- **PyTorch**：支持 PyTorch 2.0 或更高版本
-- **torch_npu**：根据 PyTorch 版本选择对应的 torch_npu 插件
-  - 请参考 [Ascend Extension for PyTorch](https://www.hiascend.com/document/detail/zh/Pytorch/720/configandinstg/instg/insg_0004.html) 文档
-- **工具链**：
-  - cmake ≥ 3.19
+- **CANN**: CANN 9.1.0 or later
+  - See the [CANN Community Edition documentation](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)
+- **PyTorch**: PyTorch 2.0 or later
+- **torch_npu**: Select the torch_npu plugin corresponding to your PyTorch version
+  - See the [Ascend Extension for PyTorch](https://www.hiascend.com/document/detail/zh/Pytorch/720/configandinstg/instg/insg_0004.html) documentation
+- **Toolchain**:
+  - CMake ≥ 3.19
   - GLIBC ≥ 2.28
-- **Python**：Python 3.8 或更高版本
+- **Python**: Python 3.8 or later
 
-## ⚡️ 快速上手
+## ⚡️ Quick Start
 
-### 1. CANN 包安装
+### 1. Install CANN
 
-参考 [快速安装 CANN](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)，要求CANN >= 8.5.0
+See [Quick CANN Installation](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit). CANN >= 8.5.0 is required.
 
-配置 CANN 环境变量（默认安装路径）：
 
-```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-```
+### 2. Install Other Software Dependencies
 
-### 2. 其他软件依赖
+Install the PyTorch framework and torch_npu plugin, selecting versions appropriate for your environment.
 
-安装 PyTorch 框架和 torch_npu 插件，根据实际环境选择对应的版本进行安装。
-
-安装必需的 Python 包：
+Install the required Python packages:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. LLVM构建
+### 3. Build LLVM (Optional)
 
-Triton-ascend依赖 LLVM 特定版本。
+Follow these steps only when installation reports that a compatible prebuilt LLVM is unavailable, or when a custom LLVM is required. Set `LLVM_SYSPATH` during installation.
 
-#### 代码准备: `git checkout` 检出指定版本的LLVM
+#### Prepare the source: check out the specified LLVM revision
 
    ```bash
    git clone --no-checkout https://github.com/llvm/llvm-project.git
@@ -95,25 +94,24 @@ Triton-ascend依赖 LLVM 特定版本。
    git apply llvm_patch_f6ded0b.patch
    ```
 
-#### clang构建安装LLVM
+#### Build and install LLVM with Clang
 
-- 步骤1：使用clang安装LLVM，环境上请安装clang、lld，并指定版本（推荐版本clang>=15，lld>=15），
-  如未安装，请按下面指令安装clang、lld、ccache：
+- Step 1: Install Clang and LLD and specify their versions (Clang >= 15 and LLD >= 15 are recommended). If they are not installed, install Clang, LLD, and ccache with:
 
   ```bash
   apt-get install -y clang-15 lld-15 ccache
   ```
 
-- 步骤2：设置环境变量 LLVM_INSTALL_PREFIX 为您的目标安装路径：
+- Step 2: Set `LLVM_INSTALL_PREFIX` to your target installation path:
 
    ```bash
    export LLVM_INSTALL_PREFIX={PATH_TO}/llvm-install
    ```
 
-- 步骤3：执行以下命令进行构建和安装LLVM：
+- Step 3: Build and install LLVM:
 
   ```bash
-  cd {PATH_TO}/llvm-project # 路径为用户拉取LLVM代码的路径,需根据实际调整
+  cd {PATH_TO}/llvm-project # Adjust this to the path where the LLVM source was cloned
   mkdir build
   cd build
   cmake ../llvm \
@@ -130,15 +128,55 @@ Triton-ascend依赖 LLVM 特定版本。
   ninja install
   ```
 
-- 步骤4：需要拷贝FileCheck和llvm-lit到目标安装路径：
+- Step 4: Copy `FileCheck` and `llvm-lit` to the target installation path:
 
    ```bash
    cp  {PATH_TO}/llvm-project/build/bin/FileCheck ${LLVM_INSTALL_PREFIX}/bin/FileCheck
    cp  {PATH_TO}/llvm-project/build/bin/llvm-lit ${LLVM_INSTALL_PREFIX}/bin/llvm-lit
    ```
 
-#### 构建安装AscendNPU-IR
+### 4. Build from Source
+
 ```bash
+# Clone the repository
+git clone https://gitcode.com/Ascend/Triton-distributed-ascend.git
+cd Triton-distributed-ascend
+
+# Initialize submodules
+git submodule update --init --depth=1
+cd 3rdparty/triton-ascend
+git submodule update --init --depth=1
+
+
+cd ../../
+
+# Build Triton-distributed-ascend
+TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip install ./python --no-build-isolation
+# If using a custom-built LLVM, prepend the command above with: LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}
+```
+
+#### Alternative Build Commands
+
+```bash
+# Option 1: Editable install (development mode)
+TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip install -e ./python --verbose --no-build-isolation
+
+# Option 2: Build a wheel
+TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip wheel ./python --no-build-isolation
+```
+
+**Build options:**
+
+- `TRITON_BUILD_WITH_CLANG_LLD=ON`: Use Clang and LLD for linking
+- `TRITON_BUILD_PROTON=OFF`: Disable the Proton build
+- `TRITON_BUILD_LITTLE_KERNEL=OFF`: Disable the mega-kernel build
+- `TRITON_PLUGIN_DIRS`: Specify the Triton plugin directory path
+- `TRITON_USE_ASCEND=ON`: Build with triton-ascend instead of triton
+
+### 5. Build and Install AscendNPU-IR
+
+```bash
+# Set the CANN environment variables (using the default installation path as example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone https://gitcode.com/Ascend/AscendNPU-IR.git
 cd AscendNPU-IR
@@ -147,91 +185,63 @@ mkdir build
 ./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compile=$ASCEND_HOME_PATH/bin --build-shmem-template
 ```
 
-### 4. 源码编译
+### 6. Build and Install shmem
 
 ```bash
-# 克隆代码仓
-git clone https://gitcode.com/Ascend/Triton-distributed-ascend.git
-cd Triton-distributed-ascend
-
-# submodule 初始化
-git submodule update --init --depth=1
-cd 3rdparty/triton-ascend
-git submodule update --init --depth=1
-
-cd ../shmem/
-# shmem构建命令. 如果需要编译 A5，请额外添加 `-soc_type Ascend950`
+# Set the CANN environment variables (using the default installation path as example)
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+cd Triton-distributed-ascend/3rdparty/shmem/
+# Build shmem. To build for A5, additionally pass `-soc_type Ascend950`.
 bash scripts/build.sh -python_extension
 pip install dist/shmem-xxx.whl
-
-
-cd ../../
-
-# triton-distributed-ascend构建命令
-LLVM_SYSPATH=${LLVM_INSTALL_PREFIX} TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip install ./python --no-build-isolation
 ```
 
-#### 替代构建命令
-```bash
-# 方式1：Editable install（开发模式）
-LLVM_SYSPATH=${LLVM_INSTALL_PREFIX} TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip install -e ./python --verbose --no-build-isolation
 
-# 方式2：构建 wheel
-LLVM_SYSPATH=${LLVM_INSTALL_PREFIX} TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip wheel ./python --no-build-isolation
-```
-
-**构建参数说明：**
-
-- `TRITON_BUILD_WITH_CLANG_LLD=ON`：使用 Clang 和 LLD 进行链接
-- `TRITON_BUILD_PROTON=OFF`：关闭Proton构建
-- `TRITON_BUILD_LITTLE_KERNEL=OFF`：关闭mega-kernel相关构建
-- `TRITON_PLUGIN_DIRS`：指定 Triton 插件目录路径
-
-## 运行Triton-distributed示例
+## Run a Triton-distributed Example
 
 ```bash
-   # 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
-   source /usr/local/Ascend/ascend-toolkit/set_env.sh
-   export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
-   # 运行tutorials示例：
-   torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
+# Set the CANN environment variables (using the default root installation path `/usr/local/Ascend` as an example)
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
+# Run a tutorial:
+torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
 ```
 
-## 🤝 贡献指南
+## 🤝 Contributing
 
-我们欢迎社区贡献！详细的贡献指南请参考 [CONTRIBUTING.md](CONTRIBUTING.md)。
+Community contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed contribution guidelines.
 
-### 贡献流程
+### Contribution Workflow
 
-1. Fork 本仓库并从 `master` 分支创建您的分支
-2. 如果添加了代码，请添加相应的测试
-3. 如果修改了 API，请更新文档
-4. 确保测试套件通过
-5. 确保代码符合 lint 规范
-6. 提交 Pull Request
+1. Fork this repository and create your branch from `master`
+2. Add corresponding tests when adding code
+3. Update the documentation when changing APIs
+4. Ensure that the test suite passes
+5. Ensure that the code complies with the linting rules
+6. Submit a pull request
 
-### 代码规范
+### Coding Standards
 
-- **C++ 代码**：遵循 [Google Style Guide](http://google.github.io/styleguide/)，使用 clang-format 和 clang-tidy
-- **Python 代码**：遵循 Google Python Style Guide，使用 yapf 和 ruff 进行格式化和检查
-- **编译器部分**：遵循 [MLIR Style Guide](https://mlir.llvm.org/getting_started/DeveloperGuide/#style-guide)
+- **C++**: Follow the [Google Style Guide](http://google.github.io/styleguide/), using clang-format and clang-tidy
+- **Python**: Follow the Google Python Style Guide, using yapf and ruff for formatting and checks
+- **Compiler**: Follow the [MLIR Style Guide](https://mlir.llvm.org/getting_started/DeveloperGuide/#style-guide)
 
-## 📄 许可证书
+## 📄 License
 
 [Apache License v2.0](LICENSE)
 
-## 📞 联系方式
+## 📞 Contact
 
-如有问题或建议，请通过以下方式联系：
+For questions or suggestions:
 
-- 提交 [Issue](https://github.com/Ascend/Triton-distributed-ascend/issues)
-- 提交 [Pull Request](https://github.com/Ascend/Triton-distributed-ascend/pulls)
+- Submit an [Issue](https://github.com/Ascend/Triton-distributed-ascend/issues)
+- Submit a [Pull Request](https://github.com/Ascend/Triton-distributed-ascend/pulls)
 
-## 🙏 致谢
+## 🙏 Acknowledgments
 
-感谢以下项目的支持：
+Thanks to the following projects for their support:
 
-- [Triton-distributed](https://github.com/ByteDance-Seed/Triton-distributed.git) - ByteDance Triton-distributed社区
-- [Triton](https://github.com/openai/triton) - OpenAI 的 Triton 语言
-- [AscendNPU-IR](https://gitcode.com/Ascend/AscendNPU-IR) - 昇腾 NPU 中间表示
+- [Triton-distributed](https://github.com/ByteDance-Seed/Triton-distributed.git) - ByteDance Triton-distributed community
+- [Triton](https://github.com/openai/triton) - OpenAI's Triton language
+- [AscendNPU-IR](https://gitcode.com/Ascend/AscendNPU-IR) - Ascend NPU intermediate representation
 - [MLIR](https://mlir.llvm.org/) - Multi-Level Intermediate Representation
