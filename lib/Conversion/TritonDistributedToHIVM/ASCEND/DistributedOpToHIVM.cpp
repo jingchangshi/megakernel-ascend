@@ -241,9 +241,6 @@ public:
         .Case([&](dtile::QueryTsConditionOp) {
           symbolName = "dtile_query_ts_condition";
         })
-        .Case([&](dtile::SetCondOp) {
-          symbolName = "dtile_set_cond";
-        })
         .Case([&](dtile::GlobalBlockIdxMixOp) {
           symbolName = "dtile_global_block_idx_mix";
         })
@@ -288,9 +285,6 @@ public:
         })
         .Case([&](dtile::SetStatusOp) {
           symbolName = "dtile_set_status";
-        })
-        .Case([&](dtile::PhysicalCoreIdOp) {
-          symbolName = "dtile_physical_core_id";
         })
         .Case([&](dtile::StDevOp stdevOp) {
           auto valTy = stdevOp.getVal().getType();
@@ -489,13 +483,11 @@ void mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(
                               dtile::WaitDepsOp,
                               dtile::NotifyTileDoneOp,
                               dtile::QueryTsConditionOp,
-                              dtile::SetCondOp,
                               dtile::GlobalBlockIdxMixOp,
                               dtile::DcciOp,
                               dtile::StIOOp,
                               dtile::LdIOOp,
                               dtile::SetStatusOp,
-                              dtile::PhysicalCoreIdOp,
                               dtile::StDevOp,
                               dtile::LdDevOp>(
   patterns, "dist", benefit);

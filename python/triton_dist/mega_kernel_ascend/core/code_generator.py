@@ -42,7 +42,7 @@ def kernel(ctxData):
     ctx = Context(ctxData)
     block_idx = global_block_idx_mix()
     lctx = ctx.scoreboard_ref(block_idx)
-    lctx.set_core_id(dl.ascend.physical_core_id())
+    lctx.set_core_id(al.physical_core_id())
     lctx.set_block_id(global_block_idx())
     lctx.set_sub_block_id(al.sub_vec_id())
     lctx.set_global_block_id(block_idx)
@@ -96,7 +96,7 @@ def kernel(ctxData):
                 # === notify wrapper for A3 ===
                 # lctx.release_tile(scoreboard, tile_id)
 
-                dl.ascend.set_cond(last_cond + 1)
+                al.set_cond(last_cond + 1)
                 last_cond = last_cond + 1
 
     # === 5. Quit ===

@@ -38,12 +38,6 @@ def query_ts_condition(_semantic=None):
 
 
 @builtin
-def set_cond(cond, _semantic=None):
-    cond = _semantic.to_tensor(cond)
-    _semantic.builder.create_set_cond(cond.handle)
-
-
-@builtin
 def global_block_idx_mix(_semantic=None):
     return tlc.tensor(_semantic.builder.create_global_block_idx_mix(), tlc.int32)
 
@@ -58,7 +52,7 @@ def dcci(ptr, mode, data_cache_kind, _semantic=None):
                        else data_cache_kind)
     assert isinstance(mode, int) and isinstance(data_cache_kind, int), \
         "dcci mode/data_cache_kind must be compile-time int constants"
-    _semantic.builder.create_dcci(ptr.handle, mode, data_cache_kind)
+    _semantic.builder.create_dcci_dtile(ptr.handle, mode, data_cache_kind)
 
 
 @builtin
@@ -72,10 +66,6 @@ def set_status(addr, val, _semantic=None):
     addr = _semantic.to_tensor(addr)
     val = _semantic.to_tensor(val)
     _semantic.builder.create_set_status(addr.handle, val.handle)
-
-@builtin
-def physical_core_id(_semantic=None):
-    return tlc.tensor(_semantic.builder.create_physical_core_id(), tlc.int32)
 
 @builtin
 def ld_io(ptr, _semantic=None):
@@ -99,13 +89,11 @@ __all__ = [
     "wait_deps",
     "notify_tile_done",
     "query_ts_condition",
-    "set_cond",
     "global_block_idx_mix",
     "dcci",
     "st_io",
     "ld_io",
     "set_status",
-    "physical_core_id",
     "st_dev",
     "ld_dev",
 ]
