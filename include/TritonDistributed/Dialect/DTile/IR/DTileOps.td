@@ -65,16 +65,6 @@ def DTile_QueryTsConditionOp : DTile_Op<"query_ts_condition", [
   let assemblyFormat = "attr-dict `->` type($value)";
 }
 
-// TODO: set_cond, dcci, st_io, ld_io will be added to AscendNPU IR.
-def DTile_SetCondOp : DTile_Op<"set_cond", [
-  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
-]> {
-  let summary = "Set condition register.";
-  let arguments = (ins I64:$cond);
-  let results = (outs);
-  let assemblyFormat = "$cond attr-dict `:` type($cond)";
-}
-
 def DTile_GlobalBlockIdxMixOp : DTile_Op<"global_block_idx_mix", [
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
 ]> {
@@ -84,6 +74,7 @@ def DTile_GlobalBlockIdxMixOp : DTile_Op<"global_block_idx_mix", [
   let assemblyFormat = "attr-dict `->` type($result)";
 }
 
+// TODO: remove after ccec issue https://codehub-y.huawei.com/c00564736/D_Compile_Issue/issues/362 is fixed
 def DTile_DcciOp : DTile_Op<"dcci", [
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
 ]> {
@@ -119,15 +110,6 @@ def DTile_SetStatusOp : DTile_Op<"set_status", [
   let arguments = (ins I64:$addr, I32:$val);
   let results = (outs);
   let assemblyFormat = "$addr `,` $val attr-dict `:` type($addr) `,` type($val)";
-}
-
-def DTile_PhysicalCoreIdOp : DTile_Op<"physical_core_id", [
-  Pure,
-]> {
-  let summary = "Get physical core ID via get_coreid().";
-  let arguments = (ins);
-  let results = (outs I32:$result);
-  let assemblyFormat = "attr-dict `:` type($result)";
 }
 
 def DTile_StDevOp : DTile_Op<"st_dev", [

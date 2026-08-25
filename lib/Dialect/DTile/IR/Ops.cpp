@@ -33,14 +33,6 @@ void QueryTsConditionOp::getEffects(
                        SideEffects::DefaultResource::get());
 }
 
-// -- SetCondOp --
-void SetCondOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
-        &effects) {
-  effects.emplace_back(MemoryEffects::Write::get(),
-                       SideEffects::DefaultResource::get());
-}
-
 // -- GlobalBlockIdxMixOp --
 void GlobalBlockIdxMixOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
