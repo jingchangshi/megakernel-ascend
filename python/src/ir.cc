@@ -334,15 +334,11 @@ void init_triton_distributed_ir(py::module &&m) {
               [](TritonOpBuilder &self) -> Value {
                 return self.create<mlir::triton::dtile::QueryTsConditionOp>();
               })
-        .def("create_set_cond",
-              [](TritonOpBuilder &self, Value cond) -> void {
-                self.create<mlir::triton::dtile::SetCondOp>(cond);
-              })
         .def("create_global_block_idx_mix",
               [](TritonOpBuilder &self) -> Value {
                 return self.create<mlir::triton::dtile::GlobalBlockIdxMixOp>();
               })
-        .def("create_dcci",
+        .def("create_dcci_dtile",
               [](TritonOpBuilder &self, Value ptr, int32_t mode,
                  int32_t dataCacheKind) -> void {
                 self.create<mlir::triton::dtile::DcciOp>(
@@ -363,10 +359,6 @@ void init_triton_distributed_ir(py::module &&m) {
         .def("create_set_status",
               [](TritonOpBuilder &self, Value addr, Value val) -> void {
                 self.create<mlir::triton::dtile::SetStatusOp>(addr, val);
-        })
-        .def("create_physical_core_id",
-            [](TritonOpBuilder &self) -> Value {
-              return self.create<mlir::triton::dtile::PhysicalCoreIdOp>();
         })
         .def("create_st_dev",
             [](TritonOpBuilder &self, Value ptr, Value val) -> void {

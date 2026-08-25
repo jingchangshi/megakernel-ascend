@@ -1,8 +1,329 @@
+diff --git a/third_party/ascend/ascend_ir.cc b/third_party/ascend/ascend_ir.cc
+index 6717686df..e13ed5976 100644
+--- a/third_party/ascend/ascend_ir.cc
++++ b/third_party/ascend/ascend_ir.cc
+@@ -1558,6 +1558,21 @@ void init_ascend_ir(py::module &&m) {
+                  .create<hivm::CopyOp>(mlir::TypeRange{dst.getType()}, src, dst)
+                  .getResult(0);
+            })
++      .def("create_physical_core_id",
++           [](AscendNPUIROpBuilder &self) -> Value {
++             return self.create<hivm::GetCoreIdOp>().getResult();
++      })
++      .def("create_set_cond",
++           [](AscendNPUIROpBuilder &self, Value cond) -> void {
++             self.create<hivm::SetCondOp>(cond);
++      })
++      .def("create_dcci",
++           [](TritonOpBuilder &self, Value ptr, int32_t mode,
++              int32_t dataCacheKind) -> void {
++             self.create<triton::ascend::DcciOp>(
++                 ptr, triton::ascend::symbolizeDCCIMode(mode).value(),
++                 triton::ascend::symbolizeDataCacheKind(dataCacheKind).value());
++      })
+       .def("create_convert_layout",
+            [](AscendNPUIROpBuilder &self, Value src, Type memrefType) -> Value {
+              // src is a memref
+diff --git a/third_party/ascend/backend/ascend_interpreter.py b/third_party/ascend/backend/ascend_interpreter.py
+index eea5c2500..c26a6cfb4 100644
+--- a/third_party/ascend/backend/ascend_interpreter.py
++++ b/third_party/ascend/backend/ascend_interpreter.py
+@@ -549,6 +549,39 @@ class AscendInterpreterBuilder(InterpreterBuilder):
+         vec_id = np.int64(self.sub_vec_id)
+         return TensorHandle(np.array([vec_id], dtype=np.int64), tl.int64)
+ 
++    def create_physical_core_id(self):
++        """
++        Returns the physical core ID.
++
++        In Interpreter mode, returns a fixed value since we execute single-threaded.
++
++        :return: Physical Core ID as TensorHandle (int64, scalar)
++        """
++        core_id = np.int64(0)
++        return TensorHandle(np.array([core_id], dtype=np.int64), tl.int64)
++
++    def create_set_cond(self, cond):
++        """
++        Set condition register.
++
++        In Interpreter mode, this is a no-op since we execute single-threaded.
++        Synchronization is not needed in CPU emulation.
++
++        :param cond: condition to set
++        """
++        # No-op in interpreter mode: single-threaded execution doesn't need condition register
++        pass
++
++    def create_dcci(self, ptr, mode, data_cache_kind):
++        """
++        This op cleans(writes back) and invalidates one cacheline or the entire data cache.
++
++        In Interpreter mode, this is a no-op since we execute single-threaded.
++        Synchronization is not needed in CPU emulation.
++        """
++        # No-op in interpreter mode: single-threaded execution doesn't need cache invalidation
++        pass
++
+     def sync_block_set(self, sender, receiver, event_id, sender_pipe_value, receiver_pipe_value):
+         """
+         Set synchronization event between compute and vector units.
+diff --git a/third_party/ascend/include/Dialect/TritonAscend/IR/CMakeLists.txt b/third_party/ascend/include/Dialect/TritonAscend/IR/CMakeLists.txt
+index 488e9132f..288956e7b 100644
+--- a/third_party/ascend/include/Dialect/TritonAscend/IR/CMakeLists.txt
++++ b/third_party/ascend/include/Dialect/TritonAscend/IR/CMakeLists.txt
+@@ -10,6 +10,8 @@ add_mlir_doc(TritonAscendOps TritonAscendOps dialects/ -gen-op-doc)
+ add_public_tablegen_target(TritonAscendTableGen)
+ 
+ set(LLVM_TARGET_DEFINITIONS TritonAscendAttrDefs.td)
++mlir_tablegen(TritonAscendOpsEnums.h.inc -gen-enum-decls)
++mlir_tablegen(TritonAscendOpsEnums.cpp.inc -gen-enum-defs)
+ mlir_tablegen(TritonAscendOpsAttrDefs.h.inc -gen-attrdef-decls)
+ mlir_tablegen(TritonAscendOpsAttrDefs.cpp.inc -gen-attrdef-defs)
+ add_public_tablegen_target(TritonAscendAttrDefsIncGen)
+diff --git a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendAttrDefs.td b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendAttrDefs.td
+index 7ce5eefb8..e1ccb8b2a 100644
+--- a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendAttrDefs.td
++++ b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendAttrDefs.td
+@@ -20,6 +20,27 @@ class TritonAscend_Attr<string name, string attrMnemonic, list<Trait> traits = [
+   let cppNamespace = "::mlir::triton::ascend";
+ }
+ 
++// DCCI enums mirror hivm::DCCIOp (HIVMAttrs.td) and CANN's CacheLine/DcciDst:
++// ccec's dcci intrinsic encodes these as instruction immediates, so they must
++// be compile-time constants.
++def TA_DCCIModeAttr : I32EnumAttr<
++    "DCCIMode", "TA dcci mode",
++    [
++        I32EnumAttrCase<"SINGLE_CACHE_LINE", 0, "single_cache_line">,
++        I32EnumAttrCase<"ALL_CACHE_LINES", 1, "all_cache_lines">,
++    ]> {
++    let cppNamespace = "::mlir::triton::ascend";
++}
+ 
++def TA_DataCacheKindAttr : I32EnumAttr<
++    "DataCacheKind", "TA data cache kind",
++    [
++        I32EnumAttrCase<"ALL", 0, "all">,
++        I32EnumAttrCase<"UB", 1, "ub">,
++        I32EnumAttrCase<"OUT", 2, "out">,
++        I32EnumAttrCase<"ATOMIC", 3, "atomic">,
++    ]> {
++    let cppNamespace = "::mlir::triton::ascend";
++}
+ 
+ #endif // TRITON_ASCEND_ATTRDEFS
+diff --git a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h
+index 5864110ca..95c2d80f2 100644
+--- a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h
++++ b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h
+@@ -22,6 +22,7 @@
+ #include "triton/Dialect/Triton/IR/Dialect.h"
+ 
+ #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h.inc"
++#include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsEnums.h.inc"
+ 
+ #define GET_ATTRDEF_CLASSES
+ #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsAttrDefs.h.inc"
+diff --git a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td
+index 63ccd7be3..f636cd746 100644
+--- a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td
++++ b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td
+@@ -653,4 +653,11 @@ def Conv2dOp : TT_Ascend_Op<"conv2d", [
+     let hasVerifier = 1;
+ }
+ 
++def DcciOp : TT_Ascend_Op<"dcci"> {
++  let summary = "Data cache clean/invalidate.";
++  let arguments = (ins TT_Ptr:$ptr, TA_DCCIModeAttr:$mode, TA_DataCacheKindAttr:$data_cache_kind);
++  let results = (outs);
++  let assemblyFormat = "$ptr `,` $mode `,` $data_cache_kind attr-dict `:` type($ptr)";
++}
++
+ #endif // TRITON_ASCEND_OPS
+diff --git a/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h b/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h
+index 9f0fbf35b..7b5339bc6 100644
+--- a/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h
++++ b/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h
+@@ -809,6 +809,14 @@ public:
+                   ConversionPatternRewriter &rewriter) const override;
+ };
+ 
++class DCCIConverter : public OpConversionPattern<triton::ascend::DcciOp> {
++public:
++  using OpConversionPattern::OpConversionPattern;
++  LogicalResult
++  matchAndRewrite(triton::ascend::DcciOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const override;
++};
++
+ class IndexPutConverter
+     : public OpConversionPattern<triton::ascend::IndexPutOp> {
+ public:
+diff --git a/third_party/ascend/language/cann/extension/__init__.py b/third_party/ascend/language/cann/extension/__init__.py
+index bab5ec0d8..bdcd0a781 100644
+--- a/third_party/ascend/language/cann/extension/__init__.py
++++ b/third_party/ascend/language/cann/extension/__init__.py
+@@ -36,6 +36,9 @@ from .core import (
+     EVENT_ID,
+     IteratorType,
+     sub_vec_id,
++    physical_core_id,
++    set_cond,
++    dcci,
+     sub_vec_num,
+     sync_block_all,
+     sync_block_set,
+@@ -101,6 +104,9 @@ __all__ = [
+     "EVENT_ID",
+     "IteratorType",
+     "sub_vec_id",
++    "physical_core_id",
++    "set_cond",
++    "dcci",
+     "sub_vec_num",
+     "sync_block_all",
+     "SYNC_IN_VF",
+diff --git a/third_party/ascend/language/cann/extension/builder.py b/third_party/ascend/language/cann/extension/builder.py
+index 0144098ad..7b44373a7 100644
+--- a/third_party/ascend/language/cann/extension/builder.py
++++ b/third_party/ascend/language/cann/extension/builder.py
+@@ -70,6 +70,9 @@ def setup_unified_builder(main_builder, ascend_builder):
+         'get_t_core_type_vector_attr',
+         'get_target_attribute',
+         'create_get_sub_vec_id',
++        'create_physical_core_id',
++        'create_set_cond',
++        'create_dcci',
+         'create_copy_buffer',
+         'create_copy_tensor',
+         'create_fixpipe',
+diff --git a/third_party/ascend/language/cann/extension/core.py b/third_party/ascend/language/cann/extension/core.py
+index 52dd865b6..78a08db40 100644
+--- a/third_party/ascend/language/cann/extension/core.py
++++ b/third_party/ascend/language/cann/extension/core.py
+@@ -23,8 +23,8 @@
+ __all__ = [
+     "ascend_address_space", "builtin", "CORE", "copy_from_ub_to_l1", "copy", "debug_barrier", "fixpipe",
+     "FixpipeDMAMode", "FixpipeDualDstMode", "FixpipePreQuantMode", "FixpipePreReluMode", "int64", "is_builtin", "MODE",
+-    "PIPE", "SYNC_HINT", "EVENT_ID", "IteratorType", "sub_vec_id", "sub_vec_num", "sync_block_all", "sync_block_set",
+-    "sync_block_wait", "SYNC_IN_VF", "conv1d", "dot", "conv2d"
++    "PIPE", "SYNC_HINT", "EVENT_ID", "IteratorType", "sub_vec_id", "physical_core_id", "set_cond", "dcci",
++    "sub_vec_num", "sync_block_all", "sync_block_set", "sync_block_wait", "SYNC_IN_VF", "conv1d", "dot", "conv2d"
+ ]
+ 
+ import enum
+@@ -171,6 +171,30 @@ def sub_vec_id(_semantic=None) -> tl.tensor:
+     return semantic.sub_vec_id(_semantic)
+ 
+ 
++@builtin
++def physical_core_id(_semantic=None) -> tl.tensor:
++    """
++    Get the physical core ID.
++    """
++    return semantic.physical_core_id(_semantic)
++
++
++@builtin
++def set_cond(cond, _semantic=None) -> None:
++    """
++    Set condition register.
++    """
++    semantic.set_cond(cond, _semantic)
++
++
++@builtin
++def dcci(ptr, mode, data_cache_kind, _semantic=None) -> None:
++    """
++    This op cleans(writes back) and invalidates one cacheline or the entire data cache.
++    """
++    semantic.dcci(ptr, mode, data_cache_kind, _semantic)
++
++
+ @builtin
+ def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic: None) -> None:
+     """
+diff --git a/third_party/ascend/language/cann/extension/semantic.py b/third_party/ascend/language/cann/extension/semantic.py
+index 041b660b0..f28da0884 100644
+--- a/third_party/ascend/language/cann/extension/semantic.py
++++ b/third_party/ascend/language/cann/extension/semantic.py
+@@ -98,6 +98,27 @@ def sub_vec_id(_semantic=None) -> tl.tensor:
+     return tl.tensor(_semantic.builder._ascend_builder.create_get_sub_vec_id(), tl.int64)
+ 
+ 
++def physical_core_id(_semantic=None):
++    return tl.tensor(_semantic.builder._ascend_builder.create_physical_core_id(), tl.int64)
++
++
++def set_cond(cond, _semantic=None):
++    cond = _semantic.to_tensor(cond)
++    _semantic.builder._ascend_builder.create_set_cond(cond.handle)
++
++
++def dcci(ptr, mode, data_cache_kind, _semantic=None):
++    assert not ptr.type.is_block() and ptr.type.is_ptr(), \
++        "only support scalar pointer"
++    mode = mode.value if isinstance(mode, tl.constexpr) else mode
++    data_cache_kind = (data_cache_kind.value
++                       if isinstance(data_cache_kind, tl.constexpr)
++                       else data_cache_kind)
++    assert isinstance(mode, int) and isinstance(data_cache_kind, int), \
++        "dcci mode/data_cache_kind must be compile-time int constants"
++    _semantic.builder._ascend_builder.create_dcci(ptr.handle, mode, data_cache_kind)
++
++
+ def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic=None):
+     if not _semantic.builder.is_910_95():
+         raise RuntimeError("this feature is only supported on Ascend910_95")
+diff --git a/third_party/ascend/lib/Dialect/TritonAscend/IR/TritonAscendDialect.cpp b/third_party/ascend/lib/Dialect/TritonAscend/IR/TritonAscendDialect.cpp
+index 952f94ddd..e124bc94e 100644
+--- a/third_party/ascend/lib/Dialect/TritonAscend/IR/TritonAscendDialect.cpp
++++ b/third_party/ascend/lib/Dialect/TritonAscend/IR/TritonAscendDialect.cpp
+@@ -37,6 +37,8 @@ void TritonAscendDialect::initialize() {
+   addInterfaces<TritonAscendInlinerInterface>();
+ }
+ 
++#include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsEnums.cpp.inc"
++
+ #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.cpp.inc"
+ #define GET_ATTRDEF_CLASSES
+ #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsAttrDefs.cpp.inc"
+diff --git a/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp b/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp
+index 2ef5b14dc..6467c92e7 100644
+--- a/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp
++++ b/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp
+@@ -3500,6 +3500,25 @@ PtrToIntConverter::matchAndRewrite(triton::PtrToIntOp op, OpAdaptor adaptor,
+   return success();
+ }
+ 
++LogicalResult
++DCCIConverter::matchAndRewrite(triton::ascend::DcciOp op, OpAdaptor adaptor,
++                                   ConversionPatternRewriter &rewriter) const {
++  Value ptr = adaptor.getPtr();
++  auto dcciMode = op.getMode();
++  auto cacheKind = op.getDataCacheKind();
++
++  if (!mlir::isa<MemRefType>(ptr.getType())) {
++    printf("DCCI input not memref");
++    return rewriter.notifyMatchFailure(op, "input is not a memref type");
++  }
++
++  rewriter.replaceOpWithNewOp<hivm::DCCIOp>(
++      op, hivm::symbolizeDCCIMode(static_cast<uint32_t>(dcciMode)).value(),
++      hivm::symbolizeDataCacheKind(static_cast<uint32_t>(cacheKind)).value(),
++      ptr);
++  return success();
++}
++
+ LogicalResult
+ IndexPutConverter::matchAndRewrite(triton::ascend::IndexPutOp op,
+                                    OpAdaptor adaptor,
 diff --git a/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp b/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
-index 9a47d25..55dbd19 100644
+index ea1dc7c7d..2d5d15064 100644
 --- a/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
 +++ b/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
-@@ -485,6 +485,10 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
+@@ -958,6 +958,10 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
    if (autoBlockifyAttr)
      funcFunc->setAttr("auto_blockify_size", autoBlockifyAttr);
  
@@ -13,23 +334,43 @@ index 9a47d25..55dbd19 100644
    auto &funcFuncBody = funcFunc.getBody();
    auto &funcBody = func.getBody();
  
+@@ -1006,6 +1010,11 @@ void TritonToLinalgPass::addDynamicLegal(
+     return tritonTypeConverter.isSignatureLegal(op.getFunctionType());
+   });
+ 
++  // For DCCIOp tt.ptr should be converted to memref.
++  target.addDynamicallyLegalOp<hivm::DCCIOp>([&](hivm::DCCIOp op) {
++    return tritonTypeConverter.isLegal(op);
++  });
++
+   target.addDynamicallyLegalOp<arith::ConstantOp>([](arith::ConstantOp op) {
+     auto res = op.getResult();
+     if (!isa<RankedTensorType>(res.getType())) {
+@@ -1371,6 +1380,7 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
+   patterns.add<TTOpConverters::IntToPtrConverter>(typeConverter,
+                                                   patterns.getContext());
+ 
++  patterns.add<TTOpConverters::DCCIConverter>(patterns.getContext());
+   patterns.add<TTOpConverters::IndirectLoadConverter>(patterns.getContext());
+   patterns.add<TTOpConverters::StrideLoadConverter>(patterns.getContext());
+   patterns.add<TTOpConverters::StrideStoreConverter>(patterns.getContext());
 diff --git a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/CMakeLists.txt b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/CMakeLists.txt
-index 80b387a..6242c5f 100644
+index 80b387ab..6242c5f6 100644
 --- a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/CMakeLists.txt
 +++ b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonAMDGPUToLLVM/CMakeLists.txt
 @@ -1,4 +1,4 @@
 -include_directories(${PROJECT_SOURCE_DIR}/third_party/amd/include)
 +include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/amd/include)
- 
+
  add_triton_library(ProtonAMDGPUToLLVM
      TargetInfo.cpp
 diff --git a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt
-index dc8ba18..a0f3a9d 100644
+index dc8ba189..a0f3a9d3 100644
 --- a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt
 +++ b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt
 @@ -1,4 +1,4 @@
 -include_directories(${PROJECT_SOURCE_DIR}/third_party/nvidia/include)
 +include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/nvidia/include)
- 
+
  add_triton_library(ProtonNVIDIAGPUToLLVM
      TargetInfo.cpp

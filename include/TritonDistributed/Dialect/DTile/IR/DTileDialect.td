@@ -11,7 +11,7 @@ def DTile_Dialect : Dialect {
 
   let description = [{
     DTile dialect for Ascend megakernel device-level ops
-    (st_io, ld_io, set_status, dcci, set_cond, query_ts_condition, etc.).
+    (st_io, ld_io, set_status, query_ts_condition, etc.).
   }];
 
   let dependentDialects = [];

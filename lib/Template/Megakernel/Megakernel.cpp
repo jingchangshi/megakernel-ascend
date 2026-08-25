@@ -7,12 +7,11 @@
  *   - wait_deps       -> _mlir_ciface_dtile_wait_deps
  *   - notify_tile_done -> _mlir_ciface_dtile_notify_tile_done
  *   - query_ts_condition -> _mlir_ciface_dtile_query_ts_condition
- *   - set_cond       -> _mlir_ciface_dtile_set_cond
  *
  * NOTE: wait_deps / notify_tile_done are intentionally left as no-ops for now.
  * Cache coherence (dcci) and spin-wait logic will be implemented later; for
  * the current integration phase the caller side handles dcci explicitly.
- * query_ts_condition and set_cond are implemented since they are simple
+ * query_ts_condition is implemented since it is a simple
  * register/intrinsic accesses with no scoreboard logic.
  */
 
@@ -21,11 +20,6 @@
 #include "Utils.h"
 
 // --- Internal helpers ---
-
-static __aicore__ __attribute__((always_inline)) int32_t
-dtile_physical_core_id() {
-    return get_coreid();
-}
 
 static __aicore__ __attribute__((always_inline)) int32_t
 dtile_global_block_idx_mix() {
@@ -43,11 +37,6 @@ dtile_query_ts_condition() {
     uint64_t val = 0;
     __asm__ volatile("MOV %0, DATA_MAIN_BASE\n" : "+l"(val));
     return val;
-}
-
-static __aicore__ __attribute__((always_inline)) void
-dtile_set_cond(uint64_t cond) {
-    set_cond(cond);
 }
 
 static __aicore__ __attribute__((always_inline)) void
@@ -97,11 +86,6 @@ extern "C" {
 #endif
 
 __aicore__ __attribute__((always_inline)) int32_t
-_mlir_ciface_dtile_physical_core_id() {
-    return dtile_physical_core_id();
-}
-
-__aicore__ __attribute__((always_inline)) int32_t
 _mlir_ciface_dtile_global_block_idx_mix() {
     return dtile_global_block_idx_mix();
 }
@@ -123,11 +107,6 @@ _mlir_ciface_dtile_notify_tile_done(__gm__ uint8_t *score_board,
 __aicore__ __attribute__((always_inline)) uint64_t
 _mlir_ciface_dtile_query_ts_condition() {
     return dtile_query_ts_condition();
-}
-
-__aicore__ __attribute__((always_inline)) void
-_mlir_ciface_dtile_set_cond(uint64_t cond) {
-    dtile_set_cond(cond);
 }
 
 // TODO: support __ubuf__ address space if needed

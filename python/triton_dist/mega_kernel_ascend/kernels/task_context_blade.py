@@ -6,6 +6,7 @@
 import triton
 import triton.language as tl
 import triton_dist.language as dl
+import triton.language.extra.cann.extension as al
 
 # Stage constants (match aicore.cpp)
 STAGE_START = tl.constexpr(1)
@@ -180,7 +181,7 @@ class Scoreboard:
         # reset register: set_cond(0)
         # TODO: implementation of customop
         dl.ascend.dcci(self.v_ref, SINGLE_CACHE_LINE, CACHELINE_OUT)
-        dl.ascend.set_cond(tl.cast(0, tl.uint64))
+        al.set_cond(tl.cast(0, tl.uint64))
 
     @triton.jit
     def wait(self):
@@ -245,7 +246,7 @@ class OpContext:
 
     @triton.jit
     def addr(self):
-        # return tl.uint64 instead of tl.pointer_type(tl.uint8) 
+        # return tl.uint64 instead of tl.pointer_type(tl.uint8)
         # because the value is recast as uint64 in set_lastInfo
         return tl.load((self.ptr + self.ADDR_OFFSET).to(tl.pointer_type(tl.uint64)))
 
