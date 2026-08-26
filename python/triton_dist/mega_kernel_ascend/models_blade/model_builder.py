@@ -5,14 +5,15 @@
 # Relationship to ``mega_kernel_ascend.models.ModelBuilder``:
 # - ``models``: scoreboard / TaskBase NPU port.
 # - ``models_blade`` (this file): make_* appends a Graph node (op_id = node
-#   index) and maps it to a named compute; compile() emits if/elif megakernel
-#   source. Shares Graph / OpGraph helpers only.
+#   index) and registers its OpTask; compile() emits if/elif megakernel source,
+#   each branch produced by that op's ``codegen_<op>`` (``models_blade/tasks``).
+#   Shares Graph / OpGraph helpers only.
 #
 # User scripts can call the same make_* / compile / run sequence; tensors are
 # auto-declared for OpGraph unless explicitly declare_tensor()'d.
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 import os
 
 import torch
@@ -38,7 +39,8 @@ from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
     QUIT_OPCODE, TASK_RING_SIZE,
 )
 from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator
-from triton_dist.mega_kernel_ascend.models_blade.op_registry import OP_REGISTRY, get_op_spec
+from triton_dist.mega_kernel_ascend.core.registry import registry
+from triton_dist.mega_kernel_ascend.core.task_base import OpTask
 from triton_dist.mega_triton_kernel.core.graph import Graph
 from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
 from .compiler import mega_target
@@ -84,7 +86,7 @@ class ModelBuilder:
         # Optional default Matmul wire name override (e.g. "950" -> matmulA5).
         self._platform = platform
         self._code_generator = CodeGenerator()
-        self._op_table: Dict[int, Callable] = {}
+        self._op_table: Dict[int, OpTask] = {}
         self._dsl_src: Optional[str] = None
         self._graph = Graph()
         self._declared: Set[int] = set()
@@ -147,18 +149,24 @@ class ModelBuilder:
                     t, name=f"{op_type}.out{i}", pool_hint=int(MemoryPool.Recyclable)
                 )
 
-    def _convert_op(
+    def _register_op(
         self,
         op_type: str,
         io_tensors,
         *,
         wire_op_name: Optional[str] = None,
         weight_input_indices: Optional[Set[int]] = None,
-        params: Optional[dict] = None,
+        extra_params: Optional[Dict[str, Any]] = None,
+        config_args: Optional[Dict[str, Any]] = None,
         external: bool = False,
     ) -> int:
-        """Append a Graph node and map its index to the registered compute."""
-        spec = get_op_spec(op_type)
+        """Declare the io tensors, append a Graph node, and register its OpTask.
+
+        ``extra_params`` carries op semantics (eps, flags) into codegen and, for
+        ops that export attrs, into OpGraph. ``config_args`` overrides the
+        kernel config the op's ``config_factory`` builds.
+        """
+        spec = registry.get_op_mapping(op_type)
         graph_op_type = wire_op_name or spec.wire_op_name or op_type
         inputs, outputs = io_tensors
         self._declare_io(
@@ -168,21 +176,26 @@ class ModelBuilder:
             weight_input_indices=weight_input_indices,
             external=external,
         )
+        node_extra_params: Dict[str, Any] = {
+            "opgraph_op_name": graph_op_type,
+            "opgraph_omit_attrs": spec.opgraph_omit_attrs,
+            "opgraph_omit_deps": spec.opgraph_omit_deps,
+        }
+        node_extra_params.update(extra_params or {})
         self._graph.new_node(
             tasks=[],
             op_type=graph_op_type,
             io_tensors=io_tensors,
-            extra_params={
-                "opgraph_op_name": graph_op_type,
-                "opgraph_omit_attrs": spec.opgraph_omit_attrs,
-                "opgraph_omit_deps": spec.opgraph_omit_deps,
-            },
+            extra_params=node_extra_params,
         )
         op_id = len(self._graph._nodes) - 1
-        if spec.codegen and params is not None:
-            self._op_table[op_id] = spec.codegen(params)
-        else:
-            self._op_table[op_id] = spec.compute
+        self._op_table[op_id] = OpTask(
+            op_id=op_id,
+            op_type=op_type,
+            config=registry.get_config_factory(op_type)(**(config_args or {})),
+            io_tensors=io_tensors,
+            extra_params=node_extra_params,
+        )
         return op_id
 
     def _default_matmul_wire_name(self, op_name: Optional[str] = None) -> str:
@@ -203,18 +216,16 @@ class ModelBuilder:
         block_m: int = 32,
         block_n: int = 256,
     ) -> int:
+        del layer_id
         assert lhs.shape == rhs.shape == output.shape
-        M, N = lhs.shape[0], lhs.shape[1]
-        num_core = min(M, 24)
-        block_rows = (M + num_core - 1) // num_core
-        op_id = self._convert_op(
+        # M / N / BLOCK_ROWS are derived from the io tensors in codegen_add.
+        return self._register_op(
             "add",
             [[lhs, rhs], [output]],
             wire_op_name=op_name,
-            params={"M": M, "N": N, "BLOCK_ROWS": block_rows, "BLOCK_M": block_m, "BLOCK_N": block_n},
+            config_args={"BLOCK_M": block_m, "BLOCK_N": block_n},
             external=True,
         )
-        return op_id
 
     def make_matmul(
         self,
@@ -228,7 +239,7 @@ class ModelBuilder:
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
         assert output.shape[0] == a.shape[0] and output.shape[1] == b.shape[1]
-        return self._convert_op(
+        return self._register_op(
             "Matmul",
             [[a, b], [output]],
             wire_op_name=self._default_matmul_wire_name(op_name),
@@ -301,6 +312,7 @@ class ModelBuilder:
         y: torch.Tensor,
         x: torch.Tensor,
         rstd: torch.Tensor,
+        rms_eps: float = 1e-6,
         layer_id: int = 0,
         op_name: str = "add_rms_norm",
     ) -> int:
@@ -320,6 +332,7 @@ class ModelBuilder:
             [[x1, x2, gamma], [y, x, rstd]],
             wire_op_name=op_name,
             weight_input_indices={2},
+            extra_params={"rms_eps": rms_eps},
         )
 
     def make_matmul_lmhead(
@@ -357,6 +370,7 @@ class ModelBuilder:
         logits: torch.Tensor,
         *,
         ranks: int = 1,
+        rms_eps: float = 1e-6,
     ) -> tuple[int, int]:
         """Register Ascend-shaped final_norm + lm_head subgraph (ranks==1).
 
@@ -369,7 +383,7 @@ class ModelBuilder:
                 "blade OpGraph export for lm_head AllGather (ranks>1) is not ready"
             )
         id0 = self.make_add_rms_norm(
-            mlp_output, residual, norm_weight, y, x, rstd
+            mlp_output, residual, norm_weight, y, x, rstd, rms_eps=rms_eps
         )
         id1 = self.make_matmul_lmhead(y, lm_head_weight, logits)
         return id0, id1
@@ -402,7 +416,7 @@ class ModelBuilder:
         return self._unsupported("prefetch")
 
     def _unsupported(self, name: str):
-        supported = ", ".join(sorted(OP_REGISTRY))
+        supported = ", ".join(registry.supported_ops())
         raise NotImplementedError(
             f"blade backend has no compute for {name!r}; supported: {supported}"
         )
@@ -423,7 +437,8 @@ class ModelBuilder:
         save_opgraph_to_file(build_opgraph_from_graph(self._graph), path)
 
 
-    def compile(self):
+    def compile(self) -> str:
+        """Generate + compile the megakernel; returns the generated source."""
         # 1. Generate + compile ONE megakernel
         self._dsl_src = self._code_generator.generate_code(self._op_table)
         with tempfile.NamedTemporaryFile(suffix='.py', delete=False) as tmp:
@@ -445,6 +460,7 @@ class ModelBuilder:
         print(f"[DEBUG] megakernel .o: {o_path}")
         self._megakernel_o_path = o_path
         self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
+        return self._dsl_src
 
     def run(self, callback_path=None, block_dim=24, aicpu_block_dim=1, device_id=0):
         mega_home = os.environ.get("MEGA_KERNEL_HOME", "")
