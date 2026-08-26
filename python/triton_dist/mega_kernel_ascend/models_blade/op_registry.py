@@ -22,6 +22,7 @@ class OpSpec:
     """One blade-capable op."""
 
     compute: Callable
+    codegen: Optional[Callable[[dict], str]] = None
     # Wire op type/name written into OpGraph; None keeps the registry key.
     wire_op_name: Optional[str] = None
     opgraph_omit_attrs: bool = True
@@ -31,7 +32,11 @@ class OpSpec:
 # Keys match mega_triton_kernel ModelBuilder._convert_op / make_* op_type strings.
 # Ascend docking names (add_rms_norm / matmul_lmhead) match ops:: on that side.
 OP_REGISTRY: Dict[str, OpSpec] = {
-    "add": OpSpec(compute=add_compute, wire_op_name="Add"),
+    "add": OpSpec(
+        compute=add_compute,
+        codegen=lambda p: f"add_compute(ios, args, tileid, tilecnt, M={p['M']}, N={p['N']}, BLOCK_ROWS={p['BLOCK_ROWS']}, BLOCK_M={p['BLOCK_M']}, BLOCK_N={p['BLOCK_N']})",
+        wire_op_name="Add",
+    ),
     "Matmul": OpSpec(compute=matmul_compute, wire_op_name="Matmul"),
     "matmulA5": OpSpec(compute=matmul_compute, wire_op_name="matmulA5"),
     "linear": OpSpec(compute=matmul_compute, wire_op_name="Matmul"),

@@ -179,37 +179,6 @@ public:
       return failure();
     }
 
-    // DcciOp lowers directly to hivm::DCCIOp
-    if (auto dcciOp = llvm::dyn_cast<dtile::DcciOp>(&op)) {
-      auto extractConstInt = [](Value v) -> int32_t {
-        if (auto constOp = v.getDefiningOp<mlir::arith::ConstantOp>())
-          return static_cast<int32_t>(
-              mlir::cast<IntegerAttr>(constOp.getValue()).getInt());
-        return 0;  // fallback if not a constant
-      };
-      int32_t modeVal = extractConstInt(dcciOp->getMode());
-      int32_t dataCacheKindVal = extractConstInt(dcciOp->getDataCacheKind());
-      hivm::DCCIMode hivmMode =
-          (modeVal == 1) ? hivm::DCCIMode::ALL_CACHE_LINES
-                         : hivm::DCCIMode::SINGLE_CACHE_LINE;
-      hivm::DataCacheKind hivmDCK;
-      switch (dataCacheKindVal) {
-      case 0: hivmDCK = hivm::DataCacheKind::ALL; break;
-      case 1: hivmDCK = hivm::DataCacheKind::UB; break;
-      case 2: hivmDCK = hivm::DataCacheKind::OUT; break;
-      case 3: hivmDCK = hivm::DataCacheKind::ATOMIC; break;
-      default: hivmDCK = hivm::DataCacheKind::OUT; break;
-      }
-      auto modeAttr = hivm::DCCIModeAttr::get(op->getContext(), hivmMode);
-      auto dckAttr = hivm::DataCacheKindAttr::get(op->getContext(), hivmDCK);
-      // ptr is Optional<AnyMemRef>. Pass nullptr for now (TODO: convert triton
-      // pointer to memref when needed).
-      rewriter.create<hivm::DCCIOp>(loc, modeAttr, dckAttr, /*ptr=*/Value());
-      rewriter.eraseOp(op);
-      return success();
-    }
-
-    inferCoreType(op);
     std::string symbolName;
     if (auto sym = op->template getAttrOfType<StringAttr>("symbol")) {
       symbolName = sym.str();
@@ -281,6 +250,16 @@ public:
         .Case([&](dtile::GlobalBlockIdxMixOp) {
           symbolName = "dtile_global_block_idx_mix";
         })
+        .Case([&](dtile::DcciOp dcciOp) {
+          // ccec's dcci intrinsic requires compile-time literal mode/kind
+          // (instruction immediates), so bake the enum attrs into the callee
+          // name; Megakernel.cpp provides one literal wrapper per combo.
+          symbolName =
+              "dtile_dcci_" +
+              std::to_string(static_cast<int32_t>(dcciOp.getMode())) + "_" +
+              std::to_string(
+                  static_cast<int32_t>(dcciOp.getDataCacheKind()));
+        })
         .Case([&](dtile::StIOOp stioOp) {
           auto valTy = stioOp.getVal().getType();
           if (auto intTy = llvm::dyn_cast<mlir::IntegerType>(valTy)) {
@@ -295,11 +274,54 @@ public:
             symbolName = "dtile_st_io_u64";
           }
         })
-        .Case([&](dtile::LdIOOp) {
-          symbolName = "dtile_ld_io";
+        .Case([&](dtile::LdIOOp ldioOp) {
+          auto ptrTy = llvm::cast<triton::PointerType>(ldioOp.getPtr().getType());
+          auto elemTy = ptrTy.getPointeeType();
+          if (auto intTy = llvm::dyn_cast<mlir::IntegerType>(elemTy)) {
+            unsigned width = intTy.getWidth();
+            if (width <= 16)
+              symbolName = "dtile_ld_io_u16";
+            else if (width <= 32)
+              symbolName = "dtile_ld_io_u32";
+            else
+              symbolName = "dtile_ld_io_u64";
+          } else {
+            symbolName = "dtile_ld_io_u64";
+          }
         })
         .Case([&](dtile::SetStatusOp) {
           symbolName = "dtile_set_status";
+        })
+        .Case([&](dtile::PhysicalCoreIdOp) {
+          symbolName = "dtile_physical_core_id";
+        })
+        .Case([&](dtile::StDevOp stdevOp) {
+          auto valTy = stdevOp.getVal().getType();
+          if (auto intTy = llvm::dyn_cast<mlir::IntegerType>(valTy)) {
+            unsigned width = intTy.getWidth();
+            if (width <= 16)
+              symbolName = "dtile_st_dev_u16";
+            else if (width <= 32)
+              symbolName = "dtile_st_dev_u32";
+            else
+              symbolName = "dtile_st_dev_u64";
+          } else {
+            symbolName = "dtile_st_dev_u64";
+          }
+        })
+        .Case([&](dtile::LdDevOp lddevOp) {
+          auto resTy = lddevOp.getResult().getType();
+          if (auto intTy = llvm::dyn_cast<mlir::IntegerType>(resTy)) {
+            unsigned width = intTy.getWidth();
+            if (width <= 16)
+              symbolName = "dtile_ld_dev_u16";
+            else if (width <= 32)
+              symbolName = "dtile_ld_dev_u32";
+            else
+              symbolName = "dtile_ld_dev_u64";
+          } else {
+            symbolName = "dtile_ld_dev_u64";
+          }
         });
 
     if (unsupportedTypeForSymbol) {
@@ -328,6 +350,11 @@ public:
     if (symbolName == "aclshmem_my_pe" || symbolName == "aclshmem_n_pes") {
       // TODO: Support device mesh
       operands = ValueRange();
+    } else if constexpr (std::is_same_v<DistOp, dtile::DcciOp>) {
+      // mode/data_cache_kind are baked into the callee name; forward only ptr.
+      auto dcciOp = llvm::cast<dtile::DcciOp>(op);
+      operandStorage = {dcciOp.getPtr()};
+      operands = ValueRange(operandStorage);
     } else if constexpr (std::is_same_v<DistOp, distributed::NotifyOp>) {
       auto notifyOp = llvm::cast<distributed::NotifyOp>(op);
       auto sigPtrTy =
@@ -450,6 +477,10 @@ void mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(
                               dtile::GlobalBlockIdxMixOp,
                               dtile::DcciOp,
                               dtile::StIOOp,
-                              dtile::SetStatusOp>(
+                              dtile::LdIOOp,
+                              dtile::SetStatusOp,
+                              dtile::PhysicalCoreIdOp,
+                              dtile::StDevOp,
+                              dtile::LdDevOp>(
       patterns, existDot, "dist", benefit);
 }

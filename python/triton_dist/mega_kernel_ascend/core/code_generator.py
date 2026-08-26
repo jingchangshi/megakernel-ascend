@@ -34,10 +34,10 @@ import triton.language.extra.cann.extension as al
 @triton_dist.jit
 def kernel(ctxData):
     # === 1. Init ===
-    block_idx = global_block_idx_mix()
     ctx = Context(ctxData)
+    block_idx = global_block_idx_mix()
     lctx = ctx.scoreboard_ref(block_idx)
-    lctx.set_core_id(block_idx)
+    lctx.set_core_id(dl.ascend.physical_core_id())
     lctx.set_block_id(global_block_idx())
     lctx.set_sub_block_id(al.sub_vec_id())
     lctx.set_global_block_id(block_idx)
@@ -215,13 +215,16 @@ def _call_expr(fn: Callable) -> str:
     return f"{name}({', '.join(args)})"
 
 
-def _generate_dispatch_code(op_table: Dict[int, Callable]) -> str:
-    """Emit if/elif op_id branches; indent follows the ``{dispatch_code}`` line."""
+def _generate_dispatch_code(op_table: Dict[int, Union[Callable, str]]) -> str:
+    """Emit if/elif op_id branches; indent follows the ``{dispatch_code}`` line.
+    Values can be callables (via ``_call_expr``) or pre-built call strings."""
     lines: list[str] = []
     for i, op_id in enumerate(sorted(op_table)):
         kw = "if" if i == 0 else "elif"
         lines.append(f"{kw} op_id == {op_id}:")
-        lines.append(f"    {_call_expr(op_table[op_id])}")
+        entry = op_table[op_id]
+        call = entry if isinstance(entry, str) else _call_expr(entry)
+        lines.append(f"    {call}")
     indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
     return textwrap.indent("\n".join(lines), indent)
 
