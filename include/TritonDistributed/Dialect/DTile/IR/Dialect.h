@@ -9,6 +9,7 @@
 
 // clang-format off
 #include "TritonDistributed/Dialect/DTile/IR/Dialect.h.inc"
+#include "TritonDistributed/Dialect/DTile/IR/Enums.h.inc"
 // clang-format on
 
 #define GET_OP_CLASSES

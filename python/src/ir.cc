@@ -343,20 +343,40 @@ void init_triton_distributed_ir(py::module &&m) {
                 return self.create<mlir::triton::dtile::GlobalBlockIdxMixOp>();
               })
         .def("create_dcci",
-              [](TritonOpBuilder &self, Value ptr, Value mode, Value dataCacheKind) -> void {
-                self.create<mlir::triton::dtile::DcciOp>(ptr, mode, dataCacheKind);
+              [](TritonOpBuilder &self, Value ptr, int32_t mode,
+                 int32_t dataCacheKind) -> void {
+                self.create<mlir::triton::dtile::DcciOp>(
+                    ptr, static_cast<mlir::triton::dtile::DCCIMode>(mode),
+                    static_cast<mlir::triton::dtile::DataCacheKind>(
+                        dataCacheKind));
               })
         .def("create_st_io",
-              [](TritonOpBuilder &self, Value ptr, Value val) -> void {
-                self.create<mlir::triton::dtile::StIOOp>(ptr, val);
+              [](TritonOpBuilder &self, Value addr, Value val) -> void {
+                self.create<mlir::triton::dtile::StIOOp>(addr, val);
               })
         .def("create_ld_io",
-              [](TritonOpBuilder &self, Value addr) -> Value {
-                return self.create<mlir::triton::dtile::LdIOOp>(addr);
+              [](TritonOpBuilder &self, Value ptr) -> Value {
+                auto ptrTy = llvm::cast<triton::PointerType>(ptr.getType());
+                Type resultTy = ptrTy.getPointeeType();
+                return self.create<mlir::triton::dtile::LdIOOp>(resultTy, ptr);
               })
         .def("create_set_status",
               [](TritonOpBuilder &self, Value addr, Value val) -> void {
                 self.create<mlir::triton::dtile::SetStatusOp>(addr, val);
+        })
+        .def("create_physical_core_id",
+            [](TritonOpBuilder &self) -> Value {
+              return self.create<mlir::triton::dtile::PhysicalCoreIdOp>();
+        })
+        .def("create_st_dev",
+            [](TritonOpBuilder &self, Value ptr, Value val) -> void {
+              self.create<mlir::triton::dtile::StDevOp>(ptr, val);
+        })
+        .def("create_ld_dev",
+            [](TritonOpBuilder &self, Value ptr) -> Value {
+              auto ptrTy = llvm::cast<triton::PointerType>(ptr.getType());
+              Type resultTy = ptrTy.getPointeeType();
+              return self.create<mlir::triton::dtile::LdDevOp>(resultTy, ptr);
         })
 #endif
        ;

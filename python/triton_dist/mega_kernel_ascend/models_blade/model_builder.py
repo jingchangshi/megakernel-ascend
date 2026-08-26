@@ -109,12 +109,13 @@ class ModelBuilder:
         *,
         name: str,
         pool_hint: int,
+        external_addr: int = 0,
     ) -> None:
         if not self._auto_declare:
             return
         if id(tensor) in self._declared:
             return
-        self.declare_tensor(tensor, name, pool_hint=pool_hint, external_addr=0)
+        self.declare_tensor(tensor, name, pool_hint=pool_hint, external_addr=external_addr)
 
     def _declare_io(
         self,
@@ -123,19 +124,28 @@ class ModelBuilder:
         outputs: List[torch.Tensor],
         *,
         weight_input_indices: Optional[Set[int]] = None,
+        external: bool = False,
     ) -> None:
         weight_input_indices = weight_input_indices or set()
         for i, t in enumerate(inputs):
-            pool = (
-                int(MemoryPool.Persistent)
-                if i in weight_input_indices
-                else int(MemoryPool.Recyclable)
-            )
-            self._ensure_declared(t, name=f"{op_type}.in{i}", pool_hint=pool)
+            if external:
+                self._ensure_declared(t, name=f"{op_type}.in{i}",
+                    pool_hint=int(MemoryPool.External), external_addr=t.data_ptr())
+            else:
+                pool = (
+                    int(MemoryPool.Persistent)
+                    if i in weight_input_indices
+                    else int(MemoryPool.Recyclable)
+                )
+                self._ensure_declared(t, name=f"{op_type}.in{i}", pool_hint=pool)
         for i, t in enumerate(outputs):
-            self._ensure_declared(
-                t, name=f"{op_type}.out{i}", pool_hint=int(MemoryPool.Recyclable)
-            )
+            if external:
+                self._ensure_declared(t, name=f"{op_type}.out{i}",
+                    pool_hint=int(MemoryPool.External), external_addr=t.data_ptr())
+            else:
+                self._ensure_declared(
+                    t, name=f"{op_type}.out{i}", pool_hint=int(MemoryPool.Recyclable)
+                )
 
     def _convert_op(
         self,
@@ -144,6 +154,8 @@ class ModelBuilder:
         *,
         wire_op_name: Optional[str] = None,
         weight_input_indices: Optional[Set[int]] = None,
+        params: Optional[dict] = None,
+        external: bool = False,
     ) -> int:
         """Append a Graph node and map its index to the registered compute."""
         spec = get_op_spec(op_type)
@@ -154,6 +166,7 @@ class ModelBuilder:
             list(inputs),
             list(outputs),
             weight_input_indices=weight_input_indices,
+            external=external,
         )
         self._graph.new_node(
             tasks=[],
@@ -166,7 +179,10 @@ class ModelBuilder:
             },
         )
         op_id = len(self._graph._nodes) - 1
-        self._op_table[op_id] = spec.compute
+        if spec.codegen and params is not None:
+            self._op_table[op_id] = spec.codegen(params)
+        else:
+            self._op_table[op_id] = spec.compute
         return op_id
 
     def _default_matmul_wire_name(self, op_name: Optional[str] = None) -> str:
@@ -183,16 +199,22 @@ class ModelBuilder:
         rhs: torch.Tensor,
         output: torch.Tensor,
         layer_id: int = 0,
-        block: int = 256,
         op_name: str = "add",
+        block_m: int = 32,
+        block_n: int = 256,
     ) -> int:
-        del layer_id, block
         assert lhs.shape == rhs.shape == output.shape
-        return self._convert_op(
+        M, N = lhs.shape[0], lhs.shape[1]
+        num_core = min(M, 24)
+        block_rows = (M + num_core - 1) // num_core
+        op_id = self._convert_op(
             "add",
             [[lhs, rhs], [output]],
             wire_op_name=op_name,
+            params={"M": M, "N": N, "BLOCK_ROWS": block_rows, "BLOCK_M": block_m, "BLOCK_N": block_n},
+            external=True,
         )
+        return op_id
 
     def make_matmul(
         self,
@@ -413,9 +435,6 @@ class ModelBuilder:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
 
-        for fn in self._op_table.values():
-            setattr(module, fn.__name__, fn)
-
         kernel = module.kernel
         sig = {"ctxData": "i64"}
         compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
@@ -441,11 +460,11 @@ class ModelBuilder:
         self.save_opgraph(graph_path)
         print(f"[DEBUG] opgraph .bin: {graph_path}")
 
-        output_id = 0  # TODO: fix once launchMegakernel reads graph_path
+        output_id = 2  # TODO: fix once launchMegakernel reads graph_path
         print(f"[DEBUG] calling launchMegakernel(output_id={output_id}, "
               f"megakernel_o={megakernel_o_path}, graph_path={graph_path})", flush=True)
 
-        return launchMegakernel(
+        launchMegakernel(
             output_id, callback_path, device_id, block_dim, aicpu_block_dim,
             object_path=megakernel_o_path, graph_path=graph_path
         )
