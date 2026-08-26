@@ -27,7 +27,7 @@ from abc import ABC
 from .task_base import TaskBase, DeviceProp
 from .config import ConfigBase
 from .task_base import TaskDependency, TaskIDManager, OutputTilingDesc, InputDependencyDesc
-from triton_dist.models.utils import logger
+from triton_dist.logger import logger
 import torch
 
 
