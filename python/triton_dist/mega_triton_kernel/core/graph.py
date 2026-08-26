@@ -26,7 +26,7 @@
 from typing import List, Dict, Tuple
 from dataclasses import dataclass
 import torch
-from triton_dist.models.utils import logger
+from triton_dist.logger import logger
 from .task_base import TaskDependency
 
 
