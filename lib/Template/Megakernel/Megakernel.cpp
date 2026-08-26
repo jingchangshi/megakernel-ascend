@@ -16,9 +16,12 @@
  * register/intrinsic accesses with no scoreboard logic.
  */
 
-#include "Utils.h"  // memref_t<>
-
 // --- Internal helpers ---
+
+static __aicore__ __attribute__((always_inline)) int32_t
+dtile_physical_core_id() {
+    return get_coreid();
+}
 
 static __aicore__ __attribute__((always_inline)) int32_t
 dtile_global_block_idx_mix() {
@@ -68,8 +71,18 @@ dtile_st_io_u64(__gm__ uint64_t *ptr, uint64_t val) {
     *ptr = val;
 }
 
+static __aicore__ __attribute__((always_inline)) uint16_t
+dtile_ld_io_u16(__gm__ uint16_t *ptr) {
+    return *ptr;
+}
+
 static __aicore__ __attribute__((always_inline)) uint32_t
 dtile_ld_io_u32(__gm__ uint32_t *ptr) {
+    return *ptr;
+}
+
+static __aicore__ __attribute__((always_inline)) uint64_t
+dtile_ld_io_u64(__gm__ uint64_t *ptr) {
     return *ptr;
 }
 
@@ -80,18 +93,23 @@ extern "C" {
 #endif
 
 __aicore__ __attribute__((always_inline)) int32_t
+_mlir_ciface_dtile_physical_core_id() {
+    return dtile_physical_core_id();
+}
+
+__aicore__ __attribute__((always_inline)) int32_t
 _mlir_ciface_dtile_global_block_idx_mix() {
     return dtile_global_block_idx_mix();
 }
 
 __aicore__ __attribute__((always_inline)) void
-_mlir_ciface_dtile_wait_deps(memref_t<__gm__ uint8_t, 1> dependInfoIn) {
+_mlir_ciface_dtile_wait_deps(__gm__ uint8_t *dependInfoIn) {
     // No-op for now: scoreboard spin-wait + dcci will be implemented later.
     (void)dependInfoIn;
 }
 
 __aicore__ __attribute__((always_inline)) void
-_mlir_ciface_dtile_notify_tile_done(memref_t<__gm__ uint8_t, 1> score_board,
+_mlir_ciface_dtile_notify_tile_done(__gm__ uint8_t *score_board,
                                    int32_t tile_index) {
     // No-op for now: scoreboard flag write + dcci will be implemented later.
     (void)score_board;
@@ -107,6 +125,22 @@ __aicore__ __attribute__((always_inline)) void
 _mlir_ciface_dtile_set_cond(uint64_t cond) {
     dtile_set_cond(cond);
 }
+
+// TODO: support __ubuf__ address space if needed
+#define DTILE_DCCI_WRAPPER(M, K)                                                \
+    __aicore__ __attribute__((always_inline)) void                              \
+    _mlir_ciface_dtile_dcci_##M##_##K(__gm__ void *ptr) {                       \
+        dcci(ptr, (M), (K));                                                    \
+    }
+DTILE_DCCI_WRAPPER(0, 0)
+DTILE_DCCI_WRAPPER(0, 1)
+DTILE_DCCI_WRAPPER(0, 2)
+DTILE_DCCI_WRAPPER(0, 3)
+DTILE_DCCI_WRAPPER(1, 0)
+DTILE_DCCI_WRAPPER(1, 1)
+DTILE_DCCI_WRAPPER(1, 2)
+DTILE_DCCI_WRAPPER(1, 3)
+#undef DTILE_DCCI_WRAPPER
 
 __aicore__ __attribute__((always_inline)) void
 _mlir_ciface_dtile_set_status(uint64_t addr, int32_t val) {
@@ -133,9 +167,89 @@ _mlir_ciface_dtile_st_io_u64(uint64_t addr, int64_t val) {
 }
 
 __aicore__ __attribute__((always_inline)) int32_t
-_mlir_ciface_dtile_ld_io(uint64_t addr) {
+_mlir_ciface_dtile_ld_io_u16(uint64_t addr) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint16_t *>(addr);
+    return static_cast<int32_t>(dtile_ld_io_u16(gm_ptr));
+}
+
+__aicore__ __attribute__((always_inline)) int32_t
+_mlir_ciface_dtile_ld_io_u32(uint64_t addr) {
     auto gm_ptr = reinterpret_cast<__gm__ uint32_t *>(addr);
     return static_cast<int32_t>(dtile_ld_io_u32(gm_ptr));
+}
+
+__aicore__ __attribute__((always_inline)) int64_t
+_mlir_ciface_dtile_ld_io_u64(uint64_t addr) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint64_t *>(addr);
+    return static_cast<int64_t>(dtile_ld_io_u64(gm_ptr));
+}
+
+// --- st_dev / ld_dev ---
+
+static __aicore__ __attribute__((always_inline)) void
+dtile_st_dev_u16(__gm__ uint16_t *ptr, uint16_t val) {
+    st_dev(val, ptr, 0);
+}
+
+static __aicore__ __attribute__((always_inline)) void
+dtile_st_dev_u32(__gm__ uint32_t *ptr, uint32_t val) {
+    st_dev(val, ptr, 0);
+}
+
+static __aicore__ __attribute__((always_inline)) void
+dtile_st_dev_u64(__gm__ uint64_t *ptr, uint64_t val) {
+    st_dev(val, ptr, 0);
+}
+
+static __aicore__ __attribute__((always_inline)) uint16_t
+dtile_ld_dev_u16(__gm__ uint16_t *ptr) {
+    return ld_dev(ptr, 0);
+}
+
+static __aicore__ __attribute__((always_inline)) uint32_t
+dtile_ld_dev_u32(__gm__ uint32_t *ptr) {
+    return ld_dev(ptr, 0);
+}
+
+static __aicore__ __attribute__((always_inline)) uint64_t
+dtile_ld_dev_u64(__gm__ uint64_t *ptr) {
+    return ld_dev(ptr, 0);
+}
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_st_dev_u16(uint64_t addr, int32_t val) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint16_t *>(addr);
+    dtile_st_dev_u16(gm_ptr, static_cast<uint16_t>(val));
+}
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_st_dev_u32(uint64_t addr, int32_t val) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint32_t *>(addr);
+    dtile_st_dev_u32(gm_ptr, static_cast<uint32_t>(val));
+}
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_st_dev_u64(uint64_t addr, int64_t val) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint64_t *>(addr);
+    dtile_st_dev_u64(gm_ptr, static_cast<uint64_t>(val));
+}
+
+__aicore__ __attribute__((always_inline)) int32_t
+_mlir_ciface_dtile_ld_dev_u16(uint64_t addr) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint16_t *>(addr);
+    return static_cast<int32_t>(dtile_ld_dev_u16(gm_ptr));
+}
+
+__aicore__ __attribute__((always_inline)) int32_t
+_mlir_ciface_dtile_ld_dev_u32(uint64_t addr) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint32_t *>(addr);
+    return static_cast<int32_t>(dtile_ld_dev_u32(gm_ptr));
+}
+
+__aicore__ __attribute__((always_inline)) int64_t
+_mlir_ciface_dtile_ld_dev_u64(uint64_t addr) {
+    auto gm_ptr = reinterpret_cast<__gm__ uint64_t *>(addr);
+    return static_cast<int64_t>(dtile_ld_dev_u64(gm_ptr));
 }
 
 #ifdef __cplusplus

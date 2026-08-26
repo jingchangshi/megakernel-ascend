@@ -7,6 +7,7 @@
 // clang-format off
 #include "TritonDistributed/Dialect/DTile/IR/Dialect.h"
 #include "TritonDistributed/Dialect/DTile/IR/Dialect.cpp.inc"
+#include "TritonDistributed/Dialect/DTile/IR/Enums.cpp.inc"
 // clang-format on
 
 using namespace mlir;
