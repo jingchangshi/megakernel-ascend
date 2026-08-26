@@ -31,7 +31,8 @@ from datetime import datetime
 from triton_dist.kernels.allreduce import AllReduceMethod
 from triton_dist.models.kv_cache import KV_Cache
 from triton_dist.models import AutoLLM, AutoTokenizer, ModelConfig
-from triton_dist.models.utils import logger, sample_token
+from triton_dist.models.utils import sample_token
+from triton_dist.logger import logger
 
 
 class Engine:

@@ -2,6 +2,7 @@
 torch==2.7.1+cpu
 torch-npu==2.7.1.post4
 pybind11
+termcolor
 
 #from CANN
 attrs

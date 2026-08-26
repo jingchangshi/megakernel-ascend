@@ -22,8 +22,7 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
-# CUDA ModelBuilder / tasks pull nvshmem + triton_dist.models.utils (CUDA/HIP).
-# Keep them lazy so Ascend blade can import core.graph / core.op_graph.
+from . import tasks  # noqa: F401
 from .core.tile_graph import (  # noqa: F401
     TileGraph,
     TileNode,
@@ -57,14 +56,8 @@ from .core.op_graph import (  # noqa: F401
 
 def __getattr__(name):
     if name == "ModelBuilder":
-        # Task builders register into core.registry only when tasks/*.py are
-        # imported. Eager package-level ``from . import tasks`` would pull
-        # CUDA/HIP deps via TaskBuilderBase -> models.utils; keep that lazy,
-        # but always load tasks before ModelBuilder so make_* works.
-        from . import tasks as _tasks  # noqa: F401
+        # model_builder.py imports nvshmem at module level; keep lazy so
+        # Ascend can import core.graph / core.op_graph without CUDA deps.
         from .models.model_builder import ModelBuilder
         return ModelBuilder
-    if name == "tasks":
-        from . import tasks
-        return tasks
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
