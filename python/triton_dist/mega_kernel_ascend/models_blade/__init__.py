@@ -62,6 +62,7 @@ def _register_mega_backend():
 
 _register_mega_backend()
 
+from . import tasks  # noqa: F401  (registers every op with core.registry)
 from .model_builder import ModelBuilder
 
 __all__ = [

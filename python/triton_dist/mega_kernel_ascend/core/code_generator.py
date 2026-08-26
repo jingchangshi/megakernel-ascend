@@ -4,15 +4,20 @@
 #
 # Only generates source string; exec is done by ModelBuilder.
 # Dispatch is if/elif on op_id (Graph node index) calling named compute fns.
-# Call args are taken from each fn's own signature (no unified compute ABI).
+# The body of each branch comes from the op's own ``codegen_<op>`` (see
+# ``models_blade/tasks``), so this module never guesses a call ABI -- it only
+# picks the branch condition and the indentation.
 from __future__ import annotations
 
-import ast
-import inspect
 import textwrap
-from typing import Callable, Dict, Mapping, Union
+from typing import Dict, Mapping, Union
 
-OpTable = Mapping[int, Callable]
+from .registry import registry
+from .task_base import OpTask
+
+# op_id (Graph node index) -> OpTask, the blade counterpart of the task list
+# ``mega_triton_kernel.core.code_generator.generate_code`` walks.
+OpTable = Mapping[int, OpTask]
 
 _DISPATCH_PLACEHOLDER = "{dispatch_code}"
 
@@ -108,129 +113,48 @@ def _placeholder_indent(template: str, placeholder: str = _DISPATCH_PLACEHOLDER)
     raise ValueError(f"{placeholder!r} not found in megakernel template")
 
 
-def _locals_before_dispatch(
-    template: str, placeholder: str = _DISPATCH_PLACEHOLDER
-) -> frozenset[str]:
-    """Collect kernel params + names assigned before ``{dispatch_code}``."""
-    indent = _placeholder_indent(template, placeholder)
-    marker = "pass  # __megakernel_dispatch__"
-    src = template.replace(f"{indent}{placeholder}", f"{indent}{marker}", 1)
-    tree = ast.parse(src)
-    dispatch_lineno: int | None = None
-    for i, line in enumerate(src.splitlines(), 1):
-        if "__megakernel_dispatch__" in line:
-            dispatch_lineno = i
-            break
-    if dispatch_lineno is None:
-        raise ValueError("dispatch marker not found while deriving megakernel locals")
-
-    names: set[str] = set()
-
-    def _add_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            names.add(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                _add_target(elt)
-
-    class Collector(ast.NodeVisitor):
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            for a in node.args.args:
-                names.add(a.arg)
-            self.generic_visit(node)
-
-        def visit_Assign(self, node: ast.Assign) -> None:
-            if node.lineno <= dispatch_lineno:
-                for t in node.targets:
-                    _add_target(t)
-            self.generic_visit(node)
-
-        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-            if node.lineno <= dispatch_lineno:
-                _add_target(node.target)
-            self.generic_visit(node)
-
-        def visit_AugAssign(self, node: ast.AugAssign) -> None:
-            if node.lineno <= dispatch_lineno:
-                _add_target(node.target)
-            self.generic_visit(node)
-
-        def visit_For(self, node: ast.For) -> None:
-            if node.lineno <= dispatch_lineno:
-                _add_target(node.target)
-            self.generic_visit(node)
-
-        def visit_withitem(self, node: ast.withitem) -> None:
-            if node.optional_vars is not None and getattr(node, "lineno", 0) <= dispatch_lineno:
-                _add_target(node.optional_vars)
-            self.generic_visit(node)
-
-    Collector().visit(tree)
-    if not names:
-        raise ValueError("failed to derive megakernel locals from template")
-    return frozenset(names)
-
-
-# Locals available at the dispatch call site (derived from the template).
-_MEGA_KERNEL_SCOPE = _locals_before_dispatch(_MEGA_KERNEL_TEMPLATE)
-
-
-def _normalize_op_table(op_table: Union[OpTable, list]) -> Dict[int, Callable]:
+def _normalize_op_table(op_table: Union[OpTable, list]) -> Dict[int, OpTask]:
     if isinstance(op_table, Mapping):
         table = dict(op_table)
     else:
-        table = {int(op_id): fn for op_id, fn in op_table}
+        table = {int(op_id): task for op_id, task in op_table}
     if not table:
         raise ValueError("op_table is empty: register at least one compute via ModelBuilder.make_*")
     return table
 
 
-def _unwrap_callable(fn: Callable) -> Callable:
-    """Prefer underlying Python fn for ``@triton.jit`` / wraps."""
-    if hasattr(fn, "fn") and callable(fn.fn):
-        return fn.fn
-    if hasattr(fn, "__wrapped__") and callable(fn.__wrapped__):
-        return fn.__wrapped__
-    return fn
+def _generate_for_each_task(task: OpTask) -> str:
+    """Run this op's ``codegen_<op>`` and sanity-check what it emitted."""
+    code = registry.get_codegen(task.op_type)(task)
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError(f"codegen for op_type={task.op_type!r} (op_id={task.op_id}) returned no code")
+    code = code.strip()
+    # The branch must call the compute the registry paired with this op;
+    # otherwise the generated module would silently dispatch elsewhere.
+    compute = registry.get_compute(task.op_type)
+    name = getattr(compute, "__name__", None) or getattr(getattr(compute, "fn", compute), "__name__", "")
+    if name and name not in code:
+        raise ValueError(f"codegen for op_type={task.op_type!r} does not call {name!r}; emitted:\n{code}")
+    return code
 
 
-def _call_expr(fn: Callable) -> str:
-    """Build ``name(a, b, ...)`` from ``fn``'s signature using megakernel locals."""
-    raw = _unwrap_callable(fn)
-    name = getattr(fn, "__name__", None) or getattr(raw, "__name__", "compute")
-    sig = inspect.signature(raw)
-    args: list[str] = []
-    for pname, param in sig.parameters.items():
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-            raise ValueError(
-                f"{name}: *args/**kwargs not supported in megakernel dispatch call")
-        if pname not in _MEGA_KERNEL_SCOPE:
-            raise ValueError(
-                f"{name}: parameter {pname!r} is not available in megakernel scope "
-                f"(allowed: {', '.join(sorted(_MEGA_KERNEL_SCOPE))})")
-        if param.kind == inspect.Parameter.KEYWORD_ONLY:
-            args.append(f"{pname}={pname}")
-        else:
-            args.append(pname)
-    return f"{name}({', '.join(args)})"
-
-
-def _generate_dispatch_code(op_table: Dict[int, Union[Callable, str]]) -> str:
+def _generate_dispatch_code(op_table: Dict[int, OpTask]) -> str:
     """Emit if/elif op_id branches; indent follows the ``{dispatch_code}`` line.
-    Values can be callables (via ``_call_expr``) or pre-built call strings."""
+
+    Each branch body is whatever the op's ``codegen_<op>`` returned -- this
+    module only reindents it under its ``op_id`` condition.
+    """
     lines: list[str] = []
     for i, op_id in enumerate(sorted(op_table)):
         kw = "if" if i == 0 else "elif"
         lines.append(f"{kw} op_id == {op_id}:")
-        entry = op_table[op_id]
-        call = entry if isinstance(entry, str) else _call_expr(entry)
-        lines.append(f"    {call}")
+        lines.append(textwrap.indent(_generate_for_each_task(op_table[op_id]), "    "))
     indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
     return textwrap.indent("\n".join(lines), indent)
 
 
 def make_mega_kernel_src(op_table: Union[OpTable, list]) -> str:
-    """Generate megakernel source from ``op_id`` (Graph node index) -> compute_fn.
+    """Generate megakernel source from ``op_id`` (Graph node index) -> OpTask.
 
     Compute symbols come from ``kernels import *``; only if/elif dispatch is filled in.
     """
