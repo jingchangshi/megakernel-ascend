@@ -77,10 +77,20 @@ class MegaKernelBackend(AscendBackend):
 
     def parse_options(self, opts) -> Any:
         options = super().parse_options(opts)
-        bc = get_tritondist(options.arch, getattr(options, "mix_mode", ""))
+        bc = get_tritondist(options.arch, "mix")
         object.__setattr__(options, "bisheng_options",
                            options.bisheng_options + " -cce-link-aicore-ll-module " + bc)
         return options
+
+    def add_stages(self, stages, options, language):
+        super().add_stages(stages, options, language)
+        _ttadapter = stages["ttadapter"]
+        def _force_mix_ttadapter(src, metadata):
+            linalg = _ttadapter(src, metadata)
+            if isinstance(linalg, str):
+                linalg = linalg.replace('mix_mode = "aiv"', 'mix_mode = "mix"')
+            return linalg
+        stages["ttadapter"] = _force_mix_ttadapter
 
 
 class MegaKernelDriver:

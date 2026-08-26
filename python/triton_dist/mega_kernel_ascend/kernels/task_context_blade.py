@@ -13,6 +13,10 @@ STAGE_AICPU_HS = tl.constexpr(2)
 STAGE_READY = tl.constexpr(3)
 STAGE_START_LOOP = tl.constexpr(4)
 STAGE_QUIT = tl.constexpr(5)
+
+# DCCI mode/kind constants
+SINGLE_CACHE_LINE = tl.constexpr(0)
+CACHELINE_OUT = tl.constexpr(2)
 STAGE_QUIT_ACK = tl.constexpr(6)
 
 QUIT_OPCODE = tl.constexpr(0xFFFF)
@@ -164,8 +168,9 @@ class Scoreboard:
 
     @triton.jit
     def get_status(self):
+        # TODO: flush all cacheline is not suitable
         dl.ascend.dcci(self.v_ref + self.DFX_STATUS_OFFSET, tl.constexpr(1), tl.constexpr(0))
-        return tl.load((self.v_ref.to(tl.uint64) + self.DFX_STATUS_OFFSET).to(tl.pointer_type(tl.uint32)))
+        return tl.load((self.v_ref.to(tl.uint64) + self.DFX_STATUS_OFFSET).to(tl.pointer_type(tl.uint32))).to(tl.uint32)
 
     @triton.jit
     def set_status(self, val):
@@ -175,7 +180,7 @@ class Scoreboard:
     def reset(self):
         # reset register: set_cond(0)
         # TODO: implementation of customop
-        dl.ascend.dcci(self.v_ref, tl.constexpr(1), tl.constexpr(0))
+        dl.ascend.dcci(self.v_ref, SINGLE_CACHE_LINE, CACHELINE_OUT)
         dl.ascend.set_cond(tl.cast(0, tl.uint64))
 
     @triton.jit
@@ -187,7 +192,7 @@ class Scoreboard:
     def fetch_task(self, idx):
         ring = self.task_base_info_ref(idx)
         # TODO: implementation of customop
-        dl.ascend.dcci(ring.v_ref, tl.constexpr(1), tl.constexpr(0))
+        dl.ascend.dcci(ring.v_ref, SINGLE_CACHE_LINE, CACHELINE_OUT)
         return ring
 
     @triton.jit
@@ -212,6 +217,7 @@ class Scoreboard:
     @triton.jit
     def set_lastInfo(self, val):
         dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.LAST_INFO_OFFSET, tl.cast(val, tl.uint64))
+        dl.ascend.dcci(self.v_ref + self.LAST_INFO_OFFSET, SINGLE_CACHE_LINE, CACHELINE_OUT)
 
 @tl.core._aggregate
 class OpContext:
@@ -286,7 +292,7 @@ class Context:
         self.FFTSADDR_OFFSET = tl.constexpr(32)
         self.IOCAPACITY_OFFSET = tl.constexpr(40)
         self.WORKSPACE_OFFSET = tl.constexpr(48)
-        self.OPCTX_OFFSET = tl.constexpr(56)
+        self.OPCTX_OFFSET = tl.constexpr(64)
         # AicLocal size: 64 (header) + 128 (ring) * 64 (TaskEle aligned 64)
         self.LOCAL_CONTEXT_SIZE = tl.constexpr(8256)
         self.OPCTX_SIZE = tl.constexpr(64)

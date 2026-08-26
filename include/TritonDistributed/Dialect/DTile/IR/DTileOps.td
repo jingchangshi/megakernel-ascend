@@ -4,6 +4,7 @@
 #define DTILE_OPS
 
 include "mlir/IR/OpBase.td"
+include "mlir/IR/EnumAttr.td"
 include "triton/Dialect/Triton/IR/TritonDialect.td"
 include "triton/Dialect/Triton/IR/TritonTypes.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
@@ -12,6 +13,29 @@ include "DTileDialect.td"
 
 class DTile_Op<string mnemonic, list<Trait> traits = []> :
     Op<DTile_Dialect, mnemonic, !listconcat(traits, [])> {
+}
+
+// DCCI enums mirror hivm::DCCIOp (HIVMAttrs.td) and CANN's CacheLine/DcciDst:
+// ccec's dcci intrinsic encodes these as instruction immediates, so they must
+// be compile-time constants.
+def DTILE_DCCIModeAttr : I32EnumAttr<
+    "DCCIMode", "dtile dcci mode",
+    [
+        I32EnumAttrCase<"SINGLE_CACHE_LINE", 0, "single_cache_line">,
+        I32EnumAttrCase<"ALL_CACHE_LINES", 1, "all_cache_lines">,
+    ]> {
+    let cppNamespace = "::mlir::triton::dtile";
+}
+
+def DTILE_DataCacheKindAttr : I32EnumAttr<
+    "DataCacheKind", "dtile data cache kind",
+    [
+        I32EnumAttrCase<"ALL", 0, "all">,
+        I32EnumAttrCase<"UB", 1, "ub">,
+        I32EnumAttrCase<"OUT", 2, "out">,
+        I32EnumAttrCase<"ATOMIC", 3, "atomic">,
+    ]> {
+    let cppNamespace = "::mlir::triton::dtile";
 }
 
 def DTile_WaitDepsOp : DTile_Op<"wait_deps", [
@@ -64,9 +88,10 @@ def DTile_DcciOp : DTile_Op<"dcci", [
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
 ]> {
   let summary = "Data cache clean/invalidate.";
-  let arguments = (ins TT_Ptr:$ptr, I32:$mode, I32:$data_cache_kind);
+  let arguments = (ins TT_Ptr:$ptr, DTILE_DCCIModeAttr:$mode,
+      DTILE_DataCacheKindAttr:$data_cache_kind);
   let results = (outs);
-  let assemblyFormat = "$ptr `,` $mode `,` $data_cache_kind attr-dict `:` type($ptr) `,` type($mode) `,` type($data_cache_kind)";
+  let assemblyFormat = "$ptr `,` $mode `,` $data_cache_kind attr-dict `:` type($ptr)";
 }
 
 def DTile_StIOOp : DTile_Op<"st_io", [
@@ -82,9 +107,9 @@ def DTile_LdIOOp : DTile_Op<"ld_io", [
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
 ]> {
   let summary = "Load scalar from GM via LD_IO.";
-  let arguments = (ins I64:$addr);
-  let results = (outs I32:$result);
-  let assemblyFormat = "$addr attr-dict `:` type($addr) `->` type($result)";
+  let arguments = (ins TT_Ptr:$ptr);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = "$ptr attr-dict `:` type($ptr) `->` type($result)";
 }
 
 def DTile_SetStatusOp : DTile_Op<"set_status", [
@@ -94,6 +119,33 @@ def DTile_SetStatusOp : DTile_Op<"set_status", [
   let arguments = (ins I64:$addr, I32:$val);
   let results = (outs);
   let assemblyFormat = "$addr `,` $val attr-dict `:` type($addr) `,` type($val)";
+}
+
+def DTile_PhysicalCoreIdOp : DTile_Op<"physical_core_id", [
+  Pure,
+]> {
+  let summary = "Get physical core ID via get_coreid().";
+  let arguments = (ins);
+  let results = (outs I32:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
+}
+
+def DTile_StDevOp : DTile_Op<"st_dev", [
+  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+]> {
+  let summary = "Store scalar to device GM with no cache mode.";
+  let arguments = (ins TT_Ptr:$ptr, AnyType:$val);
+  let results = (outs);
+  let assemblyFormat = "$ptr `,` $val attr-dict `:` type($ptr) `,` type($val)";
+}
+
+def DTile_LdDevOp : DTile_Op<"ld_dev", [
+  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+]> {
+  let summary = "Load scalar from device GM with no cache mode.";
+  let arguments = (ins TT_Ptr:$ptr);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = "$ptr attr-dict `:` type($ptr) `->` type($result)";
 }
 
 #endif

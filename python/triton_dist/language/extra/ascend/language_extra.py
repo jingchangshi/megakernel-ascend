@@ -50,23 +50,50 @@ def global_block_idx_mix(_semantic=None):
 
 @builtin
 def dcci(ptr, mode, data_cache_kind, _semantic=None):
-    assert not ptr.type.is_block() and ptr.type.is_ptr(), "only support scalar pointer"
-    mode = _semantic.to_tensor(mode)
-    data_cache_kind = _semantic.to_tensor(data_cache_kind)
-    _semantic.builder.create_dcci(ptr.handle, mode.handle, data_cache_kind.handle)
+    assert not ptr.type.is_block() and ptr.type.is_ptr(), \
+        "only support scalar pointer"
+    mode = mode.value if isinstance(mode, tlc.constexpr) else mode
+    data_cache_kind = (data_cache_kind.value
+                       if isinstance(data_cache_kind, tlc.constexpr)
+                       else data_cache_kind)
+    assert isinstance(mode, int) and isinstance(data_cache_kind, int), \
+        "dcci mode/data_cache_kind must be compile-time int constants"
+    _semantic.builder.create_dcci(ptr.handle, mode, data_cache_kind)
 
 
 @builtin
-def st_io(ptr, val, _semantic=None):
-    ptr = _semantic.to_tensor(ptr)
+def st_io(addr, val, _semantic=None):
+    addr = _semantic.to_tensor(addr)
     val = _semantic.to_tensor(val)
-    _semantic.builder.create_st_io(ptr.handle, val.handle)
+    _semantic.builder.create_st_io(addr.handle, val.handle)
 
 @builtin
 def set_status(addr, val, _semantic=None):
     addr = _semantic.to_tensor(addr)
     val = _semantic.to_tensor(val)
     _semantic.builder.create_set_status(addr.handle, val.handle)
+
+@builtin
+def physical_core_id(_semantic=None):
+    return tlc.tensor(_semantic.builder.create_physical_core_id(), tlc.int32)
+
+@builtin
+def ld_io(ptr, _semantic=None):
+    ptr = _semantic.to_tensor(ptr)
+    result = _semantic.builder.create_ld_io(ptr.handle)
+    return tlc.tensor(result, ptr.type.element_ty)
+
+@builtin
+def st_dev(ptr, val, _semantic=None):
+    ptr = _semantic.to_tensor(ptr)
+    val = _semantic.to_tensor(val)
+    _semantic.builder.create_st_dev(ptr.handle, val.handle)
+
+@builtin
+def ld_dev(ptr, _semantic=None):
+    ptr = _semantic.to_tensor(ptr)
+    result = _semantic.builder.create_ld_dev(ptr.handle)
+    return tlc.tensor(result, ptr.type.element_ty)
 
 __all__ = [
     "wait_deps",
@@ -76,5 +103,9 @@ __all__ = [
     "global_block_idx_mix",
     "dcci",
     "st_io",
+    "ld_io",
     "set_status",
+    "physical_core_id",
+    "st_dev",
+    "ld_dev",
 ]
