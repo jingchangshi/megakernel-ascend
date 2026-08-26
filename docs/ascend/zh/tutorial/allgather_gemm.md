@@ -48,11 +48,12 @@ Phase 1 用 UDMA 换取更高的跨卡带宽。Phase 2 和 Consumer 阶段仍用
 ## kernel 使用swizzle 算法来优化内存访问模式：
 
 ```
-from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d_Nz, gemm_swizzle2d_Nz
+from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d, gemm_swizzle2d
 # 计算：确定本次迭代的 GEMM tile 坐标
 data_row_idx, data_col_idx = \
-    gemm_swizzle2d_Nz(iter_id, data_rows, data_cols,
-                      tile_rows, tile_cols, swizzle_offset)
+    gemm_swizzle2d(iter_id, data_rows, data_cols,
+                   tile_rows, tile_cols, swizzle_offset,
+                   swizzle_direction=1)
 ```
 
 ## pvalue Parameter（pvalue 参数）
@@ -201,7 +202,7 @@ def kernel_allgather_gemm(
         num_tiles_m = tl.cdiv(actual_block_size_m, BLOCK_SIZE_M)
         #每次迭代计算[BLOCK_SIZE_M,BLOCK_SIZE_N]矩阵的结果存入C矩阵
         for block_id in range(pid, num_tiles_m * num_loops_n * rank_size, ncore):
-            block_id_m, block_id_n = gemm_swizzle2d_Nz(
+            block_id_m, block_id_n = gemm_swizzle2d(
                 block_id,
                 rank_size * BLOCK_SIZE_M * num_tiles_m,
                 N,

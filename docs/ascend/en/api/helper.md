@@ -1,21 +1,22 @@
 # Swizzle Helper Functions
 
-## `gemm_swizzle2d_Nz`
+## `gemm_swizzle2d`
 
 Converts a GEMM iteration index to a 2D tile coordinate in the output matrix.
 
-Tiles are grouped by columns, with adjacent groups traversing rows in reverse order, forming a serpentine scheduling pattern. The last group with fewer than `swizzle_offset` columns is handled automatically.
+By default, tiles are grouped by columns, with adjacent groups traversing rows in reverse order to form a serpentine scheduling pattern. `swizzle_direction` can instead group rows and traverse columns. A partial final group is handled automatically in either direction.
 
 ### Signature
 
 ```python
-gemm_swizzle2d_Nz(
+gemm_swizzle2d(
     iter_id,
     data_row_shape,
     data_col_shape,
     tile_row_shape,
     tile_col_shape,
     swizzle_offset=7,
+    swizzle_direction: tl.constexpr = 1,
 )
 ```
 
@@ -28,7 +29,8 @@ gemm_swizzle2d_Nz(
 | `data_col_shape` | Number of columns in the output matrix, typically `N`. |
 | `tile_row_shape` | Number of rows per tile, typically `BLOCK_SIZE_M`. |
 | `tile_col_shape` | Number of columns per tile, typically `BLOCK_SIZE_N`. |
-| `swizzle_offset` | Number of column tiles per group, defaults to `7`. |
+| `swizzle_offset` | Maximum number of tiles in the grouped dimension, defaults to `7`. |
+| `swizzle_direction` | Grouped dimension: `0` groups rows and traverses columns; `1` groups columns and traverses rows. Defaults to `1` and must be compile-time constant. |
 
 ### Return Value
 
@@ -36,7 +38,7 @@ Returns `(data_row_idx, data_col_idx)`, the row and column indices of the tile.
 
 ### Scheduling Order
 
-For example, with a 3-row by 10-column tile grid and `swizzle_offset=7`: the first 7 columns traverse rows in the order `0 -> 1 -> 2`, while the last 3 columns traverse in the order `2 -> 1 -> 0`.
+For example, with a 3-row by 10-column tile grid, `swizzle_offset=7`, and `swizzle_direction=1`: the first 7 columns traverse rows in the order `0 -> 1 -> 2`, while the last 3 columns traverse in the order `2 -> 1 -> 0`.
 
 ### Use Cases
 
@@ -49,6 +51,7 @@ Used in the GEMM phase of distributed fused kernels.
 ### Notes
 
 - The shape, tile, and `swizzle_offset` parameters must be greater than `0`.
+- `swizzle_direction` must be `0` or `1`.
 - This function only adjusts the scheduling order and does not change the data layout.
 
 ### Example
@@ -56,7 +59,7 @@ Used in the GEMM phase of distributed fused kernels.
 ```python
 import triton
 import triton.language as tl
-from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d_Nz
+from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d
 
 
 @triton.jit
@@ -67,7 +70,7 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
     num_tiles = tl.cdiv(M, BLOCK_M) * tl.cdiv(N, BLOCK_N)
 
     for iter_id in range(pid, num_tiles, ncore):
-        block_m, block_n = gemm_swizzle2d_Nz(
+        block_m, block_n = gemm_swizzle2d(
             iter_id, M, N, BLOCK_M, BLOCK_N,
         )
         # Use offs_m and offs_n to compute block addresses for A, B, and C.
@@ -75,7 +78,7 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
         offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
 ```
 
-## `dist_swizzle2d_Nz`
+## `dist_swizzle2d`
 
 Converts a communication iteration index to a data tile, target rank, and tail block size.
 
@@ -84,7 +87,7 @@ Different tiles start communication from different ranks, avoiding multiple AI C
 ### Signature
 
 ```python
-dist_swizzle2d_Nz(
+dist_swizzle2d(
     iter_id,
     rank_size,
     data_row_shape,
@@ -92,6 +95,8 @@ dist_swizzle2d_Nz(
     tile_row_shape,
     tile_col_shape,
     comm_npu_split=1,
+    comm_data_split=1,
+    swizzle_direction: tl.constexpr = 1,
 )
 ```
 
@@ -106,6 +111,8 @@ dist_swizzle2d_Nz(
 | `tile_row_shape` | Maximum number of rows per tile. |
 | `tile_col_shape` | Maximum number of columns per tile. |
 | `comm_npu_split` | Number of ranks per interleaved scheduling group, defaults to `1`. Must be a divisor of `rank_size`. |
+| `comm_data_split` | Maximum number of data tiles per scheduling group when `swizzle_direction=0`, defaults to `1`. |
+| `swizzle_direction` | Grouped dimension: `0` groups flattened data tiles and traverses ranks; `1` groups ranks and traverses data tiles. Defaults to `1` and must be compile-time constant. |
 
 ### Return Value
 
@@ -124,6 +131,8 @@ Used in fused kernels such as AllGather-GEMM, GEMM-ReduceScatter, and GEMM-AllRe
 ### Notes
 
 - `comm_npu_split` must satisfy `rank_size % comm_npu_split == 0`.
+- `comm_data_split` must be greater than `0`.
+- `swizzle_direction` must be `0` or `1`.
 - This function only adjusts the scheduling order and does not change the data layout.
 
 ### Example
@@ -131,7 +140,7 @@ Used in fused kernels such as AllGather-GEMM, GEMM-ReduceScatter, and GEMM-AllRe
 ```python
 import triton
 import triton.language as tl
-from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d_Nz
+from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d
 
 
 @triton.jit
@@ -143,7 +152,7 @@ def communication_kernel(rank_size, rows, cols,
 
     for iter_id in range(pid, num_iters, ncore):
         # target_rank is used to select the remote rank; tile_rows and tile_cols are used to generate the tail block mask.
-        tile_m, tile_n, target_rank, tile_rows, tile_cols = dist_swizzle2d_Nz(
+        tile_m, tile_n, target_rank, tile_rows, tile_cols = dist_swizzle2d(
             iter_id, rank_size, rows, cols, TILE_M, TILE_N,
         )
 ```

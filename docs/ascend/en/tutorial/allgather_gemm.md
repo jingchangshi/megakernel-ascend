@@ -48,11 +48,12 @@ This double buffering naturally overlaps communication latency with Cube Engine 
 ## The kernel uses swizzle algorithm to optimize memory access patterns:
 
 ```
-from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d_Nz, gemm_swizzle2d_Nz
+from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d, gemm_swizzle2d
 # Computation: determine the GEMM tile coordinates for this iteration
 data_row_idx, data_col_idx = \
-    gemm_swizzle2d_Nz(iter_id, data_rows, data_cols,
-                      tile_rows, tile_cols, swizzle_offset)
+    gemm_swizzle2d(iter_id, data_rows, data_cols,
+                   tile_rows, tile_cols, swizzle_offset,
+                   swizzle_direction=1)
 ```
 
 ## pvalue Parameter
@@ -201,7 +202,7 @@ def kernel_allgather_gemm(
         num_tiles_m = tl.cdiv(actual_block_size_m, BLOCK_SIZE_M)
         # Each iteration computes [BLOCK_SIZE_M,BLOCK_SIZE_N] matrix result and stores to C matrix
         for block_id in range(pid, num_tiles_m * num_loops_n * rank_size, ncore):
-            block_id_m, block_id_n = gemm_swizzle2d_Nz(
+            block_id_m, block_id_n = gemm_swizzle2d(
                 block_id,
                 rank_size * BLOCK_SIZE_M * num_tiles_m,
                 N,

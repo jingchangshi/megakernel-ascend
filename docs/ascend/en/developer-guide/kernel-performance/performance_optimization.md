@@ -160,27 +160,29 @@ Swizzle simultaneously solves two orthogonal problems:
 1. **L2 Cache Contention**—under row-major order, adjacent tiles access non-overlapping rows of B matrix, L2 must evict and reload for each new row.
 2. **Cross-Rank Bandwidth Imbalance**—under naive scheduling, all cores first access rank 0, then rank 1... At any moment only **one** inter-card link is active.
 
-Nz pattern interleaves N (column) dimension with Z (rank) dimension while maintaining M dimension locality; and **reverses M direction on odd N groups**, constructing zigzag (boustrophedon) traversal, doubling temporal locality window.
+The default direction preserves the Nz pattern: it groups N (column) tiles or ranks and traverses the other dimension. GEMM **reverses the M direction on odd N groups**, constructing a zigzag (boustrophedon) traversal. Set `swizzle_direction=0` to group the opposite dimension instead.
 
 **Two Core Functions**
 
 ```python
 # GEMM phase: optimize tile access order
-data_row_idx, data_col_idx = gemm_swizzle2d_Nz(
+data_row_idx, data_col_idx = gemm_swizzle2d(
     iter_id, data_row_shape, data_col_shape,
-    tile_row_shape, tile_col_shape, swizzle_offset=7
+    tile_row_shape, tile_col_shape,
+    swizzle_offset=7, swizzle_direction=1
 )
 
 # Communication phase: decide which rank tile goes to
-row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d_Nz(
+row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d(
     iter_id, rank_size, data_row_shape, data_col_shape,
-    tile_row_shape, tile_col_shape, comm_npu_split=1
+    tile_row_shape, tile_col_shape,
+    comm_npu_split=1, comm_data_split=1, swizzle_direction=1
 )
 ```
 
-`dist_swizzle2d_Nz` internally performs **two-level rank permutation**:
+`dist_swizzle2d` internally performs **two-level rank permutation**:
 
-- **Stride permutation**: `rank_idx = (rank_idx * rank_stride) % rank_stride + (rank_idx * rank_stride) // rank_size`
+- **Stride permutation**: `rank_offset = rank_idx * rank_stride; rank_idx = rank_offset + rank_offset // rank_size`
 - **Data-shift permutation**: `rank_idx = (rank_idx + data_tile_idx) % rank_size`
 
 Effect: When `rank_size = 8`, `comm_npu_split = 1`, inner 8 iterations simultaneously point to 8 different ranks, **8 inter-card links simultaneously saturated**, rather than serially using one by one.
