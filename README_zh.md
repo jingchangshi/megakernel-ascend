@@ -49,7 +49,7 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 
 ### 硬件要求
 
-- 昇腾 AI 处理器（如 Ascend 910B、910C 等）
+- 昇腾 AI 处理器（如 A2/A3, Ascend 950）
 
 ### 软件要求
 
@@ -181,7 +181,7 @@ git clone https://gitcode.com/Ascend/AscendNPU-IR.git
 cd AscendNPU-IR
 git submodule update --init --depth=1
 mkdir build
-./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compile=$ASCEND_HOME_PATH/bin --build-shmem-template
+./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compiler=$ASCEND_HOME_PATH/bin --build-shmem-template
 ```
 
 ### 6. 构建安装shmem

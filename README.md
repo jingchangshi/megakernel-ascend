@@ -49,7 +49,7 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 
 ### Hardware Requirements
 
-- Ascend AI processors (such as Ascend 910B and 910C)
+- Ascend AI processors (such as A2/A3, Ascend 950)
 
 ### Software Requirements
 
@@ -182,7 +182,7 @@ git clone https://gitcode.com/Ascend/AscendNPU-IR.git
 cd AscendNPU-IR
 git submodule update --init --depth=1
 mkdir build
-./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compile=$ASCEND_HOME_PATH/bin --build-shmem-template
+./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compiler=$ASCEND_HOME_PATH/bin --build-shmem-template
 ```
 
 ### 6. Build and Install shmem
