@@ -44,7 +44,7 @@ CANN supplies the Ascend toolkit, the Bisheng compiler used to build AscendNPU-I
 environment script that every later step sources. Follow the official guide for your OS and
 install mode:
 
-- [CANN Community Edition quick installation](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)
+- [CANN Community Edition quick installation](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0)
 
 Install the `toolkit` package, not just the runtime, because the build needs headers and
 the compiler binaries.
@@ -74,7 +74,7 @@ npu-smi info
 ## 2. Install PyTorch and torch_npu
 
 Install a PyTorch build and the matching torch_npu plugin for your environment. See the
-[Ascend Extension for PyTorch](https://www.hiascend.com/document/detail/zh/Pytorch/720/configandinstg/instg/insg_0004.html)
+[Ascend Extension for PyTorch](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md)
 documentation for the compatibility matrix and installation options.
 
 ## 3. Install Python dependencies

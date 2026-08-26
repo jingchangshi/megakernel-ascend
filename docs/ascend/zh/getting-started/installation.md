@@ -40,7 +40,7 @@ PyTorch 与 torch_npu 的版本必须匹配。每个 torch_npu 版本都是针�
 CANN 提供昇腾工具包、用于构建 AscendNPU-IR 的毕昇编译器，以及后续每个步骤都需要 source
 的环境脚本。请根据你的操作系统和安装方式参考官方指南：
 
-- [CANN 社区版快速安装](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)
+- [CANN 社区版快速安装](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0)
 
 请安装 `toolkit` 包，而不仅仅是 runtime，因为构建过程需要头文件和编译器可执行文件。
 
@@ -68,7 +68,7 @@ npu-smi info
 ## 2. 安装 PyTorch 与 torch_npu
 
 请为你的环境安装对应的 PyTorch 版本以及匹配的 torch_npu 插件。兼容性矩阵与安装方式请参阅
-[Ascend Extension for PyTorch](https://www.hiascend.com/document/detail/zh/Pytorch/720/configandinstg/instg/insg_0004.html)
+[Ascend Extension for PyTorch](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.md)
 文档。
 
 ## 3. 安装 Python 依赖

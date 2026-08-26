@@ -41,6 +41,12 @@ API 文档涵盖三个主要部分：
   信号、屏障与同步）。
 - :doc:`api/shmem_host` —— 用于初始化、内存管理与主机发起通信的主机端 ACLSHMEM API。
 
+开发者指南
+----------
+
+- :doc:`developer-guide/kernel_debugging` —— 提取 IR、打印编译器 pass 以及
+  使用 ``bishengir-compile`` 标志调试同步问题。
+
 .. toctree::
    :maxdepth: 2
    :caption: 快速入门
@@ -59,3 +65,10 @@ API 文档涵盖三个主要部分：
    api/triton_dist_language
    api/shmem_device
    api/shmem_host
+
+.. toctree::
+   :maxdepth: 2
+   :caption: 开发者指南
+   :hidden:
+
+   developer-guide/kernel_debugging

@@ -48,6 +48,12 @@ The API documentation covers three main areas:
 - :doc:`api/shmem_host` — Host-side ACLSHMEM APIs for initialization, memory management,
   and host-initiated communication.
 
+Developer Guide
+---------------
+
+- :doc:`developer-guide/kernel_debugging` — Extracting IR, printing compiler passes, and
+  debugging synchronization issues with ``bishengir-compile`` flags.
+
 .. toctree::
    :maxdepth: 2
    :caption: Getting Started
@@ -66,3 +72,10 @@ The API documentation covers three main areas:
    api/triton_dist_language
    api/shmem_device
    api/shmem_host
+
+.. toctree::
+   :maxdepth: 2
+   :caption: Developer Guide
+   :hidden:
+
+   developer-guide/kernel_debugging
