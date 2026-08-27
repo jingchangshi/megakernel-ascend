@@ -33,13 +33,14 @@ Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 
 API 参考
 --------
 
-API 文档涵盖三个主要部分：
+API 文档涵盖四个主要部分：
 
 - :doc:`api/triton_dist_language` —— 用于 Triton kernel 的分布式操作（``wait``、
   ``consume_token``、``rank``、``num_ranks``、``symm_at``、``notify``、``extern_call``）。
 - :doc:`api/shmem_device` —— 在 kernel 内使用的设备端 ACLSHMEM API（RMA 操作、
   信号、屏障与同步）。
 - :doc:`api/shmem_host` —— 用于初始化、内存管理与主机发起通信的主机端 ACLSHMEM API。
+- :doc:`api/helper` —— 用于 GEMM 与通信 tile 调度的 Swizzle 辅助接口。
 
 开发者指南
 ----------
@@ -65,6 +66,7 @@ API 文档涵盖三个主要部分：
    api/triton_dist_language
    api/shmem_device
    api/shmem_host
+   api/helper
 
 .. toctree::
    :maxdepth: 2
