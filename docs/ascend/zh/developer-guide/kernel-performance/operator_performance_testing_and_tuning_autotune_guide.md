@@ -233,4 +233,4 @@ export TRITON_DIST_AUTOTUNE_ALWAYS_TUNE=1
 
 函数级方式适合以 Host launcher 为完整调优边界；context 方式适合在真实外层调用中调优内部 Kernel。两者都以实际计时结果选优，并在分布式场景使用最慢 rank 的耗时作为选择依据。
 
-完整接口见[分布式通用 Host 接口：autotune](../../api/distributed-host-autotune-api.md)，分布式算子实践见[autotune 样例：优化方法实践](../../tutorial/autotune-example-optimization-practice.md)。
+完整接口见[分布式通用 Host 接口：autotune](../../api/autotune_api.md)，分布式算子实践见[autotune 样例：优化方法实践](../../tutorial/autotune_optimization_example.md)。

@@ -10,6 +10,8 @@ Triton-distributed-ascend is a distributed computing framework extended from the
 
 The project leverages the multi-level abstraction capabilities of MLIR (Multi-Level Intermediate Representation) to provide comprehensive expressiveness for Ascend hardware. Through compiler optimizations, distributed operators written in Triton are efficiently mapped to Ascend AI processors. Fine-grained performance control interfaces are also provided for precise control over on-chip memory, pipeline synchronization, and more.
 
+📚 **Documentation**: [https://triton-distributed-ascend.pages.dev](https://triton-distributed-ascend.pages.dev)
+
 ### Key Features
 
 - **Distributed communication primitives**: Common distributed communication operations such as AllReduce, AllGather, ReduceScatter, and All2All
@@ -54,10 +56,10 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 ### Software Requirements
 
 - **CANN**: CANN 9.1.0 or later
-  - See the [CANN Community Edition documentation](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)
+  - See the [CANN Community Edition documentation](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/910/softwareinst/instg/instg_0000.html?OS=openEuler&InstallType=local)
 - **PyTorch**: PyTorch 2.0 or later
 - **torch_npu**: Select the torch_npu plugin corresponding to your PyTorch version
-  - See the [Ascend Extension for PyTorch](https://www.hiascend.com/document/detail/zh/Pytorch/720/configandinstg/instg/insg_0004.html) documentation
+  - See the [Ascend Extension for PyTorch](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md) documentation
 - **Toolchain**:
   - CMake ≥ 3.19
   - GLIBC ≥ 2.28
@@ -67,7 +69,7 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 
 ### 1. Install CANN
 
-See [Quick CANN Installation](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit). CANN >= 8.5.0 is required.
+See [Quick CANN Installation](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0). CANN >= 8.5.0 is required.
 
 
 ### 2. Install Other Software Dependencies

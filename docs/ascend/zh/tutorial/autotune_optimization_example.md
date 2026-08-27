@@ -278,4 +278,4 @@ torchrun --nproc-per-node=<rank_num> \
 - 首次调优耗时与最佳配置的稳态性能应分开统计；
 - 修改配置语义时应更新 `TUNE_SPACE_VERSION`。
 
-接口参数见[分布式通用 Host 接口：autotune](../api/distributed-host-autotune-api.md)，整体流程见[算子性能测试与调优：autotune 特性使用介绍](../developer_guide/kernel_performance/operator-performance-testing-and-tuning-autotune-guide.md)。
+接口参数见[分布式通用 Host 接口：autotune](../api/autotune_api.md)，整体流程见[算子性能测试与调优：autotune 特性使用介绍](../developer-guide/kernel-performance/operator_performance_testing_and_tuning_autotune_guide.md)。
