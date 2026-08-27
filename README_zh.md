@@ -10,6 +10,8 @@ Triton-distributed-ascend 是基于 Triton 语言扩展的分布式计算框架�
 
 该项目利用 MLIR（Multi-Level Intermediate Representation）的多级抽象能力，为昇腾硬件提供完备的表达能力。通过编译优化，将 Triton 语言编写的分布式算子高效映射到昇腾AI处理器，同时提供细粒度的性能控制接口，支持对片上内存、流水同步等进行精准控制。
 
+📚 **文档**: [https://triton-distributed-ascend.pages.dev](https://triton-distributed-ascend.pages.dev)
+
 ### 主要特性
 
 - **分布式通信原语支持**：提供 AllReduce、AllGather、ReduceScatter、All2All 等常用分布式通信操作
@@ -54,10 +56,10 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 ### 软件要求
 
 - **CANN 版本**：CANN 9.1.0 或更高版本
-  - 请参考 [CANN 社区版文档](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)
+  - 请参考 [CANN 社区版文档](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/910/softwareinst/instg/instg_0000.html?OS=openEuler&InstallType=local)
 - **PyTorch**：支持 PyTorch 2.0 或更高版本
 - **torch_npu**：根据 PyTorch 版本选择对应的 torch_npu 插件
-  - 请参考 [Ascend Extension for PyTorch](https://www.hiascend.com/document/detail/zh/Pytorch/720/configandinstg/instg/insg_0004.html) 文档
+  - 请参考 [Ascend Extension for PyTorch](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md) 文档
 - **工具链**：
   - cmake ≥ 3.19
   - GLIBC ≥ 2.28
@@ -67,7 +69,7 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 
 ### 1. CANN 包安装
 
-参考 [快速安装 CANN](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha002/softwareinst/instg/instg_quick.html?Mode=PmIns&OS=openEuler&Software=cannToolKit)，要求CANN >= 8.5.0
+参考 [快速安装 CANN](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0)，要求CANN >= 8.5.0
 
 
 ### 2. 其他软件依赖

@@ -1,4 +1,4 @@
-# 分布式通用 Host 接口：autotune
+# 自动调优 API
 
 本文说明 Triton-distributed 的函数级和 context 自动调优接口，并给出最小 Ascend 使用示例。context 方式内部 Kernel 所使用的 `triton.autotune` 参数请参考 [Triton-Ascend API 文档](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/generated/triton.autotune.html)。
 
@@ -305,4 +305,4 @@ context 方式复用内部 Kernel 的进程内 autotune cache，不生成函数�
 | 调优完整 Host launcher，并需要自定义 key、裁剪和磁盘缓存 | `triton_dist.tune.autotune` |
 | 在外层通信或同步上下文中调优内部 Kernel | `contextual_autotune` |
 
-完整流程见[算子性能测试与调优：autotune 特性使用介绍](../developer_guide/kernel_performance/operator-performance-testing-and-tuning-autotune-guide.md)，分布式实践见[autotune 样例：优化方法实践](../tutorial/autotune-example-optimization-practice.md)。
+完整流程见[算子性能测试与调优：autotune 特性使用介绍](../developer-guide/kernel-performance/operator_performance_testing_and_tuning_autotune_guide.md)，分布式实践见[autotune 样例：优化方法实践](../tutorial/autotune_optimization_example.md)。

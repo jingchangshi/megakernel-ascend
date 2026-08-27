@@ -48,7 +48,9 @@ html-zh:
 # so the site root is staged from _root/.
 root:
 	mkdir -p "$(BUILDDIR)"
-	cp _root/index.html _root/_redirects "$(BUILDDIR)/"
+	cp _root/index.html "$(BUILDDIR)/"
+	python3 _root/generate_redirects.py
+	cp _root/_redirects "$(BUILDDIR)/"
 
 clean:
 	rm -rf "$(BUILDDIR)"

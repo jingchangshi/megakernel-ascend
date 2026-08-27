@@ -60,4 +60,3 @@ def wait_kernel(signal_ptr, world_size):
 Triton distributed Ascend kernel 的 NPU 编译选项（通过 `triton.Config` / launch meta-parameter 传入）由 **Triton Ascend** 定义，开发 Triton 算子时可直接使用，详细清单见 [Triton Ascend 环境变量与编译选项参考](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html)。
 
 ---
-
