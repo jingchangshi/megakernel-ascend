@@ -1,13 +1,13 @@
-# 跨卡融合算子精度验证方法论
+# 多卡通算融合算子精度校验
 
-> 面向多卡（NPU/GPU）环境下"通信 + 计算"融合算子的精度可信度验证。
+> 面向多卡（NPU）环境下"通信 + 计算"融合算子的精度可信度验证。
 > 核心思路：**把融合算子拆成通信与计算两部分分别独立校验**，再**与 PyTorch 分布式官方实现做整体基准对比**，从而把"整体跑通"细化成"每一环都对"。
 
 ## 1 背景与问题
 
 融合算子在 `forward()` 里把跨卡数据搬运（collective）与本地计算（gemm / 逐元素 / 重排）压进一个内核。这种写法性能好，但给精度判定带来困难：
 
-1. **算错位置不明**：整体输出与 golden 不一致时，无法直接判断是通信搬错了数据、还是计算得了错误结果。
+1. **错误环节判断困难**：整体输出与 golden 不一致时，无法直接判断是通信搬错了数据、还是计算得了错误结果。
 2. **single-pass 无法复现**：多卡可能出现进程间先后的错误，单卡测试掩盖了通信路径问题。
 3. **基准本身要可信**：PyTorch 分布式实现是我们的对照基准，基准本身若配置错误（world_size、分组、后端），则所有对比失真。
 
@@ -15,7 +15,7 @@
 
 ```
 第 1 层：通信路径校验        —— 只关心数据是否按预期到达、拼装、归约
-第 2 层：单卡计算语义校验    —— 只关心 GPU/NPU 内核的数值结果是否正确
+第 2 层：单卡计算语义校验    —— 只关心 NPU 内核的数值结果是否正确
 第 3 层：融合整体基准对比    —— 在真实多卡上，与 PyTorch 分布式实现全量比对
 ```
 
@@ -47,7 +47,7 @@
 
 Golden 是判定真值的来源，优先级由高到低：
 
-1. **等价 Torch 算子**在 CPU / GPU / NPU 上以高精度（`fp32` / `fp64`）计算得到的结果；
+1. **等价 Torch 算子**在 CPU / GPU 上以高精度（`fp32` / `fp64`）计算得到的结果；
 2. **相同 Triton 算子**在 CPU / GPU 上的计算结果（用于核对实现语义一致性）。
 
 > 说明：Golden 应尽量用更高精度计算，避免把参考实现自身舍入误差算进容差。若目标 dtype 为 `fp16`/`bf16`，建议用 `fp32` 计算 golden 再转回目标 dtype。
@@ -57,359 +57,7 @@ Golden 是判定真值的来源，优先级由高到低：
 > 分布式环境下，融合算子不再只是单卡上的"本地计算"，而是**跨卡先搬运数据、再在本地完成重排/计算**（通信 + 计算融合）。以下以 **HCCL Reverse All-to-All** 融合算子为例：每个 rank 持有本地分片，跨卡通过对称内存把所有 rank 的分片搬运、重排成完整结果。示例来自 `04-ascend-reverse-all2all.py`。
 
 分布式 Reverse All-to-All 示例（融合通信 + 计算）：
-
-```python
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
-import os
-import torch
-import torch_npu
-import shmem as ash
-import torch.distributed as dist
-import triton
-import triton.language as tl
-import triton_dist.language as dl
-from triton_dist.language.extra import libshmem_device
-from triton.backends.ascend.driver import NPUUtils
-
-g_ash_size = 1024 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8697"
-
-GREEN = "\033[92m"
-RED = "\033[91m"
-RESET = "\033[0m"
-BOLD = "\033[1m"
-
-
-@triton.jit
-def kernel_hccl_reverse_a2a_pipelined(
-    a_ptr,
-    c_ptr,
-    peer_mem_ptr,
-    signal_mem_ptr,
-    rank,
-    rank_size,
-    buffer_num,
-    S,
-    H,
-    D,
-    stride_as,
-    stride_ah,
-    stride_ad,
-    stride_cs,
-    stride_ch,
-    stride_cd,
-    COMM_BLOCK_S: tl.constexpr,
-    COMM_BLOCK_D: tl.constexpr,
-):
-    """
-    Optimized HCCL Reverse All-to-All Triton kernel on Ascend AICore.
-    - Uses Vector Core level launching (double buffering pipelining via program ID).
-    - Includes dynamic masks for non-aligned S and D dimensions.
-    """
-    ncore = tl.num_programs(axis=0)
-    pid = tl.program_id(axis=0)
-
-    # Calculate role (Producer or Consumer) based on Vector Core program ID
-    # Since we launch at Vector Core granularity, even pids are Producers, odd pids are Consumers
-    role = pid % 2
-    logical_core_id = pid // 2
-    n_role_cores = ncore // 2
-
-    num_blocks_s = tl.cdiv(S, COMM_BLOCK_S)
-    num_blocks_d = tl.cdiv(D, COMM_BLOCK_D)
-
-    # Physical buffer stride configuration
-    # Layout of symmetric memory: [buffer_num, S_block, H * rank_size, D]
-    buffer_chunk_size = (H * rank_size) * D
-    stride_ps = H * rank_size * D
-    stride_ph = D
-    stride_pd = 1
-
-    # Outer loop: iterate over blocks of dimension S
-    for global_id_s in range(0, num_blocks_s):
-        buffer_id = global_id_s % buffer_num
-
-        # Producer Stage (Even Vector Cores): cross-card remote store
-        if role == 0:
-            total_prod_tasks = num_blocks_d * H * rank_size
-            for task_idx in range(logical_core_id, total_prod_tasks, n_role_cores):
-                tmp = task_idx
-                rank_loop_id = tmp % rank_size
-                tmp //= rank_size
-                h_id = tmp % H
-                block_id_d = tmp // H
-
-                target_rank = (rank + rank_loop_id) % rank_size
-
-                # Compute physical offsets and boundary masks
-                offs_s = global_id_s * COMM_BLOCK_S + tl.arange(0, COMM_BLOCK_S)
-                offs_s_safe = tl.minimum(offs_s, S - 1)
-                offs_d = block_id_d * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
-                offs_d_safe = tl.minimum(offs_d, D - 1)
-                mask = (offs_s < S)[:, None] & (offs_d < D)[None, :]
-
-                # Load data from local A tensor
-                # a_s = target_rank * S + offs_s
-                a_s = target_rank * S + offs_s_safe
-                a_offs = (
-                    a_s[:, None] * stride_as
-                    + h_id * stride_ah
-                    + offs_d_safe[None, :] * stride_ad
-                )
-                a_data = tl.load(a_ptr + a_offs, mask=mask, other=0.0)
-
-                # Write to remote symmetric memory
-                remote_ptr = dl.symm_at(peer_mem_ptr, target_rank)
-                peer_h_write = rank * H + h_id
-
-                peer_offs_write = (
-                    buffer_id * (COMM_BLOCK_S * buffer_chunk_size)
-                    + tl.arange(0, COMM_BLOCK_S)[:, None] * stride_ps
-                    + peer_h_write * stride_ph
-                    + offs_d_safe[None, :] * stride_pd
-                )
-                remote_signal_ptr = dl.symm_at(signal_mem_ptr, target_rank)
-                token = dl.wait(
-                    remote_signal_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * rank * 8
-                    + tmp * 8,
-                    1,
-                    "gpu",
-                    "acquire",
-                    waitValue=0,
-                )
-                remote_ptr_dummy = dl.consume_token(remote_ptr, token)
-                tl.store(remote_ptr_dummy + peer_offs_write, a_data, mask=mask)
-            # Sync barrier: ensure cross-card transfer of current buffer is complete
-            libshmem_device.fence()
-            for task_idx in range(logical_core_id, total_prod_tasks, n_role_cores):
-                tmp = task_idx
-                rank_loop_id = tmp % rank_size
-                tmp //= rank_size
-                target_rank = (rank + rank_loop_id) % rank_size
-                dl.notify(
-                    signal_mem_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * rank * 8
-                    + tmp * 8,
-                    target_rank,
-                )
-
-        # Consumer Stage (Odd Vector Cores): read from local Shmem and store to C
-        if role == 1:
-            local_peer_ptr = dl.symm_at(peer_mem_ptr, rank)
-            total_cons_tasks = num_blocks_d * H * rank_size
-            for task_idx in range(logical_core_id, total_cons_tasks, n_role_cores):
-                tmp = task_idx
-                r = tmp % rank_size
-                tmp //= rank_size
-                h_id = tmp % H
-                block_id_d = tmp // H
-
-                # Compute offsets and boundary masks
-                offs_s = global_id_s * COMM_BLOCK_S + tl.arange(0, COMM_BLOCK_S)
-                offs_s_safe = tl.minimum(offs_s, S - 1)
-                offs_d = block_id_d * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
-                offs_d_safe = tl.minimum(offs_d, D - 1)
-                mask = (offs_s < S)[:, None] & (offs_d < D)[None, :]
-
-                peer_h_read = r * H + h_id
-                peer_offs_read = (
-                    buffer_id * (COMM_BLOCK_S * buffer_chunk_size)
-                    + tl.arange(0, COMM_BLOCK_S)[:, None] * stride_ps
-                    + peer_h_read * stride_ph
-                    + offs_d_safe[None, :] * stride_pd
-                )
-                token = dl.wait(
-                    signal_mem_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * r * 8
-                    + tmp * 8,
-                    1,
-                    "gpu",
-                    "acquire",
-                )
-                local_peer_ptr = dl.consume_token(local_peer_ptr, token)
-                peer_data = tl.load(
-                    local_peer_ptr + peer_offs_read, mask=mask, other=0.0
-                )
-
-                # Transpose and write to local C tensor
-                c_h_idx = r * H + h_id
-                c_offs = (
-                    offs_s_safe[:, None] * stride_cs
-                    + c_h_idx * stride_ch
-                    + offs_d_safe[None, :] * stride_cd
-                )
-                tl.store(c_ptr + c_offs, peer_data, mask=mask)
-            libshmem_device.fence()
-            for task_idx in range(logical_core_id, total_cons_tasks, n_role_cores):
-                tmp = task_idx
-                r = tmp % rank_size
-                tmp //= rank_size
-                h_id = tmp % H
-                block_id_d = tmp // H
-                dl.notify(
-                    signal_mem_ptr
-                    + buffer_id * num_blocks_d * H * rank_size * 8
-                    + num_blocks_d * H * r * 8
-                    + tmp * 8,
-                    rank,
-                    0,
-                )
-
-
-def hccl_reverse_a2a_kernel_launcher(
-    A, C, peer_mem, signal_mem, rank, rank_size, buffer_num, COMM_BLOCK_S, COMM_BLOCK_D
-):
-    """Launcher wrapper function"""
-    S_total, H, D = A.shape
-    S = S_total // rank_size
-
-    # Launch with total Vector Core count instead of AI Core count
-    vec_num = NPUUtils().get_aivector_core_num()
-
-    kernel_hccl_reverse_a2a_pipelined[vec_num, 1, 1](
-        A,
-        C,
-        peer_mem,
-        signal_mem,
-        rank,
-        rank_size,
-        buffer_num,
-        S,
-        H,
-        D,
-        A.stride(0),
-        A.stride(1),
-        A.stride(2),
-        C.stride(0),
-        C.stride(1),
-        C.stride(2),
-        COMM_BLOCK_S=COMM_BLOCK_S,
-        COMM_BLOCK_D=COMM_BLOCK_D,
-        sync_solver=True,
-    )
-
-
-def torch_reverse_a2a(tensor, dsp_size, group=None):
-    """Reference implementation using PyTorch native communication"""
-    send = torch.cat(torch.chunk(tensor, dsp_size, dim=0), dim=1).contiguous()
-    send = send.transpose(1, 0).contiguous()
-    recv = torch.empty(send.shape, dtype=send.dtype, device=send.device)
-    dist.all_to_all_single(recv, send, group=group)
-    recv = recv.transpose(0, 1).contiguous()
-    return recv
-
-
-def run_precision_test():
-    pe = dist.get_rank()
-    world_size = dist.get_world_size()
-
-    # Initialize ACL symmetric shared memory environment
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
-
-    try:
-        # 单轮固定 shape 精度测试（需对齐 COMM_BLOCK 分块）
-        S, H, D = 2048, 8, 64
-        dtype = torch.bfloat16
-        S_total = S * world_size
-
-        COMM_BLOCK_S = 64
-        COMM_BLOCK_D = 64
-        buffer_num = 2
-
-        peer_mem = ash.aclshmem_create_tensor(
-            [COMM_BLOCK_S * (H * world_size) * D * buffer_num],
-            dtype=dtype,
-            device_id=pe,
-        )
-        signal_mem = ash.aclshmem_create_tensor(
-            [H * world_size * buffer_num * 8],
-            dtype=torch.int64,
-            device_id=pe,
-        )
-        signal_mem.fill_(0)
-
-        A_local = torch.ones([S_total, H, D], dtype=dtype).npu()
-        C_local = torch.zeros([S, H * world_size, D], dtype=dtype).npu()
-
-        C_golden = torch_reverse_a2a(A_local, world_size)
-        dist.barrier()
-        hccl_reverse_a2a_kernel_launcher(
-            A_local,
-            C_local,
-            peer_mem,
-            signal_mem,
-            pe,
-            world_size,
-            buffer_num,
-            COMM_BLOCK_S,
-            COMM_BLOCK_D,
-        )
-        dist.barrier()
-        # Numerical accuracy check (with rtol/atol tolerance)
-        passed = torch.tensor([1], dtype=torch.int32).npu()
-        error_msg = ""
-        try:
-            torch.testing.assert_close(C_golden, C_local, rtol=1e-3, atol=1e-3)
-        except AssertionError as e:
-            passed[0] = 0
-            error_msg = str(e)
-
-        all_passed = [
-            torch.zeros(1, dtype=torch.int32).npu() for _ in range(world_size)
-        ]
-        dist.all_gather(all_passed, passed)
-        dist.barrier()
-
-        if pe == 0:
-            for rank_id in range(world_size):
-                if all_passed[rank_id].item() == 1:
-                    print(
-                        f"  {GREEN}[PASS]{RESET} Rank {rank_id} matches golden.",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"  {RED}[FAIL]{RESET} Rank {rank_id} failed. Details:\n{error_msg}",
-                        flush=True,
-                    )
-
-        ash.aclshmem_free_tensor(peer_mem)
-        ash.aclshmem_free_tensor(signal_mem)
-
-        if any(r.item() == 0 for r in all_passed):
-            raise AssertionError("Precision check failed")
-    finally:
-        _ = ash.aclshmem_finalize()
-
-
-if __name__ == "__main__":
-    local_pe = int(os.environ["LOCAL_RANK"])
-    torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
-    world_size = dist.get_world_size()
-
-    print(f"[INFO] Rank {local_pe} of {world_size} initialized")
-    dist.barrier()
-    run_precision_test()
-    if local_pe == 0:
-        print(f"\n{GREEN}[SUCCESS]{RESET} Precision check passed!")
-```
+https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py
 
 > 说明（示例要点）：
 > - 用 `dist.init_process_group(backend="hccl")` 初始化进程组，并通过 ACL 对称内存（`aclshmem_*`）完成跨卡数据搬运；
@@ -495,7 +143,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 - **设备对齐**：在跨设备对比时，务必把 `cal` 与 `ref` 搬到**同一设备（如 CPU）**再比较，避免底层表示差异造成误判。注意 `triton_cal.cpu()` 应放在比较之前。
 - **dtype 对齐**：比较前先断言 `cal.dtype == ref.dtype`，dtype 不一致直接失败，报错信息要明确。
 
-## 4 第 1 层：通信路径校验
+## 4 通信路径校验
 
 通信校验的目标是**证明跨卡的数据移动本身正确**，与计算无关。因此应把通信行为从融合内核中隔离出来，单独构造、单独比对。
 
@@ -526,7 +174,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 - **对称内存布局**：offset / stride / shard 形状一旦与 launcher 参数不匹配，会出现跨 rank 错位但进程不报错的情况。
 - **同步**：通信正确还依赖 barrier / wait / notify 顺序；通信校验同时观察是否出现悬挂或数据未就绪。
 
-## 5 第 2 层：计算语义校验
+## 5 计算语义校验
 
 计算校验的目标是**证明本地数值计算正确**，与通信无关。在单卡上直接对内核给出确定输入做比对，可快速定位数值错误。
 
@@ -546,7 +194,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 
 - 计算层单卡全部通过后，才进入整体对比，避免把计算 bug 带到多卡排查。
 
-## 6 第 3 层：融合整体基准对比
+## 6 融合整体基准对比
 
 在真卡多卡环境下执行融合算子，与 PyTorch 分布式基准做全量比对。这是最终精度结论的唯一裁决入口。
 
