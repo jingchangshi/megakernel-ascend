@@ -41,6 +41,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
+#include <optional>
 #include <string>
 #include <type_traits>
 
@@ -62,19 +63,23 @@ public:
       : OpRewritePattern<DistOp>(context, benefit), existDotFlag(existDot),
         customPrefix(customPrefix) {}
 
+  std::optional<hivm::TCoreType>
+  getPreDefCoreType(distributed::ExternCallOp op) const {
+    for (auto pair : ASCEND::coreTypeMap) {
+      if (op.getSymbol().starts_with(pair.getFirst())) {
+        return pair.getSecond();
+      }
+    }
+    return std::nullopt;
+  }
+
   void inferCoreType(DistOp op) const {
     if constexpr (std::is_same_v<DistOp, distributed::ExternCallOp>) {
       auto externCallOp = llvm::cast<distributed::ExternCallOp>(op);
-      if (llvm::is_contained(ASCEND::vecTypeList, externCallOp.getSymbol())) {
-        op->setAttr(hivm::TCoreTypeAttr::name,
-                    hivm::TCoreTypeAttr::get(op->getContext(),
-                                             hivm::TCoreType::VECTOR));
-        return;
-      }
-      if (llvm::is_contained(ASCEND::mixTypeList, externCallOp.getSymbol())) {
-        op->setAttr(hivm::TCoreTypeAttr::name,
-                    hivm::TCoreTypeAttr::get(op->getContext(),
-                                             hivm::TCoreType::CUBE_AND_VECTOR));
+      if (auto coreType = getPreDefCoreType(op)) {
+        op->setAttr(
+            hivm::TCoreTypeAttr::name,
+            hivm::TCoreTypeAttr::get(op->getContext(), coreType.value()));
         return;
       }
     }
