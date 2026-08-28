@@ -271,7 +271,7 @@ def _rma_mem_impl(dest, source, elem_size, pe, op: core.constexpr, _semantic=Non
                 tl.uint32,
                 tl.int32,
             ): (
-                f"aclshmem_{DTYPE_TO_KERNEL_SUFFIX[core_dtype]}_{op.value}",
+                f"aclshmem_{op.value}_{DTYPE_TO_KERNEL_SUFFIX[core_dtype]}",
                 (),
             )
             for core_dtype in RMA_DTYPES
@@ -326,7 +326,7 @@ def _putmem_signal_impl(dest, source, nbytes, sig_addr, signal, sig_op, pe, op: 
                 tl.int32,
                 tl.int32,
             ): (
-                f"aclshmem_{DTYPE_TO_KERNEL_SUFFIX[core_dtype]}_{op.value}",
+                f"aclshmem_{op.value}_{DTYPE_TO_KERNEL_SUFFIX[core_dtype]}",
                 (),
             )
             for core_dtype in RMA_DTYPES
