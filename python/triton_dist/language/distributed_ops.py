@@ -22,9 +22,9 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
+from triton._C.libtriton.distributed import ir
 from triton.language import core as tlc
 from triton.language.core import builtin
-from triton._C.libtriton.distributed import ir
 from triton_dist.utils import is_ascend
 
 
@@ -121,16 +121,17 @@ def notify(ptr, rank, signal=1, sig_op="set", comm_scope="inter_node", _semantic
     assert not ptr.type.is_block() and ptr.type.is_ptr(), "only support scalar pointer"
     elem_ty = ptr.dtype.element_ty
     if is_ascend():
-        if elem_ty == tlc.int32:
-            pass
-        elif elem_ty == tlc.uint64 or elem_ty == tlc.int64:
-            assert (
-                sig_op == "set"
-            ), f"the dtype of signal ptr should use sig_op='set' for int64/uint64 on Ascend, got sig_op={sig_op}"
-        else:
+        if elem_ty != tlc.int32 and elem_ty != tlc.uint64 and elem_ty != tlc.int64:
             raise AssertionError(
                 f"the dtype of signal ptr should be int32/int64/uint64 on Ascend, got {elem_ty}"
             )
+        if sig_op == "add" and (elem_ty == tlc.uint64 or elem_ty == tlc.int64):
+            from triton.backends.ascend.utils import is_compile_on_910_95
+
+            if not is_compile_on_910_95():
+                raise AssertionError(
+                    "64-bit signal pointers with sig_op='add' are only supported on Ascend950"
+                )
     else:
         assert (
             elem_ty == tlc.uint64 or elem_ty == tlc.int64

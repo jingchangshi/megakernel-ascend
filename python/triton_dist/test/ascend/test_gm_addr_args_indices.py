@@ -103,6 +103,8 @@ def _extract_gm_addr_indices(module_str):
 #   %arg4 : !tt.ptr<i64>  -- function parameter, scalar pointer, used as sigAddr for 64-bit SET notify
 #   %arg5 : !tt.ptr<i32>  -- function parameter, scalar pointer, used as sigAddr for 32-bit ADD notify
 #   %arg6 : !tt.ptr<ui64> -- function parameter, scalar pointer, used as sigAddr for unsigned 64-bit SET notify
+#   %arg7 : !tt.ptr<i64>  -- function parameter, scalar pointer, used as sigAddr for signed 64-bit ADD notify
+#   %arg8 : !tt.ptr<ui64> -- function parameter, scalar pointer, used as sigAddr for unsigned 64-bit ADD notify
 #   %addptr               -- tt.addptr result, pointer but not a function parameter, used as input for consume_token,
 #                            should not be captured (verify non-parameter pointers are excluded).
 # Results of each operator are consumed by tt.store to avoid being removed by DCE.
@@ -114,7 +116,9 @@ module {
                          %arg3: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                          %arg4: !tt.ptr<i64> {tt.divisibility = 16 : i32},
                          %arg5: !tt.ptr<i32> {tt.divisibility = 16 : i32},
-                         %arg6: !tt.ptr<ui64> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
+                         %arg6: !tt.ptr<ui64> {tt.divisibility = 16 : i32},
+                         %arg7: !tt.ptr<i64> {tt.divisibility = 16 : i32},
+                         %arg8: !tt.ptr<ui64> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
     %c1_i32 = arith.constant 1 : i32
     %c1_i64 = arith.constant 1 : i64
     %cst = arith.constant dense<0.000000e+00> : tensor<1xf32>
@@ -125,6 +129,8 @@ module {
     "distributed.notify"(%arg4, %c1_i64, %arg1) {sigOp = 1 : i32, commScope = 1 : i32} : (!tt.ptr<i64>, i64, i32) -> ()
     "distributed.notify"(%arg5, %c1_i64, %arg1) {sigOp = 2 : i32, commScope = 1 : i32} : (!tt.ptr<i32>, i64, i32) -> ()
     "distributed.notify"(%arg6, %c1_i64, %arg1) {sigOp = 1 : i32, commScope = 1 : i32} : (!tt.ptr<ui64>, i64, i32) -> ()
+    "distributed.notify"(%arg7, %c1_i64, %arg1) {sigOp = 2 : i32, commScope = 1 : i32} : (!tt.ptr<i64>, i64, i32) -> ()
+    "distributed.notify"(%arg8, %c1_i64, %arg1) {sigOp = 2 : i32, commScope = 1 : i32} : (!tt.ptr<ui64>, i64, i32) -> ()
     %p0 = tt.splat %ct : !tt.ptr<f32> -> tensor<1x!tt.ptr<f32>>
     tt.store %p0, %cst : tensor<1x!tt.ptr<f32>>
     %p1 = tt.splat %remote : !tt.ptr<f32> -> tensor<1x!tt.ptr<f32>>
@@ -178,6 +184,14 @@ def test_gm_addr_args_indices_wait_consume_notify():
     assert by_symbol["aclshmem_uint64_p"] == [0], (
         f"unsigned notify's gm_addr_args_indices should be [0], actual: "
         f"{by_symbol['aclshmem_uint64_p']}"
+    )
+    assert by_symbol["aclshmem_atomic_add_int64"] == [0], (
+        f"signed 64-bit ADD notify's gm_addr_args_indices should be [0], actual: "
+        f"{by_symbol['aclshmem_atomic_add_int64']}"
+    )
+    assert by_symbol["aclshmem_atomic_add_uint64"] == [0], (
+        f"unsigned 64-bit ADD notify's gm_addr_args_indices should be [0], actual: "
+        f"{by_symbol['aclshmem_atomic_add_uint64']}"
     )
 
 
