@@ -160,11 +160,6 @@ public:
         return rewriter.notifyMatchFailure(
             op, "notify requires an i32, i64, or ui64 signal pointer");
       }
-      if (sigElemTy.getWidth() == 64 &&
-          op.getSigOp() != distributed::SignalOp::SET) {
-        return rewriter.notifyMatchFailure(
-            op, "64-bit signal pointers only support SET semantics");
-      }
     }
     inferCoreType(op);
     std::string symbolName;
@@ -195,6 +190,9 @@ public:
           auto sigElemTy = llvm::cast<IntegerType>(sigPtrTy.getPointeeType());
           if (sigElemTy.getWidth() == 32) {
             symbolName = "aclshmemx_signal_op";
+          } else if (notifyOp.getSigOp() == distributed::SignalOp::ADD) {
+            symbolName = sigElemTy.isUnsigned() ? "aclshmem_atomic_add_uint64"
+                                                : "aclshmem_atomic_add_int64";
           } else {
             symbolName = sigElemTy.isUnsigned() ? "aclshmem_uint64_p"
                                                 : "aclshmem_int64_p";
