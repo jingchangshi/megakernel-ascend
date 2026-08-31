@@ -27,7 +27,8 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 ├── 3rdparty              // Third-party dependencies
 │   └── triton-ascend     // Triton Ascend
 ├── asset                 // Assets
-├── docs                  // Documentation
+├── docs                  // Documentation (Upstream repository)
+├── docs_ascend           // Ascend Documentation
 ├── include               // Header files
 ├── lib                   // Libraries
 │   ├── Conversion        // Conversion layer implementation

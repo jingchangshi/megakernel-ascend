@@ -1,0 +1,9 @@
+# Documentation dependencies for the Triton-distributed-ascend docs (docs/).
+sphinx
+
+# Markdown support, including directives such as ```{note}
+myst_parser
+
+# Read the Docs theme
+furo
+sphinx-rtd-theme
