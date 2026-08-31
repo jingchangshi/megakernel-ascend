@@ -20,8 +20,6 @@ Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 
   AscendNPU-IR 与 shmem。
 - :doc:`getting-started/quick-start` —— 运行第一个分布式 kernel 并验证安装结果。
 
-关于版本策略、分支生命周期与兼容性矩阵，请参阅 :doc:`getting-started/release_note`。
-
 主要特性
 --------
 
@@ -85,7 +83,6 @@ API 文档涵盖六个主要部分：
    getting-started/installation
    getting-started/build
    getting-started/quick-start
-   getting-started/release_note
 
 .. toctree::
    :maxdepth: 2

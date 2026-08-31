@@ -23,9 +23,6 @@ Work through these in order:
 - :doc:`getting-started/quick-start` — running your first distributed kernel and verifying
   the installation.
 
-See :doc:`getting-started/release_note` for the versioning policy, branch lifecycle, and
-compatibility matrices.
-
 Key Features
 ------------
 
@@ -96,7 +93,6 @@ FAQ
    getting-started/installation
    getting-started/build
    getting-started/quick-start
-   getting-started/release_note
 
 .. toctree::
    :maxdepth: 2
