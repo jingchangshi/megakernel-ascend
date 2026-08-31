@@ -27,7 +27,8 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 ├── 3rdparty              // 第三方依赖
 │   └── triton-ascend     // Triton Ascend
 ├── asset                 // 资源文件
-├── docs                  // 文档
+├── docs                  // 文档（上游仓库）
+├── docs_ascend           // Ascend 文档
 ├── include               // 头文件
 ├── lib                   // 库文件
 │   ├── Conversion        // 转换层实现

@@ -85,5 +85,4 @@ tmp*
 *.csv
 
 # Sphinx build output for the Ascend docs
-docs/ascend/_build/
-docs/ascend/.doctrees/
+docs_ascend/_build/
