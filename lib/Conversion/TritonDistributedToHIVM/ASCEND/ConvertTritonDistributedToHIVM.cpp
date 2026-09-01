@@ -97,9 +97,9 @@ struct ConvertTritonDistributedToHIVM
       });
     }
 
-    // A core ratio always means a mix kernel.
-    mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(
-        patterns, benefit, /*existDot=*/existDot || hasCoreRatio);
+    // Populate patterns to convert distributed ops to hivm.custom
+    mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(patterns, benefit,
+                                                              existDot);
 
     if (failed(applyPatternsGreedily(mod, std::move(patterns))))
       return signalPassFailure();
