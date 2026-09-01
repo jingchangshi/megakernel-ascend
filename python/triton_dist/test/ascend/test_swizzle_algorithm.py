@@ -5,8 +5,8 @@ import torch
 import triton
 import triton.language as tl
 from triton_dist.language.extra.ascend.algorithm import (
-    dist_swizzle2d_Nz,
-    gemm_swizzle2d_Nz,
+    dist_swizzle2d,
+    gemm_swizzle2d,
 )
 
 
@@ -19,9 +19,11 @@ def _dist_swizzle_kernel(
     tile_row_shape,
     tile_col_shape,
     comm_npu_split,
+    comm_data_split,
+    swizzle_direction: tl.constexpr,
 ):
     iter_id = tl.program_id(0)
-    row_idx, col_idx, rank_idx, row_size, col_size = dist_swizzle2d_Nz(
+    row_idx, col_idx, rank_idx, row_size, col_size = dist_swizzle2d(
         iter_id,
         rank_size,
         data_row_shape,
@@ -29,6 +31,8 @@ def _dist_swizzle_kernel(
         tile_row_shape,
         tile_col_shape,
         comm_npu_split,
+        comm_data_split,
+        swizzle_direction,
     )
     output_offset = iter_id * 5
     tl.store(output + output_offset, row_idx)
@@ -48,7 +52,7 @@ def _dist_swizzle_default_kernel(
     tile_col_shape,
 ):
     iter_id = tl.program_id(0)
-    row_idx, col_idx, rank_idx, row_size, col_size = dist_swizzle2d_Nz(
+    row_idx, col_idx, rank_idx, row_size, col_size = dist_swizzle2d(
         iter_id,
         rank_size,
         data_row_shape,
@@ -72,15 +76,17 @@ def _gemm_swizzle_kernel(
     tile_row_shape,
     tile_col_shape,
     swizzle_offset,
+    swizzle_direction: tl.constexpr,
 ):
     iter_id = tl.program_id(0)
-    row_idx, col_idx = gemm_swizzle2d_Nz(
+    row_idx, col_idx = gemm_swizzle2d(
         iter_id,
         data_row_shape,
         data_col_shape,
         tile_row_shape,
         tile_col_shape,
         swizzle_offset,
+        swizzle_direction,
     )
     output_offset = iter_id * 2
     tl.store(output + output_offset, row_idx)
@@ -96,7 +102,7 @@ def _gemm_swizzle_default_kernel(
     tile_col_shape,
 ):
     iter_id = tl.program_id(0)
-    row_idx, col_idx = gemm_swizzle2d_Nz(
+    row_idx, col_idx = gemm_swizzle2d(
         iter_id,
         data_row_shape,
         data_col_shape,
@@ -120,20 +126,41 @@ def _dist_reference(
     tile_row_shape,
     tile_col_shape,
     comm_npu_split=1,
+    comm_data_split=1,
+    swizzle_direction=1,
 ):
     data_row_loop_num = _cdiv(data_row_shape, tile_row_shape)
     data_col_loop_num = _cdiv(data_col_shape, tile_col_shape)
     data_loop_num = data_row_loop_num * data_col_loop_num
+
+    grid_shape = (data_loop_num, rank_size)
+    core_split = (comm_data_split, comm_npu_split)
+    grouped_dim = swizzle_direction
+    traversed_dim = 1 - swizzle_direction
+    swizzle_offset = core_split[grouped_dim]
+
+    group_size = swizzle_offset * grid_shape[traversed_dim]
+    group_idx = iter_id // group_size
+    group_offset = iter_id - group_idx * group_size
+    in_group_size = min(
+        swizzle_offset,
+        grid_shape[grouped_dim] - group_idx * swizzle_offset,
+    )
+
+    traversed_idx = group_offset // in_group_size
+    local_grouped_idx = group_offset % in_group_size
+    grouped_idx = group_idx * swizzle_offset + local_grouped_idx
+
+    if swizzle_direction == 0:
+        data_tile_idx = grouped_idx
+        rank_idx = traversed_idx
+    else:
+        data_tile_idx = traversed_idx
+        rank_idx = grouped_idx
+
     rank_stride = rank_size // comm_npu_split
-    rank_tile_idx = iter_id // (comm_npu_split * data_loop_num)
-    data_rank_tile_idx = iter_id % (comm_npu_split * data_loop_num)
-    data_tile_idx = data_rank_tile_idx // comm_npu_split
-    rank_idx = rank_tile_idx * comm_npu_split
-    rank_idx += data_rank_tile_idx % comm_npu_split
-    rank_group_idx = rank_idx // comm_npu_split
-    rank_in_group = rank_idx % comm_npu_split
-    rank_idx = rank_in_group * rank_stride + rank_group_idx
-    rank_idx = (rank_idx + data_tile_idx) % rank_size
+    rank_offset = rank_idx * rank_stride
+    rank_idx = (rank_offset + rank_offset // rank_size + data_tile_idx) % rank_size
     data_row_idx = data_tile_idx // data_col_loop_num
     data_col_idx = data_tile_idx % data_col_loop_num
     comm_row_size = min(
@@ -175,6 +202,8 @@ def _run_dist_swizzle(
     tile_row_shape,
     tile_col_shape,
     comm_npu_split=1,
+    comm_data_split=1,
+    swizzle_direction=1,
     use_default=False,
 ):
     data_loop_num = _cdiv(data_row_shape, tile_row_shape) * _cdiv(
@@ -201,6 +230,8 @@ def _run_dist_swizzle(
             tile_row_shape,
             tile_col_shape,
             comm_npu_split,
+            comm_data_split,
+            swizzle_direction,
         )
     return [tuple(row) for row in output.cpu().tolist()]
 
@@ -211,6 +242,7 @@ def _run_gemm_swizzle(
     tile_row_shape,
     tile_col_shape,
     swizzle_offset=7,
+    swizzle_direction=1,
     use_default=False,
 ):
     iteration_count = _cdiv(data_row_shape, tile_row_shape) * _cdiv(
@@ -234,6 +266,7 @@ def _run_gemm_swizzle(
             tile_row_shape,
             tile_col_shape,
             swizzle_offset,
+            swizzle_direction,
         )
     return [tuple(row) for row in output.cpu().tolist()]
 
@@ -295,6 +328,61 @@ def test_dist_swizzle_rank_tile_bijection():
     assert actual_tiles == expected_tiles
 
 
+def test_dist_swizzle_directions():
+    common_args = (4, 2, 2, 1, 1, 2, 2)
+
+    direction_zero = _run_dist_swizzle(*common_args, swizzle_direction=0)
+    assert [(row, col, rank) for row, col, rank, _, _ in direction_zero] == [
+        (0, 0, 0),
+        (0, 1, 1),
+        (0, 0, 2),
+        (0, 1, 3),
+        (0, 0, 1),
+        (0, 1, 2),
+        (0, 0, 3),
+        (0, 1, 0),
+        (1, 0, 2),
+        (1, 1, 3),
+        (1, 0, 0),
+        (1, 1, 1),
+        (1, 0, 3),
+        (1, 1, 0),
+        (1, 0, 1),
+        (1, 1, 2),
+    ]
+
+    direction_one = _run_dist_swizzle(*common_args, swizzle_direction=1)
+    assert [(row, col, rank) for row, col, rank, _, _ in direction_one] == [
+        (0, 0, 0),
+        (0, 0, 2),
+        (0, 1, 1),
+        (0, 1, 3),
+        (1, 0, 2),
+        (1, 0, 0),
+        (1, 1, 3),
+        (1, 1, 1),
+        (0, 0, 1),
+        (0, 0, 3),
+        (0, 1, 2),
+        (0, 1, 0),
+        (1, 0, 3),
+        (1, 0, 1),
+        (1, 1, 0),
+        (1, 1, 2),
+    ]
+
+
+def test_dist_swizzle_direction_zero_tail_group():
+    args = (4, 1, 3, 1, 1, 2, 2, 0)
+    actual = _run_dist_swizzle(*args)
+    expected = [_dist_reference(iter_id, *args) for iter_id in range(len(actual))]
+
+    assert actual == expected
+    assert {(row, col, rank) for row, col, rank, _, _ in actual} == {
+        (0, col, rank) for col in range(3) for rank in range(4)
+    }
+
+
 def test_gemm_swizzle_snake_direction():
     args = (60, 1792, 20, 128)
     actual = _run_gemm_swizzle(*args, use_default=True)
@@ -309,6 +397,36 @@ def test_gemm_swizzle_snake_direction():
         2,
         1,
         0,
+    ]
+
+
+def test_gemm_swizzle_directions():
+    args = (3, 3, 1, 1, 2)
+
+    direction_zero = _run_gemm_swizzle(*args, swizzle_direction=0)
+    assert direction_zero == [
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (1, 1),
+        (0, 2),
+        (1, 2),
+        (2, 2),
+        (2, 1),
+        (2, 0),
+    ]
+
+    direction_one = _run_gemm_swizzle(*args, swizzle_direction=1)
+    assert direction_one == [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (1, 2),
+        (0, 2),
     ]
 
 

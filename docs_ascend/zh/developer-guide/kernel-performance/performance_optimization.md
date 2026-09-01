@@ -160,27 +160,29 @@ Swizzle 同时解决两个正交的问题：
 1. **L2 Cache Contention**——row-major 顺序下，相邻 tile 访问 B 矩阵的不相交行，L2 对每个新行都要 evict 并重新加载。
 2. **跨 Rank 带宽不均衡**——朴素调度下所有核先访问 rank 0、再访问 rank 1……任意时刻只有**一条**卡间链路是活跃的。
 
-Nz 模式把 N（列）维与 Z（rank）维交织，同时保持 M 维的局部性；并且在**奇数 N group 上反转 M 方向**，构成 zigzag（boustrophedon）遍历，使时间局部性窗口翻倍。
+默认方向保留 Nz 模式：对 N（列）tile 或 rank 分组，并遍历另一个维度。GEMM 在**奇数 N group 上反转 M 方向**，构成 zigzag（boustrophedon）遍历。设置 `swizzle_direction=0` 可改为对另一个维度分组。
 
 **两个核心函数**
 
 ```python
 # GEMM 阶段：优化 tile 访问顺序
-data_row_idx, data_col_idx = gemm_swizzle2d_Nz(
+data_row_idx, data_col_idx = gemm_swizzle2d(
     iter_id, data_row_shape, data_col_shape,
-    tile_row_shape, tile_col_shape, swizzle_offset=7
+    tile_row_shape, tile_col_shape,
+    swizzle_offset=7, swizzle_direction=1
 )
 
 # 通信阶段：决定 tile 发往哪个 rank
-row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d_Nz(
+row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d(
     iter_id, rank_size, data_row_shape, data_col_shape,
-    tile_row_shape, tile_col_shape, comm_npu_split=1
+    tile_row_shape, tile_col_shape,
+    comm_npu_split=1, comm_data_split=1, swizzle_direction=1
 )
 ```
 
-`dist_swizzle2d_Nz` 内部做了**两级 rank 置换**：
+`dist_swizzle2d` 内部做了**两级 rank 置换**：
 
-- **Stride 置换**：`rank_idx = (rank_idx * rank_stride) % rank_stride + (rank_idx * rank_stride) // rank_size`
+- **Stride 置换**：`rank_offset = rank_idx * rank_stride; rank_idx = rank_offset + rank_offset // rank_size`
 - **Data-shift 置换**：`rank_idx = (rank_idx + data_tile_idx) % rank_size`
 
 效果是：`rank_size = 8`、`comm_npu_split = 1` 时，内层 8 次迭代同时指向 8 个不同的 rank，**8 条卡间链路同时饱和**，而不是逐条串行使用。

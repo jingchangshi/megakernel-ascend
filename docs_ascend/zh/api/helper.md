@@ -1,22 +1,24 @@
 # Swizzle 辅助接口
 
-## `gemm_swizzle2d_Nz`
+## `gemm_swizzle2d`
 
 将 GEMM 迭代序号转换为输出矩阵的二维 tile 坐标。
 
-tile 按列分组，相邻组反向遍历行，形成蛇形调度。最后一组不足
-`swizzle_offset` 列时会自动处理。
+默认按列对 tile 分组，相邻组反向遍历行，形成蛇形调度。
+`swizzle_direction` 也可以改为按行分组、遍历列。两个方向都会自动处理不足
+`swizzle_offset` 的最后一组。
 
 ### 签名
 
 ```python
-gemm_swizzle2d_Nz(
+gemm_swizzle2d(
     iter_id,
     data_row_shape,
     data_col_shape,
     tile_row_shape,
     tile_col_shape,
     swizzle_offset=7,
+    swizzle_direction: tl.constexpr = 1,
 )
 ```
 
@@ -29,7 +31,8 @@ gemm_swizzle2d_Nz(
 | `data_col_shape` | 输出矩阵的列数，通常为 `N`。 |
 | `tile_row_shape` | tile 行数，通常为 `BLOCK_SIZE_M`。 |
 | `tile_col_shape` | tile 列数，通常为 `BLOCK_SIZE_N`。 |
-| `swizzle_offset` | 每组包含的列 tile 数量，默认为 `7`。 |
+| `swizzle_offset` | 分组维度中每组最多包含的 tile 数量，默认为 `7`。 |
+| `swizzle_direction` | 分组维度：`0` 表示按行分组、遍历列；`1` 表示按列分组、遍历行。默认为 `1`，且必须是编译期常量。 |
 
 ### 返回值
 
@@ -37,7 +40,7 @@ gemm_swizzle2d_Nz(
 
 ### 调度顺序
 
-例如，3 行、10 列的 tile 网格在 `swizzle_offset=7` 时：前 7 列按
+例如，3 行、10 列的 tile 网格在 `swizzle_offset=7`、`swizzle_direction=1` 时：前 7 列按
 `0 -> 1 -> 2` 遍历行，后 3 列按 `2 -> 1 -> 0` 遍历。
 
 ### 使用场景
@@ -51,6 +54,7 @@ gemm_swizzle2d_Nz(
 ### 注意事项
 
 - shape、tile 和 `swizzle_offset` 参数必须大于 `0`。
+- `swizzle_direction` 必须为 `0` 或 `1`。
 - 接口只调整调度顺序，不改变数据布局。
 
 ### 示例
@@ -58,7 +62,7 @@ gemm_swizzle2d_Nz(
 ```python
 import triton
 import triton.language as tl
-from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d_Nz
+from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d
 
 
 @triton.jit
@@ -69,7 +73,7 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
     num_tiles = tl.cdiv(M, BLOCK_M) * tl.cdiv(N, BLOCK_N)
 
     for iter_id in range(pid, num_tiles, ncore):
-        block_m, block_n = gemm_swizzle2d_Nz(
+        block_m, block_n = gemm_swizzle2d(
             iter_id, M, N, BLOCK_M, BLOCK_N,
         )
         # 使用 offs_m 和 offs_n 计算 A、B、C 的分块地址。
@@ -77,7 +81,7 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
         offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
 ```
 
-## `dist_swizzle2d_Nz`
+## `dist_swizzle2d`
 
 将通信迭代序号转换为数据 tile、目标 rank 和尾块大小。
 
@@ -86,7 +90,7 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
 ### 签名
 
 ```python
-dist_swizzle2d_Nz(
+dist_swizzle2d(
     iter_id,
     rank_size,
     data_row_shape,
@@ -94,6 +98,8 @@ dist_swizzle2d_Nz(
     tile_row_shape,
     tile_col_shape,
     comm_npu_split=1,
+    comm_data_split=1,
+    swizzle_direction: tl.constexpr = 1,
 )
 ```
 
@@ -108,6 +114,8 @@ dist_swizzle2d_Nz(
 | `tile_row_shape` | 每个 tile 的最大行数。 |
 | `tile_col_shape` | 每个 tile 的最大列数。 |
 | `comm_npu_split` | 每组交错调度的 rank 数量，默认为 `1`。必须是 `rank_size` 的因数。 |
+| `comm_data_split` | `swizzle_direction=0` 时每个调度组最多包含的数据 tile 数量，默认为 `1`。 |
+| `swizzle_direction` | 分组维度：`0` 表示按展平后的数据 tile 分组、遍历 rank；`1` 表示按 rank 分组、遍历数据 tile。默认为 `1`，且必须是编译期常量。 |
 
 ### 返回值
 
@@ -126,6 +134,8 @@ dist_swizzle2d_Nz(
 ### 注意事项
 
 - `comm_npu_split` 必须满足 `rank_size % comm_npu_split == 0`。
+- `comm_data_split` 必须大于 `0`。
+- `swizzle_direction` 必须为 `0` 或 `1`。
 - 接口只调整调度顺序，不改变数据布局。
 
 ### 示例
@@ -133,7 +143,7 @@ dist_swizzle2d_Nz(
 ```python
 import triton
 import triton.language as tl
-from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d_Nz
+from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d
 
 
 @triton.jit
@@ -145,7 +155,7 @@ def communication_kernel(rank_size, rows, cols,
 
     for iter_id in range(pid, num_iters, ncore):
         # target_rank 用于选择远端 rank；tile_rows 和 tile_cols 用于生成尾块 mask。
-        tile_m, tile_n, target_rank, tile_rows, tile_cols = dist_swizzle2d_Nz(
+        tile_m, tile_n, target_rank, tile_rows, tile_cols = dist_swizzle2d(
             iter_id, rank_size, rows, cols, TILE_M, TILE_N,
         )
 ```
