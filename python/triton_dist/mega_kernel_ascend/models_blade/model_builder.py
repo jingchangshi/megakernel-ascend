@@ -26,11 +26,7 @@ import importlib.util
 from types import SimpleNamespace
 from triton.compiler import ASTSource
 
-from . import (
-        SchemaBuilder, dim, all,
-        ShapeDimExpr,
-        launchMegakernel,
-    )
+from .driver import MegaKernelDriver
 
 from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
     Context, Scoreboard,
@@ -49,6 +45,7 @@ from .compiler import mega_target
 TRITON_FLAG = 0x100
 
 _BLADE_KERNEL_TYPE = {"aiv": 1, "mix": 2, "aic": 0}
+NUM_CORES = 24
 
 _KERNEL_TYPE_MAP = {
     "add": 1 | TRITON_FLAG,
@@ -218,13 +215,16 @@ class ModelBuilder:
     ) -> int:
         del layer_id
         assert lhs.shape == rhs.shape == output.shape
-        # M / N / BLOCK_ROWS are derived from the io tensors in codegen_add.
+        M, _ = lhs.shape
+        num_core = min(M, NUM_CORES)
+        tile_count = (M + num_core - 1) // num_core
         return self._register_op(
             "add",
             [[lhs, rhs], [output]],
             wire_op_name=op_name,
             config_args={"BLOCK_M": block_m, "BLOCK_N": block_n},
             external=True,
+            extra_params={"tile_count": tile_count},
         )
 
     def make_matmul(
@@ -239,11 +239,17 @@ class ModelBuilder:
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
         assert output.shape[0] == a.shape[0] and output.shape[1] == b.shape[1]
+        M, _ = a.shape
+        _, N = b.shape
+        from .tasks.linear import default_tiling_strategy
+        _, _, tilesM, tilesN = default_tiling_strategy(M, N)
         return self._register_op(
             "Matmul",
             [[a, b], [output]],
             wire_op_name=self._default_matmul_wire_name(op_name),
             weight_input_indices={1},
+            external=True,
+            extra_params={"tile_count": tilesM * tilesN},
         )
 
     def make_linear(
@@ -459,6 +465,7 @@ class ModelBuilder:
         o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
         print(f"[DEBUG] megakernel .o: {o_path}")
         self._megakernel_o_path = o_path
+        self._mix_mode = compiled.metadata.mix_mode
         self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
         return self._dsl_src
 
@@ -476,11 +483,20 @@ class ModelBuilder:
         self.save_opgraph(graph_path)
         print(f"[DEBUG] opgraph .bin: {graph_path}")
 
-        output_id = 2  # TODO: fix once launchMegakernel reads graph_path
-        print(f"[DEBUG] calling launchMegakernel(output_id={output_id}, "
-              f"megakernel_o={megakernel_o_path}, graph_path={graph_path})", flush=True)
+        print(f"[INFO] megakernel mode: {self._mix_mode}")
+        print(f"[INFO] megakernel type: {self._blade_kernel_type}")
+        print(f"[DEBUG] launching via MegaKernelDriver "
+              f"megakernel_o={megakernel_o_path}, "
+              f"graph_path={graph_path}", flush=True)
 
-        launchMegakernel(
-            output_id, callback_path, device_id, block_dim, aicpu_block_dim,
-            object_path=megakernel_o_path, graph_path=graph_path
+        driver = MegaKernelDriver()
+        launcher = driver.launcher_cls()
+        launcher(
+            device_id=device_id,
+            block_dim=block_dim,
+            aicpu_block_dim=aicpu_block_dim,
+            object_path=megakernel_o_path,
+            graph_path=graph_path,
+            callback_path=callback_path,
+            kernel_type=self._blade_kernel_type,
         )
