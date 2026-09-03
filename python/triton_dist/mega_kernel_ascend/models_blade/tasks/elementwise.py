@@ -13,9 +13,6 @@ from ...core.registry import registry
 from ...core.task_base import OpTask
 from ...kernels.elementwise import add_compute
 
-# Rows are split across the cores the megakernel is launched with
-# (``ModelBuilder.run(block_dim=24)``).
-NUM_CORES = 24
 
 
 @dataclass
@@ -32,8 +29,7 @@ def codegen_add(task: OpTask) -> str:
     config: ElementwiseConfig = task.config
     lhs = task.io_tensors[0][0]
     M, N = lhs.shape
-    num_core = min(M, NUM_CORES)
-    BLOCK_ROWS = cdiv(M, num_core)
+    BLOCK_ROWS = task.extra_params.get("tile_count")
 
     code = f"""
 add_compute(ios, args, tileid, tilecnt, M={M}, N={N}, BLOCK_ROWS={BLOCK_ROWS}, BLOCK_M={config.BLOCK_M}, BLOCK_N={config.BLOCK_N})
