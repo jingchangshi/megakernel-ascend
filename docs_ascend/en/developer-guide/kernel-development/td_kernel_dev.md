@@ -178,9 +178,66 @@ if subblock_idx == 0:
 
 ---
 
-## 5. Task Division Conventions
+## 5. Symmetric Heap Runtime
 
-### 5.1 Grid-Stride Loop
+Symmetric Heap: A segment of device memory with consistent size and relative layout across all ranks, where heap offsets are mirror-aligned across ranks. Symmetric Tensor: An ordinary torch tensor allocated from the symmetric heap, which can directly participate in computations and be passed as parameters. The value of both is that—any rank can calculate the address of that tensor on other ranks using "local offset + target PE heap base address" (see 5.3 `symm_at`), enabling cross-device read/write without runtime address exchange.
+
+### 5.1 Host-side Initialization
+
+Ascend's symmetric heap initialization is directly called by user code via the `shmem` Python package (conventionally `import shmem as ash`), in five steps:
+
+```python
+ash.set_conf_store_tls(False, "")                                  # 1. TLS configuration
+attributes = ash.InitAttr()                                        # 2. Construct initialization attributes
+attributes.my_rank = rank
+attributes.n_ranks = world_size
+attributes.local_mem_size = 1024 * 1024 * 1024                     # 3. Symmetric heap size
+attributes.ip_port = "tcp://127.0.0.1:8666"                        #    Bootstrap address
+attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE  # 4. Transport engine
+ash.aclshmem_init(attributes)                                      # 5. Initialize
+```
+
+Transport Engine Enumeration: `MTE` / `SDMA` / `ROCE` / `UDMA`, corresponding to four different data paths.
+
+### 5.2 Symmetric Tensor Allocation
+
+```python
+peer_mem = ash.aclshmem_create_tensor(shape, dtype=torch.float16, device_id=rank)
+...
+ash.aclshmem_free_tensor(peer_mem)
+```
+
+The internal flow is `calc_nbytes` → `aclshmem_malloc` → `construct_tensor_from_ptr`, returning a normal torch tensor that can directly participate in PyTorch operations and kernel parameter passing.
+
+> Constraint: `aclshmem_malloc` / `aclshmem_free` must be synchronously called by all processes, allocating or freeing the same size of memory.
+
+### 5.3 Remote Address Resolution of symm_at (Core Mechanism)
+
+Answer: A hybrid scheme of lookup table + offset arithmetic, both are indispensable.
+
+```cpp
+ACLSHMEM_DEVICE __gm__ void *aclshmem_ptr(__gm__ void *ptr, int pe)
+{
+    __gm__ aclshmem_device_host_state_t *device_state = aclshmemi_get_state();
+    ptrdiff_t offset = (uintptr_t)ptr - (uintptr_t)device_state->heap_base;
+    uintptr_t remote_ptr = (uintptr_t)device_state->p2p_device_heap_base[pe] + offset;
+    return (__gm__ void *)remote_ptr;
+}
+```
+
+Three steps:
+
+1. Fetch device state;
+2. Subtract the local heap base address from the local pointer, regressing to "symmetric offset";
+3. Add the heap base address of the target PE, obtaining the remote address.
+
+The device state structure has three parallel base address tables—`p2p_device_heap_base`, `rdma_device_heap_base`, `sdma_device_heap_base`, and the runtime selects which one to use based on the transport mode bitmask of the target PE.
+
+---
+
+## 6. Task Division Conventions
+
+### 6.1 Grid-Stride Loop
 
 All tile loops in distributed kernels uniformly adopt grid-stride form:
 
@@ -194,7 +251,7 @@ for task_idx in range(pid, total_tasks, ncore):
 
 The benefit is that task count decouples from core count, tail blocks are automatically handled, no extra boundary judgment needed.
 
-### 5.2 Linearization of Multi-Dimensional Task Numbers
+### 6.2 Linearization of Multi-Dimensional Task Numbers
 
 When task space is multi-dimensional (like rank × head × d-block), first linearize then unpack:
 
@@ -210,7 +267,7 @@ for task_idx in range(pid, total_prod_tasks, ncore):
 
 **Note the last line**: `target_rank = (rank + rank_loop_id) % rank_size` rather than directly using `rank_loop_id`. If all cards access targets in order `0, 1, 2, ...`, all cards hit the same peer at any moment, causing incast hotspot. After adding own `rank` for rotation, each card hits different peer at same moment, maximizing link concurrency.
 
-### 5.3 Task Space Must Be Flattened First
+### 6.3 Task Space Must Be Flattened First
 
 A rule summarized from practice: **Don't distribute cores along only one dimension.**
 
@@ -228,7 +285,7 @@ for wid in range(logical_core_id, total_work, n_role_cores):
 
 ---
 
-## 6. Boundary Handling: Use Mask Not Padding
+## 7. Boundary Handling: Use Mask Not Padding
 
 Distributed kernels uniformly use dynamic mask when handling non-aligned shapes, no padding:
 
