@@ -36,10 +36,13 @@ namespace ASCEND {
 // Collective barriers must run on every participating sub-block and therefore
 // must not be wrapped by NPU-IR's sub-block binding pass.
 inline constexpr llvm::StringLiteral subBlockBindingExceptions[] = {
-    "aclshmem_barrier_all", "aclshmemx_barrier_all_vec"};
+    "aclshmem_barrier_all", "aclshmemx_barrier_all_vec", "aclshmem_barrier",
+    "aclshmemx_barrier_vec"};
 static const llvm::DenseMap<llvm::StringRef, hivm::TCoreType> coreTypeMap = {
     {"aclshmem_barrier_all", hivm::TCoreType::CUBE_AND_VECTOR},
+    {"aclshmem_barrier", hivm::TCoreType::CUBE_AND_VECTOR},
     {"aclshmemx_barrier_all_vec", hivm::TCoreType::VECTOR},
+    {"aclshmemx_barrier_vec", hivm::TCoreType::VECTOR},
     {"aclshmem_putmem", hivm::TCoreType::VECTOR},
     {"aclshmem_getmem", hivm::TCoreType::VECTOR},
     {"aclshmem_putmem_nbi", hivm::TCoreType::VECTOR},
