@@ -30,14 +30,8 @@ def add_compute(ios, args, tileid, tilecnt, M: tl.constexpr, N: tl.constexpr, BL
             tl.store(out_ptr + offs, x1 + x2, mask=mask)
 
 
-
 @triton.jit
 def silu_mul_up_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr):
     """Blade silu*up tile compute. Body placeholder until tiling is wired."""
     _ = tileid + tilecnt
 
-
-@triton.jit
-def add_rms_norm_compute(ios, args, tileid, tilecnt, RMS_EPS: tl.constexpr, BLOCK_SIZE_N: tl.constexpr):
-    """Blade fused add+rms_norm tile compute. Body placeholder until tiling is wired."""
-    _ = tileid + tilecnt
