@@ -45,7 +45,7 @@ from .compiler import mega_target
 TRITON_FLAG = 0x100
 
 _BLADE_KERNEL_TYPE = {"aiv": 1, "mix": 2, "aic": 0}
-NUM_CORES = 24
+NUM_CORES = 24 #FIXME: should be configurable, but for now we hardcode to 24 cores for the megakernel launch.
 
 _KERNEL_TYPE_MAP = {
     "add": 1 | TRITON_FLAG,
@@ -321,6 +321,8 @@ class ModelBuilder:
         rms_eps: float = 1e-6,
         layer_id: int = 0,
         op_name: str = "add_rms_norm",
+        block_m: int = 32,
+        block_n: int = 256,
     ) -> int:
         """Fused add + rms_norm matching Ascend ``StaticOpResult<3>``.
 
@@ -329,6 +331,9 @@ class ModelBuilder:
           [1] ``x``    — add result x1+x2, same shape as x1 ``[M, H]``
           [2] ``rstd`` — ``[M, 1]`` (not ``[M]``)
         """
+        M, _ = x1.shape
+        num_core = min(M, NUM_CORES)
+        tile_count = (M + num_core - 1) // num_core
         del layer_id
         assert x1.shape == x2.shape == y.shape == x.shape
         assert gamma.ndim == 1 and gamma.shape[0] == x1.shape[-1]
@@ -337,8 +342,13 @@ class ModelBuilder:
             "add_rms_norm",
             [[x1, x2, gamma], [y, x, rstd]],
             wire_op_name=op_name,
+            config_args={
+                "BLOCK_M": block_m,
+                "BLOCK_N": block_n,
+            },
             weight_input_indices={2},
-            extra_params={"rms_eps": rms_eps},
+            extra_params={"rms_eps": rms_eps, "tile_count": tile_count},
+            external=True,
         )
 
     def make_matmul_lmhead(
