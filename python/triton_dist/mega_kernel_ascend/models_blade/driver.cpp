@@ -1,0 +1,867 @@
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <TritonDistributed/OpGraph.h>
+#include <TritonDistributed/TileGraph.h>
+#include "launch_plan.h"
+#include "cb_ctx.h"
+#include "print_callback.h"
+#include "utils.h"
+
+#include "runtime/runtime/kernel.h"
+#include "runtime/runtime/dev.h"
+#include <driver/ascend_hal.h>
+#include "runtime/runtime/rt_ffts.h"
+#include "acl/acl_rt.h"
+
+#include "securec.h"
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <dlfcn.h>
+
+namespace py = pybind11;
+
+// ════════════════════════════════════════════════════════════════════════════
+// DevEnv + globals
+// ════════════════════════════════════════════════════════════════════════════
+// Max devices this process can drive; real device count comes from
+// aclrtGetDeviceCount() and must not exceed this capacity.
+inline constexpr uint32_t kMaxDeviceNum = 16;
+struct tagRegBaseAddr {
+    bool flag;
+    uint64_t regBaseAddr;
+    tagRegBaseAddr() : flag(false), regBaseAddr(0) {}
+};
+tagRegBaseAddr regBaseAddrArray[kMaxDeviceNum];
+
+struct DevEnv {
+    aclrtStream aicStream = nullptr;
+    std::unordered_set<std::string> cbMap;
+    struct OpInfo { void *addr; int64_t mix_aiv_offset; };
+    std::unordered_map<std::string, OpInfo> opMap;
+
+    aclrtEvent ev = nullptr;
+    aclrtEvent evPrevLaunch = nullptr;
+
+    void *aicHdl = nullptr;
+    void *aicCtx = nullptr;
+    void *aicLocal = nullptr;
+    void *cbData = nullptr;
+    uint64_t cbDependScoreBoardOffset = 0;
+    uint64_t cbDependScoreBoardSize = 0;
+
+    bool ctxCopied = false;
+    bool cbDataCopied = false;
+    bool scoreboardPreCleared = false;
+    uint32_t ioTableOffset = 0;
+
+    int64_t aicDim = 0, aivDim = 0;
+    uint32_t devId = 0;
+    uint32_t cbDataCapacity = 0;
+    bool inited = false;
+    DevEnv() {}
+};
+
+static DevEnv g_devEnv[kMaxDeviceNum];
+static void *g_aicCopyBuf = nullptr;
+
+static uint32_t get_device_count()
+{
+    uint32_t count = 0;
+    if (aclrtGetDeviceCount(&count) != ACL_SUCCESS || count == 0) {
+        printf("aclrtGetDeviceCount failed, fallback to %u\n", kMaxDeviceNum);
+        return kMaxDeviceNum;
+    }
+    if (count > kMaxDeviceNum) {
+        printf("device count %u exceeds capacity %u\n", count, kMaxDeviceNum);
+        count = kMaxDeviceNum;
+    }
+    return count;
+}
+
+uint64_t get_register_base_addr(int32_t deviceId)
+{
+    if (deviceId < 0 || static_cast<uint32_t>(deviceId) >= get_device_count()) {
+        mk_err("Invalid device ID %d.\n", deviceId);
+        return 0;
+    }
+
+    if (regBaseAddrArray[deviceId].flag == true) {
+        mk_info("register base addr 0x%" PRIx64 ".\n", regBaseAddrArray[deviceId].regBaseAddr);
+        return regBaseAddrArray[deviceId].regBaseAddr;
+    }
+
+    auto halFunc = (int (*)(int type, void *paramValue, size_t paramValueSize, void *outValue,
+                            size_t *outSizeRet))dlsym(nullptr, "halMemCtl");
+    if (halFunc == nullptr) {
+        mk_err("Hal function not found.");
+        return 0;
+    }
+
+    struct AddrMapInPara inMapPara;
+    struct AddrMapOutPara outMapPara;
+    inMapPara.devid = static_cast<uint32_t>(deviceId);
+    inMapPara.addr_type = ADDR_MAP_TYPE_REG_AIC_CTRL;  // ADDR_MAP_TYPE_REG_AIC_CTRL == 2
+    auto ret = halFunc(0, reinterpret_cast<void *>(&inMapPara), sizeof(struct AddrMapInPara),
+                       reinterpret_cast<void *>(&outMapPara), nullptr);
+    if (ret != 0) {
+        mk_err("Map reg addr fail, maybe others are using current device. (ret=%d)\n", ret);
+        return 0;
+    }
+    regBaseAddrArray[deviceId].regBaseAddr = outMapPara.ptr;
+    regBaseAddrArray[deviceId].flag = true;
+    return outMapPara.ptr;
+}
+
+// AICORE count for the current A5 device.
+// TODO: query at runtime via rtGetDeviceInfo(devId, RT_MODULE_TYPE_AICORE,
+//       INFO_TYPE_CORE_NUM, &n); returns the DAV_3510 constant for now.
+static uint32_t get_aicore_num()
+{
+    return DAV_3510::MAX_CORE;
+}
+
+int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs)
+{
+    int64_t aicDim = 0, aivDim = 0, dieNum = 0;
+    if (rtGetDeviceInfo(deviceId, RT_MODULE_TYPE_AICORE, INFO_TYPE_CORE_NUM, &aicDim) ||
+        rtGetDeviceInfo(deviceId, RT_MODULE_TYPE_VECTOR_CORE, INFO_TYPE_CORE_NUM, &aivDim) ||
+        rtGetDeviceInfo(deviceId, RT_MODULE_TYPE_AICORE, INFO_TYPE_DIE_NUM, &dieNum)) {
+        mk_err("query core/die info failed");
+        return -1;
+    }
+    if (aicDim <= 0 || aivDim <= 0 || dieNum <= 0) return -1;
+
+    uint32_t max_core = get_aicore_num();
+    uint32_t vdc = static_cast<uint32_t>(aivDim / aicDim);   // vector cores per AICORE
+    uint32_t sub_core_per_aicore = vdc + 1;
+    uint32_t aicore_per_die = max_core / static_cast<uint32_t>(dieNum);
+    uint32_t aiv_base_offset = aicore_per_die;
+    uint32_t sub_core_per_die = aicore_per_die * sub_core_per_aicore;
+    size_t max_index = static_cast<size_t>(max_core) * sub_core_per_aicore;
+
+    auto halFunc = (int (*)(unsigned int devId, struct res_map_info *res_info, unsigned long *va,
+        unsigned int *len))dlsym(nullptr, "halResMap");
+    unsigned int devId = deviceId; // GetLogDeviceId();
+
+    struct res_map_info mapInfo;
+    mapInfo.target_proc_type = tagProcType::PROCESS_CP1;
+    mapInfo.res_type = res_map_type::RES_AICORE;
+    mapInfo.flag = 0;
+    mapInfo.rsv[0] = 0;
+
+    regs.resize(max_index);
+    for (uint32_t coreIndex = 0; coreIndex < max_core; coreIndex++) {
+        mapInfo.res_id = coreIndex;
+        unsigned long mapAddr;
+        unsigned int len = 0x300000;
+        halFunc(devId, &mapInfo, &mapAddr, &len);
+        uint32_t dieIdx = coreIndex / aicore_per_die;
+        uint32_t localIdx = coreIndex % aicore_per_die;
+        uint32_t dieBase = dieIdx * sub_core_per_die;
+
+        uint32_t aicoreIndex = dieBase + localIdx;
+        uint32_t aivFirstIndex = dieBase + aiv_base_offset + localIdx * vdc;
+        mk_debug("coreIndex = %d, aicoreIndex = %d, mapAddr = %llx\n", coreIndex,  aicoreIndex, mapAddr);
+        // set base address, the offset is decided by aicpu
+        regs[aicoreIndex] = mapAddr;
+        for (uint32_t j = 0; j < vdc; ++j) {
+            uint32_t aivIndex = aivFirstIndex + j;
+            regs[aivIndex] = mapAddr;
+        }
+    }
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Custom functions
+// ════════════════════════════════════════════════════════════════════════════
+
+static int mega_register_kernel(void **hdl, const char *object_path, int kernel_type) {
+    std::ifstream file(object_path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        printf("cannot load custom kernel .o: %s\n", object_path);
+        return -1;
+    }
+    auto size = file.tellg();
+    file.seekg(0);
+    std::vector<char> buf(size);
+    file.read(buf.data(), size);
+
+    uint32_t magic = (kernel_type == 1) ? RT_DEV_BINARY_MAGIC_ELF_AIVEC : RT_DEV_BINARY_MAGIC_ELF;
+    rtDevBinary_t binary{.magic = magic, .version = 0,
+        .data = buf.data(), .length = (uint64_t)size};
+    void *devbinHandle = nullptr;
+    int ret = rtDevBinaryRegister(&binary, &devbinHandle);
+    if (ret) {
+        printf("rtDevBinaryRegister failed %d\n", ret);
+        return ret;
+    }
+    static size_t func_stub = 0;
+    ret = rtFunctionRegister(devbinHandle, &func_stub, "kernel_mega", "kernel", 0);
+    if (ret) {
+        printf("rtFunctionRegister failed %d\n", ret);
+        return ret;
+    }
+    *hdl = &func_stub;
+    return 0;
+}
+
+static int mega_launch_aicore(const DevEnv &env, uint32_t blockDim) {
+    static void *syncBlockLock = nullptr;
+    if (!syncBlockLock)
+        aclrtMalloc(&syncBlockLock, sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST);
+    int64_t lockInitVal = 0;
+    aclrtMemcpy(syncBlockLock, sizeof(int64_t), &lockInitVal, sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE);
+    printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
+    struct {
+        void *syncBlockLock;
+        void *workspace;
+        int64_t ctxData;
+        int32_t gridX;
+        int32_t gridY;
+        int32_t gridZ;
+    } launch_args = {syncBlockLock, nullptr, (int64_t)env.aicCtx, (int32_t)blockDim, 1, 1};
+    return rtKernelLaunch(env.aicHdl, blockDim, &launch_args, sizeof(launch_args), NULL, (rtStream_t)env.aicStream);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// fill_op_ctx_table (simplified: only io pointers, no nm parsing)
+// ════════════════════════════════════════════════════════════════════════════
+
+static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, AicCtx *ctx,
+                              char *io_start, char *&args_start, size_t ioBytes) {
+    char *ctx_base = reinterpret_cast<char*>(ctx);
+    env.ioTableOffset = static_cast<uint32_t>(io_start - ctx_base);
+    for (size_t i = 0; i < opLen; i++) {
+        OpCtx &y = ctx->opCtx[i];
+        y.addr = env.aicHdl;
+        y.mix_aiv_offset = 0;
+        char *io_ptr = io_start + i * ioBytes;
+        memcpy(io_ptr, oh[i].io, ioBytes);
+        y.args_offset = static_cast<uint32_t>(io_ptr - ctx_base);
+        y.tiling_offset = static_cast<uint32_t>(args_start - ctx_base);
+        y.type = OP_TYPE_CUBE + (static_cast<uint32_t>(oh[i].kernel_type) & OP_TYPE_MASK);
+        y.kernel_type = oh[i].kernel_type;
+    }
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// init_aic_ctx
+// ════════════════════════════════════════════════════════════════════════════
+
+static void fill_aic_ctx_meta(AicCtx *ctx, const DevEnv &env, size_t opLen,
+    uint32_t blockDim, const std::string &cbSoName) {
+    ctx->opLen = opLen;
+    ctx->cbHash = std::hash<std::string>()(cbSoName);
+    ctx->blockDim = blockDim;
+    ctx->aicCnt = env.aicDim;
+    ctx->aivCnt = env.aivDim;
+    ctx->devId = env.devId;
+    ctx->ioCapacity = triton_dist::OpHandle::kIoCapacity;
+}
+
+static void init_aic_ctx(AicCtx *ctx, const DevEnv &env, size_t opLen, uint32_t blockDim, const std::string &cb) {
+    memset(ctx, 0, offsetof(AicCtx, opCtx));
+    ctx->local = static_cast<AicLocal*>(env.aicLocal);
+    fill_aic_ctx_meta(ctx, env, opLen, blockDim, cb);
+    uint64_t fftsAddr = 0;
+    uint32_t fftsLen = 0;
+    rtGetC2cCtrlAddr(&fftsAddr, &fftsLen);
+    ctx->fftsAddr = fftsAddr;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// mega_init_device
+// ════════════════════════════════════════════════════════════════════════════
+
+static int mega_init_device(uint32_t devId, const char *object_path, int kernel_type) {
+    MK_ASSERT(devId < get_device_count());
+    auto &env = g_devEnv[devId];
+    if (env.inited) return 0;
+
+    if (mega_register_kernel(&env.aicHdl, object_path, kernel_type)) return -1;
+
+    env.devId = devId;
+    MK_ASSERT(0 == aclrtCreateStream(&env.aicStream));
+    MK_ASSERT(0 == aclrtMalloc(&env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
+    MK_ASSERT(0 == rtGetDeviceInfo(devId, RT_MODULE_TYPE_AICORE, INFO_TYPE_CORE_NUM, &env.aicDim));
+    MK_ASSERT(0 == rtGetDeviceInfo(devId, RT_MODULE_TYPE_VECTOR_CORE, INFO_TYPE_CORE_NUM, &env.aivDim));
+    printf("[mega_init_device] devId=%u aicDim=%ld aivDim=%ld\n", devId, env.aicDim, env.aivDim);
+    MK_ASSERT(0 == aclrtMalloc(&env.aicLocal, (env.aicDim + env.aivDim) * sizeof(AicLocal), ACL_MEM_MALLOC_HUGE_FIRST));
+    MK_ASSERT(0 == aclrtMalloc(&env.cbData, MEGA_DEFAULT_CB_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
+    env.cbDataCapacity = MEGA_DEFAULT_CB_CTX_SIZE;
+    MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.ev, ACL_EVENT_SYNC));
+    env.inited = true;
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// dump_core_info
+// ════════════════════════════════════════════════════════════════════════════
+
+static void dump_core_info(const DevEnv &env, uint32_t blockDim) {
+    printf("[mega_init_ctx] devId=%u aicDim=%ld aivDim=%ld vdc=%ld blockDim=%u\n",
+        env.devId, env.aicDim, env.aivDim, env.aivDim / std::max(env.aicDim, 1L), blockDim);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// setup_cb_data
+// ════════════════════════════════════════════════════════════════════════════
+
+static int setup_cb_data(DevEnv &env, void *cbData, size_t cbDataSize) {
+    if (cbData != nullptr && !env.cbDataCopied) {
+        env.cbDependScoreBoardOffset = *((uint64_t*)cbData);
+        env.cbDependScoreBoardSize = (*((uint64_t*)cbData + 1)) * 64;
+        printf("[setup_cb_data] scoreboard offset=%llu size=%llu\n",
+            env.cbDependScoreBoardOffset, env.cbDependScoreBoardSize);
+        if (cbDataSize > env.cbDataCapacity) {
+            MK_ASSERT(0 == aclrtSynchronizeEvent(env.evPrevLaunch));
+            aclrtFree(env.cbData);
+            MK_ASSERT(0 == aclrtMalloc(&env.cbData, cbDataSize, ACL_MEM_MALLOC_HUGE_FIRST));
+            printf("[setup_cb_data] Reallocated cbData to %zu bytes\n", cbDataSize);
+            env.cbDataCapacity = cbDataSize;
+        }
+        MK_ASSERT(0 == aclrtMemcpyAsync(env.cbData, cbDataSize, cbData, cbDataSize,
+                                        ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        env.cbDataCopied = true;
+    }
+
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// setup_or_update_ctx
+// ════════════════════════════════════════════════════════════════════════════
+
+static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
+                        const std::string &cbSoName, bool refreshCtx) {
+    if ((!env.ctxCopied) || refreshCtx) {
+        if (!g_aicCopyBuf) {
+            aclrtMallocHost(&g_aicCopyBuf, MEGA_MAX_AIC_CTX_SIZE);
+        }
+        AicCtx *ctx = static_cast<AicCtx *>(g_aicCopyBuf);
+        init_aic_ctx(ctx, env, opLen, blockDim, cbSoName);
+
+        const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
+        char *io_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(&ctx->opCtx[opLen]), 8));
+        char *args_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(io_start + opLen * ioBytes), 8));
+        int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes);
+        if (ret != 0) return ret;
+
+        MK_ASSERT(0 == aclrtMemcpyAsync(env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ctx,
+            args_start - reinterpret_cast<char *>(ctx), ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        env.ctxCopied = true;
+    } else {
+        const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
+        char *io_start = static_cast<char *>(g_aicCopyBuf) + env.ioTableOffset;
+        for (size_t i = 0; i < opLen; i++) {
+            memcpy(io_start + i * ioBytes, oh[i].io, ioBytes);
+        }
+        MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.ioTableOffset,
+            opLen * ioBytes, io_start, opLen * ioBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+    }
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// load_and_launch_callback
+// ════════════════════════════════════════════════════════════════════════════
+
+static int load_and_launch_callback(DevEnv &env, const std::string &cb, const std::string &cbSoName, aclrtStream aicpuStream) {
+    char resolved[PATH_MAX];
+    if (!realpath(cb.c_str(), resolved)) {
+        printf("cannot resolve callback path: %s\n", cb.c_str());
+        return -1;
+    }
+    FILE *fp = fopen(resolved, "r");
+    if (!fp) {
+        printf("cannot open callback: %s\n", cb.c_str());
+        return -1;
+    }
+    fseek(fp, 0, SEEK_END);
+    size_t size = static_cast<size_t>(ftell(fp));
+    CbLoadArgs *args = reinterpret_cast<CbLoadArgs *>(malloc(sizeof(CbLoadArgs) + size));
+    if (!args) { 
+        fclose(fp);
+        return -1;
+    }
+    args->bufSize = size;
+    fseek(fp, 0, SEEK_SET);
+    if (fread(args->soBuf, size, 1, fp) != 1) {
+        fclose(fp);
+        free(args);
+        return -1;
+    }
+    fclose(fp);
+    strcpy_s(args->kernelName, sizeof(args->kernelName), "loadCb");
+    strcpy_s(args->soName, sizeof(args->soName), "libaicpu_manager.so");
+    args->hash = std::hash<std::string>()(cbSoName);
+
+    rtAicpuArgsEx_t rtArgs;
+    memset(&rtArgs, 0, sizeof(rtArgs));
+    rtArgs.args = args;
+    rtArgs.argsSize = sizeof(CbLoadArgs) + size;
+    rtArgs.kernelNameAddrOffset = offsetof(CbLoadArgs, kernelName);
+    rtArgs.soNameAddrOffset = offsetof(CbLoadArgs, soName);
+
+    int ret = rtAicpuKernelLaunchExWithArgs(rtKernelType_t::KERNEL_TYPE_AICPU_KFC,
+        "LOADCB_AICPU", 1, &rtArgs, nullptr, reinterpret_cast<rtStream_t>(aicpuStream), 0);
+    if (ret) {
+        printf("callback launch error %d\n", ret);
+    }
+    free(args);
+    env.cbMap.insert(cb);
+    return ret;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// mega_init_ctx
+// ════════════════════════════════════════════════════════════════════════════
+
+static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
+                  const std::string &cb, void *cbData, size_t cbDataSize,
+                  aclrtStream aicpuStream, bool refreshCtx) {
+    int ret;
+    const std::string cbSoName = cb + std::to_string(env.devId);
+    dump_core_info(env, blockDim);
+    if (refreshCtx) {
+        env.cbDataCopied = false;
+        env.scoreboardPreCleared = false;
+        env.ctxCopied = false;
+    }
+    ret = setup_cb_data(env, cbData, cbDataSize);
+    if (ret != 0) return ret;
+    ret = setup_or_update_ctx(env, oh, opLen, blockDim, cbSoName, refreshCtx);
+    if (ret != 0) return ret;
+    MK_ASSERT(0 == aclrtRecordEvent(env.ev, env.aicStream));
+    if (env.cbMap.find(cb) == env.cbMap.end()) {
+        ret = load_and_launch_callback(env, cb, cbSoName, aicpuStream);
+        if (ret != 0) return ret;
+    }
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// mega_launch_aicpu
+// ════════════════════════════════════════════════════════════════════════════
+
+static int mega_launch_aicpu(const DevEnv &env, uint32_t aicpuBlockDim, aclrtStream aicpuStream, void *cbData, uint32_t flags, int kernel_type) {
+    MK_ASSERT(0 == aclrtStreamWaitEvent(aicpuStream, env.ev));
+    AicpuCtxArgs args;
+    strcpy(args.kernelName, "testFunc"); // kernel name in aicpu_manger.cpp
+    strcpy(args.soName, "libaicpu_manager.so"); // shared library compiled from aicpu_manger.cpp
+    args.cbData = env.cbData;
+    args.ctx = (AicCtx *)env.aicCtx;
+    args.aicpuDim = aicpuBlockDim;
+    args.flags = flags;
+    args.kernel_type = kernel_type;  // 0=cube, 1=aiv, 2=mix; 3=uninitialized
+#ifdef ENABLE_PLATFORM_A3
+    args.regBaseAddr = get_register_base_addr(static_cast<int32_t>(env.devId));
+#endif
+
+#ifdef ENABLE_PLATFORM_A5
+    printf("ENABLE_PLATFORM_A5 \n");
+    std::vector<uint64_t> regs;
+    get_register_base_addr_dav3510((int32_t &)env.devId, regs);
+    printf("regs.size() = %d \n", (int)regs.size());
+    if (0 < regs.size() && regs.size() <= DAV_3510::MAX_CORE * 3) {
+        for (int i = 0; i < (int)regs.size(); ++i) {
+            args.regsAddr[i] = regs[i];
+        }
+    }
+#endif
+
+    rtAicpuArgsEx_t rtArgs;
+    memset(&rtArgs, 0, sizeof(rtArgs));
+    rtArgs.args = &args;
+    rtArgs.argsSize = sizeof(args);
+    rtArgs.kernelNameAddrOffset = offsetof(AicpuCtxArgs, kernelName);
+    rtArgs.soNameAddrOffset = offsetof(AicpuCtxArgs, soName);
+
+    int ret = rtAicpuKernelLaunchExWithArgs(rtKernelType_t::KERNEL_TYPE_AICPU,
+        "LOADCB_AICPU", aicpuBlockDim, &rtArgs, nullptr, reinterpret_cast<rtStream_t>(aicpuStream), 0);
+    if (ret) {
+        printf("aicpu launch error %d\n", ret);
+        return ret;
+    }
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// launch_kernels_and_finish (with custom aicore)
+// ════════════════════════════════════════════════════════════════════════════
+
+static int launch_kernels_and_finish(DevEnv &env, int32_t devId, uint32_t blockDim,
+                              uint32_t aicpuBlockDim, aclrtStream aicpuStream,
+                              void *cbData, uint32_t flags, int kernel_type) {
+    int ret;
+    if ((ret = mega_launch_aicore(env, blockDim))) {
+        printf("mega launch aicore error\n");
+        return ret;
+    }
+    if ((ret = mega_launch_aicpu(env, aicpuBlockDim, aicpuStream, cbData, flags, kernel_type))) {
+        printf("mega launch aicpu error\n");
+        return ret;
+    }
+    MK_ASSERT(0 == aclrtRecordEvent(env.ev, aicpuStream));
+    MK_ASSERT(0 == aclrtStreamWaitEvent(g_devEnv[devId].aicStream, env.ev));
+
+    // [DEV io] readback
+    {
+        const size_t opCtxOff = offsetof(AicCtx, opCtx);
+        const size_t argsOffInOpCtx = offsetof(OpCtx, args_offset);
+        const size_t argsOff = opCtxOff + argsOffInOpCtx;
+        size_t ioTableOff = env.ioTableOffset;
+        uint64_t devIo[4] = {0};
+        uint64_t devArgsOff = 0;
+        aclrtMemcpy(&devArgsOff, 4, (char*)env.aicCtx + argsOff, 4, ACL_MEMCPY_DEVICE_TO_HOST);
+        aclrtMemcpy(devIo, 24, (char*)env.aicCtx + ioTableOff, 24, ACL_MEMCPY_DEVICE_TO_HOST);
+    }
+    return 0;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// PlanData: replaces LaunchPlan, only what we need
+// ════════════════════════════════════════════════════════════════════════════
+
+struct PlanData {
+    std::vector<triton_dist::OpHandle> opHandles;
+    triton_dist::SerializedCbCtx serializedCbCtx;
+};
+
+// ════════════════════════════════════════════════════════════════════════════
+// bind_op_handles: fill OpHandle.io[] from OpGraph external_addr
+// ════════════════════════════════════════════════════════════════════════════
+
+static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
+                            const triton_dist::OpGraph &graph, int kernel_type) {
+    std::unordered_map<int, void*> tensorAddrs;
+    for (const auto &t : graph.tensors)
+        tensorAddrs[t.id] = t.desc.externalAddr;
+
+    for (const auto &op : graph.ops) {
+        triton_dist::OpHandle &handle = opHandles[op.id];
+        handle.kernel_type = static_cast<MK_KernelType>(kernel_type | TRITON_FLAG);
+        size_t ioIdx = 0;
+        for (int tid : op.inputs)
+            if (ioIdx < triton_dist::OpHandle::kIoCapacity) handle.io[ioIdx++] = tensorAddrs[tid];
+        for (int tid : op.outputs)
+            if (ioIdx < triton_dist::OpHandle::kIoCapacity) handle.io[ioIdx++] = tensorAddrs[tid];
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// emitNodesForOp
+// Simplified: 24 tiles per op, no tiling/partition logic
+// ════════════════════════════════════════════════════════════════════════════
+
+static void emitNodesForOp(const triton_dist::OpNode &op,
+                           std::vector<triton_dist::TileNode> &nodes,
+                           std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges) {
+    uint32_t tileCount = 24;
+    auto it = op.attrs.items.find("tile_count");
+    if (it != op.attrs.items.end())
+        tileCount = static_cast<uint32_t>(std::get<int64_t>(it->second));
+
+    uint32_t start = static_cast<uint32_t>(nodes.size());
+    for (uint32_t t = 0; t < tileCount; ++t) {
+        triton_dist::TileNode n;
+        n.id = start + t;
+        n.opId = static_cast<uint16_t>(op.id);
+        n.tileId = static_cast<uint16_t>(t);
+        n.outputIndex = 0;
+        nodes.push_back(n);
+    }
+    opTileRanges.push_back({start, tileCount});
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// buildTileGraphEdges
+// Simplified: if op B depends on op A, all tiles of B depend on all tiles of A
+// ════════════════════════════════════════════════════════════════════════════
+
+static void buildTileGraphEdges(const triton_dist::OpGraph &g,
+                                const std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges,
+                                std::vector<triton_dist::TileEdge> &edges) {
+    for (const auto &op : g.ops) {
+        for (int depOpId : op.dependOpsId) {
+            auto &depRange = opTileRanges[depOpId];
+            auto &curRange = opTileRanges[op.id];
+            for (uint32_t bt = 0; bt < curRange.second; ++bt) {
+                for (uint32_t at = 0; at < depRange.second; ++at) {
+                    triton_dist::TileEdge e;
+                    e.src = depRange.first + at;
+                    e.dst = curRange.first + bt;
+                    edges.push_back(e);
+                }
+            }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// BuiltCbCtxData
+// ════════════════════════════════════════════════════════════════════════════
+
+struct BuiltCbCtxData {
+    std::vector<triton_dist::Op> opsBuf;
+    std::vector<triton_dist::Tile> tilesBuf;
+    std::vector<uint32_t> edgesBuf;
+    std::vector<uint32_t> readyTilesBuf;
+    std::vector<int32_t> scoreboardBuf;
+    std::vector<char> opTypesBuf;
+    uint32_t opTypeStride{0};
+    std::vector<int32_t> countersBuf;
+    std::vector<triton_dist::HostCounterSyncInfo> counterSyncInfoBuf;
+};
+
+// ════════════════════════════════════════════════════════════════════════════
+// buildCbCtxData
+// Hardcoded: all ops are TRITON_MIX → counter decrement by 3
+// ════════════════════════════════════════════════════════════════════════════
+
+static BuiltCbCtxData buildCbCtxData(
+    const triton_dist::OpGraph &g,
+    const std::vector<triton_dist::TileNode> &nodes,
+    const std::vector<triton_dist::TileEdge> &edges,
+    const std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges) {
+
+    const uint32_t nodeCount = static_cast<uint32_t>(nodes.size());
+    BuiltCbCtxData storage;
+
+    // ops[]
+    storage.opsBuf.resize(opTileRanges.size());
+    for (size_t i = 0; i < opTileRanges.size(); ++i) {
+        storage.opsBuf[i] = {opTileRanges[i].first, opTileRanges[i].second, -1};
+    }
+
+    // tileToPostTiles / tileToPrevTiles
+    std::vector<std::vector<uint32_t>> tileToPostTiles(nodeCount);
+    std::vector<std::vector<uint32_t>> tileToPrevTiles(nodeCount);
+    storage.scoreboardBuf.assign(nodeCount, 0);
+    for (const auto &e : edges) {
+        tileToPostTiles[e.src].push_back(e.dst);
+        tileToPrevTiles[e.dst].push_back(e.src);
+        storage.scoreboardBuf[e.dst] += 1;
+    }
+
+    // tiles[] + edgesBuf
+    storage.tilesBuf.resize(nodeCount);
+    uint32_t offset = 0;
+    for (const auto &n : nodes) {
+        uint32_t postCount = static_cast<uint32_t>(tileToPostTiles[n.id].size());
+        storage.tilesBuf[n.id] = {n.opId, n.tileId,
+            postCount == 0 ? UINT32_MAX : offset, postCount};
+        if (postCount > 0) {
+            storage.edgesBuf.insert(storage.edgesBuf.end(),
+                tileToPostTiles[n.id].begin(), tileToPostTiles[n.id].end());
+            offset += postCount;
+        }
+    }
+
+    // readyTiles[]
+    for (uint32_t i = 0; i < nodeCount; ++i) {
+        if (storage.scoreboardBuf[i] == 0) {
+            storage.readyTilesBuf.push_back(i);
+        }
+    }
+
+    // opTypes
+    size_t maxTypeLen = 0;
+    for (const auto &op : g.ops) {
+        maxTypeLen = std::max(maxTypeLen, op.type.size());
+    }
+    storage.opTypeStride = static_cast<uint32_t>(maxTypeLen + 1);
+    storage.opTypesBuf.assign(
+        static_cast<size_t>(storage.opTypeStride) * g.ops.size(), '\0');
+    for (const auto &op : g.ops) {
+        std::copy(op.type.begin(), op.type.end(),
+            storage.opTypesBuf.data() + static_cast<size_t>(op.id) * storage.opTypeStride);
+    }
+
+    // counters[] (hardcoded opIsMix=all 1 → +3)
+    storage.countersBuf.assign(nodeCount, 0);
+    for (const auto &e : edges) {
+        storage.countersBuf[e.dst] += 3;
+    }
+
+    // counterSyncInfo[]
+    storage.counterSyncInfoBuf.resize(nodeCount);
+    for (uint32_t i = 0; i < nodeCount; ++i) {
+        auto &info = storage.counterSyncInfoBuf[i];
+        info.depCount = 0;
+        info.myCount = 0;
+        info.skipPreDispatch = 0;
+        info.nextTileSkipPreDispatch = 0;
+
+        bool hasMySelf = false;
+        for (uint32_t prev : tileToPrevTiles[i]) {
+            uint32_t prevOpId = storage.tilesBuf[prev].opId;
+            if (prevOpId == UINT16_MAX) {
+                info.myCounter[info.myCount++] = static_cast<uint64_t>(prev * 64);
+            } else {
+                if (!hasMySelf) {
+                    info.myCounter[info.myCount++] = static_cast<uint64_t>(i * 64);
+                    hasMySelf = true;
+                }
+            }
+        }
+        for (uint32_t post : tileToPostTiles[i]) {
+            info.depList[info.depCount++] = static_cast<uint64_t>(post * 64);
+        }
+    }
+
+    // expand counters to nodeCount*16
+    std::vector<int32_t> expanded(nodeCount * 16, 0);
+    for (uint32_t i = 0; i < nodeCount; ++i) {
+        expanded[i * 16] = storage.countersBuf[i];
+    }
+    storage.countersBuf = std::move(expanded);
+
+    return storage;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// makeCbCtxView
+// ════════════════════════════════════════════════════════════════════════════
+template <class Ctx = triton_dist::CbCtxBase>
+static Ctx makeCbCtxView(BuiltCbCtxData &storage) {
+    Ctx view;
+    auto &base = static_cast<triton_dist::CbCtxBase &>(view);
+    base.ops = storage.opsBuf.empty() ? nullptr : storage.opsBuf.data();
+    base.tiles = storage.tilesBuf.empty() ? nullptr : storage.tilesBuf.data();
+    base.edges = storage.edgesBuf.empty() ? nullptr : storage.edgesBuf.data();
+    base.readyTiles = storage.readyTilesBuf.empty() ? nullptr : storage.readyTilesBuf.data();
+    base.scoreboard = storage.scoreboardBuf.empty() ? nullptr : storage.scoreboardBuf.data();
+    base.opTypesData = storage.opTypesBuf.empty() ? nullptr : storage.opTypesBuf.data();
+    base.counters = storage.countersBuf.empty() ? nullptr : storage.countersBuf.data();
+    base.countersCopy = base.counters;
+    base.counterSyncInfo = storage.counterSyncInfoBuf.empty() ? nullptr : storage.counterSyncInfoBuf.data();
+    base.opTypeStride = storage.opTypeStride;
+    base.opCount = static_cast<uint32_t>(storage.opsBuf.size());
+    base.edgeCount = static_cast<uint32_t>(storage.edgesBuf.size());
+    base.totalTileCount = static_cast<uint32_t>(storage.tilesBuf.size());
+    base.readyTileCount = static_cast<uint32_t>(storage.readyTilesBuf.size());
+    return view;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// buildLaunchPlanBase: bypass LaunchPlanner, calls the above functions
+// ════════════════════════════════════════════════════════════════════════════
+
+template <class Ctx = triton_dist::CbCtxBase>
+static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph, int kernel_type = 2) {
+    PlanData plan;
+
+    plan.opHandles.resize(graph.ops.size());
+    bind_op_handles(plan.opHandles, graph, kernel_type);
+
+    std::vector<triton_dist::TileNode> nodes;
+    std::vector<std::pair<uint32_t, uint32_t>> opTileRanges;
+    for (const auto &op : graph.ops) {
+        emitNodesForOp(op, nodes, opTileRanges);
+    }
+
+    std::vector<triton_dist::TileEdge> edges;
+    buildTileGraphEdges(graph, opTileRanges, edges);
+
+    BuiltCbCtxData cbData = buildCbCtxData(graph, nodes, edges, opTileRanges);
+
+    Ctx ctx = makeCbCtxView<Ctx>(cbData);
+
+    plan.serializedCbCtx.blob = ctx.serialize();
+
+    return plan;
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// launch
+// ════════════════════════════════════════════════════════════════════════════
+
+static int launch(int device_id, int block_dim, int aicpu_block_dim,
+                   std::string object_path, std::string graph_path,
+                   std::string callback_path, int kernel_type) {
+    int ret;
+    if ((ret = aclrtSetDevice(device_id))) {
+        printf("aclrtSetDevice failed: 0x%x\n", ret);
+        return ret;
+    }
+    aclrtStream stream = nullptr;
+    if ((ret = aclrtCreateStream(&stream))) {
+        printf("aclrtCreateStream failed: 0x%x\n", ret);
+        return ret;
+    }
+
+    // 1. Load OpGraph
+    triton_dist::OpGraph graph;
+    std::string err;
+    if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err)) {
+        printf("load_opgraph failed: %s\n", err.c_str());
+        return -1;
+    }
+
+    // 2. Build plan manually
+    auto plan = buildLaunchPlanBase<triton_dist::callbacks::PrintCtx>(graph, kernel_type);
+
+    // 3. Get device
+    int32_t devId;
+    if ((ret = aclrtGetDevice(&devId))) {
+        printf("aclrtGetDevice failed: 0x%x\n", ret);
+        return ret;
+    }
+
+    // TODO: std::unique_lock<std::mutex> lk(g_mutex);
+
+    // 4. Init device (custom .o registration)
+    DevEnv &env = g_devEnv[devId];
+    if ((ret = mega_init_device(devId, object_path.c_str(), kernel_type))) {
+        printf("mega init device failed: %d\n", ret);
+        return ret;
+    }
+
+    // 5. Init ctx (setup_cb_data + setup_or_update_ctx + load_and_launch_callback)
+    if ((ret = mega_init_ctx(env, plan.opHandles.data(), plan.opHandles.size(), block_dim,
+                      callback_path, plan.serializedCbCtx.data(), plan.serializedCbCtx.size(),
+                      stream, false))) {
+        printf("mega_init_ctx failed: %d\n", ret);
+        return ret;
+    }
+
+    // 6. Launch (custom aicore + aicpu + event sync)
+    if ((ret = launch_kernels_and_finish(env, devId, block_dim, aicpu_block_dim,
+                                  stream, plan.serializedCbCtx.data(), 0, kernel_type))) {
+        printf("launch_kernels_and_finish failed: %d\n", ret);
+        return ret;
+    }
+
+    // 8. Cleanup
+    if ((ret = aclrtSynchronizeStream(stream))) {
+        printf("aclrtSynchronizeStream failed: 0x%x\n", ret);
+        return ret;
+    }
+    if ((ret = aclrtDestroyStream(stream))) {
+        printf("aclrtDestroyStream failed: 0x%x\n", ret);
+    }
+    if ((ret = aclrtResetDevice(device_id))) {
+        printf("aclrtResetDevice failed: 0x%x\n", ret);
+    }
+    printf("launch OK\n");
+    return 0;
+}
+
+PYBIND11_MODULE(megakernel_driver, m) {
+    m.doc() = "Ascend megakernel runtime";
+    m.def("launch", &launch,
+          py::arg("device_id"), py::arg("block_dim"),
+          py::arg("aicpu_block_dim"),
+          py::arg("object_path"), py::arg("graph_path"),
+          py::arg("callback_path"), py::arg("kernel_type") = 2);
+}

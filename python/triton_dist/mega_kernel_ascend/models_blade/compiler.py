@@ -29,7 +29,7 @@ from triton.backends.compiler import GPUTarget
 MEGA_BACKEND = "npu-mega"
 
 
-def get_tritondist(arch: str, mix_mode: str) -> str:
+def get_tritondist(arch: str) -> str:
     """Path to the megakernel device bitcode.
 
     Installed alongside ``libdevice.10.bc`` in the ascend backend's ``lib/``, so
@@ -37,10 +37,7 @@ def get_tritondist(arch: str, mix_mode: str) -> str:
     that path has to be correct already or ordinary compiles would fail.
     """
     from triton.backends.ascend.compiler import get_libdevice
-    lib_dir = Path(get_libdevice()).parent
-    arch_suffix = "c310" if "Ascend950" in arch else "c220"
-    core = "mix.aiv" if mix_mode and "mix" in mix_mode else "aiv"
-    return str(lib_dir / f"Megakernel.{core}.{arch_suffix}.bc")
+    return str(Path(get_libdevice()).parent)
 
 
 def mega_target() -> GPUTarget:
@@ -77,9 +74,14 @@ class MegaKernelBackend(AscendBackend):
 
     def parse_options(self, opts) -> Any:
         options = super().parse_options(opts)
-        bc = get_tritondist(options.arch, "mix")
+        lib_dir = get_tritondist(options.arch)
+        megakernel_bitcodes = ["Megakernel.mix.aic.c310.bc", "Megakernel.mix.aiv.c310.bc", "Megakernel.aiv.c310.bc"]
         object.__setattr__(options, "bisheng_options",
-                           options.bisheng_options + " -cce-link-aicore-ll-module " + bc)
+                           options.bisheng_options
+                           + " ".join([f" -cce-link-aicore-ll-module {lib_dir}/{bc}" for bc in megakernel_bitcodes])
+                        #    + f" --extra-bitcode-dir={lib_dir}" 
+                        #    + f" --extra-bitcode-prefix=Megakernel"
+                           )
         return options
 
     def add_stages(self, stages, options, language):
@@ -87,21 +89,10 @@ class MegaKernelBackend(AscendBackend):
         _ttadapter = stages["ttadapter"]
         def _force_mix_ttadapter(src, metadata):
             linalg = _ttadapter(src, metadata)
+            '''
             if isinstance(linalg, str):
                 linalg = linalg.replace('mix_mode = "aiv"', 'mix_mode = "mix"')
+            '''
             return linalg
         stages["ttadapter"] = _force_mix_ttadapter
 
-
-class MegaKernelDriver:
-    """Inactive stub.
-
-    Backend discovery pairs every compiler with a driver. ``is_active()``
-    returns False so that ``_create_driver``'s single-active-driver assertion
-    keeps resolving to the real Ascend driver -- megakernel objects are launched
-    by Blade, not by triton's launcher.
-    """
-
-    @staticmethod
-    def is_active():
-        return False

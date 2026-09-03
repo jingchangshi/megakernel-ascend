@@ -30,7 +30,6 @@ def main():
     assert f"add_compute(ios, args, tileid, tilecnt, M={M}, N={N}, BLOCK_ROWS={(M+23)//24}, BLOCK_M=32, BLOCK_N=256)" in builder._dsl_src
     assert "if op_id == 0:" in builder._dsl_src
 
-    # Numerical check requires blade launch in run(); keep shape wiring smoke for now.
     print(f"[OK] megakernel add codegen registered add_compute ({M}x{N}, bf16)")
     print(builder._dsl_src)
 
@@ -39,6 +38,7 @@ def main():
     # torch reference
     add_out_ref = lhs + rhs
     torch.testing.assert_close(add_out_ref, out, atol=0, rtol=0)
+    print(f"[PASS] add precision check passed ({M}x{N}, bf16)")
 
 
 
