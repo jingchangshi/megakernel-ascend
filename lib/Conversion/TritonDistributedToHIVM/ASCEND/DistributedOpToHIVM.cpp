@@ -280,6 +280,11 @@ public:
                                         operands, customResults, ValueRange{});
     customOp->setAttrs(op->getAttrs());
     customOp->setAttr("hivm.is_distributed", rewriter.getUnitAttr());
+    if (isSubBlockBindingException(symbolName)) {
+      // These operations must be executed by all participants and cannot be
+      // bound to a sub-block.
+      customOp->setAttr("already_sub_block_bound", rewriter.getUnitAttr());
+    }
     auto pipePair = ASCEND::pipeMap.find(customName);
     if (pipePair != ASCEND::pipeMap.end()) {
       customOp.setPipe(pipePair->getSecond());
@@ -328,6 +333,10 @@ public:
 private:
   std::string customPrefix;
   bool existDotFlag;
+
+  bool isSubBlockBindingException(StringRef symbol) const {
+    return llvm::is_contained(ASCEND::subBlockBindingExceptions, symbol);
+  }
 };
 
 /// Helper function to register distributed op to hivm.custom patterns

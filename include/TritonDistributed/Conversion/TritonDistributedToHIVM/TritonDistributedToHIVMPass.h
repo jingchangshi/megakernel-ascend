@@ -33,6 +33,10 @@ template <typename T> class OperationPass;
 namespace triton {
 
 namespace ASCEND {
+// Collective barriers must run on every participating sub-block and therefore
+// must not be wrapped by NPU-IR's sub-block binding pass.
+inline constexpr llvm::StringLiteral subBlockBindingExceptions[] = {
+    "aclshmem_barrier_all", "aclshmemx_barrier_all_vec"};
 static const llvm::DenseMap<llvm::StringRef, hivm::TCoreType> coreTypeMap = {
     {"aclshmem_barrier_all", hivm::TCoreType::CUBE_AND_VECTOR},
     {"aclshmemx_barrier_all_vec", hivm::TCoreType::VECTOR},
