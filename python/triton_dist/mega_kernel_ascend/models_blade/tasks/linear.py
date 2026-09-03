@@ -8,10 +8,16 @@
 import dataclasses
 from dataclasses import dataclass
 
+from triton import cdiv
+
 from ...core.config import ConfigBase
 from ...core.registry import registry
 from ...core.task_base import OpTask
 from ...kernels.matmul import matmul_compute, matmul_lmhead_compute
+
+# Rows are split across the cores the megakernel is launched with
+# (``ModelBuilder.run(block_dim=24)``).
+NUM_CORES = 24
 
 
 @dataclass
@@ -58,10 +64,40 @@ def mlp_fc2_config_factory(**kwargs) -> MLPFC2Config:
     return MLPFC2Config(**default)
 
 
+def default_tiling_strategy(m, n, l1m_block=64, l1n_block=256):
+    """Replicates DefaultTilingStrategy from register_matmul.cpp:21-43."""
+    tm = min(l1m_block, m)
+    if (n // l1n_block) > 24:
+        tn = ((n // 24 + 128 - 1) // 128) * 128
+    else:
+        tn = min(l1n_block, n)
+    tn = min(tn, n)
+    tilesN = cdiv(n, tn)
+    if 0 < tilesN <= 12:
+        tilesM = NUM_CORES // tilesN
+        maxTilesM = cdiv(m, l1m_block)
+        tilesM = min(tilesM, maxTilesM)
+        if tilesM > 0:
+            tm = cdiv(m, tilesM)
+            tm = min(tm, m)
+    else:
+        tilesM = cdiv(m, tm)
+    return tm, tn, tilesM, tilesN
+
+
 def codegen_linear(task: OpTask) -> str:
     config: LinearConfig = task.config
+    a = task.io_tensors[0][0]
+    b = task.io_tensors[0][1]
+    M, K = a.shape
+    _, N = b.shape
+
+    tm, tn, tilesM, tilesN = default_tiling_strategy(M, N)
+
     code = f"""
-matmul_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
+matmul_compute(ios, args, tileid, tilecnt, M={M}, N={N}, K={K},
+                TM={tm}, TN={tn}, tilesN={tilesN},
+                BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
                 BLOCK_SIZE_K={config.BLOCK_SIZE_K})
 """
     return code
