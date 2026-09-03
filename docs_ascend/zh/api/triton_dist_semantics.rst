@@ -64,7 +64,7 @@ Triton-distributed 使用 **生产者-消费者** 模型来实现计算与通信
 对称内存模型
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Triton-distributed-ascend 使用 **对称内存**（ACLSHMEM）进行跨秩通信：
+Triton-distributed-ascend 使用对称内存（ACLSHMEM）进行跨秩通信：
 
 - 所有处理单元（Processing Elements，PE）在相同的虚拟地址分配内存
 - ``symm_at(ptr, rank)``：将本地指针映射到另一个 PE 上的相应地址
@@ -208,6 +208,78 @@ GEMM + ReduceScatter 重叠
 - 屏障 → ACLSHMEM ``barrier_all()`` 或 ``barrier()``
 
 有关调试同步问题，请参见 :doc:`../developer-guide/kernel_debugging`。
+
+通信原语的运行时实现
+---------------------
+
+机制总表
+~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - 操作
+     - 底层机制
+   * - signal SET（P2P / MTE）
+     - 远端 GM 普通标量写 + cacheline 回写指令，非硬件原子、非 doorbell
+   * - signal ADD（P2P）
+     - 硬件原子加 + UB→GM DataCopy，在写端做 read-modify-write
+   * - signal（跨节点 ROCE）
+     - RDMA write + quiet，或 RDMA atomic
+   * - wait / wait_until
+     - 本地自旋忙等，每轮先失效 cacheline 再读
+   * - barrier
+     - 软件算法（集中式 pull），由 signal_set + spin 组合而成
+   * - UDMA
+     - 真 doorbell：填 WQE/SGE 到 SQ ring → 写 doorbell 寄存器
+
+signal / notify
+~~~~~~~~~~~~~~~
+
+SET 路径的实现是两步：
+
+1. 普通标量存储 ``*addr = val``；
+2. ``dcci_cacheline(addr)`` —— 把数据缓存刷回 GM，注释直言其目的是 "flush data cache to GM after signal to ensure it is visible to other ranks"。
+
+ADD 路径则要走一遍 UB：置值到 UB → 设置/等待 MTE3 标志 → 开启硬件原子加模式 → ``copy_ub2gm`` → 关闭原子模式。
+
+``aclshmem_<T>_p``（点写）的机制与 signal SET 同构：``aclshmem_ptr`` 求地址 + 标量存储 + cacheline 回写。
+
+wait 的轮询机制
+~~~~~~~~~~~~~~~
+
+六个比较谓词（``_eq`` / ``_ne`` / ``_gt`` / ``_ge`` / ``_lt`` / ``_le``）形态完全一致：
+
+.. code-block:: cpp
+
+   do { dcci_cacheline((__gm__ uint8_t *)sig_addr); } while (*sig_addr != cmp_val);
+
+没有硬件阻塞或中断机制，正确性完全依赖每轮循环打掉 L2 cacheline。``dcci_cacheline`` 内部用 ``DataCacheCleanAndInvalid``，前后各夹一条空的 ``__asm__ __volatile__("")`` 防止被编译器优化掉。
+
+这也解释了细粒度同步的一个特性：``dl.wait`` 是非消耗语义——它只轮询、不修改信号值，因此多个 waiter 等同一个槽是安全的。约束落在复位侧（谁负责把信号写回 0）。
+
+barrier_all 的实现
+~~~~~~~~~~~~~~~~~~~
+
+``aclshmem_barrier_all()`` 最终落到一个集中式 pull barrier：
+
+1. 每个 PE 只写自己的 flag（``signal_set``）；
+2. 然后通过 ``aclshmem_ptr(sync_pool, remote_pe)`` 直接自旋读对端的 flag——不需要对方主动 push；
+3. 工作按可用 Vector Core 数分摊，复杂度 O(N/K)。
+
+一个防死锁的关键细节：barrier 专用的等待谓词除了接受 ``== cmp_val``，还接受 ``== cmp_val + 1``，注释说明是 "in case when peer pe enters next barrier"——防止快的 PE 已经进入下一轮 barrier 导致慢的 PE 永远等不到。
+
+UDMA
+~~~~
+
+UDMA 不是一组新的 ``dl.*`` 操作，而是 host 初始化时选定的传输引擎。同一份 ``libshmem_device.putmem()`` 调用，在 MTE 与 UDMA 两种配置下走的是完全不同的底层路径。
+
+UDMA 的设备端发送流程是真正的 doorbell 机制：
+
+.. code-block:: text
+
+   QP fetch → slot 计算 → 填 SQE → 填 SGE → dcci_cachelines → 敲 doorbell 寄存器
 
 最佳实践
 --------------

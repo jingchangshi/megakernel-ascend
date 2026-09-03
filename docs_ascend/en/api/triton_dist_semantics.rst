@@ -64,7 +64,7 @@ The synchronization model is based on **signals** rather than barriers:
 Symmetric Memory Model
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Triton-distributed-ascend uses **symmetric memory** (ACLSHMEM) for cross-rank communication:
+Triton-distributed-ascend uses symmetric memory (ACLSHMEM) for cross-rank communication:
 
 - All PEs (Processing Elements) allocate memory at the same virtual address
 - ``symm_at(ptr, rank)``: Maps a local pointer to the corresponding address on another PE
@@ -208,6 +208,78 @@ On Ascend NPUs, synchronization primitives map to ACLSHMEM operations:
 - Barriers → ACLSHMEM ``barrier_all()`` or ``barrier()``
 
 For debugging synchronization issues, see :doc:`../developer-guide/kernel_debugging`.
+
+Runtime Implementation of Communication Primitives
+---------------------------------------------------
+
+Mechanism Summary
+~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Operation
+     - Underlying mechanism
+   * - signal SET (P2P / MTE)
+     - Remote GM ordinary scalar write + cacheline writeback instruction, not hardware atomic and not a doorbell
+   * - signal ADD (P2P)
+     - Hardware atomic add + UB→GM DataCopy, performing read-modify-write at the write end
+   * - signal (cross-node RoCE)
+     - RDMA write + quiet, or RDMA atomic
+   * - wait / wait_until
+     - Local spin busy-wait, invalidating the cacheline before each read
+   * - barrier
+     - Software algorithm (centralized pull), composed of signal_set + spin
+   * - UDMA
+     - True doorbell: fill WQE/SGE into the SQ ring → write the doorbell register
+
+signal / notify
+~~~~~~~~~~~~~~~
+
+The SET path consists of two steps:
+
+1. Ordinary scalar store ``*addr = val``;
+2. ``dcci_cacheline(addr)`` — flush the data cache back to GM. The comment explicitly states that this is to "flush data cache to GM after signal to ensure it is visible to other ranks".
+
+The ADD path goes through UB: place the value in UB → set/wait for the MTE3 flag → enable hardware atomic-add mode → ``copy_ub2gm`` → disable atomic mode.
+
+The mechanism of ``aclshmem_<T>_p`` (point write) is isomorphic to signal SET: ``aclshmem_ptr`` obtains the address, followed by a scalar store and cacheline writeback.
+
+Wait Polling Mechanism
+~~~~~~~~~~~~~~~~~~~~~~
+
+The six comparison predicates (``_eq`` / ``_ne`` / ``_gt`` / ``_ge`` / ``_lt`` / ``_le``) have the same form:
+
+.. code-block:: cpp
+
+   do { dcci_cacheline((__gm__ uint8_t *)sig_addr); } while (*sig_addr != cmp_val);
+
+There is no hardware blocking or interrupt mechanism; correctness depends entirely on invalidating the L2 cacheline on every loop iteration. ``dcci_cacheline`` internally uses ``DataCacheCleanAndInvalid``, with an empty ``__asm__ __volatile__("")`` before and after to prevent compiler optimization.
+
+This also explains a characteristic of fine-grained synchronization: ``dl.wait`` has non-consuming semantics—it only polls and does not modify the signal value, so multiple waiters on the same slot are safe. The constraint falls on the reset side (which party is responsible for writing the signal back to 0).
+
+barrier_all Implementation
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``aclshmem_barrier_all()`` ultimately uses a centralized pull barrier:
+
+1. Each PE writes only its own flag (``signal_set``);
+2. It then directly spin-reads the peer's flag via ``aclshmem_ptr(sync_pool, remote_pe)``—the peer does not need to actively push;
+3. Work is distributed across the available Vector Cores, with O(N/K) complexity.
+
+A key detail preventing deadlock: The barrier-specific wait predicate accepts not only ``== cmp_val`` but also ``== cmp_val + 1``. The comment explains that this is "in case when peer pe enters next barrier", preventing a fast PE that has already entered the next barrier from making a slow PE wait forever.
+
+UDMA
+~~~~
+
+UDMA is not a new set of ``dl.*`` operations; it is a transport engine selected during host initialization. The same ``libshmem_device.putmem()`` call takes completely different underlying paths under MTE and UDMA configurations.
+
+The UDMA device-side send flow is a true doorbell mechanism:
+
+.. code-block:: text
+
+   QP fetch → slot calculation → fill SQE → fill SGE → dcci_cachelines → ring the doorbell register
 
 Best Practices
 --------------

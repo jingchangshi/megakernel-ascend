@@ -178,9 +178,66 @@ if subblock_idx == 0:
 
 ---
 
-## 五、任务划分惯例
+## 五、对称堆运行时
 
-### 5.1 grid-stride 循环
+对称堆：所有 rank 上大小、相对布局一致的一段设备内存，堆内偏移在各 rank 间镜像对齐。对称张量：从对称堆分配出的普通 torch 张量，可直接参与运算和传参。二者的价值在于——任意 rank 都能用"本地偏移 + 目标 PE 堆基址"算出该张量在其他 rank 上的地址（见 5.3 `symm_at`），无需运行时地址交换即可跨卡读写。
+
+### 5.1 Host 端初始化
+
+Ascend 的对称堆初始化由用户代码直接调用 `shmem` Python 包完成（惯例 `import shmem as ash`），分五步：
+
+```python
+ash.set_conf_store_tls(False, "")                                  # 1. TLS 配置
+attributes = ash.InitAttr()                                        # 2. 构造初始化属性
+attributes.my_rank = rank
+attributes.n_ranks = world_size
+attributes.local_mem_size = 1024 * 1024 * 1024                     # 3. 对称堆大小
+attributes.ip_port = "tcp://127.0.0.1:8666"                        #    bootstrap 地址
+attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE  # 4. 传输引擎
+ash.aclshmem_init(attributes)                                      # 5. 初始化
+```
+
+传输引擎枚举：`MTE` / `SDMA` / `ROCE` / `UDMA`，对应四条不同的数据通路。
+
+### 5.2 对称张量分配
+
+```python
+peer_mem = ash.aclshmem_create_tensor(shape, dtype=torch.float16, device_id=rank)
+...
+ash.aclshmem_free_tensor(peer_mem)
+```
+
+内部流程是 `calc_nbytes` → `aclshmem_malloc` → `construct_tensor_from_ptr`，返回一个正常的 torch 张量，可以直接参与 PyTorch 运算与 kernel 传参。
+
+> 约束：`aclshmem_malloc` / `aclshmem_free` 必须在所有进程同步调用，且分配或释放相同大小的内存。
+
+### 5.3 symm_at 的远端地址解析（核心机制）
+
+答案：查表 + 偏移算术的混合方案，两者缺一不可。
+
+```cpp
+ACLSHMEM_DEVICE __gm__ void *aclshmem_ptr(__gm__ void *ptr, int pe)
+{
+    __gm__ aclshmem_device_host_state_t *device_state = aclshmemi_get_state();
+    ptrdiff_t offset = (uintptr_t)ptr - (uintptr_t)device_state->heap_base;
+    uintptr_t remote_ptr = (uintptr_t)device_state->p2p_device_heap_base[pe] + offset;
+    return (__gm__ void *)remote_ptr;
+}
+```
+
+三个步骤：
+
+1. 取设备状态；
+2. 用本地指针减去本地堆基址，回退到"对称偏移"；
+3. 加上目标 PE 的堆基址，得到远端地址。
+
+设备状态结构中有三套并行的基址表——`p2p_device_heap_base`、`rdma_device_heap_base`、`sdma_device_heap_base`，运行时按目标 PE 的传输方式位掩码选择使用哪一套。
+
+---
+
+## 六、任务划分惯例
+
+### 6.1 grid-stride 循环
 
 分布式 kernel 中的所有 tile 循环一律采用 grid-stride 形式：
 
@@ -194,7 +251,7 @@ for task_idx in range(pid, total_tasks, ncore):
 
 好处是任务数与核数解耦，尾块自动处理，不需要额外的边界判断。
 
-### 5.2 多维任务号的线性化
+### 6.2 多维任务号的线性化
 
 当任务空间是多维的（如 rank × head × d-block），先线性化再解包：
 
@@ -210,7 +267,7 @@ for task_idx in range(pid, total_prod_tasks, ncore):
 
 **注意最后一行**：`target_rank = (rank + rank_loop_id) % rank_size` 而不是直接用 `rank_loop_id`。如果所有卡都按 `0, 1, 2, ...` 的顺序访问目标，任意时刻所有卡都在打同一个 peer，造成 incast 热点。加上自己的 `rank` 做旋转后，各卡在同一时刻打向不同的 peer，链路并发度最大化。
 
-### 5.3 任务空间要先展平
+### 6.3 任务空间要先展平
 
 一条从实践中总结的规则：**不要只沿某一个维度分核。**
 
@@ -228,7 +285,7 @@ for wid in range(logical_core_id, total_work, n_role_cores):
 
 ---
 
-## 六、边界处理：用 mask 而非 padding
+## 七、边界处理：用 mask 而非 padding
 
 分布式 kernel 处理非对齐形状时一律用动态 mask，不做 padding：
 

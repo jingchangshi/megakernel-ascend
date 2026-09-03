@@ -90,6 +90,7 @@ API 文档涵盖六个主要部分：
    :hidden:
 
    architecture
+   DistributedOps
 
 .. toctree::
    :maxdepth: 1

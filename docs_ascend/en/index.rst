@@ -100,6 +100,7 @@ FAQ
    :hidden:
 
    architecture
+   DistributedOps
 
 .. toctree::
    :maxdepth: 1
