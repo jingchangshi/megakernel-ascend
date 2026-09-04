@@ -364,14 +364,20 @@ class ModelBuilder:
         Matches Ascend ``ops::matmul_lmhead(normOutput, lmHeadWeight)``.
         """
         del layer_id
+        M = a.shape[0]
+        N = b.shape[1]
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
-        assert output.shape == (a.shape[0], b.shape[1])
+        assert output.shape == (M, N)
+        from .tasks.linear import default_tiling_strategy
+        tm, tn, tilesM, tilesN = default_tiling_strategy(M, N)
         return self._register_op(
             "matmul_lmhead",
             [[a, b], [output]],
-            wire_op_name=op_name,
-            weight_input_indices={1},
+            wire_op_name = op_name,
+            extra_params = {"TM": tm, "TN": tn, "tilesN": tilesN},
+            weight_input_indices = {1},
+            external = True,
         )
 
     def build_lm_head(
