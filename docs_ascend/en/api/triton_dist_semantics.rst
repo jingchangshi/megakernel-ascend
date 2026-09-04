@@ -30,7 +30,7 @@ Triton-distributed uses a **producer-consumer** model for overlapping computatio
 
     # Producer: Transfer data and signal
     @triton.jit
-    def producer_kernel(...):
+    def overlap_kernel(...):
         # Transfer tile to shared buffer
         tl.store(remote_buffer_ptr + tile_offset, data)
         # Signal that tile is ready
@@ -38,7 +38,7 @@ Triton-distributed uses a **producer-consumer** model for overlapping computatio
 
     # Consumer: Wait for data and compute
     @triton.jit
-    def consumer_kernel(...):
+    def overlap_kernel(...):
         # Wait for tile to be ready
         token = tdl.wait(signal_ptr + tile_id, 1, "sys", "acquire")
         # Consume token to establish data dependency
@@ -170,21 +170,15 @@ Memory Hierarchy
 Ascend NPUs have a distinct memory hierarchy optimized for AI workloads:
 
 - **Global Memory (GM/HBM)**: Main device memory with high bandwidth
-- **UB (Unified Buffer)**: A local scratchpad/register-like memory used by the Vector Core (AIV) for element-wise, reduction, and vector operations. Size: 192 KB on Atlas 800T/I A2 series
-- **L0 Buffers**: Specialized, ultra-fast input and accumulation buffers dedicated to the Cube Core (AIC) for matrix multiplication:
-
-  - **L0A**: Input buffer A for matrix multiplication
-  - **L0B**: Input buffer B for matrix multiplication
-  - **L0C**: Accumulation buffer for matrix multiplication results
-
+- **L1 (Unified Buffer/UB)**: Local scratchpad memory for element-wise, reduction, and vector operations. Size: 192 KB on Atlas 800T/I A2 series
 - **Symmetric Memory**: Allocated via ACLSHMEM from Global Memory, accessible across PEs for distributed communication
 
 **Architecture Overview:**
 
-Each AI Core consists of one Cube Core (AIC) paired with two Vector Cores (AIV):
+Each AI Core consists of 1 Cube core paired with 2 Vector cores:
 
-- **Cube Core (AIC)**: Executes ``tl.dot`` operations using L0A, L0B, L0C buffers
-- **Vector Cores (AIV)**: Execute element-wise operations, reductions, and gather/scatter using the UB
+- **Cube core (AIC)**: Executes ``tl.dot`` matrix multiplication operations
+- **Vector cores (AIV)**: Execute element-wise operations, reductions, and gather/scatter using the UB
 
 When using symmetric memory for distributed operations:
 
@@ -195,7 +189,6 @@ When using symmetric memory for distributed operations:
 **Memory Constraints:**
 
 - UB size is limited (192 KB on A2 series, further reduced with doublebuffer enabled)
-- Tensor tail axis must be aligned: 32 bytes for Vector operations, 512 bytes for Cube+Vector operations
 - Use tiling to fit data within UB constraints
 
 Synchronization Implementation

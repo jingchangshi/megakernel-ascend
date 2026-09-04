@@ -28,17 +28,17 @@ Triton-distributed 使用 **生产者-消费者** 模型来实现计算与通信
 
 .. code-block:: python
 
-    # 生产者：传输数据并发送信号
+    # 生产者代码段：传输数据并发送信号
     @triton.jit
-    def producer_kernel(...):
+    def overlap_kernel(...):
         # 将块传输到共享缓冲区
         tl.store(remote_buffer_ptr + tile_offset, data)
         # 发出块已准备好的信号
         tdl.notify(signal_ptr, peer_rank, signal=tile_id, sig_op="set")
 
-    # 消费者：等待数据并计算
+    # 消费者代码段：等待数据并计算
     @triton.jit
-    def consumer_kernel(...):
+    def overlap_kernel(...):
         # 等待块准备好
         token = tdl.wait(signal_ptr + tile_id, 1, "sys", "acquire")
         # 消费令牌以建立数据依赖
@@ -52,19 +52,19 @@ Triton-distributed 使用 **生产者-消费者** 模型来实现计算与通信
 同步模型基于 **信号** 而不是屏障：
 
 - ``wait(ptr, n)``：等待直到 ptr 处的 n 个信号达到预期值
-- ``notify(ptr, rank, signal, sig_op)``：向特定秩发送信号
+- ``notify(ptr, rank, signal, sig_op)``：向特定 rank 发送信号
 - ``consume_token(value, token)``：在等待和内存访问之间建立数据依赖
 
-**关键见解**：与同步所有秩的全局屏障不同，基于信号的同步允许细粒度的块级协调。这使得：
+**关键见解**：与同步所有 rank 的全局屏障不同，基于信号的同步允许细粒度的块级协调。这使得：
 
 - 不同的块可以独立进行
 - 通信和计算之间的最大重叠
-- 避免"落后者效应"，即慢速秩阻塞所有人
+- 避免"木桶效应"，即慢卡阻塞所有人
 
 对称内存模型
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Triton-distributed-ascend 使用对称内存（ACLSHMEM）进行跨秩通信：
+Triton-distributed-ascend 使用对称内存（ACLSHMEM）进行跨 rank 通信：
 
 - 所有处理单元（Processing Elements，PE）在相同的虚拟地址分配内存
 - ``symm_at(ptr, rank)``：将本地指针映射到另一个 PE 上的相应地址
@@ -74,7 +74,8 @@ Triton-distributed-ascend 使用对称内存（ACLSHMEM）进行跨秩通信：
 
     # 直接访问远程 PE 的内存
     remote_ptr = tdl.symm_at(local_ptr, peer_pe)
-    tl.store(remote_ptr + offset, data)  # 写入对等方的内存
+    # 写入对等方的内存
+    tl.store(remote_ptr + offset, data)
 
 注意：在昇腾 NPU 上，对称内存由 ACLSHMEM 提供（参见 :doc:`shmem_host` 和 :doc:`shmem_device`）。
 
@@ -170,21 +171,15 @@ GEMM + ReduceScatter 重叠
 昇腾 NPU 具有针对 AI 工作负载优化的独特内存层次结构：
 
 - **全局内存（GM/HBM）**：主设备内存，具有高带宽
-- **UB（统一缓冲区）**：向量核心（AIV）使用的本地暂存/寄存器类内存，用于逐元素、归约和向量操作。大小：Atlas 800T/I A2 系列为 192 KB
-- **L0 缓冲区**：专用于立方核心（AIC）进行矩阵乘法的专用超快速输入和累加缓冲区：
-
-  - **L0A**：矩阵乘法的输入缓冲区 A
-  - **L0B**：矩阵乘法的输入缓冲区 B
-  - **L0C**：矩阵乘法结果的累加缓冲区
-
+- **L1（统一缓冲区/UB）**：本地暂存内存，用于逐元素、归约和向量操作。大小：Atlas 800T/I A2 系列为 192 KB
 - **对称内存**：通过 ACLSHMEM 从全局内存分配，可跨 PE 访问以进行分布式通信
 
 **架构概述：**
 
-每个 AI 核心由一个立方核心（AIC）和两个向量核心（AIV）组成：
+每个 aicore 由 1 个 Cube 核和 2 个 Vector 核组成：
 
-- **立方核心（AIC）**：使用 L0A、L0B、L0C 缓冲区执行 ``tl.dot`` 操作
-- **向量核心（AIV）**：使用 UB 执行逐元素操作、归约和聚集/分散
+- **Cube 核 (AIC)**：执行 ``tl.dot`` 矩阵乘法操作
+- **Vector 核 (AIV)**：使用 UB 执行逐元素操作、归约和聚集/分散
 
 当使用对称内存进行分布式操作时：
 
@@ -195,7 +190,6 @@ GEMM + ReduceScatter 重叠
 **内存约束：**
 
 - UB 大小有限（A2 系列为 192 KB，启用双缓冲时进一步减少）
-- 张量尾轴必须对齐：向量操作为 32 字节，立方+向量操作为 512 字节
 - 使用分块以适应 UB 约束内的数据
 
 同步实现
@@ -335,13 +329,13 @@ UDMA 的设备端发送流程是真正的 doorbell 机制：
             tile_id = (rank - step + world_size) % world_size
 
             if pid == tile_id:
-                # 将块发送到下一个秩
+                # 将块发送到下一个 rank
                 remote_ptr = tdl.symm_at(remote_data_ptr, send_rank)
                 data = tl.load(local_data_ptr + tile_id * TILE_SIZE)
                 tl.store(remote_ptr + tile_id * TILE_SIZE, data)
                 tdl.notify(signal_ptr, send_rank, signal=step, sig_op="set")
 
-            # 等待来自上一个秩的传入块
+            # 等待来自上一个 rank 的传入块
             token = tdl.wait(signal_ptr + step, 1, "sys", "acquire")
             recv_ptr = tdl.consume_token(remote_data_ptr, token)
             incoming_data = tl.load(recv_ptr + tile_id * TILE_SIZE)
@@ -357,20 +351,20 @@ UDMA 的设备端发送流程是真正的 doorbell 机制：
             recv_rank = (rank - 1 + world_size) % world_size
 
             # 确定在此步骤中发送哪个块
-            # 每个秩发送它刚刚完成归约的块
+            # 每个 rank 发送它刚刚完成归约的块
             send_tile_id = (rank - step + world_size) % world_size
 
             # 确定在此步骤中接收哪个块
             recv_tile_id = (rank - step - 1 + world_size) % world_size
 
             if pid == send_tile_id:
-                # 将归约后的块发送到下一个秩
+                # 将归约后的块发送到下一个 rank
                 remote_ptr = tdl.symm_at(remote_data_ptr, send_rank)
                 data = tl.load(local_data_ptr + send_tile_id * TILE_SIZE)
                 tl.store(remote_ptr + send_tile_id * TILE_SIZE, data)
                 tdl.notify(signal_ptr, send_rank, signal=step + world_size - 1, sig_op="set")
 
-            # 等待来自上一个秩的传入块
+            # 等待来自上一个 rank 的传入块
             token = tdl.wait(signal_ptr + step + world_size - 1, 1, "sys", "acquire")
             recv_ptr = tdl.consume_token(remote_data_ptr, token)
             incoming_data = tl.load(recv_ptr + recv_tile_id * TILE_SIZE)

@@ -86,3 +86,6 @@ tmp*
 
 # Sphinx build output for the Ascend docs
 docs_ascend/_build/
+
+# Wrangler cache
+.wrangler/

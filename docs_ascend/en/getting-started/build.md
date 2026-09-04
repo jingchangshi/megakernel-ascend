@@ -4,7 +4,45 @@ This page builds Triton-distributed-ascend and its two native dependencies. It a
 have already completed [Installation](installation.md), including sourcing CANN's
 `set_env.sh`.
 
-There are four steps, in order:
+## Quick Build with Makefile (Recommended)
+
+The provided Makefile automates the entire build process. From the repository root:
+
+```bash
+# 1. Check your environment
+make env
+
+# 2. Install Python dependencies
+make deps
+
+# 3. Build everything (submodules, shmem, and triton)
+make all
+
+# 4. Install the shmem wheel
+pip install 3rdparty/shmem/dist/*.whl
+```
+
+The Makefile handles submodule initialization, shmem compilation, and triton build with the
+correct flags. By default, triton downloads a compatible prebuilt LLVM automatically. The
+`make env` command shows you exactly what is configured and what is missing.
+
+If you need a custom LLVM (rare), build it first with `make llvm`, then pass it to the
+main build:
+
+```bash
+make llvm
+make all LLVM_SYSPATH=$(pwd)/llvm-install
+```
+
+Run `make help` for a full list of targets and configuration variables.
+
+```{note}
+The Makefile automatically sources CANN's `set_env.sh` for each build step.
+```
+
+## Manual Build Steps
+
+If you prefer manual control or need to customize the build, follow the four steps below:
 
 1. Build LLVM (optional, only when no compatible prebuilt LLVM is available)
 2. Build Triton-distributed-ascend
