@@ -253,7 +253,7 @@ def kernel_qkv_fuse_a2a_block_flat(
                 token = dl.wait(
                     signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                     1,
-                    "gpu",
+                    "sys",
                     "acquire",
                     waitValue=1,
                 )
@@ -494,7 +494,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
                     token = dl.wait(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
-                        "gpu",
+                        "sys",
                         "acquire",
                         waitValue=1,
                     )
@@ -749,7 +749,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                     token = dl.wait(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
-                        "gpu",
+                        "sys",
                         "acquire",
                         waitValue=1,
                     )

@@ -23,7 +23,7 @@ wait
 
    :param barrierPtrs: Pointer or tensor of pointers to barrier locations in memory
    :param numBarriers: Number of barriers to wait on
-   :param scope: Memory scope (note: triton-distributed-ascend does not currently support scope variations)
+   :param scope: Memory scope. Ascend currently only supports scope ``"sys"``; other parameter values are auto-promoted to ``"sys"``.
    :param semantic: Memory semantic/ordering (e.g., ``"acquire"``, ``"relaxed"``)
    :param waitValue: Value to wait for at the barrier location (default: 1)
    :returns: int32 tensor indicating completion status
@@ -33,7 +33,7 @@ wait
    .. code-block:: python
 
       # Wait on a barrier with acquire semantics
-      status = tdl.wait(barrier_ptr, num_barriers=1, scope="", semantic="acquire", waitValue=1)
+      status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
 
    **Source:** ``python/triton_dist/language/distributed_ops.py:58-85``
 
@@ -124,7 +124,7 @@ notify
    :param rank: Target rank to notify
    :param signal: Signal value to send (default: 1)
    :param sig_op: Signal operation type (default: ``"set"``)
-   :param comm_scope: Communication scope (default: ``"inter_node"``)
+   :param comm_scope: Communication scope. Ascend currently ignores this parameter; the actual path is automatically selected by ACLSHMEM based on the target rank and runtime topology.
    :returns: Void tensor (operation has side effects but no return value)
 
    **Signal operations:**
@@ -153,7 +153,7 @@ notify
       # Notify rank 2 by incrementing signal
       tdl.notify(signal_ptr, rank=2, signal=1, sig_op="add", comm_scope="intra_node")
 
-   **Source:** ``python/triton_dist/language/distributed_ops.py:120-146``
+   **Source:** ``python/triton_dist/language/distributed_ops.py:120-147``
 
 External Library Calls
 ----------------------

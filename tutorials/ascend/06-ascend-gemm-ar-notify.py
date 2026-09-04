@@ -123,7 +123,7 @@ def kernel_gemm_allreduce_notify_wait_pull(
                 dl.notify(
                     signal_mem_ptr + global_signal_id * rank_size * SIGNAL_STRIDE +
                     rank * SIGNAL_STRIDE,
-                    consumer
+                    consumer,
                 )
 
         comm_problem_size_m = actual_loop_num_per_comm * BLOCK_SIZE_M
@@ -164,7 +164,7 @@ def kernel_gemm_allreduce_notify_wait_pull(
                     remote_signal_ptr + global_signal_id* rank_size * SIGNAL_STRIDE +
                     target_rank * SIGNAL_STRIDE,
                     1,
-                    "gpu",
+                    "sys",
                     "acquire",
                     waitValue=1,
                 )

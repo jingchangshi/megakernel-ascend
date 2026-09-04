@@ -73,7 +73,7 @@ def _consumer_kernel(data_ptr, signal_ptr, output_ptr, rank, world_size):
         num_barriers = world_size - 1  # Wait for all producers
         barrier_ptrs = signal_ptr
         token = dl.wait(
-            barrier_ptrs, num_barriers, scope="gpu", semantic="acquire", waitValue=1
+            barrier_ptrs, num_barriers, scope="sys", semantic="acquire", waitValue=1
         )
         data_ptr = dl.consume_token(data_ptr, token)
         # Read data from all producers
@@ -112,7 +112,7 @@ def _consumer_set_add_kernel(
         token = dl.wait(
             signal_ptr,
             num_barriers,
-            scope="gpu",
+            scope="sys",
             semantic="acquire",
             waitValue=waitValue,
         )

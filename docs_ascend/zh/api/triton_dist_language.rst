@@ -23,7 +23,7 @@ wait
 
    :param barrierPtrs: 指向内存中屏障位置的指针或指针张量
    :param numBarriers: 需要等待的屏障数量
-   :param scope: 内存作用域（注意：triton-distributed-ascend 目前不支持作用域变体）
+   :param scope: 内存作用域。当前 Ascend 仅支持作用域 ``"sys"``，scope 参数的其他取值会被自动提升为 ``"sys"``
    :param semantic: 内存语义/顺序（例如 ``"acquire"``、``"relaxed"``）
    :param waitValue: 在屏障位置等待的值（默认：1）
    :returns: 表示完成状态的 int32 张量
@@ -33,7 +33,7 @@ wait
    .. code-block:: python
 
       # 使用 acquire 语义等待屏障
-      status = tdl.wait(barrier_ptr, num_barriers=1, scope="", semantic="acquire", waitValue=1)
+      status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
 
    **源文件：** ``python/triton_dist/language/distributed_ops.py:58-85``
 
@@ -123,7 +123,7 @@ notify
    :param rank: 要通知的目标 rank
    :param signal: 要发送的信号值（默认：1）
    :param sig_op: 信号操作类型（默认：``"set"``）
-   :param comm_scope: 通信作用域（默认：``"inter_node"``）
+   :param comm_scope: 通信作用域。当前 Ascend 忽略该参数；实际路径由 ACLSHMEM 根据目标 rank 及运行时拓扑自动选择。
    :returns: 空张量（操作有副作用但无返回值）
 
    **信号操作：**
@@ -152,7 +152,7 @@ notify
       # 通过递增信号通知 rank 2
       tdl.notify(signal_ptr, rank=2, signal=1, sig_op="add", comm_scope="intra_node")
 
-   **源文件：** ``python/triton_dist/language/distributed_ops.py:120-146``
+   **源文件：** ``python/triton_dist/language/distributed_ops.py:120-147``
 
 外部库调用
 ----------

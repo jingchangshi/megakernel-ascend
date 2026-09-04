@@ -45,7 +45,7 @@ local_ptr = peer_mem_ptr                     # 等价，推荐
 **规则 3：前面有 `dl.wait` 时必须经过 `dl.consume_token`**
 
 ```python
-token = dl.wait(sig_ptr, 1, "npu", "acquire")
+token = dl.wait(sig_ptr, 1, "sys", "acquire")
 data_ptr = dl.consume_token(data_ptr, token)     # 不能省略
 data = tl.load(data_ptr + offs, mask=mask)
 ```
@@ -127,7 +127,7 @@ c_temp = tl.load(remote_ptrs)  # 从 buffer 读，无需 mask
 `dl.wait` 返回一个 `token`，必须通过 `dl.consume_token(ptr, token)` 把它"注入"到后续要访问的数据指针上：
 
 ```python
-token = dl.wait(sig_ptr, 1, "npu", "acquire")
+token = dl.wait(sig_ptr, 1, "sys", "acquire")
 data_ptr = dl.consume_token(data_ptr, token)
 data = tl.load(data_ptr + offs, mask=mask)
 ```

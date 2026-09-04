@@ -170,7 +170,7 @@ def kernel_hccl_transpose_a2a(
             token = dl.wait(
                 signal_mem_ptr + r * signal_rank_stride + chunk_id * signal_slot_stride,
                 1,
-                "gpu",
+                "sys",
                 "acquire",
                 waitValue=1,
             )

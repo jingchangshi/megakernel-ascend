@@ -240,7 +240,7 @@ def kernel_moe_a2a_dispatch_inline_offsets_consumer_local_bypass(
                     else:
                         if tile_id < MAX_N_TILES and n0 < count:
                             slot = ((src_rank * E + local_expert) * MAX_N_TILES + tile_id) * 8
-                            token = dl.wait(signal_mem_ptr + slot, 1, "gpu", "acquire", waitValue=signal_val)
+                            token = dl.wait(signal_mem_ptr + slot, 1, "sys", "acquire", waitValue=signal_val)
                             local_peer = dl.consume_token(dl.symm_at(peer_mem_ptr, rank), token)
                             # Keep the acquire dependency live. The remote tile is
                             # already in out_ptr, so no full peer_mem -> out copy.

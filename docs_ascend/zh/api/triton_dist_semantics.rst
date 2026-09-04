@@ -40,7 +40,7 @@ Triton-distributed 使用 **生产者-消费者** 模型来实现计算与通信
     @triton.jit
     def consumer_kernel(...):
         # 等待块准备好
-        token = tdl.wait(signal_ptr + tile_id, 1)
+        token = tdl.wait(signal_ptr + tile_id, 1, "sys", "acquire")
         # 消费令牌以建立数据依赖
         data_ptr = tdl.consume_token(data_ptr, token)
         # 现在可以安全地对块进行计算
@@ -147,11 +147,11 @@ GEMM + ReduceScatter 重叠
 .. code-block:: python
 
     # 没有 consume_token：编译器可能在 wait 之前重新排序 load
-    token = tdl.wait(signal_ptr, 1)
+    token = tdl.wait(signal_ptr, 1, "sys", "acquire")
     data = tl.load(data_ptr)  # 错误：可能在 wait 之前执行！
 
     # 使用 consume_token：显式依赖
-    token = tdl.wait(signal_ptr, 1)
+    token = tdl.wait(signal_ptr, 1, "sys", "acquire")
     data_ptr = tdl.consume_token(data_ptr, token)  # 建立依赖关系
     data = tl.load(data_ptr)  # 保证在 wait 之后执行
 
@@ -342,7 +342,7 @@ UDMA 的设备端发送流程是真正的 doorbell 机制：
                 tdl.notify(signal_ptr, send_rank, signal=step, sig_op="set")
 
             # 等待来自上一个秩的传入块
-            token = tdl.wait(signal_ptr + step, 1)
+            token = tdl.wait(signal_ptr + step, 1, "sys", "acquire")
             recv_ptr = tdl.consume_token(remote_data_ptr, token)
             incoming_data = tl.load(recv_ptr + tile_id * TILE_SIZE)
 
@@ -371,7 +371,7 @@ UDMA 的设备端发送流程是真正的 doorbell 机制：
                 tdl.notify(signal_ptr, send_rank, signal=step + world_size - 1, sig_op="set")
 
             # 等待来自上一个秩的传入块
-            token = tdl.wait(signal_ptr + step + world_size - 1, 1)
+            token = tdl.wait(signal_ptr + step + world_size - 1, 1, "sys", "acquire")
             recv_ptr = tdl.consume_token(remote_data_ptr, token)
             incoming_data = tl.load(recv_ptr + recv_tile_id * TILE_SIZE)
 
