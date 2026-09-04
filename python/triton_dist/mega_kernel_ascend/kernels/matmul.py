@@ -53,7 +53,50 @@ def matmul_compute(ios, args, tileid, tilecnt, M: tl.constexpr, N: tl.constexpr,
 
 
 @triton.jit
-def matmul_lmhead_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
-                          BLOCK_SIZE_K: tl.constexpr):
-    """Blade lm_head matmul tile compute (small-M path). Body placeholder."""
-    _ = tileid + tilecnt
+def matmul_lmhead_compute(
+    ios, 
+    args, 
+    tileid, 
+    tilecnt, 
+    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, 
+    TM: tl.constexpr, TN: tl.constexpr, tilesN: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr
+):
+    """
+    Matmul Kernel using 2D Tile ID scheduling.
+    Each tileid maps to a specific (pid_m, pid_n) block.
+    Computes: Output[M, N] = A[M, K] @ B[K, N]
+    """
+    
+    a_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+    b_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+    c_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+
+    tile_m = tileid // tilesN
+    tile_n = tileid % tilesN
+    row_start = tile_m * TM
+    col_start = tile_n * TN
+
+    for i in range(0, TM, BLOCK_SIZE_M):
+        row_offs = row_start + i + tl.arange(0, BLOCK_SIZE_M)
+        row_mask = (row_offs < M) & (row_offs < row_start + TM)
+        for j in range(0, TN, BLOCK_SIZE_N):
+            col_offs = col_start + j + tl.arange(0, BLOCK_SIZE_N)
+            col_mask = (col_offs < (col_start + TN)) & (col_offs < N)
+            mask = row_mask[:, None] & col_mask[None, :]
+
+            acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+            for k in range(0, K, BLOCK_SIZE_K):
+                k_offs = k + tl.arange(0, BLOCK_SIZE_K)
+                k_mask = k_offs < K
+
+                a_mask = row_mask[:, None] & k_mask[None, :]
+                b_mask = k_mask[:, None] & col_mask[None, :]
+
+                a = tl.load(a_ptr + row_offs[:, None] * K + k_offs[None, :], mask=a_mask, other=0.0)
+                b = tl.load(b_ptr + k_offs[:, None] * N + col_offs[None, :], mask=b_mask, other=0.0)
+
+                acc += tl.dot(a, b)
+
+            tl.store(c_ptr + row_offs[:, None] * N + col_offs[None, :], acc.to(tl.bfloat16), mask=mask)

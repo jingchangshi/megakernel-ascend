@@ -146,9 +146,19 @@ matmul_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M={config.BLOCK_SIZE_M}, B
 
 def codegen_matmul_lmhead(task: OpTask) -> str:
     config: LinearConfig = task.config
+    a_tensor = task.io_tensors[0][0]
+    b_tensor = task.io_tensors[0][1]
+    M = a_tensor.shape[0]
+    K = a_tensor.shape[1]
+    N = b_tensor.shape[1]
+    TM = task.extra_params.get("TM")
+    TN = task.extra_params.get("TN")
+    tilesN = task.extra_params.get("tilesN")
     code = f"""
-matmul_lmhead_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M={config.BLOCK_SIZE_M},
-                      BLOCK_SIZE_N={config.BLOCK_SIZE_N}, BLOCK_SIZE_K={config.BLOCK_SIZE_K})
+matmul_lmhead_compute(ios, args, tileid, tilecnt, M={M}, N={N}, K={K},
+                       TM={TM}, TN={TN}, tilesN={tilesN},
+                       BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
+                       BLOCK_SIZE_K={config.BLOCK_SIZE_K})
 """
     return code
 
