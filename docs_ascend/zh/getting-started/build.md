@@ -3,7 +3,43 @@
 本页介绍如何构建 Triton-distributed-ascend 及其两个原生依赖项。假设你已经完成
 [安装](installation.md)，包括 source CANN 的 `set_env.sh`。
 
-构建共分四步，按顺序执行：
+## 使用 Makefile 快速构建（推荐）
+
+提供的 Makefile 可以自动化整个构建流程。在仓库根目录运行：
+
+```bash
+# 1. 检查你的环境
+make env
+
+# 2. 安装 Python 依赖
+make deps
+
+# 3. 构建所有内容（子模块、shmem 和 triton）
+make all
+
+# 4. 安装 shmem wheel 包
+pip install 3rdparty/shmem/dist/*.whl
+```
+
+Makefile 会处理子模块初始化、shmem 编译以及使用正确标志构建 triton。默认情况下，
+triton 会自动下载兼容的预编译 LLVM。`make env` 命令会准确显示已配置的内容和缺少的内容。
+
+如果需要自定义 LLVM（很少见），先用 `make llvm` 构建，然后传递给主构建：
+
+```bash
+make llvm
+make all LLVM_SYSPATH=$(pwd)/llvm-install
+```
+
+运行 `make help` 可查看完整的目标列表和配置变量。
+
+```{note}
+Makefile 会自动为每个构建步骤 source CANN 的 `set_env.sh`。
+```
+
+## 手动构建步骤
+
+如果你希望手动控制或需要自定义构建，请按以下四个步骤操作：
 
 1. 构建 LLVM（可选，仅当没有兼容的预编译 LLVM 时）
 2. 构建 Triton-distributed-ascend
