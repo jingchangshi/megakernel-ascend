@@ -69,8 +69,8 @@ class TaskBaseInfo:
         self.TILE_COUNT_OFFSET = tl.constexpr(4)
         self.TASK_MODE_OFFSET = tl.constexpr(6)
         self.SCOREBOARD_PTR_OFFSET = tl.constexpr(8)
-        self.DATA_PTR_OFFSET = tl.constexpr(12)
-        self.DEPEND_INFO_OFFSET = tl.constexpr(16)
+        self.DATA_PTR_OFFSET = tl.constexpr(16)
+        self.DEPEND_INFO_OFFSET = tl.constexpr(24)
 
     @triton.jit
     def get_opId(self):
@@ -168,8 +168,7 @@ class Scoreboard:
 
     @triton.jit
     def get_status(self):
-        # TODO: flush all cacheline is not suitable
-        dl.ascend.dcci(self.v_ref + self.DFX_STATUS_OFFSET, tl.constexpr(1), tl.constexpr(0))
+        dl.ascend.dcci(self.v_ref + self.DFX_STATUS_OFFSET, SINGLE_CACHE_LINE, CACHELINE_OUT)
         return tl.load((self.v_ref.to(tl.uint64) + self.DFX_STATUS_OFFSET).to(tl.pointer_type(tl.uint32))).to(tl.uint32)
 
     @triton.jit
