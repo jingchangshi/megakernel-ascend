@@ -41,7 +41,7 @@ def notify_kernel(signal_ptr, rank):
         # Send signal notification to rank 0: set 1
         dl.notify(
             signal_ptr, 0,
-            signal=1, sig_op="set", comm_scope="intra_node",
+            signal=1, sig_op="set"
         )
 
 @triton.jit
@@ -50,7 +50,7 @@ def wait_kernel(signal_ptr, world_size):
         # Wait for notifications from all other ranks (barrier scans in 64-byte stride)
         token = dl.wait(
             signal_ptr, world_size - 1,
-            scope="gpu", _semantic="acquire", waitValue=1,
+            scope="sys", semantic="acquire", waitValue=1,
         )
         data_ptr = dl.consume_token(signal_ptr, token)
 ```

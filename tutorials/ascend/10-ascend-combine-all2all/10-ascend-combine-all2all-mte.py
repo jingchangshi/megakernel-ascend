@@ -208,7 +208,7 @@ def kernel_mte_combine_exchange(
                             token = dl.wait(
                                 signal_mem_ptr + signal_slot,
                                 1,
-                                "gpu",
+                                "sys",
                                 "acquire",
                                 waitValue=signal_val,
                             )

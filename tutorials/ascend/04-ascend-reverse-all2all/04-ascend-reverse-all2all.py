@@ -117,7 +117,7 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + num_blocks_d * H * rank * SIGNAL_STRIDE
                     + tmp * SIGNAL_STRIDE,
                     1,
-                    "gpu",
+                    "sys",
                     "acquire",
                     waitValue=0,
                 )
@@ -167,7 +167,7 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + num_blocks_d * H * r * SIGNAL_STRIDE
                     + tmp * SIGNAL_STRIDE,
                     1,
-                    "gpu",
+                    "sys",
                     "acquire",
                 )
                 local_peer_ptr = dl.consume_token(local_peer_ptr, token)

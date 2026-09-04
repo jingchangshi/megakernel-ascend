@@ -45,7 +45,7 @@ The computation result of `symm_at(p, my_rank)` is `p` itself (local base addres
 **Rule 3: Must go through `dl.consume_token` when preceded by `dl.wait`**
 
 ```python
-token = dl.wait(sig_ptr, 1, "npu", "acquire")
+token = dl.wait(sig_ptr, 1, "sys", "acquire")
 data_ptr = dl.consume_token(data_ptr, token)     # Cannot omit
 data = tl.load(data_ptr + offs, mask=mask)
 ```
@@ -127,7 +127,7 @@ At this point, the real output boundary is guaranteed by `c_mask` when finally w
 `dl.wait` returns a `token`, which must be "injected" into subsequently accessed data pointer through `dl.consume_token(ptr, token)`:
 
 ```python
-token = dl.wait(sig_ptr, 1, "npu", "acquire")
+token = dl.wait(sig_ptr, 1, "sys", "acquire")
 data_ptr = dl.consume_token(data_ptr, token)
 data = tl.load(data_ptr + offs, mask=mask)
 ```

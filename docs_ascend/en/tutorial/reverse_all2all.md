@@ -86,14 +86,14 @@ This allows each Vector Core to independently act as a Producer or Consumer, max
 Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), the Reverse All2All kernel uses **fine-grained per-task signal synchronization**:
 
 **Producer side:**
-1. `dl.wait(remote_signal_ptr, 1, "gpu", "acquire", waitValue=0)` — Wait for the target rank's signal slot to be cleared (value == 0), indicating the target rank's consumer has finished reading the previous buffer
+1. `dl.wait(remote_signal_ptr, 1, "sys", "acquire", waitValue=0)` — Wait for the target rank's signal slot to be cleared (value == 0), indicating the target rank's consumer has finished reading the previous buffer
 2. `dl.consume_token(remote_ptr, token)` — Enforce dependency, ensuring remote writes only occur after wait completes
 3. `tl.store(remote_ptr + offset, data, mask=mask)` — Write data to remote symmetric memory
 4. `libshmem_device.fence()` — Ensure all remote writes are visible before sending notification
 5. `dl.notify(signal_mem_ptr, target_rank)` — Notify target rank that data is available
 
 **Consumer side:**
-1. `dl.wait(signal_mem_ptr, 1, "gpu", "acquire")` — Wait for signal from source rank (data available)
+1. `dl.wait(signal_mem_ptr, 1, "sys", "acquire")` — Wait for signal from source rank (data available)
 2. `dl.consume_token(local_peer_ptr, token)` — Enforce dependency, ensuring local reads only occur after wait completes
 3. `tl.load(local_peer_ptr + offset, mask=mask)` — Read data from local symmetric memory
 4. `tl.store(output_ptr + offset, data, mask=mask)` — Write to output tensor
@@ -196,7 +196,7 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + buffer_id * num_blocks_d * H * rank_size * 8
                     + num_blocks_d * H * rank * 8
                     + tmp * 8,
-                    1, "gpu", "acquire", waitValue=0,
+                    1, "sys", "acquire", waitValue=0,
                 )
                 remote_ptr_dummy = dl.consume_token(remote_ptr, token)
 
@@ -254,7 +254,7 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + buffer_id * num_blocks_d * H * rank_size * 8
                     + num_blocks_d * H * r * 8
                     + tmp * 8,
-                    1, "gpu", "acquire",
+                    1, "sys", "acquire",
                 )
                 local_peer_ptr = dl.consume_token(local_peer_ptr, token)
                 peer_data = tl.load(local_peer_ptr + peer_offs_read, mask=mask, other=0.0)
@@ -620,7 +620,7 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
             signal_mem_ptr + region_b_base
             + (buffer_id * tasks_per_block + task_idx) * SIG_STRIDE
         )
-        token = dl.wait(self_sig_ptr, 1, "gpu", "acquire", waitValue=0)
+        token = dl.wait(self_sig_ptr, 1, "sys", "acquire", waitValue=0)
         store_ptr = dl.consume_token(peer_mem_ptr, token)
 
         # Step 2: Load local data and write to symmetric memory
@@ -665,7 +665,7 @@ if global_vec_id % 2 == 1:
                 signal_mem_ptr + region_b_base
                 + (buffer_id * tasks_per_block + tmp) * SIG_STRIDE
             )
-            token = dl.wait(self_sig_ptr, 1, "gpu", "acquire")
+            token = dl.wait(self_sig_ptr, 1, "sys", "acquire")
             load_ptr = dl.consume_token(peer_mem_ptr, token)
             peer_offs_read = ( ... )  # Double buffer address
             peer_data = tl.load(load_ptr + peer_offs_read, mask=mask, other=0.0)
@@ -674,7 +674,7 @@ if global_vec_id % 2 == 1:
             remote_sig_ptr = (
                 signal_mem_ptr + (global_id_s * rank_size + r) * SIG_STRIDE
             )
-            token = dl.wait(remote_sig_ptr, 1, "gpu", "acquire")
+            token = dl.wait(remote_sig_ptr, 1, "sys", "acquire")
             load_ptr = dl.consume_token(peer_mem_ptr, token)
             peer_offs_read = ( ... )  # Bulk address
             peer_data = tl.load(load_ptr + peer_offs_read, mask=mask, other=0.0)

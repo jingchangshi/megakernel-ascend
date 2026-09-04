@@ -40,7 +40,7 @@ Triton-distributed uses a **producer-consumer** model for overlapping computatio
     @triton.jit
     def consumer_kernel(...):
         # Wait for tile to be ready
-        token = tdl.wait(signal_ptr + tile_id, 1)
+        token = tdl.wait(signal_ptr + tile_id, 1, "sys", "acquire")
         # Consume token to establish data dependency
         data_ptr = tdl.consume_token(data_ptr, token)
         # Now safe to compute on the tile
@@ -147,11 +147,11 @@ The ``consume_token`` primitive establishes explicit data dependencies:
 .. code-block:: python
 
     # Without consume_token: compiler might reorder load before wait
-    token = tdl.wait(signal_ptr, 1)
+    token = tdl.wait(signal_ptr, 1, "sys", "acquire")
     data = tl.load(data_ptr)  # BUG: might execute before wait!
 
     # With consume_token: explicit dependency
-    token = tdl.wait(signal_ptr, 1)
+    token = tdl.wait(signal_ptr, 1, "sys", "acquire")
     data_ptr = tdl.consume_token(data_ptr, token)  # Establishes dependency
     data = tl.load(data_ptr)  # Guaranteed to execute after wait
 
@@ -342,7 +342,7 @@ Here's a conceptual example of how tile-centric semantics enable efficient ring 
                 tdl.notify(signal_ptr, send_rank, signal=step, sig_op="set")
 
             # Wait for incoming tile from previous rank
-            token = tdl.wait(signal_ptr + step, 1)
+            token = tdl.wait(signal_ptr + step, 1, "sys", "acquire")
             recv_ptr = tdl.consume_token(remote_data_ptr, token)
             incoming_data = tl.load(recv_ptr + tile_id * TILE_SIZE)
 
@@ -371,7 +371,7 @@ Here's a conceptual example of how tile-centric semantics enable efficient ring 
                 tdl.notify(signal_ptr, send_rank, signal=step + world_size - 1, sig_op="set")
 
             # Wait for incoming tile from previous rank
-            token = tdl.wait(signal_ptr + step + world_size - 1, 1)
+            token = tdl.wait(signal_ptr + step + world_size - 1, 1, "sys", "acquire")
             recv_ptr = tdl.consume_token(remote_data_ptr, token)
             incoming_data = tl.load(recv_ptr + recv_tile_id * TILE_SIZE)
 

@@ -86,14 +86,14 @@ kernel_hccl_reverse_a2a_pipelined[vec_num, 1, 1](...)
 与基于 barrier 的同步（`barrier_all()` / `barrier_all_vec()`）不同，Reverse All2All kernel 使用 **细粒度 per-task 信号同步**：
 
 **Producer 端：**
-1. `dl.wait(remote_signal_ptr, 1, "gpu", "acquire", waitValue=0)` —— 等待目标 rank 的信号槽被清零（值 == 0），表示目标 rank 的 consumer 已读完上一个 buffer
+1. `dl.wait(remote_signal_ptr, 1, "sys", "acquire", waitValue=0)` —— 等待目标 rank 的信号槽被清零（值 == 0），表示目标 rank 的 consumer 已读完上一个 buffer
 2. `dl.consume_token(remote_ptr, token)` —— 强制依赖生效，使远程写入仅在 wait 完成后发生
 3. `tl.store(remote_ptr + offset, data, mask=mask)` —— 将数据写入远端对称内存
 4. `libshmem_device.fence()` —— 确保所有远程写入在发送通知前可见
 5. `dl.notify(signal_mem_ptr, target_rank)` —— 通知目标 rank 数据可用
 
 **Consumer 端：**
-1. `dl.wait(signal_mem_ptr, 1, "gpu", "acquire")` —— 等待来自源 rank 的信号（数据可用）
+1. `dl.wait(signal_mem_ptr, 1, "sys", "acquire")` —— 等待来自源 rank 的信号（数据可用）
 2. `dl.consume_token(local_peer_ptr, token)` —— 强制依赖生效，使本地读取仅在 wait 完成后发生
 3. `tl.load(local_peer_ptr + offset, mask=mask)` —— 从本地对称内存读取数据
 4. `tl.store(output_ptr + offset, data, mask=mask)` —— 写入输出 tensor
@@ -196,7 +196,7 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + buffer_id * num_blocks_d * H * rank_size * 8
                     + num_blocks_d * H * rank * 8
                     + tmp * 8,
-                    1, "gpu", "acquire", waitValue=0,
+                    1, "sys", "acquire", waitValue=0,
                 )
                 remote_ptr_dummy = dl.consume_token(remote_ptr, token)
 
@@ -254,7 +254,7 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + buffer_id * num_blocks_d * H * rank_size * 8
                     + num_blocks_d * H * r * 8
                     + tmp * 8,
-                    1, "gpu", "acquire",
+                    1, "sys", "acquire",
                 )
                 local_peer_ptr = dl.consume_token(local_peer_ptr, token)
                 peer_data = tl.load(local_peer_ptr + peer_offs_read, mask=mask, other=0.0)
@@ -618,7 +618,7 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
             signal_mem_ptr + region_b_base
             + (buffer_id * tasks_per_block + task_idx) * SIG_STRIDE
         )
-        token = dl.wait(self_sig_ptr, 1, "gpu", "acquire", waitValue=0)
+        token = dl.wait(self_sig_ptr, 1, "sys", "acquire", waitValue=0)
         store_ptr = dl.consume_token(peer_mem_ptr, token)
 
         # Step 2: 加载本地数据并写入对称内存
@@ -662,7 +662,7 @@ if global_vec_id % 2 == 1:
                 signal_mem_ptr + region_b_base
                 + (buffer_id * tasks_per_block + tmp) * SIG_STRIDE
             )
-            token = dl.wait(self_sig_ptr, 1, "gpu", "acquire")
+            token = dl.wait(self_sig_ptr, 1, "sys", "acquire")
             load_ptr = dl.consume_token(peer_mem_ptr, token)
             peer_offs_read = ( ... )  # 双缓冲地址
             peer_data = tl.load(load_ptr + peer_offs_read, mask=mask, other=0.0)
@@ -671,7 +671,7 @@ if global_vec_id % 2 == 1:
             remote_sig_ptr = (
                 signal_mem_ptr + (global_id_s * rank_size + r) * SIG_STRIDE
             )
-            token = dl.wait(remote_sig_ptr, 1, "gpu", "acquire")
+            token = dl.wait(remote_sig_ptr, 1, "sys", "acquire")
             load_ptr = dl.consume_token(peer_mem_ptr, token)
             peer_offs_read = ( ... )  # 整块地址
             peer_data = tl.load(load_ptr + peer_offs_read, mask=mask, other=0.0)
