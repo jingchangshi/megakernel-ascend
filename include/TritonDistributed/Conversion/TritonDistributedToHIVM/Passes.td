@@ -17,9 +17,6 @@ def ConvertTritonDistributedToHIVM : Pass<"convert-triton-distributed-to-hivm", 
                              "triton::distributed::DistributedDialect"];
 
     let options = [
-        Option<"coreRatio", "core-ratio",
-               "std::string", /*default*/"",
-               "Cube:Vector core ratio for a mix kernel">,
         Option<"patternBenefitPrioritizeOverLLVMConversions", "pattern-benefit-prioritize-over-llvm-conversions",
                "int", /*default*/"10",
                "pattern benefit to prioritize over LLVM conversions">,

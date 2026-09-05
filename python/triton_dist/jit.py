@@ -30,6 +30,7 @@ import subprocess
 import signal
 import re
 import warnings
+import hashlib
 
 import triton
 from triton import knobs
@@ -37,6 +38,7 @@ from triton_dist.utils import is_ascend, is_cuda, is_hip, is_maca, HIP_CHECK
 if is_cuda():
     from triton.runtime.errors import PTXASError
 from triton.runtime.jit import JITFunction, KernelInterface
+from triton.compiler import ASTSource
 
 T = TypeVar("T")
 
@@ -179,15 +181,51 @@ def _normalize_core_ratio(core_ratio) -> Optional[Tuple[int, int]]:
     return ratio
 
 
+class _AscendASTSource(ASTSource):
+    """Carry TD's kernel configuration into IR without backend options."""
+
+    def make_ir(self, target, options, codegen_fns, module_map, context):
+        from triton._C.libtriton import ir
+
+        module = super().make_ir(target, options, codegen_fns, module_map, context)
+        cube, vector = self.fn.core_ratio
+        builder = ir.builder(context)
+        module.set_attr("distributed.core_ratio", builder.get_string_attr(f"{cube}:{vector}"))
+        return module
+
+
+class _AscendJITFunction(JITFunction):
+    def __init__(self, fn, *, core_ratio, **kwargs):
+        super().__init__(fn, **kwargs)
+        self._core_ratio = core_ratio
+
+    @property
+    def core_ratio(self):
+        return self._core_ratio
+
+    @property
+    def cache_key(self):
+        # The disk cache is checked before make_ir() adds the ratio attribute.
+        # Include the ratio here so the same Python source with different
+        # ratios cannot reuse the wrong compiled binary.
+        key = f"{super().cache_key}-distributed.core_ratio={self.core_ratio}"
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    def create_binder(self):
+        binder = super().create_binder()
+        # The base method resets ASTSource when it initializes a device cache.
+        self.ASTSource = _AscendASTSource
+        return binder
+
+
 class TritonDistJITFunction(KernelInterface[T]):
     __triton_builtin__ = True
 
-    _OWN_ATTRS = ["_triton_jit_fn", "_extern_libs", "_core_ratio", "run", "warmup"]
+    _OWN_ATTRS = ["_triton_jit_fn", "_extern_libs", "run", "warmup"]
 
-    def __init__(self, fn: JITFunction[T], core_ratio: Optional[Tuple[int, int]] = None):
+    def __init__(self, fn: JITFunction[T]):
         self._triton_jit_fn = fn
         self._extern_libs = get_shmem_extern_lib()
-        self._core_ratio = core_ratio
 
     def __getattribute__(self, name: str):
         if name in TritonDistJITFunction._OWN_ATTRS:
@@ -202,8 +240,6 @@ class TritonDistJITFunction(KernelInterface[T]):
 
     def run(self, *args, **kwargs):
         kwargs.setdefault('extern_libs', self._extern_libs)
-        if self._core_ratio is not None:
-            kwargs.setdefault("core_ratio", f"{self._core_ratio[0]}:{self._core_ratio[1]}")
         return self._triton_jit_fn.run(*args, **kwargs)
 
     def warmup(self, *args, grid, **kwargs):
@@ -345,12 +381,17 @@ def jit(
         normalized_core_ratio = None
 
     def decorator(fn: T) -> TritonDistJITFunction[T]:
-        triton_jit_fn = triton.jit(fn, version=version, repr=repr, launch_metadata=launch_metadata,
-                                   do_not_specialize=do_not_specialize,
-                                   do_not_specialize_on_alignment=do_not_specialize_on_alignment, debug=debug,
-                                   noinline=noinline)
+        jit_impl = triton.jit
+        extra_kwargs = {}
+        if normalized_core_ratio is not None and not knobs.runtime.interpret:
+            jit_impl = _AscendJITFunction
+            extra_kwargs["core_ratio"] = normalized_core_ratio
+        triton_jit_fn = jit_impl(fn, version=version, repr=repr, launch_metadata=launch_metadata,
+                                do_not_specialize=do_not_specialize,
+                                do_not_specialize_on_alignment=do_not_specialize_on_alignment, debug=debug,
+                                noinline=noinline, **extra_kwargs)
         assert callable(triton_jit_fn)
-        return TritonDistJITFunction(triton_jit_fn, core_ratio=normalized_core_ratio)
+        return TritonDistJITFunction(triton_jit_fn)
 
     if fn is not None:
         return decorator(fn)
