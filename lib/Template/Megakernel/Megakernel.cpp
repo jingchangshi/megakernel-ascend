@@ -16,6 +16,10 @@
  * register/intrinsic accesses with no scoreboard logic.
  */
 
+// For memref_t, the descriptor layout the `_mlir_ciface_` ABI uses for memref
+// arguments.
+#include "Utils.h"
+
 // --- Internal helpers ---
 
 static __aicore__ __attribute__((always_inline)) int32_t
@@ -129,8 +133,8 @@ _mlir_ciface_dtile_set_cond(uint64_t cond) {
 // TODO: support __ubuf__ address space if needed
 #define DTILE_DCCI_WRAPPER(M, K)                                                \
     __aicore__ __attribute__((always_inline)) void                              \
-    _mlir_ciface_dtile_dcci_##M##_##K(__gm__ void *ptr) {                       \
-        dcci(ptr, (M), (K));                                                    \
+    _mlir_ciface_dtile_dcci_##M##_##K(memref_t<__gm__ uint8_t, 1> ref) {        \
+        dcci(ref.aligned + ref.offset, (M), (K));                               \
     }
 DTILE_DCCI_WRAPPER(0, 0)
 DTILE_DCCI_WRAPPER(0, 1)
@@ -166,22 +170,22 @@ _mlir_ciface_dtile_st_io_u64(uint64_t addr, int64_t val) {
     dtile_st_io_u64(gm_ptr, static_cast<uint64_t>(val));
 }
 
-__aicore__ __attribute__((always_inline)) int32_t
+__aicore__ __attribute__((always_inline)) uint16_t
 _mlir_ciface_dtile_ld_io_u16(uint64_t addr) {
     auto gm_ptr = reinterpret_cast<__gm__ uint16_t *>(addr);
-    return static_cast<int32_t>(dtile_ld_io_u16(gm_ptr));
+    return dtile_ld_io_u16(gm_ptr);
 }
 
-__aicore__ __attribute__((always_inline)) int32_t
+__aicore__ __attribute__((always_inline)) uint32_t
 _mlir_ciface_dtile_ld_io_u32(uint64_t addr) {
     auto gm_ptr = reinterpret_cast<__gm__ uint32_t *>(addr);
-    return static_cast<int32_t>(dtile_ld_io_u32(gm_ptr));
+    return dtile_ld_io_u32(gm_ptr);
 }
 
-__aicore__ __attribute__((always_inline)) int64_t
+__aicore__ __attribute__((always_inline)) uint64_t
 _mlir_ciface_dtile_ld_io_u64(uint64_t addr) {
     auto gm_ptr = reinterpret_cast<__gm__ uint64_t *>(addr);
-    return static_cast<int64_t>(dtile_ld_io_u64(gm_ptr));
+    return dtile_ld_io_u64(gm_ptr);
 }
 
 // --- st_dev / ld_dev ---
