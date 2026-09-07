@@ -56,7 +56,7 @@ def _run_pass(module, ctx):
     """Run the distributed -> hivm conversion pass on the module."""
     pm = libtriton.ir.pass_manager(ctx)
     libtriton.distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(
-        pm, ""
+        pm
     )
     previous = os.environ.get("MLIR_DISABLE_MULTITHREADING")
     os.environ["MLIR_DISABLE_MULTITHREADING"] = "1"
