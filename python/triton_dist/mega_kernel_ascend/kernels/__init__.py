@@ -28,6 +28,7 @@ from .swiglu_group_quant import swiglu_group_quant_compute
 from .reduction import arg_max_v2_compute, cumsum_compute
 from .scatter_update import scatter_update_compute
 from .scatter_update_scalar import scatter_update_scalar_compute
+from .allreduce import allreduce_compute
 
 __all__ = [
     "ascendc",
@@ -38,6 +39,7 @@ __all__ = [
     "layer_norm_v4_compute",
     "equal_scalar_1d_compute",
     "matmul_colmajor_compute",
+    "allreduce_compute",
     "matmul_compute",
     "matmul_lmhead_compute",
     "matmul_rope_compute",
