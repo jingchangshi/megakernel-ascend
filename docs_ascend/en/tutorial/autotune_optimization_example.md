@@ -4,11 +4,6 @@
 
 This document uses Ascend UDMA Reverse All2All as an example to introduce how to incrementally integrate `triton_dist.tune.autotune` into an existing Host launcher without modifying the Triton Kernel body.
 
-Code locations in the repository:
-
-- Original operator: [`06-ascend-reverse-all2all-udma.py`](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py)
-- autotune example: [`06-ascend-reverse-all2all-udma-autotune.py`](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/06-ascend-reverse-all2all-udma-autotune-bare.py)
-
 This document only explains the code added or adjusted from the original operator to the autotune example: configuration space, cache key, configuration pruning, Host wrapper, distributed selection, and best configuration export. The Kernel's UDMA communication logic remains unchanged.
 
 ## Modification Overview

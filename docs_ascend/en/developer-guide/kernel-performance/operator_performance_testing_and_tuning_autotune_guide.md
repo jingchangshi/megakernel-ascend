@@ -9,7 +9,10 @@ This document introduces two auto-tuning methods provided by Triton-distributed:
 
 The content is for those who already have callable Triton Kernels and want to further tune distributed operators, focusing on usage methods, tuning boundaries, distributed selection, and caching behavior on Ascend.
 
-For Kernel-level `triton.autotune` used internally by the context method, refer to [Triton-Ascend autotune Usage Guide](https://triton-ascend.readthedocs.io/zh-cn/latest/autotune_guide.html), [API Documentation](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/generated/triton.autotune.html), and [Usage Examples](https://triton-ascend.readthedocs.io/zh-cn/latest/examples/06_autotune_example.html).
+For Kernel-level `triton.autotune` used internally by the context method, refer to:
+- [Triton-Ascend autotune Usage Guide](https://triton-ascend.readthedocs.io/en/latest/autotune_guide.html)
+- [API Documentation](https://triton-ascend.readthedocs.io/en/latest/python-api/generated/triton.autotune.html)
+- [Usage Examples](https://triton-ascend.readthedocs.io/en/latest/examples/06_autotune_example.html)
 
 ## Feature Overview
 
@@ -24,7 +27,7 @@ Both methods are adapted for Ascend device timing and support taking maximum tim
 
 ### Function-Level Auto-Tuning
 
-Below is a minimal example organized from repository [Ascend `scale` test](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_autotune_ascend.py). Function-level decorator is added to Host launcher:
+Below is a minimal example, demonstrating adding function‑level decorators on the host launcher.
 
 ```python
 import torch
@@ -84,7 +87,7 @@ On first encounter of a new key, framework filters and tests candidate configs; 
 
 ### Context Auto-Tuning
 
-[Context method](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_contextual_autotune_ascend.py) decorates outer Python function, which internally calls Kernel with Kernel-level autotune:
+The Context method decorates the outer Python function, which internally invokes a kernel with kernel‑level autotune.
 
 ```python
 import torch

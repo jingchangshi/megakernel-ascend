@@ -2,7 +2,7 @@
 
 Triton-distributed-ascend environment variables and compiler options are inherited from Triton Ascend and shmem (aclshmem). They can be used directly when developing Triton operators. For detailed lists, see the corresponding official documentation:
 
-- **Triton Ascend**: Environment variables for debugging/logging, compilation control, runtime/scheduling, etc. See [Triton Ascend Environment Variables and Compiler Options Reference](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html).
+- **Triton Ascend**: Environment variables for debugging/logging, compilation control, runtime/scheduling, etc. See [Triton Ascend Environment Variables and Compiler Options Reference](https://triton-ascend.readthedocs.io/en/latest/environment_variable_and_compiler_options_reference.html).
 - **shmem (aclshmem)**: Environment variables for initialization, logging, multi-instance, profiling, etc. See [shmem Logging and Debugging Documentation](https://shmem-doc.pages.dev/debug/log_debug).
 
 ## Environment Variables
@@ -57,4 +57,4 @@ def wait_kernel(signal_ptr, world_size):
 
 ### Compiler Option Description
 
-NPU compiler options for Triton distributed Ascend kernels (passed via `triton.Config` / launch meta-parameter) are defined by Triton Ascend and can be used directly when developing Triton operators. For detailed lists, see [Triton Ascend Environment Variables and Compiler Options Reference](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html).
+NPU compiler options for Triton distributed Ascend kernels (passed via `triton.Config` / launch meta-parameter) are defined by Triton Ascend and can be used directly when developing Triton operators. For detailed lists, see [Triton Ascend Environment Variables and Compiler Options Reference](https://triton-ascend.readthedocs.io/en/latest/environment_variable_and_compiler_options_reference.html).

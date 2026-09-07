@@ -1,4 +1,4 @@
-# Swizzle Helper Functions
+# Swizzle Helper API
 
 ## `gemm_swizzle2d`
 

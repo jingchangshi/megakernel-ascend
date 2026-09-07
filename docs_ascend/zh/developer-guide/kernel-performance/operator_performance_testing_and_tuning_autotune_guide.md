@@ -9,7 +9,10 @@
 
 内容面向已有可调用 Triton Kernel、进一步调优分布式算子，重点说明两种方式在 Ascend 上的使用方法、调优边界、分布式选优和缓存行为。
 
-context 方式内部使用的 Kernel 级 `triton.autotune` 可参考 [Triton-Ascend autotune 使用指南](https://triton-ascend.readthedocs.io/zh-cn/latest/autotune_guide.html)、[API 文档](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/generated/triton.autotune.html) 和 [使用样例](https://triton-ascend.readthedocs.io/zh-cn/latest/examples/06_autotune_example.html)。
+context 方式内部使用的 Kernel 级 `triton.autotune` 可参考：
+- [Triton-Ascend autotune 使用指南](https://triton-ascend.readthedocs.io/zh-cn/latest/autotune_guide.html)
+- [API 文档](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/generated/triton.autotune.html)
+- [使用样例](https://triton-ascend.readthedocs.io/zh-cn/latest/examples/06_autotune_example.html)
 
 ## 功能概述
 
@@ -24,7 +27,7 @@ context 方式内部使用的 Kernel 级 `triton.autotune` 可参考 [Triton-Asc
 
 ### 函数级自动调优
 
-下面是基于仓库 [Ascend `scale` 测试](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_autotune_ascend.py)整理的最小示例。函数级装饰器添加在 Host launcher 上：
+以下为最小示例，展示如何为 Host launcher 添加函数级装饰器。
 
 ```python
 import torch
@@ -84,7 +87,7 @@ torch.testing.assert_close(y, 2.5 * x, atol=1e-5, rtol=1e-4)
 
 ### 上下文自动调优
 
-[context 方式](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_contextual_autotune_ascend.py)装饰外层 Python 函数，外层函数内部调用带有 Kernel 级 autotune 的 Kernel：
+Context 方式装饰外层 Python 函数，该外层函数内部调用开启 Kernel 级 autotune 的 Kernel。
 
 ```python
 import torch

@@ -1,6 +1,6 @@
 # Autotuning API
 
-This document describes the function-level and context autotuning interfaces of Triton-distributed, and provides minimal Ascend usage examples. For the `triton.autotune` parameters used by internal kernels in the context mode, please refer to the [Triton-Ascend API documentation](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/generated/triton.autotune.html).
+This document describes the function-level and context autotuning interfaces of Triton-distributed, and provides minimal Ascend usage examples. For the `triton.autotune` parameters used by internal kernels in the context mode, please refer to the [Triton-Ascend API documentation](https://triton-ascend.readthedocs.io/en/latest/python-api/generated/triton.autotune.html).
 
 ## `triton_dist.tune.autotune`
 
@@ -112,7 +112,7 @@ Process group for multi-rank synchronization. When provided, performs `MAX` redu
 
 Currently, the final timing reduction uses PyTorch's default WORLD group, so `autotune_pg` should contain the same ranks as WORLD.
 
-### [Minimal Usage Example](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_autotune_ascend.py)
+### Minimal Usage Example
 
 The following example omits the kernel implementation and only demonstrates the configuration injection process for the Host interface:
 
@@ -224,7 +224,7 @@ Number of warmup runs before formal timing for each candidate configuration.
 
 Returns a callable `ContextualAutoTuner` object. After all internal kernels complete tuning, the outer function executes once more using the best configuration and returns the result from that execution.
 
-### [Minimal Usage Example](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_contextual_autotune_ascend.py)
+### Minimal Usage Example
 
 ```python
 import torch

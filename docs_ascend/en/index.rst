@@ -72,7 +72,7 @@ Developer Guide
   Operator performance testing and autotune feature usage.
 - :doc:`developer-guide/kernel-performance/profiling` — Kernel performance profiling guide.
 
-Examples
+Tutorials & Examples
 --------
 
 - :doc:`tutorial/allgather_gemm` — AllGather+GEMM fusion optimization tutorial.
@@ -129,7 +129,7 @@ FAQ
 
 .. toctree::
    :maxdepth: 1
-   :caption: Examples
+   :caption: Tutorials & Examples
    :hidden:
 
    tutorial/allgather_gemm

@@ -51,7 +51,7 @@ API 文档涵盖六个主要部分：
 - :doc:`developer-guide/kernel-performance/operator_performance_testing_and_tuning_autotune_guide` —— 算子性能测试与 autotune 功能使用指南。
 - :doc:`developer-guide/kernel-performance/profiling` —— Kernel 性能分析指南。
 
-样例
+教程与样例
 ----
 
 - :doc:`tutorial/allgather_gemm` —— AllGather+GEMM 融合优化教程。
@@ -107,7 +107,7 @@ API 文档涵盖六个主要部分：
 
 .. toctree::
    :maxdepth: 1
-   :caption: 样例
+   :caption: 教程与样例
    :hidden:
 
    tutorial/allgather_gemm
