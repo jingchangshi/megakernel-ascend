@@ -4,9 +4,7 @@
 
 将 GEMM 迭代序号转换为输出矩阵的二维 tile 坐标。
 
-默认按列对 tile 分组，相邻组反向遍历行，形成蛇形调度。
-`swizzle_direction` 也可以改为按行分组、遍历列。两个方向都会自动处理不足
-`swizzle_offset` 的最后一组。
+默认按列对 tile 分组，相邻组反向遍历行，形成蛇形调度。`swizzle_direction` 也可以改为按行分组、遍历列。两个方向都会自动处理不足 `swizzle_offset` 的最后一组。
 
 ### 签名
 
@@ -40,8 +38,7 @@ gemm_swizzle2d(
 
 ### 调度顺序
 
-例如，3 行、10 列的 tile 网格在 `swizzle_offset=7`、`swizzle_direction=1` 时：前 7 列按
-`0 -> 1 -> 2` 遍历行，后 3 列按 `2 -> 1 -> 0` 遍历。
+例如，3 行、10 列的 tile 网格在 `swizzle_offset=7`、`swizzle_direction=1` 时：前 7 列按 `0 -> 1 -> 2` 遍历行，后 3 列按 `2 -> 1 -> 0` 遍历。
 
 ### 使用场景
 

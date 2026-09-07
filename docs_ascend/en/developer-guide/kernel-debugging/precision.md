@@ -1,7 +1,7 @@
 # Multi-Card Communication-Computation Fusion Operator Precision Verification
 
 > Precision verification for "communication + computation" fusion operators in multi-card (NPU) environments.
-> Core approach: **Decompose fusion operators into communication and computation parts for independent verification**, then **compare against PyTorch distributed official implementation as the overall baseline**, refining "end-to-end success" into "every link is correct".
+> Core approach: Decompose fusion operators into communication and computation parts for independent verification, then compare against PyTorch distributed official implementation as the overall baseline, refining "end-to-end success" into "every link is correct".
 
 ## 1 Background and Problem
 
@@ -13,7 +13,7 @@ Fusion operators compress cross-card data movement (collective) and local comput
 
 Therefore, precision verification should not only perform "final result comparison", but should be layered:
 
-```
+```text
 Layer 1: Communication path verification     — Only concerned with whether data arrives, assembles, and reduces as expected
 Layer 2: Single-card computation semantics   — Only concerned with whether NPU kernel numerical results are correct
 Layer 3: Fusion overall baseline comparison  — On real multi-card, full comparison against PyTorch distributed implementation
@@ -37,7 +37,7 @@ The following tools are recommended to be fixed in the project to reduce manual 
 
 - **Golden generation**: Use PyTorch distributed official APIs as truth source (`dist.all_gather` / `all_reduce` / `reduce_scatter` / `all_to_all_single` etc.).
 - **Fixed seed**: All random inputs use fixed seed to ensure reproducibility.
-- **Relaxed + strict dual threshold**: Numerical comparison uses `allclose` (default relative/absolute tolerance), and separately performs **bit-wise or extremely strict** checks when input happens to be binary-exactly representable.
+- **Relaxed + strict dual threshold**: Numerical comparison uses `allclose` (default relative/absolute tolerance), and separately performs bit-wise or extremely strict checks when input happens to be binary-exactly representable.
 
 ## 3 Precision Comparison and Error Analysis
 
@@ -54,7 +54,7 @@ Golden is the source of truth determination, prioritized from high to low:
 
 ### 3.2 Comparison Determination Entry
 
-> In distributed environments, fusion operators are no longer just "local computation" on a single card, but **first move data across cards, then complete reordering/computation locally** (communication + computation fusion). The following uses **HCCL Reverse All-to-All** fusion operator as an example: each rank holds a local shard, and moves all ranks' shards across cards through symmetric memory, reordering them into complete results. Example from `04-ascend-reverse-all2all.py`.
+> In distributed environments, fusion operators are no longer just "local computation" on a single card, but first move data across cards, then complete reordering/computation locally (communication + computation fusion). The following uses HCCL Reverse All-to-All fusion operator as an example: each rank holds a local shard, and moves all ranks' shards across cards through symmetric memory, reordering them into complete results. Example from `04-ascend-reverse-all2all.py`.
 
 Distributed Reverse All-to-All example (fused communication + computation):
 https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py
@@ -113,12 +113,12 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 
 ### 3.4 Determination Criteria
 
-- `torch.testing.assert_close` / `torch.equal` **not raising exception → pass**, otherwise fail.
+- `torch.testing.assert_close` / `torch.equal` not raising exception → pass, otherwise fail.
   - `torch.testing.assert_close`: Passes if tensors are approximately equal within specified tolerance, otherwise raises `AssertionError`.
   - `torch.equal`: Returns `True` only if shapes are identical and all elements are absolutely equal at binary level.
 - `torch.testing.assert_close` internal criterion:
 
-  ```
+```text
   |cal - ref| <= atol + rtol * |ref|
   ```
 
@@ -134,18 +134,18 @@ Recommended tolerances by data type:
 | int8/16/32/64 | — | — | Must be completely consistent (`torch.equal`) |
 | bool | — | — | Must be completely consistent (`torch.equal`) |
 
-> Note: The above tolerances are engineering defaults. Fusion operators may slightly relax `fp16`/`bf16` due to stacked communication and computation errors, but **must be explicitly documented in test documentation**, not silently relaxed.
+> Note: The above tolerances are engineering defaults. Fusion operators may slightly relax `fp16`/`bf16` due to stacked communication and computation errors, but must be explicitly documented in test documentation, not silently relaxed.
 
 ### 3.5 Considerations
 
 - **NaN / Inf handling**: `equal_nan=True` treats NaN as equal. If strict detection of NaN differences is needed, should be set to `False`. Whether NaN propagates is operator semantics, testing should choose this switch according to semantics.
 - **Integer types**: `int` / `bool` do not allow any error, must be strictly consistent.
-- **Device alignment**: When comparing across devices, must move `cal` and `ref` to **same device (e.g., CPU)** before comparison to avoid misjudgment from underlying representation differences. Note `triton_cal.cpu()` should be placed before comparison.
+- **Device alignment**: When comparing across devices, must move `cal` and `ref` to same device (e.g., CPU) before comparison to avoid misjudgment from underlying representation differences. Note `triton_cal.cpu()` should be placed before comparison.
 - **dtype alignment**: Assert `cal.dtype == ref.dtype` before comparison, direct failure if dtype mismatch, error message must be clear.
 
 ## 4 Communication Path Verification
 
-The goal of communication verification is to **prove cross-card data movement itself is correct**, independent of computation. Therefore, communication behavior should be isolated from the fusion kernel and constructed and compared separately.
+The goal of communication verification is to prove cross-card data movement itself is correct, independent of computation. Therefore, communication behavior should be isolated from the fusion kernel and constructed and compared separately.
 
 ### 4.1 Isolation Method
 
@@ -165,8 +165,8 @@ For each collective type, lock down its key invariants:
 
 ### 4.3 Determination
 
-- For each rank, independently compare communication output with PyTorch corresponding collective's golden, **only passes when every rank passes**.
-- At communication layer, don't use relaxed element-wise replacement to mask error paths; prioritize using **sufficiently distinctive input** (e.g., each rank uses blocks with different values), so that any misalignment is immediately exposed.
+- For each rank, independently compare communication output with PyTorch corresponding collective's golden, only passes when every rank passes.
+- At communication layer, don't use relaxed element-wise replacement to mask error paths; prioritize using sufficiently distinctive input (e.g., each rank uses blocks with different values), so that any misalignment is immediately exposed.
 
 ### 4.4 Focus Points
 
@@ -176,12 +176,12 @@ For each collective type, lock down its key invariants:
 
 ## 5 Computation Semantics Verification
 
-The goal of computation verification is to **prove local numerical computation is correct**, independent of communication. On single card, directly give kernel deterministic input for comparison, can quickly locate numerical errors.
+The goal of computation verification is to prove local numerical computation is correct, independent of communication. On single card, directly give kernel deterministic input for comparison, can quickly locate numerical errors.
 
 ### 5.1 Isolation Method
 
 - In single-card environment, use "identity communication" to replace real communication: data doesn't cross cards, directly use local memory, making kernel's computation path testable separately.
-- Maintain **same tile / block / num_stages / layout parameters** as fusion kernel to avoid "unit test passes, fusion fails" parameter drift.
+- Maintain same tile / block / num_stages / layout parameters as fusion kernel to avoid "unit test passes, fusion fails" parameter drift.
 
 ### 5.2 Verification Points
 
@@ -202,12 +202,12 @@ Execute fusion operator in real multi-card environment, perform full comparison 
 
 - **Baseline implementation**: Use PyTorch distributed official API (`dist.init_process_group(backend="hccl")` + corresponding collective) to build reference implementation completely consistent with operator input/output.
 - **world_size / rank alignment**: Baseline and fusion operator must use same process group size and grouping; any inconsistency will invalidate comparison.
-- **Input completely consistent**: For comparison, give baseline and fusion operator **same input tensor** (or copy to independent memory by rank but content bit-wise identical), eliminate input differences.
+- **Input completely consistent**: For comparison, give baseline and fusion operator same input tensor (or copy to independent memory by rank but content bit-wise identical), eliminate input differences.
 - **Layout and dtype consistent**: Input/output memory layout (contiguous/non-contiguous, NCHW/NHWC), dtype must all be consistent.
 
 ### 6.2 Comparison Process
 
-```
+```text
 1. Initialize multi-card process group, barrier ensures each rank is ready
 2. Each rank generates input with fixed seed
 3. Separately run PyTorch baseline and fusion operator
@@ -242,9 +242,9 @@ Execute fusion operator in real multi-card environment, perform full comparison 
 
 ## 9 Summary
 
-The correct approach to precision verification is **layered**:
+The correct approach to precision verification is layered:
 
-1. **Separate communication and computation**, each using corresponding minimal unit to falsify/verify correctness;
-2. **Finally on real multi-card**, use PyTorch distributed implementation as authoritative baseline comparison.
+1. Separate communication and computation, each using corresponding minimal unit to falsify/verify correctness;
+2. Finally on real multi-card, use PyTorch distributed implementation as authoritative baseline comparison.
 
 Layering can quickly attribute "overall mismatch" to communication or computation, avoiding needle-in-haystack search in multi-card, hard-to-reproduce environments.

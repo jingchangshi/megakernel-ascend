@@ -2,8 +2,6 @@
 
 本章节说明如何在分布式 kernel 内部使用普通 Triton 算子——`tl.load` / `tl.store` / `tl.dot` 等标准算子如何与 `dl.*` 分布式原语组合，以及这种组合有哪些需要注意的地方。
 
----
-
 ## 一、核心原则：远端指针就是普通指针
 
 分布式 kernel 与普通 Triton kernel 之间只隔着一层：**`dl.symm_at()` 返回的远端指针，在语法和语义上都是一个普通的 Triton 指针。**
@@ -52,8 +50,6 @@ data = tl.load(data_ptr + offs, mask=mask)
 
 详见第三节。
 
----
-
 ## 二、普通算子在分布式 kernel 中的用法
 
 ### 2.1 `tl.dot`
@@ -78,7 +74,7 @@ c = accumulator.to(dtype)
 
 累加器一律用 fp32，最后 `.to(dtype)` 转回。这与单卡 GEMM 的惯例相同——Cube Engine 的 MMA 累加类型就是 FP32。
 
-> **重要影响**：kernel 中是否含有 `tl.dot`，`libshmem_device.barrier_all`会**隐式决定 launch 模式**（cv0:1 还是 cv1:2）。
+> **重要影响**：kernel 中是否含有 `tl.dot`，`libshmem_device.barrier_all` 会隐式决定 launch 模式（cv0:1 还是 cv1:2）。
 
 ### 2.2 `tl.atomic_add`
 
@@ -118,8 +114,6 @@ c_temp = tl.load(remote_ptrs)  # 从 buffer 读，无需 mask
 
 此时真实的输出边界靠最后写 C 时的 `c_mask` 保证。
 
----
-
 ## 三、`dl.wait` 与数据访问的衔接
 
 ### 3.1 为什么需要 `consume_token`
@@ -137,8 +131,6 @@ data = tl.load(data_ptr + offs, mask=mask)
 原因在 IR 层面：`distributed.wait` 的内存效果只有 `Read`，如果它的返回值无人使用，这条操作就是死代码，会被优化 pass 直接消除掉——同步就此彻底消失。
 
 `consume_token` 在运行时**不做任何事**（实现就是把输入原样返回，零开销），它存在的唯一目的就是在 IR 上建立 `wait` 与数据访问之间的依赖边。
-
----
 
 ## 四、Ascend 专属语言扩展
 

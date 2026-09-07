@@ -17,8 +17,6 @@ All host APIs are available through:
 
    import shmem
 
-**Source:** ``3rdparty/shmem/src/python/shmem/__init__.py``
-
 For comprehensive ACLSHMEM documentation, refer to the `ACLSHMEM docs <../../../3rdparty/shmem/docs/index.rst>`_.
 
 Initialization and Finalization

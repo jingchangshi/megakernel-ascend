@@ -1,4 +1,4 @@
-# Reverse All2All (EP MoE Distributed Kernel)
+# Reverse All2All Distributed Kernel for EP MoE
 
 The Reverse All2All kernel implements the backward direction of the All2All communication pattern in EP (Expert Parallel) MoE models. In standard MoE All2All, tokens are dispatched from their home rank to the rank holding their assigned expert (forward All2All). Reverse All2All is the second half: after expert computation, results must be sent back from the expert's home rank to the token's original rank.
 
@@ -11,7 +11,7 @@ This document covers two implementation versions:
 
 In an EP MoE model with `world_size` ranks, each rank holds a subset of experts. The communication pattern is:
 
-```
+```text
 Forward All2All (dispatch):
   Input:  (S, H, D) per rank           # Tokens grouped by target expert rank
   Output: (S/world_size, H * world_size, D) per rank  # Tokens from all ranks
@@ -38,15 +38,13 @@ In a typical EP MoE layer (such as DeepSeek-V3 with 256 experts):
 
 The Reverse All2All kernel is the third step. A Producer-Consumer pipeline based on per-task signal synchronization achieves overlap between remote cross-card stores (Producer) and local reads/output writes (Consumer), obtaining higher bandwidth utilization than barrier-based approaches.
 
----
-
 ## MTE Implementation
 
 ### Producer-Consumer Pipeline
 
-The Reverse All2All kernel uses a **Vector Core-level Producer-Consumer pipeline** based on `program_id`, launching the kernel at Vector Core granularity (not AICore granularity):
+The Reverse All2All kernel uses a Vector Core-level Producer-Consumer pipeline based on `program_id`, launching the kernel at Vector Core granularity (not AICore granularity):
 
-```
+```text
 Even Vector Cores (role = pid % 2 == 0):  Producer
   - Read local input tensor data
   - Write data to remote symmetric memory via dl.symm_at
@@ -70,7 +68,7 @@ This differs from the previous `sub_vec_id()` sub-block model. In the Vector Cor
 - Even pids handle all cross-card remote store operations (Producer)
 - Odd pids handle all local symmetric memory reads and output writes (Consumer)
 
-The kernel launches with the **total number of Vector Cores** rather than the number of AICores:
+The kernel launches with the total number of Vector Cores rather than the number of AICores:
 
 ```python
 from triton.backends.ascend.driver import NPUUtils
@@ -83,7 +81,7 @@ This allows each Vector Core to independently act as a Producer or Consumer, max
 
 #### Signal-Based Synchronization: dl.wait / dl.notify / fence
 
-Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), the Reverse All2All kernel uses **fine-grained per-task signal synchronization**:
+Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), the Reverse All2All kernel uses fine-grained per-task signal synchronization:
 
 **Producer side:**
 1. `dl.wait(remote_signal_ptr, 1, "sys", "acquire", waitValue=0)` — Wait for the target rank's signal slot to be cleared (value == 0), indicating the target rank's consumer has finished reading the previous buffer
@@ -106,7 +104,7 @@ This per-task signal mechanism achieves finer-grained overlap between Producer a
 
 Signal memory is organized as a per-task slot array:
 
-```
+```text
 signal_mem shape: [H * world_size * buffer_num * 8]  (int64, 8 bytes per slot)
 
 Layout: [buffer_id][num_blocks_d][H * rank_size][rank_factor]
@@ -295,9 +293,9 @@ def hccl_reverse_a2a_kernel_launcher(A, C, peer_mem, signal_mem, rank, rank_size
 
 ### Symmetric Memory Layout
 
-For Reverse All2All, the symmetric memory layout is organized at **block level** (rather than complete tensor level):
+For Reverse All2All, the symmetric memory layout is organized at block level (rather than complete tensor level):
 
-```
+```text
 peer_mem layout per buffer slot: [COMM_BLOCK_S, H * rank_size, D]
   - Each S dimension block has COMM_BLOCK_S rows
   - H * rank_size columns: Each rank's H experts each occupy a column slot
@@ -313,7 +311,7 @@ stride_pd = 1                    (stride along D depth)
 
 When the Producer writes to a remote rank's symmetric memory, the H dimension offset is `rank * H + h_id` (writing to the slot reserved for this rank's data). When the Consumer reads from local symmetric memory, the offset is `r * H + h_id` (reading the slot where rank `r` wrote data).
 
-This block-level layout supports **pipelined double buffering**: Each buffer slot holds only `COMM_BLOCK_S` rows at a time, rather than the entire `S * world_size` rows, significantly reducing symmetric memory usage.
+This block-level layout supports pipelined double buffering: Each buffer slot holds only `COMM_BLOCK_S` rows at a time, rather than the entire `S * world_size` rows, significantly reducing symmetric memory usage.
 
 ### Performance Considerations
 
@@ -321,17 +319,15 @@ This block-level layout supports **pipelined double buffering**: Each buffer slo
 - **Dynamic masking**: The kernel uses boundary masks `(offs_s < S)[:, None] & (offs_d < D)[None, :]` to correctly handle non-aligned S and D dimensions, avoiding out-of-bounds reads/writes.
 - **Double buffering**: The Producer-Consumer pattern with `buffer_num=2` allows the Producer to write data for iteration `i+1` while the Consumer reads data from iteration `i`, overlapping the two stages.
 
----
-
 ## UDMA Optimized Implementation (Ascend 950)
 
 Ascend 950 introduces UDMA links, which provide higher cross-card bandwidth compared to the original MTE links (`tl.load`/`tl.store` + `dl.symm_at` symmetric address mapping), but UDMA can only be accessed through RMA primitives like `libshmem_device.putmem`/`getmem`. This section covers the UDMA-optimized version of Reverse All2All (EP MoE combine phase) on 950.
 
-Core idea: **Split "cross-card data exchange" and "local data reordering" into two phases with different characteristics, handling each with the most suitable link** — cross-card bulk transfers are handled by UDMA (one-shot, large blocks, one core per pe), while local data movement (including the special case of "sending to self" which UDMA cannot express) is handled by MTE's fine-grained double-buffered pipeline.
+Core idea: Split "cross-card data exchange" and "local data reordering" into two phases with different characteristics, handling each with the most suitable link — cross-card bulk transfers are handled by UDMA (one-shot, large blocks, one core per pe), while local data movement (including the special case of "sending to self" which UDMA cannot express) is handled by MTE's fine-grained double-buffered pipeline.
 
 ### Two-Phase Data Copy
 
-```
+```text
 Phase 1 — UDMA cross-card bulk exchange (one-shot, core ↔ target rank one-to-one mapping):
   Each rank putmems the entire segment of (S, H, D) data in local A that belongs to target rank r to r in one shot.
   One core handles only one target rank, and moves all data for that rank in a single call (no tiling by s/h/d).
@@ -355,7 +351,7 @@ Phase 1 uses UDMA for higher cross-card bandwidth; Phase 2 and Consumer phase st
 
 The kernel continues to use the Vector Core-level sub-block programming model (`sub_vec_id()`/`sub_vec_num()`), and further divides even sub-blocks (`global_vec_id % 2 == 0`) into two role groups by physical core id:
 
-```
+```text
 role A (even sub-blocks, implemented by range(pid, rank_size, ncore) striping): UDMA sender
   When ncore >= rank_size (common case, e.g., on 950 ncore is much larger than rank_size),
   this loop is equivalent to cores with pid < rank_size each getting a unique target_rank == pid;
@@ -500,9 +496,9 @@ def launch_reverse_a2a_udma(A, C, peer_mem, rank, rank_size, buffer_num, COMM_BL
 
 ### Symmetric Memory Layout
 
-Unlike the pure MTE version (symmetric memory organized as `[buffer_num, COMM_BLOCK_S, H*rank_size, D]`, tile-by-tile double buffering), the UDMA version's symmetric memory is organized by **rank slots**, with double buffering only within the "local self-loop" slot:
+Unlike the pure MTE version (symmetric memory organized as `[buffer_num, COMM_BLOCK_S, H*rank_size, D]`, tile-by-tile double buffering), the UDMA version's symmetric memory is organized by rank slots, with double buffering only within the "local self-loop" slot:
 
-```
+```text
 peer_mem total size: rank_size * S * H * D
 
 per-rank slot: [S, H, D], slot starting offset = r * S * H * D
@@ -534,17 +530,17 @@ After remote data arrives in one shot via UDMA as a complete `[S, H, D]`, Consum
 
 ### Wait/Notify Optimization
 
-The above UDMA + MTE dual-link implementation uses a **single `barrier_all()`** to synchronize Phase 1 (UDMA cross-card writes), Phase 2 (local MTE self-loop writes), and Consumer reads, which means Consumer must wait for **all Producer tasks (including all ranks' UDMA sends + local MTE self-loop) to complete** before starting reads, creating a global synchronization bottleneck.
+The above UDMA + MTE dual-link implementation uses a single `barrier_all()` to synchronize Phase 1 (UDMA cross-card writes), Phase 2 (local MTE self-loop writes), and Consumer reads, which means Consumer must wait for all Producer tasks (including all ranks' UDMA sends + local MTE self-loop) to complete before starting reads, creating a global synchronization bottleneck.
 
 #### Optimization Goal
 
-Replace `barrier_all()` with **fine-grained wait/notify signal synchronization**, allowing each Consumer task to start reading as soon as the Producer signal it depends on is ready, without being blocked by the slowest Producer.
+Replace `barrier_all()` with fine-grained wait/notify signal synchronization, allowing each Consumer task to start reading as soon as the Producer signal it depends on is ready, without being blocked by the slowest Producer.
 
 #### Core Changes
 
 ##### 1. Dual Signal Memory Region Design
 
-```
+```text
 signal_mem: flat int64 array, divided into two independent regions
 
 Region A — Cross-card UDMA signals [num_blocks_s, rank_size]:

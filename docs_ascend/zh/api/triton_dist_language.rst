@@ -1,5 +1,5 @@
-triton_dist.language API
-========================
+triton_dist.language 接口
+=========================
 
 本模块为运行在昇腾 NPU 上的 Triton kernel 提供分布式计算原语，支持分布式系统中多个处理单元间的通信与同步。
 
@@ -35,8 +35,6 @@ wait
       # 使用 acquire 语义等待屏障
       status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
 
-   **源文件：** ``python/triton_dist/language/distributed_ops.py:58-85``
-
 consume_token
 ^^^^^^^^^^^^^
 
@@ -49,8 +47,6 @@ consume_token
    :returns: 附加了 token 依赖的输入值（类型与输入相同）
 
    此操作用于在分布式流水线中建立顺序约束。返回值保持与输入相同的形状和类型。
-
-   **源文件：** ``python/triton_dist/language/distributed_ops.py:89-97``
 
 rank
 ^^^^
@@ -69,8 +65,6 @@ rank
       my_rank = tdl.rank()  # 获取全局 rank
       rank_on_axis0 = tdl.rank(axis=0)  # 获取特定轴上的 rank
 
-   **源文件：** ``python/triton_dist/language/distributed_ops.py:101-103``
-
 num_ranks
 ^^^^^^^^^
 
@@ -87,8 +81,6 @@ num_ranks
 
       total_ranks = tdl.num_ranks()  # 获取总 rank 数
       ranks_on_axis0 = tdl.num_ranks(axis=0)  # 获取特定轴上的 rank 数
-
-   **源文件：** ``python/triton_dist/language/distributed_ops.py:107-109``
 
 symm_at
 ^^^^^^^
@@ -109,8 +101,6 @@ symm_at
 
       # 获取 rank 1 上的对称地址
       remote_ptr = tdl.symm_at(local_ptr, rank=1)
-
-   **源文件：** ``python/triton_dist/language/distributed_ops.py:113-116``
 
 notify
 ^^^^^^
@@ -152,8 +142,6 @@ notify
       # 通过递增信号通知 rank 2
       tdl.notify(signal_ptr, rank=2, signal=1, sig_op="add", comm_scope="intra_node")
 
-   **源文件：** ``python/triton_dist/language/distributed_ops.py:120-147``
-
 外部库调用
 ----------
 
@@ -171,8 +159,7 @@ extern_call
    :param is_pure: 函数是否为纯函数（无副作用）
    :returns: 包含外部函数返回值的张量
 
-   所有参数必须是标量类型（不支持块/张量参数）。函数根据参数类型分发到相应的外部符号。
-   此功能在设备端 SHMEM 操作中内部使用。
+   所有参数必须是标量类型（不支持块/张量参数）。函数根据参数类型分发到相应的外部符号。此功能在设备端 SHMEM 操作中内部使用。
 
    示例：
 
@@ -188,15 +175,13 @@ extern_call
           is_pure=False
       )
 
-   **源文件：** ``python/triton_dist/language/core.py:100-146``
-
 注意事项
 --------
 
 内存顺序与同步
 ^^^^^^^^^^^^^^
 
-本模块中的分布式操作与硬件内存层次结构和互连交互。使用屏障操作、等待原语和通知时：
+本模块的分布式操作会与硬件内存层次结构及互连产生交互。使用屏障操作、等待原语和通知时：
 
 - 根据内存一致性需求选择适当的 ``semantic`` 参数
 - 需要观察其他线程的写操作时使用 ``acquire`` 语义
@@ -205,8 +190,7 @@ extern_call
 对称内存
 ^^^^^^^^
 
-若干操作（``symm_at``、``notify``）需要对称内存——在每个 rank 的地址空间中以相同偏移量分配的内存。
-确保使用对称分配原语分配内存（参见 :doc:`shmem_host`）。
+若干操作（``symm_at``、``notify``）需要对称内存——在每个 rank 的地址空间中以相同偏移量分配的内存。确保使用对称分配原语分配内存（参见 :doc:`shmem_host`）。
 
 平台支持
 ^^^^^^^^

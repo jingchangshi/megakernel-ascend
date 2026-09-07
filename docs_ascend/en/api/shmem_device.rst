@@ -11,8 +11,6 @@ All device APIs are available through:
 
    from triton_dist.language.extra.ascend import libaclshmem_device as shmem
 
-**Source:** ``python/triton_dist/language/extra/ascend/libaclshmem_device.py``
-
 For more information about the underlying ACLSHMEM library, refer to the `ACLSHMEM documentation <../../../3rdparty/shmem/docs/index.rst>`_.
 
 Topology and Team Information

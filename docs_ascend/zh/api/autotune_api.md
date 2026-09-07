@@ -1,4 +1,4 @@
-# 自动调优 API
+# 自动调优接口
 
 本文说明 Triton-distributed 的函数级和 context 自动调优接口，并给出最小 Ascend 使用示例。context 方式内部 Kernel 所使用的 `triton.autotune` 参数请参考 [Triton-Ascend API 文档](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/generated/triton.autotune.html)。
 

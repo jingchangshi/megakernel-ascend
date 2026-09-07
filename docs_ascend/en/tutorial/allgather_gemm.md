@@ -13,7 +13,7 @@ Phase 1: Communication (subblock_idx == 1 and pid < world_size)
   - Write local A sub-block to remote symmetric memory via URMA
   - Each rank writes its A shard to all other ranks' symmetric memory
 
-```
+```text
 for target_rank in range(pid, rank_size, ncore):
     if target_rank != rank:
         libshmem_device.putmem(
@@ -47,7 +47,7 @@ This double buffering naturally overlaps communication latency with Cube Engine 
 
 ## The kernel uses swizzle algorithm to optimize memory access patterns:
 
-```
+```text
 from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d, gemm_swizzle2d
 # Computation: determine the GEMM tile coordinates for this iteration
 data_row_idx, data_col_idx = \
@@ -68,7 +68,7 @@ Barrier overhead: Each iteration incurs one barrier_all() call. Using larger pva
 
 ## CV seperation (Cube/Vector Separation)
 Since the triton kernel is a mix kernel, it will be split into cube func and vector func in AscendNPU-IR. Specifically, libshmem_device.barrier_all() is a mix core type API, so after splitting the mix kernel it will exist in both vector func and cube func, as shown in the code below.
-```
+```python
 import torch
 import torch_npu
 
@@ -267,7 +267,7 @@ Create a helper function to:
 - Create symmetric memory
 - Enqueue the above kernel with appropriate grid/block sizes.
 
-```
+```python
 
 def run_test_distributed():
     M = 4096
@@ -330,7 +330,7 @@ def run_test_distributed():
 Use the torch_allgather_gemm function to compute the multiplication of two matrices A and B, and compare with the fused algorithm to test its correctness:
 
 
-```
+```python
 def torch_allgather_gemm(A_local, B, world_size):
     """
     - A_local: local A matrix
@@ -357,7 +357,7 @@ def torch_allgather_gemm(A_local, B, world_size):
 Compare whether C and C_golden are the same
 
 
-```
+```python
 try:
         torch.testing.assert_close(C_golden, C, rtol=1e-3, atol=1e-3)
     except AssertionError as e:
@@ -390,7 +390,7 @@ try:
 Out:
 
 
-```
+```text
 
 [PASS] Rank 0: C_golden and C match within tolerances (rtol=1e-3, atol=1e-3).
 [PASS] Rank 1: C_golden and C match within tolerances (rtol=1e-3, atol=1e-3).

@@ -6,7 +6,7 @@ This document describes the design philosophy and semantic model of Triton-distr
 Design Philosophy
 -----------------
 
-Triton-distributed is built on a **Tile-Centric** design philosophy (as described in the `MLSys 2025 paper <https://arxiv.org/abs/2503.20313>`_), which means:
+Triton-distributed is built on a Tile-Centric design philosophy (as described in the `MLSys 2025 paper <https://arxiv.org/abs/2503.20313>`_), which means:
 
 1. **Tile as the Unit of Work**: Both computation and communication are organized around tiles (blocks of data). Each tile is a self-contained unit that can be computed, transferred, and synchronized independently.
 
@@ -20,7 +20,7 @@ Core Semantic Concepts
 Producer-Consumer Model
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Triton-distributed uses a **producer-consumer** model for overlapping computation with communication:
+Triton-distributed uses a producer-consumer model for overlapping computation with communication:
 
 - **Producer**: Responsible for data transfer (e.g., AllGather, All-to-All). The producer copies data to a shared buffer and signals when each tile is ready.
 
@@ -49,7 +49,7 @@ Triton-distributed uses a **producer-consumer** model for overlapping computatio
 Signal-Based Synchronization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The synchronization model is based on **signals** rather than barriers:
+The synchronization model is based on signals rather than barriers:
 
 - ``wait(ptr, n)``: Wait until n signals at ptr reach expected values
 - ``notify(ptr, rank, signal, sig_op)``: Send a signal to a specific rank
@@ -126,7 +126,7 @@ GEMM + ReduceScatter Overlapping
 Threadblock Swizzling
 ~~~~~~~~~~~~~~~~~~~~~
 
-To maximize overlap and minimize synchronization, Triton-distributed uses **threadblock swizzling**:
+To maximize overlap and minimize synchronization, Triton-distributed uses threadblock swizzling:
 
 .. code-block:: python
 
@@ -293,7 +293,7 @@ Best Practices
 
    - Prefer non-blocking operations (``*_nbi``) when possible
    - Use ``quiet()`` or ``fence()`` judiciously to enforce ordering
-   - Consider team-based operations for subset communication
+   - Consider using team-based operations for subset communication
 
 8. **Test with Barrier Sync First**: When debugging, use ``--enable-hivm-inject-barrier-all-sync=true`` to rule out fine-grained synchronization bugs (see :doc:`../developer-guide/kernel_debugging`)
 

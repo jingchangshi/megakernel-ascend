@@ -1,4 +1,4 @@
-# autotune 样例：UDMA Reverse All2All 增量优化实践
+# UDMA Reverse All2All 算子自动调优实践
 
 ## 文档定位
 

@@ -1,4 +1,4 @@
-# Reverse All2All (EP MoE Distributed Kernel)
+# EP MoE Reverse All2All 分布式核实现
 
 Reverse All2All kernel 实现 EP（Expert Parallel）MoE 模型中反向方向的 All2All 通信模式。在标准 MoE All2All 中，token 从其归属 rank 被分发到持有其指定 expert 的 rank（forward All2All）。Reverse All2All 是后半段：expert 计算之后，结果必须从 expert 的归属 rank 送回 token 的原始 rank。
 
@@ -11,7 +11,7 @@ Reverse All2All kernel 实现 EP（Expert Parallel）MoE 模型中反向方向�
 
 在 `world_size` 个 rank 的 EP MoE 模型中，每个 rank 持有一部分 expert。通信模式为：
 
-```
+```text
 Forward All2All (dispatch):
   Input:  (S, H, D) per rank           # 按目标 expert rank 分组的 token
   Output: (S/world_size, H * world_size, D) per rank  # 来自所有 rank 的 token
@@ -38,15 +38,13 @@ Reverse All2All kernel 专门处理最后一步。输入 tensor shape 为 `(S * 
 
 Reverse All2All kernel 是第三步。基于 per-task 信号同步的 Producer-Consumer 流水线实现了跨卡远程 store（Producer）与本地读取/输出写入（Consumer）的重叠，获得比基于 barrier 方式更高的带宽利用率。
 
----
-
 ## MTE 实现
 
 ### Producer-Consumer流水
 
-Reverse All2All kernel 使用基于 `program_id` 的 **Vector Core 级 Producer-Consumer 流水线**，kernel 以 Vector Core 粒度（而非 AICore 粒度）launch：
+Reverse All2All kernel 使用基于 `program_id` 的 Vector Core 级 Producer-Consumer 流水线，kernel 以 Vector Core 粒度（而非 AICore 粒度）launch：
 
-```
+```text
 Even Vector Cores (role = pid % 2 == 0):  Producer
   - 读取本地输入 tensor 数据
   - 通过 dl.symm_at 将数据写入远端对称内存
@@ -70,7 +68,7 @@ Odd Vector Cores (role = pid % 2 == 1):  Consumer
 - 偶数 pid 负责所有跨卡远程 store 操作（Producer）
 - 奇数 pid 负责所有本地对称内存读取与输出写入操作（Consumer）
 
-kernel 以 **Vector Core 总数** 而非 AICore 数 launch：
+kernel 以 Vector Core 总数而非 AICore 数 launch：
 
 ```python
 from triton.backends.ascend.driver import NPUUtils
@@ -83,7 +81,7 @@ kernel_hccl_reverse_a2a_pipelined[vec_num, 1, 1](...)
 
 #### Signal-Based Synchronization: dl.wait / dl.notify / fence（基于信号的同步）
 
-与基于 barrier 的同步（`barrier_all()` / `barrier_all_vec()`）不同，Reverse All2All kernel 使用 **细粒度 per-task 信号同步**：
+与基于 barrier 的同步（`barrier_all()` / `barrier_all_vec()`）不同，Reverse All2All kernel 使用细粒度 per-task 信号同步：
 
 **Producer 端：**
 1. `dl.wait(remote_signal_ptr, 1, "sys", "acquire", waitValue=0)` —— 等待目标 rank 的信号槽被清零（值 == 0），表示目标 rank 的 consumer 已读完上一个 buffer
@@ -106,7 +104,7 @@ kernel_hccl_reverse_a2a_pipelined[vec_num, 1, 1](...)
 
 信号内存组织为 per-task 的槽位数组：
 
-```
+```text
 signal_mem shape: [H * world_size * buffer_num * 8]  (int64, 每槽 8 字节)
 
 Layout: [buffer_id][num_blocks_d][H * rank_size][rank_factor]
@@ -295,9 +293,9 @@ def hccl_reverse_a2a_kernel_launcher(A, C, peer_mem, signal_mem, rank, rank_size
 
 ### Symmetric Memory Layout（对称内存布局）
 
-对 Reverse All2All，对称内存布局在 **block 级**（而非完整 tensor 级）组织：
+对 Reverse All2All，对称内存布局在 block 级（而非完整 tensor 级）组织：
 
-```
+```text
 peer_mem layout per buffer slot: [COMM_BLOCK_S, H * rank_size, D]
   - 每个 S 维 block 有 COMM_BLOCK_S 行
   - H * rank_size 列: 每个 rank 的 H 个 expert 各占一个列 slot
@@ -313,7 +311,7 @@ stride_pd = 1                    （沿 D 深度的 stride）
 
 Producer 写入远端 rank 对称内存时，H 维 offset 为 `rank * H + h_id`（写入为本 rank 数据预留的 slot）。Consumer 从本地对称内存读取时，offset 为 `r * H + h_id`（读取 rank `r` 写入数据的 slot）。
 
-这种 block 级布局支持 **流水线双缓冲**：每个 buffer slot 一次只持 `COMM_BLOCK_S` 行，而非整个 `S * world_size` 行，显著降低对称内存占用。
+这种 block 级布局支持流水线双缓冲：每个 buffer slot 一次只持 `COMM_BLOCK_S` 行，而非整个 `S * world_size` 行，显著降低对称内存占用。
 
 ### 性能考量
 
@@ -321,17 +319,15 @@ Producer 写入远端 rank 对称内存时，H 维 offset 为 `rank * H + h_id`�
 - **动态 mask**：kernel 用边界 mask `(offs_s < S)[:, None] & (offs_d < D)[None, :]` 正确处理非对齐 S 与 D 维，避免越界读/写。
 - **双缓冲**：`buffer_num=2` 的 Producer-Consumer 模式允许 Producer 为迭代 `i+1` 写数据的同时 Consumer 读迭代 `i` 的数据，重叠两阶段。
 
----
-
 ## UDMA 优化实现（Ascend 950）
 
 Ascend 950 引入了 UDMA 链路，相比原有 MTE 链路（`tl.load`/`tl.store` + `dl.symm_at` 对称地址映射）能提供更高的跨卡带宽，但 UDMA 只能通过 `libshmem_device.putmem`/`getmem` 这类 RMA 原语访问。本节是 Reverse All2All（EP MoE combine 阶段）在 950 上的 UDMA 优化版本。
 
-核心思路：**把"跨卡数据交换"和"本地数据重排"拆成两个性质不同的阶段，分别用最适合的链路处理**——跨卡整块传输交给 UDMA（一次性、大块、一核一 pe），本地数据搬运（包括无法用 UDMA 表达的"发给自己"这一特例）留给 MTE 的细粒度双缓冲流水线。
+核心思路：把"跨卡数据交换"和"本地数据重排"拆成两个性质不同的阶段，分别用最适合的链路处理——跨卡整块传输交给 UDMA（一次性、大块、一核一 pe），本地数据搬运（包括无法用 UDMA 表达的"发给自己"这一特例）留给 MTE 的细粒度双缓冲流水线。
 
 ### 两阶段数据拷贝
 
-```
+```text
 Phase 1 — UDMA 跨卡整块交换（一次性，核↔目标 rank 一一映射）：
   每个 rank 把「本地 A 中属于目标 rank r 的整段 (S, H, D) 数据」一次性 putmem 给 r。
   一个核只负责一个目标 rank，且一次调用搬运该 rank 的全部数据（不按 s/h/d 拆 tile）。
@@ -355,7 +351,7 @@ Phase 1 用 UDMA 换取更高的跨卡带宽；Phase 2 和 Consumer 阶段仍用
 
 Kernel 沿用 Vector Core 级 sub-block 编程模型（`sub_vec_id()`/`sub_vec_num()`），并进一步把偶数子块（`global_vec_id % 2 == 0`）按物理核 id 分成两组角色：
 
-```
+```text
 role A（偶数子块，由 range(pid, rank_size, ncore) 条带化实现）：UDMA 发送者
   当 ncore >= rank_size（常见情况，如 950 上 ncore 远大于 rank_size）时，
   该循环等价于 pid < rank_size 的核各分到唯一一个 target_rank == pid；
@@ -500,9 +496,9 @@ def launch_reverse_a2a_udma(A, C, peer_mem, rank, rank_size, buffer_num, COMM_BL
 
 ### Symmetric Memory Layout（对称内存布局）
 
-与纯 MTE 版本（对称内存按 `[buffer_num, COMM_BLOCK_S, H*rank_size, D]` 组织，逐 tile 双缓冲）不同，UDMA 版本的对称内存按 **rank slot** 组织，只在"本地自环"这一个 slot 内部做双缓冲：
+与纯 MTE 版本（对称内存按 `[buffer_num, COMM_BLOCK_S, H*rank_size, D]` 组织，逐 tile 双缓冲）不同，UDMA 版本的对称内存按 rank slot 组织，只在"本地自环"这一个 slot 内部做双缓冲：
 
-```
+```text
 peer_mem 总大小: rank_size * S * H * D
 
 per-rank slot: [S, H, D]，slot 起始偏移 = r * S * H * D
@@ -534,17 +530,17 @@ per-rank slot: [S, H, D]，slot 起始偏移 = r * S * H * D
 
 ### Wait/Notify 优化
 
-上述 UDMA + MTE 双链路实现使用 **单次 `barrier_all()`** 同步 Phase 1（UDMA 跨卡写入）、Phase 2（本地 MTE 自环写入）与 Consumer 读取，这意味着 Consumer 必须等待**所有 Producer task（包括所有 rank 的 UDMA 发送 + 本地 MTE 自环）全部完成**才能开始读取，存在全局同步瓶颈。
+上述 UDMA + MTE 双链路实现使用单次 `barrier_all()` 同步 Phase 1（UDMA 跨卡写入）、Phase 2（本地 MTE 自环写入）与 Consumer 读取，这意味着 Consumer 必须等待所有 Producer task（包括所有 rank 的 UDMA 发送 + 本地 MTE 自环）全部完成才能开始读取，存在全局同步瓶颈。
 
 #### 优化目标
 
-将 `barrier_all()` 替换为 **细粒度 wait/notify 信号量同步**，让每个 Consumer task 只需等待自己依赖的 Producer 信号即可开始读取，而不会被最慢的 Producer 阻塞。
+将 `barrier_all()` 替换为细粒度 wait/notify 信号量同步，让每个 Consumer task 只需等待自己依赖的 Producer 信号即可开始读取，而不会被最慢的 Producer 阻塞。
 
 #### 核心改动
 
 ##### 1. 双信号内存区域设计
 
-```
+```text
 signal_mem: flat int64 array, 分为两个独立区域
 
 Region A — 跨卡 UDMA 信号 [num_blocks_s, rank_size]：
@@ -598,7 +594,7 @@ if global_vec_id % 2 == 0 and logical_core_id < rank_size:
 ```
 
 **关键点**：
-- UDMA `putmem` 是**同步**的（调用返回即数据已达远端），notify 前**不需要** `fence()`
+- UDMA `putmem` 是同步的（调用返回即数据已达远端），notify 前不需要 `fence()`
 - 每个 sender_rank 向目标 rank 的信号槽 `(global_id_s, rank)` 发送信号，表示"我这个 rank 的这个 S-block 已发完"
 
 ##### 3. MTE Producer Stage（双向握手：等待清零 → 写入 → 发送信号）
