@@ -6,6 +6,8 @@ Converts a GEMM iteration index to a 2D tile coordinate in the output matrix.
 
 By default, tiles are grouped by columns, with adjacent groups traversing rows in reverse order to form a serpentine scheduling pattern. `swizzle_direction` can instead group rows and traverse columns. A partial final group is handled automatically in either direction.
 
+`gemm_swizzle2d_Nz` remains supported with its original signature and defaults. It is a special case of `gemm_swizzle2d` with `swizzle_direction=1`. We recommend `gemm_swizzle2d` for new code.
+
 ### Signature
 
 ```python
@@ -78,11 +80,26 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
         offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
 ```
 
+### Compatibility API
+
+```python
+gemm_swizzle2d_Nz(
+    iter_id,
+    data_row_shape,
+    data_col_shape,
+    tile_row_shape,
+    tile_col_shape,
+    swizzle_offset=7,
+)
+```
+
 ## `dist_swizzle2d`
 
 Converts a communication iteration index to a data tile, target rank, and tail block size.
 
 Different tiles start communication from different ranks, avoiding multiple AI Cores concentrating access on the same rank.
+
+`dist_swizzle2d_Nz` remains supported with its original signature and defaults. It is a special case of `dist_swizzle2d` with `comm_data_split=1` and `swizzle_direction=1`. We recommend `dist_swizzle2d` for new code.
 
 ### Signature
 
@@ -155,4 +172,18 @@ def communication_kernel(rank_size, rows, cols,
         tile_m, tile_n, target_rank, tile_rows, tile_cols = dist_swizzle2d(
             iter_id, rank_size, rows, cols, TILE_M, TILE_N,
         )
+```
+
+### Compatibility API
+
+```python
+dist_swizzle2d_Nz(
+    iter_id,
+    rank_size,
+    data_row_shape,
+    data_col_shape,
+    tile_row_shape,
+    tile_col_shape,
+    comm_npu_split=1,
+)
 ```
