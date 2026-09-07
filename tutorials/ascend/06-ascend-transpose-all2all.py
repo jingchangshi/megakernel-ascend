@@ -12,7 +12,15 @@ from triton_dist.language.extra import libshmem_device
 from triton.backends.ascend.driver import NPUUtils
 
 g_ash_size = 1024 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8899"
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -24,11 +32,7 @@ BOLD = "\033[1m"
 SIGNAL_SLOT_STRIDE = 16
 
 # Shape sweep (189 cases): S_RANGES x H_LIST, head_dim fixed to 128, dsp_size=8.
-S_RANGES = (
-    list(range(2040, 2049))
-    + list(range(4088, 4097))
-    + list(range(8184, 8193))
-)
+S_RANGES = list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 8193))
 H_LIST = [1, 2, 3, 4, 5, 6, 7]
 HEAD_DIM = 128
 DSP_SIZE = 8
@@ -42,6 +46,32 @@ def torch_transpose_a2a(tensor, dsp_size, group=None):
     recv = torch.empty_like(transposed)
     dist.all_to_all_single(recv, transposed, group=group)
     return recv
+
+
+def _event_time(invoke, warmup, iterations, prepare=None):
+    """Warm up and time a collective invocation with torch.npu.Event."""
+    result = None
+    for _ in range(warmup):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        result = invoke()
+        torch.npu.synchronize()
+        dist.barrier()
+    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    for index in range(iterations):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        starts[index].record()
+        result = invoke()
+        ends[index].record()
+        torch.npu.synchronize()
+        dist.barrier()
+    torch.npu.synchronize()
+    return result, [start.elapsed_time(end) for start, end in zip(starts, ends)]
 
 
 @triton.jit
@@ -154,7 +184,9 @@ def kernel_hccl_transpose_a2a(
             libshmem_device.fence()
 
             dl.notify(
-                signal_mem_ptr + rank * signal_rank_stride + chunk_id * signal_slot_stride,
+                signal_mem_ptr
+                + rank * signal_rank_stride
+                + chunk_id * signal_slot_stride,
                 target_rank,
                 1,
             )
@@ -313,16 +345,15 @@ def run_test_distributed():
             A_local = torch.randn([S, n_head, D], dtype=dtype).npu()
             C_local = torch.zeros([S * world_size, H, D], dtype=dtype).npu()
 
-            # Golden reference
-            for _ in range(50):
-                C_golden = torch_transpose_a2a(A_local, world_size)
-                dist.barrier()
-
-            # Run kernel
-            for _ in range(50):
-                signal_mem.fill_(0)
-                dist.barrier()
-                hccl_transpose_a2a_kernel_launcher(
+            warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
+            iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
+            if warmup < 0 or iterations <= 0:
+                raise ValueError("warmup must be non-negative and iterations positive")
+            C_golden, golden_times = _event_time(
+                lambda: torch_transpose_a2a(A_local, world_size), warmup, iterations
+            )
+            _, kernel_times = _event_time(
+                lambda: hccl_transpose_a2a_kernel_launcher(
                     A_local,
                     C_local,
                     peer_mem,
@@ -332,8 +363,20 @@ def run_test_distributed():
                     buffer_num,
                     COMM_BLOCK_S,
                     COMM_BLOCK_D,
+                ),
+                warmup,
+                iterations,
+                lambda: signal_mem.fill_(0),
+            )
+            if pe == 0:
+                golden_mean = sum(golden_times) / len(golden_times)
+                kernel_mean = sum(kernel_times) / len(kernel_times)
+                print(
+                    f"EVENT_TIMING transpose_all2all S={S} H={H} "
+                    f"golden={golden_mean:.4f}ms kernel={kernel_mean:.4f}ms "
+                    f"speedup={golden_mean / kernel_mean:.3f}x",
+                    flush=True,
                 )
-                dist.barrier()
 
             # Accuracy check
             passed = torch.tensor([1], dtype=torch.int32).npu()
@@ -371,11 +414,10 @@ def run_test_distributed():
             ash.aclshmem_free_tensor(signal_mem)
 
             if any(r.item() == 0 for r in all_passed):
-                raise AssertionError(
-                    f"Parameter sweep failed at case: S={S}, H={H}"
-                )
+                raise AssertionError(f"Parameter sweep failed at case: S={S}, H={H}")
     finally:
         _ = ash.aclshmem_finalize()
+
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
@@ -386,6 +428,4 @@ if __name__ == "__main__":
     dist.barrier()
     run_test_distributed()
     if local_pe == 0:
-       print(
-          "have been verified successfully"
-      )
+        print("have been verified successfully")

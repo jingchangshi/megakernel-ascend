@@ -26,9 +26,16 @@ import triton_dist.language as dl
 from triton.backends.ascend.driver import NPUUtils
 from triton_dist.language.extra import libshmem_device
 
-
 g_ash_size = 1024 * 1024 * 1024
-G_IP_PORT = os.environ.get("G_IP_PORT", "tcp://127.0.0.1:8666")
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
 COMM_BLOCK_S = 112
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -104,9 +111,7 @@ def workspace_sizes(
     buffer_num = math.ceil(sequence_length / comm_block_s)
     heads_per_rank = n_head // rank_size
     fused_heads = 3 * heads_per_rank
-    peer_elements = (
-        buffer_num * comm_block_s * rank_size * fused_heads * head_dim
-    )
+    peer_elements = buffer_num * comm_block_s * rank_size * fused_heads * head_dim
     # SHMEM signal addressing uses element offsets on an int32 tensor.
     signal_elements = (
         buffer_num * rank_size * _signal_groups(heads_per_rank) * SIGNAL_SLOT_STRIDE
@@ -161,32 +166,20 @@ def kernel_qkv_fuse_a2a_block_flat(
             offs_s = block_id * BLOCK_S + tl.arange(0, BLOCK_S)
             row_mask = offs_s < sequence_length
             io_mask = row_mask[:, None]
-            input_base = (
-                offs_s[:, None] * stride_a_s
-                + offs_d[None, :] * stride_a_d
-            )
+            input_base = offs_s[:, None] * stride_a_s + offs_d[None, :] * stride_a_d
             input_head_base = target_rank * HEADS_PER_RANK
 
             if target_rank == rank:
                 output_row = rank * sequence_length + offs_s
                 output_base = (
-                    output_row[:, None] * stride_out_s
-                    + offs_d[None, :] * stride_out_d
+                    output_row[:, None] * stride_out_s + offs_d[None, :] * stride_out_d
                 )
                 for head in range(0, HEADS_PER_RANK):
-                    input_offs = input_base + (
-                        input_head_base + head
-                    ) * stride_a_h
+                    input_offs = input_base + (input_head_base + head) * stride_a_h
                     output_offs = output_base + head * stride_out_h
-                    q_data = tl.load(
-                        q_ptr + input_offs, mask=io_mask, other=0.0
-                    )
-                    k_data = tl.load(
-                        k_ptr + input_offs, mask=io_mask, other=0.0
-                    )
-                    v_data = tl.load(
-                        v_ptr + input_offs, mask=io_mask, other=0.0
-                    )
+                    q_data = tl.load(q_ptr + input_offs, mask=io_mask, other=0.0)
+                    k_data = tl.load(k_ptr + input_offs, mask=io_mask, other=0.0)
+                    v_data = tl.load(v_ptr + input_offs, mask=io_mask, other=0.0)
                     tl.store(q_out_ptr + output_offs, q_data, mask=io_mask)
                     tl.store(k_out_ptr + output_offs, k_data, mask=io_mask)
                     tl.store(v_out_ptr + output_offs, v_data, mask=io_mask)
@@ -200,18 +193,10 @@ def kernel_qkv_fuse_a2a_block_flat(
                     + offs_d[None, :]
                 )
                 for head in range(0, HEADS_PER_RANK):
-                    input_offs = input_base + (
-                        input_head_base + head
-                    ) * stride_a_h
-                    q_data = tl.load(
-                        q_ptr + input_offs, mask=io_mask, other=0.0
-                    )
-                    k_data = tl.load(
-                        k_ptr + input_offs, mask=io_mask, other=0.0
-                    )
-                    v_data = tl.load(
-                        v_ptr + input_offs, mask=io_mask, other=0.0
-                    )
+                    input_offs = input_base + (input_head_base + head) * stride_a_h
+                    q_data = tl.load(q_ptr + input_offs, mask=io_mask, other=0.0)
+                    k_data = tl.load(k_ptr + input_offs, mask=io_mask, other=0.0)
+                    v_data = tl.load(v_ptr + input_offs, mask=io_mask, other=0.0)
                     peer_head = peer_source_base + head * peer_head_size
                     tl.store(
                         remote_peer_ptr + peer_row_base + peer_head,
@@ -263,8 +248,7 @@ def kernel_qkv_fuse_a2a_block_flat(
                 io_mask = row_mask[:, None]
                 output_row = source_rank * sequence_length + offs_s
                 output_base = (
-                    output_row[:, None] * stride_out_s
-                    + offs_d[None, :] * stride_out_d
+                    output_row[:, None] * stride_out_s + offs_d[None, :] * stride_out_d
                 )
                 peer_block_base = block_id * block_slot_size
                 peer_source_base = source_rank * FUSED_HEADS * peer_head_size
@@ -334,12 +318,8 @@ def kernel_qkv_fuse_a2a_rank_batched(
 ):
     """Low-overhead path for at most four heads per destination rank."""
     pid = tl.program_id(axis=0)
-    producers_before = (
-        pid * PRODUCER_CORES + TOTAL_CORES - 1
-    ) // TOTAL_CORES
-    producers_through = (
-        (pid + 1) * PRODUCER_CORES + TOTAL_CORES - 1
-    ) // TOTAL_CORES
+    producers_before = (pid * PRODUCER_CORES + TOTAL_CORES - 1) // TOTAL_CORES
+    producers_through = ((pid + 1) * PRODUCER_CORES + TOTAL_CORES - 1) // TOTAL_CORES
 
     num_blocks = tl.cdiv(sequence_length, BLOCK_S)
     stride_peer_s = rank_size * FUSED_HEADS * BLOCK_D
@@ -351,9 +331,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
 
         if producers_through > producers_before:
             logical_core_id = producers_before
-            for flat_idx in range(
-                logical_core_id, total_wave_tasks, PRODUCER_CORES
-            ):
+            for flat_idx in range(logical_core_id, total_wave_tasks, PRODUCER_CORES):
                 lane = flat_idx % S_WAVE
                 target_rank = flat_idx // S_WAVE
                 block_id = wave_start + lane
@@ -364,8 +342,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
                     row_mask = offs_s < sequence_length
                     io_mask = row_mask[:, None]
                     input_base = (
-                        offs_s[:, None] * stride_a_s
-                        + offs_d[None, :] * stride_a_d
+                        offs_s[:, None] * stride_a_s + offs_d[None, :] * stride_a_d
                     )
                     output_row = rank * sequence_length + offs_s
                     output_base = (
@@ -373,9 +350,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
                         + offs_d[None, :] * stride_out_d
                     )
                     input_head_base = target_rank * HEADS_PER_RANK
-                    peer_block_base = (
-                        (block_id % buffer_num) * block_slot_size
-                    )
+                    peer_block_base = (block_id % buffer_num) * block_slot_size
 
                     for fused_head in range(0, FUSED_HEADS):
                         if fused_head < HEADS_PER_RANK:
@@ -432,15 +407,11 @@ def kernel_qkv_fuse_a2a_rank_batched(
                                     mask=io_mask,
                                 )
                         else:
-                            remote_peer_ptr = dl.symm_at(
-                                peer_mem_ptr, target_rank
-                            )
+                            remote_peer_ptr = dl.symm_at(peer_mem_ptr, target_rank)
                             peer_offs = (
                                 peer_block_base
-                                + tl.arange(0, BLOCK_S)[:, None]
-                                * stride_peer_s
-                                + (rank * FUSED_HEADS + fused_head)
-                                * stride_peer_h
+                                + tl.arange(0, BLOCK_S)[:, None] * stride_peer_s
+                                + (rank * FUSED_HEADS + fused_head) * stride_peer_h
                                 + offs_d[None, :]
                             )
                             tl.store(
@@ -450,16 +421,12 @@ def kernel_qkv_fuse_a2a_rank_batched(
                             )
 
             libshmem_device.fence()
-            for flat_idx in range(
-                logical_core_id, total_wave_tasks, PRODUCER_CORES
-            ):
+            for flat_idx in range(logical_core_id, total_wave_tasks, PRODUCER_CORES):
                 lane = flat_idx % S_WAVE
                 target_rank = flat_idx // S_WAVE
                 block_id = wave_start + lane
                 if block_id < num_blocks and target_rank != rank:
-                    signal_slot = (
-                        (block_id % buffer_num) * rank_size + rank
-                    )
+                    signal_slot = (block_id % buffer_num) * rank_size + rank
                     dl.notify(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         target_rank,
@@ -468,9 +435,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
 
         if producers_through == producers_before:
             logical_core_id = pid - producers_before
-            for flat_idx in range(
-                logical_core_id, total_wave_tasks, CONSUMER_CORES
-            ):
+            for flat_idx in range(logical_core_id, total_wave_tasks, CONSUMER_CORES):
                 lane = flat_idx % S_WAVE
                 source_rank = flat_idx // S_WAVE
                 block_id = wave_start + lane
@@ -485,12 +450,8 @@ def kernel_qkv_fuse_a2a_rank_batched(
                         output_row[:, None] * stride_out_s
                         + offs_d[None, :] * stride_out_d
                     )
-                    peer_block_base = (
-                        (block_id % buffer_num) * block_slot_size
-                    )
-                    signal_slot = (
-                        (block_id % buffer_num) * rank_size + source_rank
-                    )
+                    peer_block_base = (block_id % buffer_num) * block_slot_size
+                    signal_slot = (block_id % buffer_num) * rank_size + source_rank
                     token = dl.wait(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
@@ -504,8 +465,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
                         peer_offs = (
                             peer_block_base
                             + tl.arange(0, BLOCK_S)[:, None] * stride_peer_s
-                            + (source_rank * FUSED_HEADS + fused_head)
-                            * stride_peer_h
+                            + (source_rank * FUSED_HEADS + fused_head) * stride_peer_h
                             + offs_d[None, :]
                         )
                         data = tl.load(
@@ -516,27 +476,21 @@ def kernel_qkv_fuse_a2a_rank_batched(
 
                         if fused_head < HEADS_PER_RANK:
                             tl.store(
-                                q_out_ptr
-                                + output_base
-                                + fused_head * stride_out_h,
+                                q_out_ptr + output_base + fused_head * stride_out_h,
                                 data,
                                 mask=io_mask,
                             )
                         elif fused_head < 2 * HEADS_PER_RANK:
                             output_head = fused_head - HEADS_PER_RANK
                             tl.store(
-                                k_out_ptr
-                                + output_base
-                                + output_head * stride_out_h,
+                                k_out_ptr + output_base + output_head * stride_out_h,
                                 data,
                                 mask=io_mask,
                             )
                         else:
                             output_head = fused_head - 2 * HEADS_PER_RANK
                             tl.store(
-                                v_out_ptr
-                                + output_base
-                                + output_head * stride_out_h,
+                                v_out_ptr + output_base + output_head * stride_out_h,
                                 data,
                                 mask=io_mask,
                             )
@@ -575,12 +529,8 @@ def kernel_qkv_fuse_a2a_head_grouped(
 ):
     """Parallelize bounded non-interleaved head groups across AIV cores."""
     pid = tl.program_id(axis=0)
-    producers_before = (
-        pid * PRODUCER_CORES + TOTAL_CORES - 1
-    ) // TOTAL_CORES
-    producers_through = (
-        (pid + 1) * PRODUCER_CORES + TOTAL_CORES - 1
-    ) // TOTAL_CORES
+    producers_before = (pid * PRODUCER_CORES + TOTAL_CORES - 1) // TOTAL_CORES
+    producers_through = ((pid + 1) * PRODUCER_CORES + TOTAL_CORES - 1) // TOTAL_CORES
 
     fused_heads = 3 * HEADS_PER_RANK
     num_blocks = tl.cdiv(sequence_length, BLOCK_S)
@@ -592,9 +542,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
 
         if producers_through > producers_before:
             logical_core_id = producers_before
-            for flat_idx in range(
-                logical_core_id, total_wave_tasks, PRODUCER_CORES
-            ):
+            for flat_idx in range(logical_core_id, total_wave_tasks, PRODUCER_CORES):
                 lane = flat_idx % S_WAVE
                 task_idx = flat_idx // S_WAVE
                 target_rank = task_idx % rank_size
@@ -607,8 +555,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                     row_mask = offs_s < sequence_length
                     io_mask = row_mask[:, None]
                     input_base = (
-                        offs_s[:, None] * stride_a_s
-                        + offs_d[None, :] * stride_a_d
+                        offs_s[:, None] * stride_a_s + offs_d[None, :] * stride_a_d
                     )
                     output_row = rank * sequence_length + offs_s
                     output_base = (
@@ -616,9 +563,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                         + offs_d[None, :] * stride_out_d
                     )
                     input_head_base = target_rank * HEADS_PER_RANK
-                    peer_block_base = (
-                        (block_id % buffer_num) * block_slot_size
-                    )
+                    peer_block_base = (block_id % buffer_num) * block_slot_size
 
                     for local_head in range(0, HEADS_PER_GROUP):
                         head = head_group * HEADS_PER_GROUP + local_head
@@ -646,9 +591,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                             )
 
                             if target_rank == rank:
-                                output_offs = (
-                                    output_base + head * stride_out_h
-                                )
+                                output_offs = output_base + head * stride_out_h
                                 tl.store(
                                     q_out_ptr + output_offs,
                                     q_data,
@@ -665,15 +608,12 @@ def kernel_qkv_fuse_a2a_head_grouped(
                                     mask=io_mask,
                                 )
                             else:
-                                remote_peer_ptr = dl.symm_at(
-                                    peer_mem_ptr, target_rank
-                                )
+                                remote_peer_ptr = dl.symm_at(peer_mem_ptr, target_rank)
                                 peer_base = (
                                     peer_block_base
                                     + rank * fused_heads * peer_head_size
                                     + head * peer_head_size
-                                    + tl.arange(0, BLOCK_S)[:, None]
-                                    * BLOCK_D
+                                    + tl.arange(0, BLOCK_S)[:, None] * BLOCK_D
                                     + offs_d[None, :]
                                 )
                                 tl.store(
@@ -697,9 +637,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                                 )
 
             libshmem_device.fence()
-            for flat_idx in range(
-                logical_core_id, total_wave_tasks, PRODUCER_CORES
-            ):
+            for flat_idx in range(logical_core_id, total_wave_tasks, PRODUCER_CORES):
                 lane = flat_idx % S_WAVE
                 task_idx = flat_idx // S_WAVE
                 target_rank = task_idx % rank_size
@@ -707,10 +645,8 @@ def kernel_qkv_fuse_a2a_head_grouped(
                 block_id = wave_start + lane
                 if block_id < num_blocks and target_rank != rank:
                     signal_slot = (
-                        ((block_id % buffer_num) * rank_size + rank)
-                        * HEAD_GROUPS
-                        + head_group
-                    )
+                        (block_id % buffer_num) * rank_size + rank
+                    ) * HEAD_GROUPS + head_group
                     dl.notify(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         target_rank,
@@ -719,9 +655,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
 
         if producers_through == producers_before:
             logical_core_id = pid - producers_before
-            for flat_idx in range(
-                logical_core_id, total_wave_tasks, CONSUMER_CORES
-            ):
+            for flat_idx in range(logical_core_id, total_wave_tasks, CONSUMER_CORES):
                 lane = flat_idx % S_WAVE
                 task_idx = flat_idx // S_WAVE
                 source_rank = task_idx % rank_size
@@ -738,14 +672,10 @@ def kernel_qkv_fuse_a2a_head_grouped(
                         output_row[:, None] * stride_out_s
                         + offs_d[None, :] * stride_out_d
                     )
-                    peer_block_base = (
-                        (block_id % buffer_num) * block_slot_size
-                    )
+                    peer_block_base = (block_id % buffer_num) * block_slot_size
                     signal_slot = (
-                        ((block_id % buffer_num) * rank_size + source_rank)
-                        * HEAD_GROUPS
-                        + head_group
-                    )
+                        (block_id % buffer_num) * rank_size + source_rank
+                    ) * HEAD_GROUPS + head_group
                     token = dl.wait(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
@@ -762,8 +692,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                                 peer_block_base
                                 + source_rank * fused_heads * peer_head_size
                                 + head * peer_head_size
-                                + tl.arange(0, BLOCK_S)[:, None]
-                                * BLOCK_D
+                                + tl.arange(0, BLOCK_S)[:, None] * BLOCK_D
                                 + offs_d[None, :]
                             )
                             q_data = tl.load(
@@ -921,6 +850,31 @@ def qkv_fuse_a2a(
         )
 
 
+def _event_time(invoke, warmup, iterations, prepare=None):
+    """Warm up and time a collective invocation with torch.npu.Event."""
+    result = None
+    for _ in range(warmup):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        result = invoke()
+        torch.npu.synchronize()
+        dist.barrier()
+    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    for index in range(iterations):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        starts[index].record()
+        result = invoke()
+        ends[index].record()
+        torch.npu.synchronize()
+        dist.barrier()
+    torch.npu.synchronize()
+    return result, [start.elapsed_time(end) for start, end in zip(starts, ends)]
+
 
 def run_hccl_benchmark():
     """Small correctness/performance harness; shape lists are configurable."""
@@ -940,12 +894,12 @@ def run_hccl_benchmark():
             f"block_s={COMM_BLOCK_S} s_wave=4"
         )
     device = torch.npu.current_device()
-    warmup = int(os.environ.get("QKV_PROFILE_WARMUP", "5"))
-    bench_iters = int(os.environ.get("QKV_PROFILE_ITERS", "50"))
+    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
+    bench_iters = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
+    if warmup < 0 or bench_iters <= 0:
+        raise ValueError("warmup must be non-negative and iterations positive")
     default_sequence_lengths = (
-        list(range(2040, 2049))
-        + list(range(4088, 4097))
-        + list(range(8184, 8193))
+        list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 8193))
     )
     sequence_lengths = [
         int(value)
@@ -956,9 +910,7 @@ def run_hccl_benchmark():
     ]
     local_heads = [
         int(value)
-        for value in os.environ.get(
-            "QKV_BENCH_H", "1,2,3,4,5,6,7"
-        ).split(",")
+        for value in os.environ.get("QKV_BENCH_H", "1,2,3,4,5,6,7").split(",")
     ]
 
     dist.barrier()
@@ -997,21 +949,11 @@ def run_hccl_benchmark():
                 k_out = torch.empty_like(q_out)
                 v_out = torch.empty_like(q_out)
 
-                # Warmup golden
-                for _ in range(warmup):
-                    dist.barrier()
-                    qkv_fuse_a2a_golden(q, k, v, rank_size)
-                    torch.npu.synchronize()
-                    dist.barrier()
-
-                # Benchmark golden (msprof captures these)
-                for _ in range(bench_iters):
-                    dist.barrier()
-                    q_golden, k_golden, v_golden = qkv_fuse_a2a_golden(
-                        q, k, v, rank_size
-                    )
-                    torch.npu.synchronize()
-                    dist.barrier()
+                (q_golden, k_golden, v_golden), golden_times = _event_time(
+                    lambda: qkv_fuse_a2a_golden(q, k, v, rank_size),
+                    warmup,
+                    bench_iters,
+                )
 
                 peer_elements, signal_elements, buffer_num = workspace_sizes(
                     sequence_length, n_head, rank_size
@@ -1026,45 +968,41 @@ def run_hccl_benchmark():
                 signal_mem.zero_()
                 dist.barrier()
 
-                # Warmup kernel
-                for _ in range(warmup):
-                    signal_mem.zero_()
-                    dist.barrier()
-                    qkv_fuse_a2a(
-                        q, k, v,
-                        q_out, k_out, v_out,
-                        peer_mem, signal_mem,
-                        rank, rank_size, buffer_num,
+                _, kernel_times = _event_time(
+                    lambda: qkv_fuse_a2a(
+                        q,
+                        k,
+                        v,
+                        q_out,
+                        k_out,
+                        v_out,
+                        peer_mem,
+                        signal_mem,
+                        rank,
+                        rank_size,
+                        buffer_num,
+                    ),
+                    warmup,
+                    bench_iters,
+                    signal_mem.zero_,
+                )
+                if rank == 0:
+                    golden_mean = sum(golden_times) / len(golden_times)
+                    kernel_mean = sum(kernel_times) / len(kernel_times)
+                    print(
+                        f"EVENT_TIMING qkv_all2all S={sequence_length} H={n_head} "
+                        f"golden={golden_mean:.4f}ms kernel={kernel_mean:.4f}ms "
+                        f"speedup={golden_mean / kernel_mean:.3f}x",
+                        flush=True,
                     )
-                    torch.npu.synchronize()
-                    dist.barrier()
-
-                # Benchmark kernel (msprof captures these)
-                for _ in range(bench_iters):
-                    signal_mem.zero_()
-                    dist.barrier()
-                    qkv_fuse_a2a(
-                        q, k, v,
-                        q_out, k_out, v_out,
-                        peer_mem, signal_mem,
-                        rank, rank_size, buffer_num,
-                    )
-                    torch.npu.synchronize()
-                    dist.barrier()
 
                 # Accuracy check
                 passed = torch.tensor([1], dtype=torch.int32, device=device)
                 error_msg = ""
                 try:
-                    torch.testing.assert_close(
-                        q_out, q_golden, rtol=1e-3, atol=1e-3
-                    )
-                    torch.testing.assert_close(
-                        k_out, k_golden, rtol=1e-3, atol=1e-3
-                    )
-                    torch.testing.assert_close(
-                        v_out, v_golden, rtol=1e-3, atol=1e-3
-                    )
+                    torch.testing.assert_close(q_out, q_golden, rtol=1e-3, atol=1e-3)
+                    torch.testing.assert_close(k_out, k_golden, rtol=1e-3, atol=1e-3)
+                    torch.testing.assert_close(v_out, v_golden, rtol=1e-3, atol=1e-3)
                 except AssertionError as e:
                     passed[0] = 0
                     error_msg = str(e)

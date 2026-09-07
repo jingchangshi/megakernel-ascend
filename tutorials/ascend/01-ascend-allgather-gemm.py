@@ -14,11 +14,18 @@ from triton_dist.language.extra.ascend.algorithm import (
     gemm_swizzle2d,
 )
 from triton.language.extra.cann.extension import sub_vec_id
-import numpy as np
 
 g_ash_size = 1024 * 1024 * 1024
 g_malloc_size = 8 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8666"
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
 
 # ANSI color codes
 GREEN = "\033[92m"
@@ -254,6 +261,31 @@ def torch_allgather_gemm(A_local, B, world_size):
     return C_golden
 
 
+def _event_time(invoke, warmup, iterations, prepare=None):
+    """Warm up and time a distributed invocation with NPU events."""
+    for _ in range(warmup):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        invoke()
+        torch.npu.synchronize()
+        dist.barrier()
+    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    for index in range(iterations):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        starts[index].record()
+        invoke()
+        ends[index].record()
+        torch.npu.synchronize()
+        dist.barrier()
+    torch.npu.synchronize()
+    return [start.elapsed_time(end) for start, end in zip(starts, ends)]
+
+
 def run_test_distributed():
     BLOCK_SIZE_M = 128
     BLOCK_SIZE_N = 256
@@ -288,15 +320,18 @@ def run_test_distributed():
     )
 
     # Each rank creates its own local A and B tensors
+    torch.manual_seed(42 + pe)
     A_local = torch.randn([M, K], dtype=dtype).npu()
+    torch.manual_seed(1234)
     B = torch.randn([K, N], dtype=dtype).npu()
     C = torch.zeros([M * world_size, N], dtype=dtype).npu()
 
-    # Compute golden reference using torch.distributed.all_gather
-    C_golden = torch_allgather_gemm(A_local, B, world_size)
-
-    # Run the distributed kernel with local A
-    allgather_gemm(
+    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
+    iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
+    if warmup < 0 or iterations <= 0:
+        raise ValueError("warmup must be non-negative and iterations positive")
+    golden = lambda: torch_allgather_gemm(A_local, B, world_size)
+    kernel = lambda: allgather_gemm(
         A_local,
         B,
         C,
@@ -311,6 +346,18 @@ def run_test_distributed():
         COMM_BLOCK_SIZE_M,
         COMM_BLOCK_SIZE_K,
     )
+    golden_times = _event_time(golden, warmup, iterations)
+    kernel_times = _event_time(kernel, warmup, iterations)
+    C_golden = golden()
+    torch.npu.synchronize()
+    if pe == 0:
+        golden_ms = sum(golden_times) / len(golden_times)
+        kernel_ms = sum(kernel_times) / len(kernel_times)
+        print(
+            f"EVENT_TIMING allgather_gemm golden={golden_ms:.4f}ms "
+            f"kernel={kernel_ms:.4f}ms speedup={golden_ms / kernel_ms:.3f}x",
+            flush=True,
+        )
 
     passed = torch.tensor([1], dtype=torch.int32).npu()
     error_msg = ""
@@ -319,7 +366,6 @@ def run_test_distributed():
     except AssertionError as e:
         passed[0] = 0
         error_msg = str(e)
-        raise
 
     # Gather all ranks' pass/fail status
     all_passed = [torch.zeros(1, dtype=torch.int32).npu() for _ in range(world_size)]
@@ -342,8 +388,7 @@ def run_test_distributed():
         dist.barrier()
     # Raise if any rank failed
     if any(r.item() == 0 for r in all_passed):
-        if passed.item() == 0:
-            raise AssertionError(error_msg)
+        raise AssertionError(error_msg or "allgather_gemm correctness check failed")
 
     ash.aclshmem_free_tensor(peer_mem)
     _ = ash.aclshmem_finalize()

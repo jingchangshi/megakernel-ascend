@@ -1,9 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import csv
 import math
 import os
-import time
 import torch
 import torch_npu
 import shmem as ash
@@ -14,10 +12,19 @@ from triton_dist.language.extra import libshmem_device
 from triton.backends.ascend.driver import NPUUtils
 from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
 
-# 对称内存池(per rank)。最大 case(S=131072, H=16)对称 C = 2GiB,
-# 96GiB HBM 上留 8GiB 池防碎片。
+# Symmetric memory pool (per rank).  The largest case (S=131072, H=16) needs a
+# 2GiB symmetric C; reserve an 8GiB pool out of the 96GiB HBM to avoid
+# fragmentation.
 g_ash_size = 8 * 1024 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8899"
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -28,37 +35,26 @@ BOLD = "\033[1m"
 HEAD_DIM = 128
 COMM_BLOCK_D = 128
 
-# 用例集,S/H 取并集做全量笛卡尔组合(45 个 S × 10 个 H = 450 个 case,矩阵无空洞)。
-TEST_S = (
-    list(range(2040, 2049))
-    + list(range(4088, 4097))
-    + list(range(8184, 8193))
-)
+# Case set: S/H are unioned and fully cross-producted (45 S values x 10 H
+# values = 450 cases, so the matrix has no holes).
+TEST_S = list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 8193))
 TEST_H = [1, 2, 3, 4, 5, 6, 7]
 PERF_S = (
-    list(range(8184, 8193))
-    + list(range(32760, 32769))
-    + list(range(131064, 131073))
+    list(range(8184, 8193)) + list(range(32760, 32769)) + list(range(131064, 131073))
 )
 PERF_H = [3, 6, 8, 12, 16]
 SWEEP_S = sorted(set(TEST_S) | set(PERF_S))
 SWEEP_H = sorted(set(TEST_H) | set(PERF_H))
 SWEEP_CASES = [(s, h) for s in SWEEP_S for h in SWEEP_H]
 
-# ---- 分层调度旋钮(cannbot #12/#14:按 (S,H) 区域选参数,env 可覆盖,实测后固化) ----
-A2A_UDMA_CORES = int(os.environ.get("A2A_UDMA_CORES", "0"))       # 0 = auto
-A2A_UDMA_BLOCK_S = int(os.environ.get("A2A_UDMA_BLOCK_S", "0"))   # 0 = auto(128)
-A2A_UDMA_HGROUP = int(os.environ.get("A2A_UDMA_HGROUP", "0"))     # 0 = auto(1)
-A2A_UDMA_PUT_CHUNK = int(os.environ.get("A2A_UDMA_PUT_CHUNK", "0"))  # 0 = auto; elements/put
-
-# 结果落盘: rank0 收集 (S,H,时延,加速比,精度) 写 CSV 到运行目录; A2A_CSV=0 关闭。
-A2A_CSV = os.environ.get("A2A_CSV", "1") != "0"
-CSV_HEADER = [
-    "S", "H", "D", "cores",
-    "golden_mean_ms", "golden_min_ms",
-    "udma_mean_ms", "udma_min_ms",
-    "speedup", "result",
-]
+# ---- Tiered scheduling knobs (cannbot #12/#14: parameters are picked per
+# (S,H) region, can be overridden by env, and were frozen after measurement) ----
+A2A_UDMA_CORES = int(os.environ.get("A2A_UDMA_CORES", "0"))  # 0 = auto
+A2A_UDMA_BLOCK_S = int(os.environ.get("A2A_UDMA_BLOCK_S", "0"))  # 0 = auto(128)
+A2A_UDMA_HGROUP = int(os.environ.get("A2A_UDMA_HGROUP", "0"))  # 0 = auto(1)
+A2A_UDMA_PUT_CHUNK = int(
+    os.environ.get("A2A_UDMA_PUT_CHUNK", "0")
+)  # 0 = auto; elements/put
 
 
 def torch_transpose_a2a(tensor, dsp_size, group=None):
@@ -126,12 +122,8 @@ def kernel_hccl_transpose_a2a_put(
     """
     vec_num_per_aicore = 2
     actual_sub_vec_num = sub_vec_num()
-    physical_ncores = (
-        tl.num_programs(axis=0) * actual_sub_vec_num // vec_num_per_aicore
-    )
-    physical_pid = (
-        tl.program_id(axis=0) * actual_sub_vec_num // vec_num_per_aicore
-    )
+    physical_ncores = tl.num_programs(axis=0) * actual_sub_vec_num // vec_num_per_aicore
+    physical_pid = tl.program_id(axis=0) * actual_sub_vec_num // vec_num_per_aicore
     global_vec_id = physical_pid * actual_sub_vec_num + sub_vec_id()
     vector_ncores = tl.num_programs(axis=0) * actual_sub_vec_num
     sub_id = global_vec_id % vec_num_per_aicore
@@ -218,12 +210,10 @@ def kernel_hccl_transpose_a2a_put(
                             )
                             libshmem_device.putmem(
                                 c_ptr + rank * slot_elements + chunk_start,
-                                staging_ptr + target_rank * slot_elements
-                                + chunk_start,
+                                staging_ptr + target_rank * slot_elements + chunk_start,
                                 chunk_elems * ELEMENT_BYTES,
                                 target_rank,
                             )
-
 
 
 def _select_block_s(sequence_length, heads_per_rank):
@@ -265,8 +255,13 @@ def _select_put_chunk(slot_elements, element_bytes):
 
 
 def _select_launch_ai_cores(
-    sequence_length, heads_per_rank, rank_size, ai_cores, remote_pack_tasks,
-    heads_per_group, comm_block_s,
+    sequence_length,
+    heads_per_rank,
+    rank_size,
+    ai_cores,
+    remote_pack_tasks,
+    heads_per_group,
+    comm_block_s,
 ):
     """Tiered launch core count (cannbot #12): full AI cores by default."""
     launch_ai_cores = ai_cores
@@ -297,7 +292,12 @@ def hccl_transpose_a2a_kernel_launcher(A, C, staging, rank, rank_size):
 
     ai_cores = NPUUtils().get_aicore_num()
     launch_ai_cores = _select_launch_ai_cores(
-        S, H, rank_size, ai_cores, remote_pack_tasks, heads_per_group,
+        S,
+        H,
+        rank_size,
+        ai_cores,
+        remote_pack_tasks,
+        heads_per_group,
         comm_block_s,
     )
 
@@ -356,59 +356,49 @@ def _parse_int_list(name, default_values):
 def _event_time_golden(A, dsp_size, warmup, bench_iters):
     """Warm up then time the Torch Golden reference with npu events."""
     for _ in range(warmup):
+        torch.npu.synchronize()
         dist.barrier()
         torch_transpose_a2a(A, dsp_size)
         torch.npu.synchronize()
         dist.barrier()
 
-    start_events = [
-        torch.npu.Event(enable_timing=True) for _ in range(bench_iters)
-    ]
-    end_events = [
-        torch.npu.Event(enable_timing=True) for _ in range(bench_iters)
-    ]
+    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
+    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
     C_golden = None
     for i in range(bench_iters):
         dist.barrier()
+        torch.npu.synchronize()
         start_events[i].record()
         C_golden = torch_transpose_a2a(A, dsp_size)
         end_events[i].record()
         torch.npu.synchronize()
         dist.barrier()
     torch.npu.synchronize()
-    times_ms = [
-        start_events[i].elapsed_time(end_events[i])
-        for i in range(bench_iters)
-    ]
+    times_ms = [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
     return C_golden, times_ms
 
 
 def _event_time_udma(udma_call, warmup, bench_iters):
     """Warm up then time the UDMA launcher with npu events."""
     for _ in range(warmup):
+        torch.npu.synchronize()
         dist.barrier()
         udma_call()
         torch.npu.synchronize()
         dist.barrier()
 
-    start_events = [
-        torch.npu.Event(enable_timing=True) for _ in range(bench_iters)
-    ]
-    end_events = [
-        torch.npu.Event(enable_timing=True) for _ in range(bench_iters)
-    ]
+    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
+    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
     for i in range(bench_iters):
         dist.barrier()
+        torch.npu.synchronize()
         start_events[i].record()
         udma_call()
         end_events[i].record()
         torch.npu.synchronize()
         dist.barrier()
     torch.npu.synchronize()
-    return [
-        start_events[i].elapsed_time(end_events[i])
-        for i in range(bench_iters)
-    ]
+    return [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
 
 
 def run_test_distributed():
@@ -429,9 +419,9 @@ def run_test_distributed():
     if ret != 0:
         raise ValueError("[ERROR] aclshmem_init failed")
 
-    # Same timing knobs and defaults as 07-ascend-qkv-all2all-udma-event.py.
-    warmup = int(os.environ.get("A2A_PROFILE_WARMUP", "5"))
-    bench_iters = int(os.environ.get("A2A_PROFILE_ITERS", "50"))
+    # Standalone Event timing knobs.
+    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
+    bench_iters = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
     if warmup < 0 or bench_iters <= 0:
         raise ValueError("warmup must be non-negative and iterations positive")
 
@@ -459,7 +449,6 @@ def run_test_distributed():
         )
 
     speedups = []
-    csv_rows = []
     try:
         for case_idx, (S, H) in enumerate(sweep_cases):
             dist.barrier()
@@ -486,12 +475,8 @@ def run_test_distributed():
                     ash.aclshmem_free_tensor(C_local)
                 if pe == 0:
                     print(f"  case S={S} H={H} SKIP (OOM)", flush=True)
-                    if A2A_CSV:
-                        csv_rows.append([S, H, D] + [""] * 6 + ["skip_oom"])
                 continue
-            staging = torch.zeros(
-                [world_size * S * H * D], dtype=dtype
-            ).npu()
+            staging = torch.zeros([world_size * S * H * D], dtype=dtype).npu()
 
             # Create input tensor with seeded data
             torch.manual_seed(42 + case_idx * world_size + pe)
@@ -519,7 +504,7 @@ def run_test_distributed():
 
             if pe == 0:
                 print(
-                    f"  case S={S} H={H} cores={launch_ai_cores} "
+                    f"EVENT_TIMING transpose_all2all_udma S={S} H={H} cores={launch_ai_cores} "
                     f"golden={golden_mean_ms:.4f}ms (min {golden_min_ms:.4f}) "
                     f"udma={udma_mean_ms:.4f}ms (min {udma_min_ms:.4f}) "
                     f"{CYAN}speedup={speedup:.2f}x{RESET}",
@@ -570,23 +555,12 @@ def run_test_distributed():
                         )
                 dist.barrier()
 
-            if pe == 0 and A2A_CSV:
-                all_ok = all(r.item() == 1 for r in all_passed)
-                csv_rows.append([
-                    S, H, D, launch_ai_cores,
-                    f"{golden_mean_ms:.4f}", f"{golden_min_ms:.4f}",
-                    f"{udma_mean_ms:.4f}", f"{udma_min_ms:.4f}",
-                    f"{speedup:.4f}", "pass" if all_ok else "fail",
-                ])
-
             # Release symmetric memory
             ash.aclshmem_free_tensor(C_local)
             del staging, A_local, C_golden
 
             if any(r.item() == 0 for r in all_passed):
-                raise AssertionError(
-                    f"Parameter sweep failed at case: S={S}, H={H}"
-                )
+                raise AssertionError(f"Parameter sweep failed at case: S={S}, H={H}")
 
         mean_speedup, _ = _summarize_times(speedups)
         if pe == 0:
@@ -596,23 +570,6 @@ def run_test_distributed():
                 flush=True,
             )
     finally:
-        # Rank 0 落盘结果(即使中途断言失败也保留已完成的 case)。
-        if pe == 0 and A2A_CSV and csv_rows:
-            csv_name = (
-                f"a2a_transpose_ws{world_size}_"
-                f"{time.strftime('%Y%m%d_%H%M%S')}.csv"
-            )
-            try:
-                with open(csv_name, "w", newline="") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(CSV_HEADER)
-                    writer.writerows(csv_rows)
-                print(
-                    f"{CYAN}CSV: {len(csv_rows)} rows -> {csv_name}{RESET}",
-                    flush=True,
-                )
-            except OSError as e:
-                print(f"{RED}CSV write failed: {e}{RESET}", flush=True)
         # Skip explicit aclshmem_finalize — it SIGABRTs on this environment
         # after a clean run; the OS reclaims resources at process exit.
         dist.destroy_process_group()
@@ -627,6 +584,4 @@ if __name__ == "__main__":
     dist.barrier()
     run_test_distributed()
     if local_pe == 0:
-        print(
-            f"\n{GREEN}[SUCCESS]{RESET} put transpose All2All sweep verified."
-        )
+        print(f"\n{GREEN}[SUCCESS]{RESET} put transpose All2All sweep verified.")

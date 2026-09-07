@@ -12,7 +12,15 @@ from triton_dist.language.extra import libshmem_device
 from triton.backends.ascend.driver import NPUUtils
 
 g_ash_size = 1024 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8666"
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -243,6 +251,32 @@ def torch_reverse_a2a(tensor, dsp_size, group=None):
     return recv
 
 
+def _event_time(invoke, warmup, iterations, prepare=None):
+    """Warm up and time a collective invocation with torch.npu.Event."""
+    result = None
+    for _ in range(warmup):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        result = invoke()
+        torch.npu.synchronize()
+        dist.barrier()
+    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    for index in range(iterations):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        starts[index].record()
+        result = invoke()
+        ends[index].record()
+        torch.npu.synchronize()
+        dist.barrier()
+    torch.npu.synchronize()
+    return result, [start.elapsed_time(end) for start, end in zip(starts, ends)]
+
+
 def run_test_distributed():
     pe = dist.get_rank()
     world_size = dist.get_world_size()
@@ -255,6 +289,10 @@ def run_test_distributed():
     )
     H_list = [8, 12, 24, 28, 32, 40, 48, 56]
     D = 128
+    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
+    iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
+    if warmup < 0 or iterations <= 0:
+        raise ValueError("warmup must be non-negative and iterations positive")
 
     # Initialize ACL symmetric shared memory environment
     ret = ash.set_conf_store_tls(False, "")
@@ -296,9 +334,9 @@ def run_test_distributed():
             dtype = torch.bfloat16
             S_total = S * world_size
 
-            COMM_BLOCK_S = 128
+            COMM_BLOCK_S = 64
             COMM_BLOCK_D = 128
-            buffer_num = 16
+            buffer_num = 2
 
             peer_mem_size = COMM_BLOCK_S * (H * world_size) * D * buffer_num
             peer_mem = ash.aclshmem_create_tensor(
@@ -316,15 +354,11 @@ def run_test_distributed():
             A_local = torch.ones([S_total, H, D], dtype=dtype).npu()
             C_local = torch.zeros([S, H * world_size, D], dtype=dtype).npu()
 
-            # Golden: 50 iters for profiling
-            for _ in range(50):
-                C_golden = torch_reverse_a2a(A_local, world_size)
-                dist.barrier()
-            # Kernel: 50 iters for profiling
-            for _ in range(50):
-                signal_mem.fill_(0)
-                dist.barrier()
-                hccl_reverse_a2a_kernel_launcher(
+            C_golden, golden_times = _event_time(
+                lambda: torch_reverse_a2a(A_local, world_size), warmup, iterations
+            )
+            _, kernel_times = _event_time(
+                lambda: hccl_reverse_a2a_kernel_launcher(
                     A_local,
                     C_local,
                     peer_mem,
@@ -334,8 +368,20 @@ def run_test_distributed():
                     buffer_num,
                     COMM_BLOCK_S,
                     COMM_BLOCK_D,
+                ),
+                warmup,
+                iterations,
+                lambda: signal_mem.fill_(0),
+            )
+            if pe == 0:
+                golden_mean = sum(golden_times) / len(golden_times)
+                kernel_mean = sum(kernel_times) / len(kernel_times)
+                print(
+                    f"EVENT_TIMING reverse_all2all S={S} H={H} "
+                    f"golden={golden_mean:.4f}ms kernel={kernel_mean:.4f}ms "
+                    f"speedup={golden_mean / kernel_mean:.3f}x",
+                    flush=True,
                 )
-                dist.barrier()
             # Numerical accuracy check (with rtol/atol tolerance)
             passed = torch.tensor([1], dtype=torch.int32).npu()
             error_msg = ""
@@ -372,7 +418,7 @@ def run_test_distributed():
             if any(r.item() == 0 for r in all_passed):
                 raise AssertionError(f"Parameter Sweep failed at case: S={S}, H={H}")
     finally:
-        _ = ash.aclshmem_finialize()
+        _ = ash.aclshmem_finalize()
 
 
 if __name__ == "__main__":
