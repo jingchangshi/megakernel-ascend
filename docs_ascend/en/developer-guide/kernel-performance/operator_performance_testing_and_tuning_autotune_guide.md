@@ -13,7 +13,6 @@ For Kernel-level `triton.autotune` used internally by the context method, refer 
 
 ## Feature Overview
 
-
 | Tuning Method                    | Tuning Object                            | Config Source           | Cache                   | Typical Scenario                                   |
 | --------------------------- | ----------------------------------- | ------------------ | ---------------------- | ------------------------------------------ |
 | `triton_dist.tune.autotune` | Regular Python Host launcher           | `config_space`     | In-process and disk cache       | Tune complete function containing communication and one or more Kernels |
@@ -195,7 +194,6 @@ result = scale(
 Context method enables distributed reduction through `is_dist=True`, and uses PyTorch default WORLD group. All participating ranks must execute same candidate order and call flow.
 
 ## Caching and Logging
-
 
 | Tuning Method | Cache                                            | Logging                               |
 | -------- | ----------------------------------------------- | ---------------------------------- |

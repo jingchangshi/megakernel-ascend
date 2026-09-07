@@ -1,8 +1,8 @@
 # FAQ
 
-> Privacy Notice: Usernames, employee IDs, hostnames, IPs, PIDs, internal paths, and internal links in this document have been replaced with placeholders. Parameters such as <PORT_START>-<PORT_END>, <MASTER_PORT> in examples must be replaced with actual values available on site.
+> Privacy Notice: Usernames, employee IDs, hostnames, IPs, PIDs, internal paths, and internal links in this document have been replaced with placeholders. Parameters such as \<PORT_START>-\<PORT_END>, \<MASTER_PORT> in examples must be replaced with actual values available on site.
 
-### Port and Address Conventions
+## Port and Address Conventions
 
 Both distributed launch and HCCL communication should use available free port ranges allowed by deployment, without hardcoding a specific port. The following uses 20000-29999 as an example range; the actual range depends on cluster network policy and CANN version:
 
@@ -190,7 +190,7 @@ export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
 ```
 
 > The actual port range depends on cluster network policy and CANN version. All ranks should use a consistent port policy; if it still fails, also check the listening network interface and residual processes.
-
+>
 > It is recommended to add this command to the startup script.
 
 ### error: 'hivm.hir.custom' op operand count mismatch
@@ -297,12 +297,12 @@ ninja: build stopped: subcommand failed.
 1. Delete the build directory
 2. Add the following link parameters to `cmake_args` in `setup.py`:
 
-```python
-cmake_args = [
-    "-DCMAKE_EXE_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>",
-    "-DCMAKE_SHARED_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>"
-]
-```
+    ```python
+    cmake_args = [
+        "-DCMAKE_EXE_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>"
+    ]
+    ```
 
 3. Rebuild
 
@@ -538,9 +538,9 @@ Runtime reports AclOpKernelInit failure.
 1. Check if CANN version matches the hardware
 2. Ensure correct sourcing of the environment script:
 
-```bash
-source <CANN_ROOT>/set_env.sh
-```
+    ```bash
+    source <CANN_ROOT>/set_env.sh
+    ```
 
 3. Reinstall the correct CANN version
 

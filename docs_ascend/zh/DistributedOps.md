@@ -4,10 +4,9 @@
 
 消费一个 token，并在 wait 操作与输入之间建立数据依赖。
 
-
 语法：
 
-```
+```mlir
 operation ::= `distributed.consume_token` $input `,` $token `,`
               attr-dict `:` type($input) `,` type($token) `->` type($result)
 ```
@@ -24,14 +23,14 @@ distributed.consume_token() {input, token}
 
 接口：`InferTypeOpInterface`、`MemoryEffectOpInterface`
 
-### 操作数（distributed.consume_token）：
+### 操作数（distributed.consume_token）
 
 | 操作数 | 描述 |
 | :-----: | ----------- |
 | `input` | Triton IR 类型系统中的浮点值或浮点值排序张量、整数值或整数值排序张量、指针或指针值排序张量、指针，或 Tensor 描述符类型（`::mlir::triton::TensorDescType`） |
 | `token` | 整数值或整数值排序张量 |
 
-### 结果（distributed.consume_token）：
+### 结果（distributed.consume_token）
 
 | 结果 | 描述 |
 | :----: | ----------- |
@@ -41,7 +40,7 @@ distributed.consume_token() {input, token}
 
 语法：
 
-```
+```mlir
 operation ::= `distributed.extern_call` operands attr-dict `:` functional-type(operands, $result)
 ```
 
@@ -50,7 +49,7 @@ operation ::= `distributed.extern_call` operands attr-dict `:` functional-type(o
 
 接口：`ConditionallySpeculatable`、`MemoryEffectOpInterface`
 
-### 属性（distributed.extern_call）：
+### 属性（distributed.extern_call）
 
 | 属性 | MLIR 类型 | 描述 |
 | :--: | --------- | ---- |
@@ -59,13 +58,13 @@ operation ::= `distributed.extern_call` operands attr-dict `:` functional-type(o
 | `symbol` | `::mlir::StringAttr` | 字符串属性 |
 | `pure` | `::mlir::BoolAttr` | 布尔属性 |
 
-### 操作数（distributed.extern_call）：
+### 操作数（distributed.extern_call）
 
 | 操作数 | 描述 |
 | :-----: | ----------- |
 | `srcs` | 浮点值或浮点值排序张量、整数值或整数值排序张量、指针或指针值排序张量，或指针的可变数量参数 |
 
-### 结果（distributed.extern_call）：
+### 结果（distributed.extern_call）
 
 | 结果 | 描述 |
 | :----: | ----------- |
@@ -75,13 +74,11 @@ operation ::= `distributed.extern_call` operands attr-dict `:` functional-type(o
 
 获取程序中运行的 PE 数量。
 
-
 语法：
 
-```
+```mlir
 operation ::= `distributed.get_num_ranks` $axis attr-dict `:` type($result)
 ```
-
 
 特征：`AlwaysSpeculatableImplTrait`
 
@@ -89,13 +86,13 @@ operation ::= `distributed.get_num_ranks` $axis attr-dict `:` type($result)
 
 作用：`MemoryEffects::Effect{}`
 
-### 操作数（distributed.get_num_ranks）：
+### 操作数（distributed.get_num_ranks）
 
 | 操作数 | 描述 |
 | :-----: | ----------- |
 | `axis` | 32 位无符号整数（signless integer） |
 
-### 结果（distributed.get_num_ranks）：
+### 结果（distributed.get_num_ranks）
 
 | 结果 | 描述 |
 | :----: | ----------- |
@@ -105,13 +102,11 @@ operation ::= `distributed.get_num_ranks` $axis attr-dict `:` type($result)
 
 调用方 PE 的 rank。
 
-
 语法：
 
-```
+```mlir
 operation ::= `distributed.get_rank` $axis attr-dict `:` type($result)
 ```
-
 
 特征：`AlwaysSpeculatableImplTrait`
 
@@ -119,13 +114,13 @@ operation ::= `distributed.get_rank` $axis attr-dict `:` type($result)
 
 作用：`MemoryEffects::Effect{}`
 
-### 操作数（distributed.get_rank）：
+### 操作数（distributed.get_rank）
 
 | 操作数 | 描述 |
 | :-----: | ----------- |
 | `axis` | 32 位无符号整数（signless integer） |
 
-### 结果（distributed.get_rank）：
+### 结果（distributed.get_rank）
 
 | 结果 | 描述 |
 | :----: | ----------- |
@@ -135,17 +130,16 @@ operation ::= `distributed.get_rank` $axis attr-dict `:` type($result)
 
 在指定 rank 上，使用 sigOp 操作将 sigAddr 更新为 signalVal。
 
-
 接口：`MemoryEffectOpInterface`
 
-### 属性（distributed.notify）：
+### 属性（distributed.notify）
 
 | 属性 | MLIR 类型 | 描述 |
 | :--: | --------- | ---- |
 | `sigOp` | `::mlir::triton::distributed::SignalOpAttr` | 允许的 32 位无符号整数（signless integer）取值：1、2。枚举值：set（`SET`）、add（`ADD`） |
 | `commScope` | `::mlir::triton::distributed::CommScopeAttr` | 允许的 32 位无符号整数（signless integer）取值：1、2、3。枚举值：gpu（`GPU`）、intra_node（`INTRA_NODE`）、inter_node（`INTER_NODE`） |
 
-### 操作数（distributed.notify）：
+### 操作数（distributed.notify）
 
 | 操作数 | 描述 |
 | :-----: | ----------- |
@@ -157,24 +151,22 @@ operation ::= `distributed.get_rank` $axis attr-dict `:` type($result)
 
 获取指定 Rank 上的对称地址。
 
-
 语法：
 
-```
+```mlir
 operation ::= `distributed.symm_at` $symmAddr `,` $rank `,` attr-dict `:` qualified(type($symmAddr))
 ```
 
-
 接口：`InferTypeOpInterface`、`MemoryEffectOpInterface`
 
-### 操作数（distributed.symm_at）：
+### 操作数（distributed.symm_at）
 
 | 操作数 | 描述 |
 | :-----: | ----------- |
 | `symmAddr` | 指针 |
 | `rank` | 32 位无符号整数（signless integer） |
 
-### 结果（distributed.symm_at）：
+### 结果（distributed.symm_at）
 
 | 结果 | 描述 |
 | :----: | ----------- |
@@ -184,10 +176,9 @@ operation ::= `distributed.symm_at` $symmAddr `,` $rank `,` attr-dict `:` qualif
 
 等待信号就绪（变为 1）并生成一个 token。
 
-
 语法：
 
-```
+```mlir
 operation ::= `distributed.wait` $barrierPtr `,` $numBarriers `,` $waitValue `,`
               `scope` `=` $scope `semantic` `=` $semantic
               attr-dict `:` type($barrierPtr) `,` type($numBarriers) `,` type($waitValue) `->` type($token)
@@ -203,14 +194,14 @@ token = distributed.wait() {barrierPtr, num_barriers, scope = 1 : i32, semantic 
 
 接口：`MemoryEffectOpInterface`
 
-### 属性（distributed.wait）：
+### 属性（distributed.wait）
 
 | 属性 | MLIR 类型 | 描述 |
 | :--: | --------- | ---- |
 | `scope` | `::mlir::triton::MemSyncScopeAttr` | 允许的 32 位无符号整数（signless integer）取值：1、2、3。枚举值：gpu（`GPU`）、cta（`CTA`）、sys（`SYSTEM`） |
 | `semantic` | `::mlir::triton::MemSemanticAttr` | 允许的 32 位无符号整数（signless integer）取值：1、2、3、4。枚举值：relaxed（`RELAXED`）、acquire（`ACQUIRE`）、release（`RELEASE`）、acq_rel（`ACQUIRE_RELEASE`） |
 
-### 操作数（distributed.wait）：
+### 操作数（distributed.wait）
 
 | 操作数 | 描述 |
 | :-----: | ----------- |
@@ -218,7 +209,7 @@ token = distributed.wait() {barrierPtr, num_barriers, scope = 1 : i32, semantic 
 | `numBarriers` | 整数值或整数值排序张量 |
 | `waitValue` | 整数值 |
 
-### 结果（distributed.wait）：
+### 结果（distributed.wait）
 
 | 结果 | 描述 |
 | :----: | ----------- |

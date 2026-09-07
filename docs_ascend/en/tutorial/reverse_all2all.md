@@ -63,6 +63,7 @@ Odd Vector Cores (role = pid % 2 == 1):  Consumer
 ```
 
 This differs from the previous `sub_vec_id()` sub-block model. In the Vector Core PID model:
+
 - **logical_core_id** = `pid // 2` — Each Producer-Consumer pair shares a logical_core_id
 - **n_role_cores** = `ncore // 2` — Number of cores allocated to each role
 - Even pids handle all cross-card remote store operations (Producer)
@@ -84,6 +85,7 @@ This allows each Vector Core to independently act as a Producer or Consumer, max
 Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), the Reverse All2All kernel uses fine-grained per-task signal synchronization:
 
 **Producer side:**
+
 1. `dl.wait(remote_signal_ptr, 1, "sys", "acquire", waitValue=0)` — Wait for the target rank's signal slot to be cleared (value == 0), indicating the target rank's consumer has finished reading the previous buffer
 2. `dl.consume_token(remote_ptr, token)` — Enforce dependency, ensuring remote writes only occur after wait completes
 3. `tl.store(remote_ptr + offset, data, mask=mask)` — Write data to remote symmetric memory
@@ -91,6 +93,7 @@ Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), th
 5. `dl.notify(signal_mem_ptr, target_rank)` — Notify target rank that data is available
 
 **Consumer side:**
+
 1. `dl.wait(signal_mem_ptr, 1, "sys", "acquire")` — Wait for signal from source rank (data available)
 2. `dl.consume_token(local_peer_ptr, token)` — Enforce dependency, ensuring local reads only occur after wait completes
 3. `tl.load(local_peer_ptr + offset, mask=mask)` — Read data from local symmetric memory
@@ -579,6 +582,7 @@ region_b_base = num_blocks_s * rank_size * SIG_STRIDE.
 - **MTE signals need bidirectional handshake**: Producer waits for signal clear (`wait(waitValue=0)`) → write → notify(1); Consumer waits for signal set (`wait()`) → read → notify(0) to return credit
 
 ##### UDMA Sender Stage
+
 No need to wait for signal, notify immediately after send
 
 ```python
@@ -647,10 +651,12 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
 ```
 
 **Key points**:
+
 - MTE needs `fence()` to ensure writes are visible, and `fence()` must be before `notify()`
 - Bidirectional handshake: Producer first `wait(waitValue=0)` to ensure Consumer has finished reading previous round, then write, then `notify(1)`
 
 ##### Consumer Stage
+
 Wait for signal separately by data source + credit return
 
 ```python
@@ -739,6 +745,7 @@ for _ in range(iters):
 ```
 
 **Key points**:
+
 - Must `fill_(0)` before each launch, otherwise residual signals will cause next `wait` to pass through immediately (race condition)
 - One `dist.barrier()` before and after clearing: former prevents this rank's clear from erasing peer's signals, latter prevents next round's clear from erasing current round's tail signals
 

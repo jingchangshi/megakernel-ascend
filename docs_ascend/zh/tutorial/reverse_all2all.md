@@ -63,6 +63,7 @@ Odd Vector Cores (role = pid % 2 == 1):  Consumer
 ```
 
 这与之前的 `sub_vec_id()` sub-block 模型不同。在 Vector Core PID 模型中：
+
 - **logical_core_id** = `pid // 2` —— 每个 Producer-Consumer 对共享一个 logical_core_id
 - **n_role_cores** = `ncore // 2` —— 分配给每个角色的 core 数
 - 偶数 pid 负责所有跨卡远程 store 操作（Producer）
@@ -84,6 +85,7 @@ kernel_hccl_reverse_a2a_pipelined[vec_num, 1, 1](...)
 与基于 barrier 的同步（`barrier_all()` / `barrier_all_vec()`）不同，Reverse All2All kernel 使用细粒度 per-task 信号同步：
 
 **Producer 端：**
+
 1. `dl.wait(remote_signal_ptr, 1, "sys", "acquire", waitValue=0)` —— 等待目标 rank 的信号槽被清零（值 == 0），表示目标 rank 的 consumer 已读完上一个 buffer
 2. `dl.consume_token(remote_ptr, token)` —— 强制依赖生效，使远程写入仅在 wait 完成后发生
 3. `tl.store(remote_ptr + offset, data, mask=mask)` —— 将数据写入远端对称内存
@@ -91,6 +93,7 @@ kernel_hccl_reverse_a2a_pipelined[vec_num, 1, 1](...)
 5. `dl.notify(signal_mem_ptr, target_rank)` —— 通知目标 rank 数据可用
 
 **Consumer 端：**
+
 1. `dl.wait(signal_mem_ptr, 1, "sys", "acquire")` —— 等待来自源 rank 的信号（数据可用）
 2. `dl.consume_token(local_peer_ptr, token)` —— 强制依赖生效，使本地读取仅在 wait 完成后发生
 3. `tl.load(local_peer_ptr + offset, mask=mask)` —— 从本地对称内存读取数据
@@ -575,6 +578,7 @@ region_b_base = num_blocks_s * rank_size * SIG_STRIDE。
 ```
 
 **关键设计原则**：
+
 - **两条链路独立信号**：UDMA 与 MTE 各有独立的信号区域，互不干扰，Consumer 按数据来源（`r == rank` vs `r != rank`）分别等待对应信号
 - **UDMA 信号无需复位**：每个 `(block, sender)` 对使用唯一地址，写一次用一次，waiter 数量无限制
 - **MTE 信号需双向握手**：Producer 等待信号清零（`wait(waitValue=0)`）→ 写入 → notify(1)；Consumer 等待信号置位（`wait()`）→ 读取 → notify(0) 回传 credit
@@ -603,6 +607,7 @@ if global_vec_id % 2 == 0 and logical_core_id < rank_size:
 ```
 
 **关键点**：
+
 - UDMA `putmem` 是同步的（调用返回即数据已达远端），notify 前不需要 `fence()`
 - 每个 sender_rank 向目标 rank 的信号槽 `(global_id_s, rank)` 发送信号，表示"我这个 rank 的这个 S-block 已发完"
 
@@ -644,6 +649,7 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
 ```
 
 **关键点**：
+
 - MTE 需要 `fence()` 确保写入可见，且 `fence()` 必须在 `notify()` 之前
 - 双向握手：Producer 先 `wait(waitValue=0)` 确保 Consumer 已读完上一轮，再写入，再 `notify(1)`
 

@@ -1,8 +1,8 @@
 # FAQ
 
-> 脱敏说明：文档中的用户名、工号、主机名、IP、PID、内部路径和内部链接均已替换为占位符。示例中的 <PORT_START>-<PORT_END>、<MASTER_PORT> 等参数必须替换为现场可用值。
+> 脱敏说明：文档中的用户名、工号、主机名、IP、PID、内部路径和内部链接均已替换为占位符。示例中的 \<PORT_START>-\<PORT_END>、\<MASTER_PORT> 等参数必须替换为现场可用值。
 
-### 端口与地址约定
+## 端口与地址约定
 
 分布式启动和 HCCL 通信均应使用部署允许的空闲端口区间，不固化某一个端口。以下以 20000-29999 为示例区间，实际范围以集群网络策略和 CANN 版本为准：
 
@@ -190,7 +190,7 @@ export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
 ```
 
 > 实际端口区间以集群网络策略和 CANN 版本为准。所有 rank 应使用一致的端口策略；如果仍然失败，请同时检查监听网卡和残留进程。
-
+>
 > 建议将此命令添加到启动脚本中。
 
 ### error: 'hivm.hir.custom' op operand count mismatch
@@ -304,7 +304,7 @@ cmake_args = [
 ]
 ```
 
-3. 重新构建
+1. 重新构建
 
 ### 创建 conda 环境失败
 
@@ -542,7 +542,7 @@ npu-smi set -t reset -i ${CARD_ID} -m 1
 source <CANN_ROOT>/set_env.sh
 ```
 
-3. 重新安装正确的 CANN 版本
+1. 重新安装正确的 CANN 版本
 
 ## 精度问题篇
 

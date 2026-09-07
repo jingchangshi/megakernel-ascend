@@ -124,7 +124,6 @@ Pass 的 `runOnOperation()` 做两件事：
 | `WaitOp` | `aclshmem_wait_<typename>`，如 `aclshmem_wait_int32` |
 | `ExternCallOp` | 沿用 op 自带的 `symbol` 属性 |
 
-
 ### 属性设置
 
 **TCoreType**（决定这条操作在哪类核上执行）：
@@ -150,7 +149,6 @@ Pass 的 `runOnOperation()` 做两件事：
 | `symbol` | StrAttr | 裸符号名 |
 | `no_side_effect` | UnitAttr（条件） | 仅当源 op 的内存副作用为空时设置 |
 | `gm_addr_args_indices` | DenseI32Array | 收集「既是指针类型、又是 `tt.func` 入口块参数」的操作数下标。张量指针与 `tt.addptr` 的结果都不计入 |
-
 
 ### 结果构造与替换
 

@@ -45,6 +45,7 @@ def make_cases(runtime):
             )
     return cases
 ```
+
 `input_shapes` and labels are decided by the user.
 
 `runtime` is the current worker's runtime context, containing:
@@ -89,6 +90,7 @@ SHMEM = ShmemConfig(
     local_mem_size=SHMEM_BYTES,
 )
 ```
+
 `SHMEM_BYTES` size must cover all aclshmem allocations alive for a single case simultaneously; after each case completes, the framework automatically releases Tensors created through `context.shmem_tensor()` and executes `aclshmem_finalize()` after all cases complete.
 
 ### Operator return values

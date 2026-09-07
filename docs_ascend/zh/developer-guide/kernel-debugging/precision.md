@@ -57,9 +57,10 @@ Golden 是判定真值的来源，优先级由高到低：
 > 分布式环境下，融合算子不再只是单卡上的"本地计算"，而是跨卡先搬运数据、再在本地完成重排/计算（通信 + 计算融合）。以下以 HCCL Reverse All-to-All 融合算子为例：每个 rank 持有本地分片，跨卡通过对称内存把所有 rank 的分片搬运、重排成完整结果。示例来自 `04-ascend-reverse-all2all.py`。
 
 分布式 Reverse All-to-All 示例（融合通信 + 计算）：
-https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py
+<https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py>
 
 > 说明（示例要点）：
+>
 > - 用 `dist.init_process_group(backend="hccl")` 初始化进程组，并通过 ACL 对称内存（`aclshmem_*`）完成跨卡数据搬运；
 > - 融合内核 `kernel_hccl_reverse_a2a_pipelined` 在单个 `@triton.jit` 内核内同时完成跨卡搬运与本地重排（Producer/Consumer 阶段）；
 > - Golden 用 PyTorch 分布式官方实现 `torch_reverse_a2a`（`dist.all_to_all_single`）构造，再与融合算子输出做 `assert_close` 比对；
@@ -114,8 +115,8 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 ### 判定标准
 
 - `torch.testing.assert_close` / `torch.equal` 不抛出异常 → 通过，否则不通过。
-  - `torch.testing.assert_close`：张量在指定容差内近似相等即通过，否则抛出 `AssertionError`。
-  - `torch.equal`：形状相同且所有元素二进制级绝对相等才返回 `True`。
+    - `torch.testing.assert_close`：张量在指定容差内近似相等即通过，否则抛出 `AssertionError`。
+    - `torch.equal`：形状相同且所有元素二进制级绝对相等才返回 `True`。
 - `torch.testing.assert_close` 的内部判据：
 
 ```text

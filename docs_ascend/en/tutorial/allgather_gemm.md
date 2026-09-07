@@ -3,15 +3,18 @@
 In this section, we will use Triton distribute to write a program that fuses the AllGather and general matrix multiplication operators.
 
 ## AllGather + GEMM (Fused Distributed Kernel)
+
 The AllGather+GEMM fused kernel merges the AllGather communication primitive with GEMM computation into a single kernel launch on Ascend NPU, eliminating the intermediate DDR write between the communication phase and computation phase. In the standard decomposed approach, AllGather first collects all ranks' sharded input matrices into DDR to form a complete matrix, which is then read from DDR by a separate GEMM kernel. The fused approach keeps the gathered data in on-chip symmetric memory and feeds it directly into the Cube Engine pipeline, achieving pipeline overlap between allgather and cube computation.
 
 ## Two-Phase Pipeline
+
 The kernel follows a two-phase pipeline within each tile iteration, using sub_vec_id() to assign communication and computation tasks to different sub-blocks on the same AICore:
 
 URMA has two constraints: (1) single core single pe. (2) full block priority.
 Phase 1: Communication (subblock_idx == 1 and pid < world_size)
-  - Write local A sub-block to remote symmetric memory via URMA
-  - Each rank writes its A shard to all other ranks' symmetric memory
+
+- Write local A sub-block to remote symmetric memory via URMA
+- Each rank writes its A shard to all other ranks' symmetric memory
 
 ```text
 for target_rank in range(pid, rank_size, ncore):
@@ -26,18 +29,21 @@ for target_rank in range(pid, rank_size, ncore):
 ```
 
 Phase 2: Communication (subblock_idx == 0 or (subblock_idx == 1 and pid >= world_size)
-  - Write local A sub-block to local symmetric memory
-  - tl.store(peer_ptr + remote_offset, local_a_data, mask=mask)
+
+- Write local A sub-block to local symmetric memory
+- tl.store(peer_ptr + remote_offset, local_a_data, mask=mask)
 
 Phase 3: Computation (after barrier_all, all cube core)
-  - Read gathered A data from local symmetric memory
-  - Execute GEMM: C = A_gathered @ B
-  - Execute tl.dot(a_block, b_block) on Cube Engine
+
+- Read gathered A data from local symmetric memory
+- Execute GEMM: C = A_gathered @ B
+- Execute tl.dot(a_block, b_block) on Cube Engine
 ​
 The key point is:
 Phase 1 uses UDMA to gain higher cross-card bandwidth. Phase 2 and the Consumer stage still use MTE because they require fine-grained tile-level parallelism and double-buffered pipeline overlap, which is exactly what UDMA's limitations don't allow but MTE naturally supports. After barrier_all(), all cube cores participate in GEMM computation, reading from their respective local symmetric memory buffers the data that has now been gathered. Meanwhile, vector cores can continue handling communication for the next tile.
 
 ## Double Buffering
+
 The pipeline uses buffer_num (typically 2) to overlap communication and computation across iterations:
 
 Iteration i uses buffer_id = global_id % buffer_num
@@ -45,7 +51,7 @@ When vector cores write iteration i+1's data to buffer slot (i+1) % buffer_num, 
 The barrier_all() between two phases ensures the buffer is fully written before being read for computation
 This double buffering naturally overlaps communication latency with Cube Engine computation, achieving near full utilization for large K dimensions.
 
-## The kernel uses swizzle algorithm to optimize memory access patterns:
+## The kernel uses swizzle algorithm to optimize memory access patterns
 
 ```text
 from triton_dist.language.extra.ascend.algorithm import dist_swizzle2d, gemm_swizzle2d
@@ -57,17 +63,21 @@ data_row_idx, data_col_idx = \
 ```
 
 ## pvalue Parameter
+
 The pvalue parameter controls how many tile rows of A are gathered per communication iteration. Larger pvalue can amortize the barrier_all() overhead per iteration but increases symmetric memory buffer requirements:
 
-Symmetric memory layout: [buffer_num, rank_size * BLOCK_M * pvalue, K]
-The rank_size factor appears in the M dimension because AllGather collects data from all ranks. Each rank contributes BLOCK_M * pvalue rows, totaling rank_size * BLOCK_M * pvalue rows per buffer slot.
-Total rows in symmetric memory per buffer slot: rank_size * BLOCK_M * pvalue
+Symmetric memory layout: [buffer_num, rank_size *BLOCK_M* pvalue, K]
+The rank_size factor appears in the M dimension because AllGather collects data from all ranks. Each rank contributes BLOCK_M *pvalue rows, totaling rank_size* BLOCK_M *pvalue rows per buffer slot.
+Total rows in symmetric memory per buffer slot: rank_size* BLOCK_M * pvalue
 
 ## Performance Considerations
+
 Barrier overhead: Each iteration incurs one barrier_all() call. Using larger pvalue can reduce the number of iterations and barrier calls, but increases memory requirements.
 
 ## CV seperation (Cube/Vector Separation)
+
 Since the triton kernel is a mix kernel, it will be split into cube func and vector func in AscendNPU-IR. Specifically, libshmem_device.barrier_all() is a mix core type API, so after splitting the mix kernel it will exist in both vector func and cube func, as shown in the code below.
+
 ```python
 import torch
 import torch_npu
@@ -259,11 +269,12 @@ def kernel_allgather_gemm(
 
 
 ```
+
 Therefore barrier_all ensures that communication for iter i is complete, after which cube cores begin computation for iter i, while vector cores continue to iter i+1, achieving overlap between communication and computation.
 
 Create a helper function to:
 
-- Generate M * K matrix A and K * N matrix B;
+- Generate M *K matrix A and K* N matrix B;
 - Create symmetric memory
 - Enqueue the above kernel with appropriate grid/block sizes.
 
@@ -329,7 +340,6 @@ def run_test_distributed():
 
 Use the torch_allgather_gemm function to compute the multiplication of two matrices A and B, and compare with the fused algorithm to test its correctness:
 
-
 ```python
 def torch_allgather_gemm(A_local, B, world_size):
     """
@@ -354,8 +364,8 @@ def torch_allgather_gemm(A_local, B, world_size):
 
 
 ```
-Compare whether C and C_golden are the same
 
+Compare whether C and C_golden are the same
 
 ```python
 try:
@@ -386,9 +396,7 @@ try:
         dist.barrier()
 ```
 
-
 Out:
-
 
 ```text
 

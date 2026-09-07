@@ -124,7 +124,6 @@ The conversion template class generates a symbol name for each operation:
 | `WaitOp` | `aclshmem_wait_<typename>`, e.g., `aclshmem_wait_int32` |
 | `ExternCallOp` | Uses the op's own `symbol` attribute |
 
-
 ### Attribute Configuration
 
 **TCoreType** (determines which type of core this operation executes on):

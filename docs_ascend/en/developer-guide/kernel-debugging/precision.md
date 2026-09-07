@@ -57,9 +57,10 @@ Golden is the source of truth determination, prioritized from high to low:
 > In distributed environments, fusion operators are no longer just "local computation" on a single card, but first move data across cards, then complete reordering/computation locally (communication + computation fusion). The following uses HCCL Reverse All-to-All fusion operator as an example: each rank holds a local shard, and moves all ranks' shards across cards through symmetric memory, reordering them into complete results. Example from `04-ascend-reverse-all2all.py`.
 
 Distributed Reverse All-to-All example (fused communication + computation):
-https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py
+<https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py>
 
 > Note (example key points):
+>
 > - Use `dist.init_process_group(backend="hccl")` to initialize process group, and complete cross-card data movement through ACL symmetric memory (`aclshmem_*`);
 > - Fusion kernel `kernel_hccl_reverse_a2a_pipelined` completes both cross-card movement and local reordering within a single `@triton.jit` kernel (Producer/Consumer phases);
 > - Golden constructed using PyTorch distributed official implementation `torch_reverse_a2a` (`dist.all_to_all_single`), then compared with fusion operator output using `assert_close`;
@@ -114,8 +115,8 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 ### Determination Criteria
 
 - `torch.testing.assert_close` / `torch.equal` not raising exception → pass, otherwise fail.
-  - `torch.testing.assert_close`: Passes if tensors are approximately equal within specified tolerance, otherwise raises `AssertionError`.
-  - `torch.equal`: Returns `True` only if shapes are identical and all elements are absolutely equal at binary level.
+    - `torch.testing.assert_close`: Passes if tensors are approximately equal within specified tolerance, otherwise raises `AssertionError`.
+    - `torch.equal`: Returns `True` only if shapes are identical and all elements are absolutely equal at binary level.
 - `torch.testing.assert_close` internal criterion:
 
 ```text

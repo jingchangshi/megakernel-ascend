@@ -45,6 +45,7 @@ def make_cases(runtime):
             )
     return cases
 ```
+
 `input_shapes` 和 labels 由用户决定。
 
 `runtime` 是当前 worker 的运行上下文，包含：
@@ -89,6 +90,7 @@ SHMEM = ShmemConfig(
     local_mem_size=SHMEM_BYTES,
 )
 ```
+
 `SHMEM_BYTES` 大小必须覆盖单个 case 同时存活的全部 aclshmem 分配；每个 case 结束后，框架自动释放通过 `context.shmem_tensor()` 创建的 Tensor，并在全部 case 结束后执行 `aclshmem_finalize()`。
 
 ### 算子返回值
