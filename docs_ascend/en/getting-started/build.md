@@ -58,7 +58,7 @@ Every step below needs the CANN environment. Source it once per shell:
 `source /usr/local/Ascend/ascend-toolkit/set_env.sh`
 ```
 
-## 1. Build LLVM (optional)
+## Build LLVM (optional)
 
 Skip this step unless the build reports that no compatible prebuilt LLVM is available, or
 you specifically need a custom LLVM. Building LLVM takes a long time and a lot of disk
@@ -121,7 +121,7 @@ cp {PATH_TO}/llvm-project/build/bin/llvm-lit ${LLVM_INSTALL_PREFIX}/bin/llvm-lit
 
 Pass `LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}` to the build in the next step to use this LLVM.
 
-## 2. Build Triton-distributed-ascend
+## Build Triton-distributed-ascend
 
 ### Clone and initialize submodules
 
@@ -148,7 +148,7 @@ TRITON_BUILD_LITTLE_KERNEL=OFF \
 pip install ./python --no-build-isolation
 ```
 
-If you built a custom LLVM in step 1, prepend `LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}`.
+If you built a custom LLVM earlier, prepend `LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}`.
 
 ```{note}
 `--no-build-isolation` is required. The build reads the torch and pybind11 installs from
@@ -186,9 +186,9 @@ pip wheel ./python --no-build-isolation
 | `TRITON_BUILD_PROTON=OFF` | Disable the Proton profiler build |
 | `TRITON_BUILD_LITTLE_KERNEL=OFF` | Disable the mega-kernel build |
 | `TRITON_PLUGIN_DIRS` | Path to the Triton plugin directory |
-| `LLVM_SYSPATH` | Path to a custom LLVM install, from step 1 |
+| `LLVM_SYSPATH` | Path to a custom LLVM install (see [Build LLVM](#build-llvm-optional)) |
 
-## 3. Build and install AscendNPU-IR
+## Build and install AscendNPU-IR
 
 AscendNPU-IR is a separate repository. Clone it outside the Triton-distributed-ascend tree.
 
@@ -216,7 +216,7 @@ export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
 
 Add this to your shell profile so it persists across sessions.
 
-## 4. Build and install shmem
+## Build and install shmem
 
 shmem lives in the repository as a submodule and provides the device-side communication
 runtime.
@@ -266,7 +266,7 @@ CANN is installed somewhere other than `/usr/local/Ascend`. Adjust the path and 
 again.
 
 **Build fails looking for LLVM.** No compatible prebuilt LLVM was found for your platform.
-Build LLVM using step 1 and pass `LLVM_SYSPATH`.
+Build LLVM following the [Build LLVM](#build-llvm-optional) section and pass `LLVM_SYSPATH`.
 
 **`import triton_dist` succeeds but kernels fail to compile.** The AscendNPU-IR binaries are
 probably not on `PATH`. Confirm with `which` against a binary in

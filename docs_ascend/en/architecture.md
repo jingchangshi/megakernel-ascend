@@ -56,9 +56,9 @@
 
 This section introduces the overall architecture of Triton-distributed-ascend on the Ascend platform: from Python distributed primitives to NPU hardware execution, covering the IR levels involved, the components responsible for each, and how the symmetric memory runtime supports cross-device communication.
 
-## 1. Overall Architecture
+## Overall Architecture
 
-### 1.1 Layered Design
+### Layered Design
 
 ![Overall Architecture Diagram](../images/architecture.png)
 
@@ -66,7 +66,7 @@ This section introduces the overall architecture of Triton-distributed-ascend on
 
 The landing point for the Ascend platform is the `hivm.custom` operation—each Distributed Dialect operation is converted into a custom op with a symbol name, where the symbol statically exists in the device-side template library and is resolved by the backend during linking. No runtime module patching is required after compilation, which is fundamentally different from the A/B paths (see [Runtime Implementation of Communication Primitives](api/triton_dist_semantics.rst)).
 
-### 1.2 Architectural Differences from the GPU Path
+### Architectural Differences from the GPU Path
 
 | | GPU | Ascend |
 | --- | --- | --- |
@@ -76,13 +76,13 @@ The landing point for the Ascend platform is the `hivm.custom` operation—each 
 
 This difference determines that operations like `dl.rank()` on Ascend can be implemented as pure functions without additional parameters—the address of the device state is a compile-time known constant.
 
-## 2. Distributed Dialect
+## Distributed Dialect
 
-### 2.1 Dialect Definition
+### Dialect Definition
 
 See [DistributedOps.md](DistributedOps.md) for the Distributed Dialect specification.
 
-### 2.2 Memory Side Effect Model
+### Memory Side Effect Model
 
 Side effects are not declared in TableGen, but implemented in C++ via `MemoryEffectsOpInterface`:
 
@@ -94,22 +94,22 @@ Side effects are not declared in TableGen, but implemented in C++ via `MemoryEff
 | `NotifyOp` | `Read` + `Write` |
 | `ExternCallOp` | No side effects when `pure=true`, otherwise `Write` + `Read` |
 
-## 3. ConvertTritonDistributedToHIVM Pass
+## ConvertTritonDistributedToHIVM Pass
 
-### 3.1 Pass Overview
+### Pass Overview
 
 - Pass name: `convert-triton-distributed-to-hivm`
 - Scope: `ModuleOp`
 - Dependent dialects: `hivm::HIVMDialect`, `triton::distributed::DistributedDialect`
 
-### 3.2 Driver Logic
+### Driver Logic
 
 The `runOnOperation()` of the Pass does two things:
 
 1. Scan for the presence of `triton::DotOp` / `DotScaledOp`, obtaining an `existDot` flag. The absence of `tl.dot` indicates this is a pure AIV kernel, and this information is used for subsequent core type inference.
 2. Register rewrite patterns for the seven distributed ops.
 
-### 3.3 aclshmem Interface OP Generation
+### aclshmem Interface OP Generation
 
 The conversion template class generates a symbol name for each operation:
 
@@ -125,7 +125,7 @@ The conversion template class generates a symbol name for each operation:
 | `ExternCallOp` | Uses the op's own `symbol` attribute |
 
 
-### 3.4 Attribute Configuration
+### Attribute Configuration
 
 **TCoreType** (determines which type of core this operation executes on):
 
@@ -151,13 +151,13 @@ The marking of `aclshmem_barrier_all` as CUBE_AND_VECTOR is important: it means 
 | `no_side_effect` | UnitAttr (conditional) | Set only when the source op's memory side effects are empty |
 | `gm_addr_args_indices` | DenseI32Array | Collects the operand indices that are both pointer types and entry block arguments of `tt.func`. Tensor pointers and results of `tt.addptr` are not included |
 
-### 3.5 Result Construction and Replacement
+### Result Construction and Replacement
 
 For each `RankedTensorType` result, first create a `tensor::EmptyOp` as the init value for DPS (destination-passing style), then construct `hivm::CustomOp`. Finally: if no results, `eraseOp`; if results, `replaceOp`.
 
-## 4. Compilation Pipeline
+## Compilation Pipeline
 
-### 4.1 Complete Pipeline and Stage Entry Points
+### Complete Pipeline and Stage Entry Points
 
 ```text
   Python AST → Triton IR (generate distributed.* operations using DistributedOpBuilder)
@@ -179,7 +179,7 @@ For each `RankedTensorType` result, first create a `tensor::EmptyOp` as the init
   Ascend NPU executable kernel
 ```
 
-### 4.2 How Symbols Become Real Code (AscendNPU-IR)
+### How Symbols Become Real Code (AscendNPU-IR)
 
 This is the final link in understanding the entire architecture: the Pass only generates a string symbol name, how does it become executable code?
 
@@ -204,9 +204,9 @@ The template library source code is compiled into four variants (`aic` / `aiv` /
 
 This is the complete answer to "why the Pass only needs to generate a string symbol name": the symbol statically exists in the template library and is resolved by the backend during linking.
 
-## 5. Cross-platform Dispatch Mechanism
+## Cross-platform Dispatch Mechanism
 
-### 5.1 Dispatch Structure
+### Dispatch Structure
 
 ```text
 dl.wait / dl.notify / dl.symm_at / dl.rank / dl.num_ranks / dl.consume_token
@@ -221,7 +221,7 @@ Core `dl.*` primitives take the static path—they directly create MLIR operatio
 
 `libshmem_device.*` takes the dynamic path—because different platforms have non-identical SHMEM library function sets, requiring runtime platform-based module selection.
 
-### 5.2 ModuleProxy
+### ModuleProxy
 
 The only dispatch primitive is `ModuleProxy`, with simple logic:
 
@@ -229,7 +229,7 @@ The only dispatch primitive is `ModuleProxy`, with simple logic:
 2. `__getattr__` transparently forwards attribute access to the selected module;
 3. The `dispatch` decorator makes the decorated function look up the same-named function in the active module at call time by `func.__name__`.
 
-### 5.3 Backend Information Retrieval
+### Backend Information Retrieval
 
 Backend determination is entirely based on `shutil.which(<vendor smi tool>)`:
 
@@ -240,7 +240,7 @@ Backend determination is entirely based on `shutil.which(<vendor smi tool>)`:
 | `is_hip()` | `shutil.which("rocm-smi")` |
 | `is_maca()` | `shutil.which("mx-smi")` |
 
-### 5.4 Ascend Branch Checklist
+### Ascend Branch Checklist
 
 | Location | What the Ascend Branch Does |
 | --- | --- |

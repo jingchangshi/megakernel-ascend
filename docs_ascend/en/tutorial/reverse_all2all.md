@@ -519,14 +519,21 @@ This layout separates "bulk one-shot arrival, no buffering needed" (remote UDMA 
 
 ### Common Issues
 
-#### 1. Directly applying MTE version's tile loop to putmem
-If you copy the pure MTE version's tile-by-tile `(s_block, h, d)` splitting and call `putmem` tile-by-tile, it will cause precision issues, because currently UDMA only supports single QP communication, and when multiple cores concurrently read/write the same rank, the single QP's signal slots are insufficient to guarantee all multi-core communication completes. **Solution**: Phase 1 must be redesigned as "one core per pe, one call for entire segment data", it cannot be a line-by-line replacement of the MTE tile loop.
+1. **Directly applying MTE version's tile loop to putmem**
 
-#### 2. Trying to use putmem to handle "send to self" data
-`putmem`'s dst must be a remote shmem address, it cannot express "send to self". **Solution**: This portion of data always goes through local MTE (`tl.load`/`tl.store`), as shown in Phase 2.
+    If you copy the pure MTE version's tile-by-tile `(s_block, h, d)` splitting and call `putmem` tile-by-tile, it will cause precision issues, because currently UDMA only supports single QP communication, and when multiple cores concurrently read/write the same rank, the single QP's signal slots are insufficient to guarantee all multi-core communication completes.
 
-#### 3. Still applying double-buffer indexing to bulk-arrived remote data
-After remote data arrives in one shot via UDMA as a complete `[S, H, D]`, Consumer should read directly using `global_id_s * COMM_BLOCK_S` indexing into the interior of that bulk, rather than using `buffer_id` for double-buffer offset like local self-loop data — the symmetric memory addressing methods for the two are different, mixing them will read wrong offsets. **Solution**: Consumer selects offset formula separately for `r == rank` vs `r != rank` (as shown in code example).
+    **Solution**: Phase 1 must be redesigned as "one core per pe, one call for entire segment data", it cannot be a line-by-line replacement of the MTE tile loop.
+
+2. **Trying to use putmem to handle "send to self" data**
+    `putmem`'s dst must be a remote shmem address, it cannot express "send to self".
+
+    **Solution**: This portion of data always goes through local MTE (`tl.load`/`tl.store`), as shown in Phase 2.
+
+3. **Still applying double-buffer indexing to bulk-arrived remote data**
+     After remote data arrives in one shot via UDMA as a complete `[S, H, D]`, Consumer should read directly using `global_id_s * COMM_BLOCK_S` indexing into the interior of that bulk, rather than using `buffer_id` for double-buffer offset like local self-loop data — the symmetric memory addressing methods for the two are different, mixing them will read wrong offsets.
+
+     **Solution**: Consumer selects offset formula separately for `r == rank` vs `r != rank` (as shown in code example).
 
 ### Wait/Notify Optimization
 
@@ -538,7 +545,7 @@ Replace `barrier_all()` with fine-grained wait/notify signal synchronization, al
 
 #### Core Changes
 
-##### 1. Dual Signal Memory Region Design
+##### Dual Signal Memory Region Design
 
 ```text
 signal_mem: flat int64 array, divided into two independent regions
@@ -566,11 +573,12 @@ region_b_base = num_blocks_s * rank_size * SIG_STRIDE.
 ```
 
 **Key design principles**:
+
 - **Independent signals for two links**: UDMA and MTE each have independent signal regions, no interference, Consumer waits for corresponding signal separately based on data source (`r == rank` vs `r != rank`)
 - **UDMA signals need no reset**: Each `(block, sender)` pair uses a unique address, write once use once, unlimited waiters
 - **MTE signals need bidirectional handshake**: Producer waits for signal clear (`wait(waitValue=0)`) → write → notify(1); Consumer waits for signal set (`wait()`) → read → notify(0) to return credit
 
-##### 2. UDMA Sender Stage
+##### UDMA Sender Stage
 No need to wait for signal, notify immediately after send
 
 ```python
@@ -595,10 +603,12 @@ if global_vec_id % 2 == 0 and logical_core_id < rank_size:
 ```
 
 **Key points**:
+
 - UDMA `putmem` is **synchronous** (call returns when data has reached remote), no `fence()` needed before notify
 - Each sender_rank sends signal to target rank's signal slot `(global_id_s, rank)`, indicating "this rank's this S-block has finished sending"
 
-##### 3. MTE Producer Stage
+##### MTE Producer Stage
+
 Bidirectional handshake: wait for clear → write → send signal
 
 ```python
@@ -640,7 +650,7 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
 - MTE needs `fence()` to ensure writes are visible, and `fence()` must be before `notify()`
 - Bidirectional handshake: Producer first `wait(waitValue=0)` to ensure Consumer has finished reading previous round, then write, then `notify(1)`
 
-##### 4. Consumer Stage
+##### Consumer Stage
 Wait for signal separately by data source + credit return
 
 ```python
@@ -704,7 +714,7 @@ if global_vec_id % 2 == 1:
 
 #### Host Side Modifications
 
-##### 1. Signal Memory Allocation
+##### Signal Memory Allocation
 
 ```python
 num_blocks_s = -(-S // COMM_BLOCK_S)
@@ -717,7 +727,7 @@ signal_mem = ash.aclshmem_create_tensor(
 )
 ```
 
-##### 2. Reset signal before kernel launch
+##### Reset signal before kernel launch
 
 ```python
 for _ in range(iters):

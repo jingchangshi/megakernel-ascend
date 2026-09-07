@@ -1,8 +1,8 @@
 # 性能优化指南
 
-## 一、优化技术
+## 优化技术
 
-### 1.1 Double Buffer 流水
+### Double Buffer 流水
 
 **使用场景**
 
@@ -17,9 +17,9 @@
 
 - **AllGather + GEMM 算子**：`barrier_all()` 放在两阶段之间，确保 buffer 在被计算读取前已写完。
 - **与细粒度信号协同**：为每个 buffer 分配独立的信号槽组。相比 `barrier_all_vec` 要求"buffer 0 的全部 Producer 完成后，buffer 0 的 Consumer 才能开始"，细粒度信号允许 Consumer 在第一个 Producer 信号到达时就开始读，流水更紧密。
-- **环形复用的判定**：当 `buffer_num < num_blocks_s` 时 buffer 会被循环复用，此时必须实现 credit 回传（Consumer 读完后把信号复位），否则第二轮复用时 Producer 会永久阻塞。这是最常见的死锁原因之一，详见 2.1。
+- **环形复用的判定**：当 `buffer_num < num_blocks_s` 时 buffer 会被循环复用，此时必须实现 credit 回传（Consumer 读完后把信号复位），否则第二轮复用时 Producer 会永久阻塞。这是最常见的死锁原因之一，详见[从 barrier_all 迁移到 wait/notify 后死锁或信号越界](#从-barrier_all-迁移到-waitnotify-后死锁或信号越界)。
 
-### 1.2 全核利用（Full-Core Utilization）
+### 全核利用（Full-Core Utilization）
 
 典型场景：
 
@@ -80,7 +80,7 @@ for wid in range(logical_core_id, total_work, n_role_cores):
 
 > 上表是按公式推算的核占用率，不是实测耗时。
 
-### 1.3 细粒度信号同步替代全局 barrier
+### 细粒度信号同步替代全局 barrier
 
 这是纯通信类算子收益最明显的一项优化，但并非所有算子都适用。
 
@@ -143,7 +143,7 @@ signal_mem_ptr
 | 需要 credit 回传（buffer 环形复用） | 恰好 1 个 | 工程上要求也恰好 1 个 |
 | 不复位（UDMA 跨卡、无 buffer 复用） | 无 | 任意多，无约束 |
 
-### 1.4 Swizzle 循环变换
+### Swizzle 循环变换
 
 **使用场景**
 
@@ -186,7 +186,7 @@ row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d(
 
 效果是：`rank_size = 8`、`comm_npu_split = 1` 时，内层 8 次迭代同时指向 8 个不同的 rank，8 条卡间链路同时饱和，而不是逐条串行使用。
 
-### 1.5 UDMA 编程
+### UDMA 编程
 
 > **适用范围**：目标硬件为 Ascend 950，且 `aclshmem` 以 `data_op_engine_type = ash.OpEngineType.UDMA` 初始化。
 
@@ -217,9 +217,9 @@ row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d(
 
 每次 UDMA 调用都有固有的发起与轮询开销。把一次大块传输拆成多次小块调用，会带来多次调用的额外开销。
 
-## 二、反模式与性能问题
+## 反模式与性能问题
 
-### 2.1 从 barrier_all 迁移到 wait/notify 后死锁或信号越界
+### 从 barrier_all 迁移到 wait/notify 后死锁或信号越界
 
 细粒度同步收益可观，但改造过程往往存在问题。排查时先看"失效时机"，它比失效现象更能定位根因：
 
@@ -266,20 +266,20 @@ assert dbg.item() == NPUUtils().get_aivector_core_num(), \
       dl.notify(...)
   ```
 
-## 三、各融合算子调优案例
+## 各融合算子调优案例
 
-### 3.1 AllGather + GEMM
+### AllGather + GEMM
 
 [AllGather + GEMM算子实践](../../tutorial/allgather_gemm.md)
 
-### 3.2 GEMM + ReduceScatter
+### GEMM + ReduceScatter
 
 [GEMM + ReduceScatter算子实践](../../tutorial/gemm_reduce_scatter.md)
 
-### 3.3 GEMM + AllReduce（One-Shot）
+### GEMM + AllReduce（One-Shot）
 
 [GEMM + AllReduce one-shot算子实践](../../tutorial/gemm_ar_oneshot.md)
 
-### 3.4 Reverse All2All
+### Reverse All2All
 
 [EP MoE Reverse All2All 分布式核实现](../../tutorial/reverse_all2all.md)

@@ -1,8 +1,8 @@
 # Performance Optimization Guide
 
-## 1. Optimization Techniques
+## Optimization Techniques
 
-### 1.1 Double Buffer Pipeline
+### Double Buffer Pipeline
 
 **Use Case**
 
@@ -17,9 +17,9 @@ Use `buffer_id = global_id % buffer_num` to rotate among multiple physical buffe
 
 - **AllGather + GEMM operator**: `barrier_all()` placed between two phases, ensures buffer is written before being read by computation.
 - **Coordinating with fine-grained signals**: Allocate independent signal slot groups for each buffer. Compared to `barrier_all_vec` requiring "all Producers of buffer 0 complete before Consumer of buffer 0 can start", fine-grained signals allow Consumer to start reading when first Producer signal arrives, tighter pipeline.
-- **Ring reuse determination**: When `buffer_num < num_blocks_s`, buffers are cyclically reused, at this time must implement credit return (Consumer resets signal after reading), otherwise second round reuse causes Producer to block permanently. This is one of the most common deadlock causes, see Section 2.1.
+- **Ring reuse determination**: When `buffer_num < num_blocks_s`, buffers are cyclically reused, at this time must implement credit return (Consumer resets signal after reading), otherwise second round reuse causes Producer to block permanently. This is one of the most common deadlock causes, see [Deadlock or Signal Out-of-Bounds After Migration from barrier_all to wait/notify](#deadlock-or-signal-out-of-bounds-after-migration-from-barrier_all-to-waitnotify).
 
-### 1.2 Full-Core Utilization
+### Full-Core Utilization
 
 Typical scenario:
 
@@ -82,7 +82,7 @@ Taking `num_blocks_d = 1`, `rank_size = 2` (i.e., `total_prod_tasks = 2H`), `n_r
 
 > Above table is calculated core occupancy by formula, not measured time.
 
-### 1.3 Fine-Grained Signal Synchronization Replacing Global Barrier
+### Fine-Grained Signal Synchronization Replacing Global Barrier
 
 This is the optimization with most obvious benefit for pure communication operators, but not applicable to all operators.
 
@@ -145,7 +145,7 @@ Since `dl.wait` doesn't consume signal, constraint falls on reset side:
 | Needs credit return (buffer ring reuse) | Exactly 1 | Engineeringly required also exactly 1 |
 | No reset (UDMA cross-card, no buffer reuse) | None | Arbitrary many, no constraint |
 
-### 1.4 Swizzle Loop Transformation
+### Swizzle Loop Transformation
 
 **Use Case**
 
@@ -188,7 +188,7 @@ row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d(
 
 Effect: When `rank_size = 8`, `comm_npu_split = 1`, inner 8 iterations simultaneously point to 8 different ranks, 8 inter-card links simultaneously saturated, rather than serially using one by one.
 
-### 1.5 UDMA Programming
+### UDMA Programming
 
 > **Applicable scope**: Target hardware is Ascend 950, and `aclshmem` initialized with `data_op_engine_type = ash.OpEngineType.UDMA`.
 
@@ -219,9 +219,9 @@ Root cause: `quiet()` interface only retains one signal slot per pe, cannot dist
 
 Each UDMA call has inherent initiation and polling overhead. Splitting one large block transfer into multiple small block calls brings additional overhead of multiple calls.
 
-## 2. Anti-Patterns and Performance Issues
+## Anti-Patterns and Performance Issues
 
-### 2.1 Deadlock or Signal Out-of-Bounds After Migration from barrier_all to wait/notify
+### Deadlock or Signal Out-of-Bounds After Migration from barrier_all to wait/notify
 
 Fine-grained synchronization benefit is considerable, but transformation process often has issues. When troubleshooting, first look at "failure timing", it locates root cause better than failure phenomenon:
 
@@ -268,20 +268,20 @@ assert dbg.item() == NPUUtils().get_aivector_core_num(), \
       dl.notify(...)
   ```
 
-## 3. Tuning Case Studies for Various Fusion Operators
+## Tuning Case Studies for Various Fusion Operators
 
-### 3.1 AllGather + GEMM
+### AllGather + GEMM
 
 [AllGather + GEMM Operator Practice](../../tutorial/allgather_gemm.md)
 
-### 3.2 GEMM + ReduceScatter
+### GEMM + ReduceScatter
 
 [GEMM + ReduceScatter Operator Practice](../../tutorial/gemm_reduce_scatter.md)
 
-### 3.3 GEMM + AllReduce (One-Shot)
+### GEMM + AllReduce (One-Shot)
 
 [GEMM + AllReduce one-shot Operator Practice](../../tutorial/gemm_ar_oneshot.md)
 
-### 3.4 Reverse All2All
+### Reverse All2All
 
 [Reverse All2All Operator Practice](../../tutorial/reverse_all2all.md)

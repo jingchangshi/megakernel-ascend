@@ -13,9 +13,9 @@ torchrun --master_port=<MASTER_PORT> --nproc-per-node=<WORLD_SIZE> <SCRIPT> <ARG
 
 如果主机存在多张网卡，应选择所有 rank 均可达的网卡或 IP；不能直接复制日志中的地址。
 
-## 一、安装构建篇
+## 安装构建篇
 
-### 1.1 clang++ 缺失
+### clang++ 缺失
 
 **问题描述：**
 编译过程中提示找不到 `clang++` 编译器。
@@ -49,7 +49,7 @@ export PATH=<LLVM_INSTALL_ROOT>/bin:$PATH
 
 > 建议将上述命令添加到 `~/.bashrc` 或 `~/.zshrc` 中永久生效。
 
-### 1.2 torch.distributed.DistNetworkError 端口占用
+### torch.distributed.DistNetworkError 端口占用
 
 **问题描述：**
 启动分布式训练时出现以下错误：
@@ -74,7 +74,7 @@ torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 
 或者从部署允许的空闲端口区间（例如 20000-29999）选择任意未被占用的端口。
 
-### 1.3 No module named 'triton.backends.amd'
+### No module named 'triton.backends.amd'
 
 **问题描述：**
 导入 triton 模块时报错：
@@ -99,7 +99,7 @@ pip install -e .
 
 > 原因：首次安装时可能存在文件夹拷贝不完整的情况。
 
-### 1.4 FileNotFoundError: bishengir-opt
+### FileNotFoundError: bishengir-opt
 
 **问题描述：**
 执行命令时提示找不到 `bishengir-opt` 工具。
@@ -121,7 +121,7 @@ export PATH=<ASCEND_NPU_IR_ROOT>/build/bin:$PATH
 
 > 请根据实际安装路径调整。
 
-### 1.5 Cannot find hivmc under $PATH
+### Cannot find hivmc under $PATH
 
 **问题描述：**
 系统提示找不到 `hivmc` 工具。
@@ -149,7 +149,7 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 source <CANN_ROOT>/set_env.sh
 ```
 
-### 1.6 Failed to enable listening for the NPU network adapter socket
+### Failed to enable listening for the NPU network adapter socket
 
 **问题描述：**
 启动时提示 NPU network adapter socket 无法监听。
@@ -193,7 +193,7 @@ export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
 
 > 建议将此命令添加到启动脚本中。
 
-### 1.7 error: 'hivm.hir.custom' op operand count mismatch
+### error: 'hivm.hir.custom' op operand count mismatch
 
 **问题描述：**
 编译时报错 operand count 不匹配。
@@ -215,7 +215,7 @@ AscendNPU-IR 路径配置不正确，重新 source 环境变量：
 source <ASCEND_NPU_IR_ROOT>/build/setup.sh
 ```
 
-### 1.8 unsupport operand type(s) for
+### unsupport operand type(s) for
 
 **问题描述：**
 运行时出现运算符不支持的错误。
@@ -237,7 +237,7 @@ python3.11 -m venv venv
 source venv/bin/activate
 ```
 
-### 1.9 The following imported targets are referenced, but are missing: LLVMCGData
+### The following imported targets are referenced, but are missing: LLVMCGData
 
 **问题描述：**
 编译 triton-distributed-ascend 时提示缺少 LLVMCGData 目标。
@@ -264,7 +264,7 @@ cmake ..
 make -j$(nproc)
 ```
 
-### 1.10 构建 triton_dist 时报错
+### 构建 triton_dist 时报错
 
 **问题描述：**
 构建 triton_dist 时链接失败。
@@ -306,7 +306,7 @@ cmake_args = [
 
 3. 重新构建
 
-### 1.11 创建 conda 环境失败
+### 创建 conda 环境失败
 
 **问题描述：**
 创建 conda 环境时报错，提示 channel 损坏。
@@ -350,9 +350,9 @@ and use `conda config --show-sources` to view config file locations.
 
 3. 重新创建 conda 环境
 
-## 二、编译篇
+## 编译篇
 
-### 2.1 undefined symbol
+### undefined symbol
 
 **问题描述：**
 `test/ascend/test_*.py` 测试通过，但 `tutorials/ascend/01-*.py` 运行时报错，提示找不到符号。
@@ -418,9 +418,9 @@ export TRITON_DEBUG=1
 
 c. 确保自行编译的 `bishengir-compile` 与 `hivmc` 版本兼容。
 
-## 三、运行时篇
+## 运行时篇
 
-### 3.1 npu function error: device error type 0, error code is 4
+### npu function error: device error type 0, error code is 4
 
 **问题描述：**
 运行时出现 NPU 设备错误。
@@ -438,7 +438,7 @@ c. 确保自行编译的 `bishengir-compile` 与 `hivmc` 版本兼容。
 
 参考：对应 CANN 版本的公开发行说明和项目支持矩阵。
 
-### 3.2 端口占用
+### 端口占用
 
 **问题描述：**
 torch-run 启动时端口被占用。
@@ -465,7 +465,7 @@ torch-run --master_port=<FREE_PORT_IN_20000_29999> ...
 
 > 注意：`--master_port` 参数需紧挨着 `torch-run` 命令添加。端口应从部署允许的空闲区间（例如 20000-29999）中选择。
 
-### 3.3 掉卡
+### 掉卡
 
 **问题描述：**
 运行时出现掉卡现象，NPU 卡无法正常工作。
@@ -504,7 +504,7 @@ npu-smi set -t reset -i ${CARD_ID} -m 1
 
 > 将 `${CARD_ID}` 替换为实际的卡号。
 
-### 3.4 AclOpKernelInit failed
+### AclOpKernelInit failed
 
 **问题描述：**
 运行时提示 AclOpKernelInit 失败。
@@ -544,11 +544,11 @@ source <CANN_ROOT>/set_env.sh
 
 3. 重新安装正确的 CANN 版本
 
-## 四、精度问题篇
+## 精度问题篇
 
-## 五、性能问题篇
+## 性能问题篇
 
-## 六、附录：常用命令速查
+## 附录：常用命令速查
 
 ### 环境变量配置
 

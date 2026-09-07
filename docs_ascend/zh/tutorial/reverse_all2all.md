@@ -519,14 +519,23 @@ per-rank slot: [S, H, D]，slot 起始偏移 = r * S * H * D
 
 ### 常见问题
 
-#### 1. 把 MTE 版本的 tile 循环直接套用到 putmem 上
-如果照搬纯 MTE 版本按 `(s_block, h, d)` 拆 tile 后逐 tile 调用 `putmem`，会导致精度问题，由于目前UDMA仅支持单QP通信，多核并发读写同一rank时，单QP的信号量槽位不足以保证多核通信全部完成。**对策**：Phase 1 必须重新设计为"一核一 pe、一次调用整段数据"，不能是 MTE tile 循环的逐行替换。
+1. **把 MTE 版本的 tile 循环直接套用到 putmem 上**
 
-#### 2. 试图用 putmem 处理"发给自己"的数据
-`putmem` 的 dst 必须是远端 shmem 地址，无法表达"发给自己"。**对策**：这部分数据永远走本地 MTE（`tl.load`/`tl.store`），如 Phase 2 所示。
+    如果照搬纯 MTE 版本按 `(s_block, h, d)` 拆 tile 后逐 tile 调用 `putmem`，会导致精度问题，由于目前UDMA仅支持单QP通信，多核并发读写同一rank时，单QP的信号量槽位不足以保证多核通信全部完成。
 
-#### 3. 对已整块到达的远端数据仍套用双缓冲索引
-远端数据经 UDMA 一次性到达后已是完整的 `[S, H, D]`，Consumer 读取时应直接用 `global_id_s * COMM_BLOCK_S` 索引到该整块内部，而不是像本地自环数据那样用 `buffer_id` 做双缓冲偏移——两者的对称内存寻址方式不同，混用会读到错误偏移。**对策**：Consumer 按 `r == rank` 与 `r != rank` 分别选择偏移公式（如代码示例所示）。
+    **对策**：Phase 1 必须重新设计为"一核一 pe、一次调用整段数据"，不能是 MTE tile 循环的逐行替换。
+
+2. **试图用 putmem 处理"发给自己"的数据**
+
+    `putmem` 的 dst 必须是远端 shmem 地址，无法表达"发给自己"。
+
+    **对策**：这部分数据永远走本地 MTE（`tl.load`/`tl.store`），如 Phase 2 所示。
+
+3. **对已整块到达的远端数据仍套用双缓冲索引**
+
+    远端数据经 UDMA 一次性到达后已是完整的 `[S, H, D]`，Consumer 读取时应直接用 `global_id_s * COMM_BLOCK_S` 索引到该整块内部，而不是像本地自环数据那样用 `buffer_id` 做双缓冲偏移——两者的对称内存寻址方式不同，混用会读到错误偏移。
+
+    **对策**：Consumer 按 `r == rank` 与 `r != rank` 分别选择偏移公式（如代码示例所示）。
 
 ### Wait/Notify 优化
 
@@ -538,7 +547,7 @@ per-rank slot: [S, H, D]，slot 起始偏移 = r * S * H * D
 
 #### 核心改动
 
-##### 1. 双信号内存区域设计
+##### 双信号内存区域设计
 
 ```text
 signal_mem: flat int64 array, 分为两个独立区域
@@ -570,7 +579,7 @@ region_b_base = num_blocks_s * rank_size * SIG_STRIDE。
 - **UDMA 信号无需复位**：每个 `(block, sender)` 对使用唯一地址，写一次用一次，waiter 数量无限制
 - **MTE 信号需双向握手**：Producer 等待信号清零（`wait(waitValue=0)`）→ 写入 → notify(1)；Consumer 等待信号置位（`wait()`）→ 读取 → notify(0) 回传 credit
 
-##### 2. UDMA Sender Stage（无需等待信号，发送后立即 notify）
+##### UDMA Sender Stage（无需等待信号，发送后立即 notify）
 
 ```python
 # Phase 1 — UDMA 跨卡整块发送（偶数核，logical_core_id < rank_size）
@@ -597,7 +606,7 @@ if global_vec_id % 2 == 0 and logical_core_id < rank_size:
 - UDMA `putmem` 是同步的（调用返回即数据已达远端），notify 前不需要 `fence()`
 - 每个 sender_rank 向目标 rank 的信号槽 `(global_id_s, rank)` 发送信号，表示"我这个 rank 的这个 S-block 已发完"
 
-##### 3. MTE Producer Stage（双向握手：等待清零 → 写入 → 发送信号）
+##### MTE Producer Stage（双向握手：等待清零 → 写入 → 发送信号）
 
 ```python
 # Phase 2 — 本地 MTE 自环写入（偶数核，logical_core_id >= rank_size）
@@ -638,7 +647,7 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
 - MTE 需要 `fence()` 确保写入可见，且 `fence()` 必须在 `notify()` 之前
 - 双向握手：Producer 先 `wait(waitValue=0)` 确保 Consumer 已读完上一轮，再写入，再 `notify(1)`
 
-##### 4. Consumer Stage（按数据来源分别等待信号 + Credit 回传）
+##### Consumer Stage（按数据来源分别等待信号 + Credit 回传）
 
 ```python
 # Consumer（奇数核）
@@ -701,30 +710,31 @@ if global_vec_id % 2 == 1:
 
 #### Host侧修改
 
-##### 1. Signal Memory Allocation（信号量内存分配）
+- Signal Memory Allocation（信号量内存分配）
 
-```python
-num_blocks_s = -(-S // COMM_BLOCK_S)
-num_blocks_d = -(-D // COMM_BLOCK_D)
-signal_mem_size = (
-    num_blocks_s * rank_size + buffer_num * num_blocks_d * H
-) * 8  # int64, 8 bytes per slot
-signal_mem = ash.aclshmem_create_tensor(
-    [signal_mem_size], dtype=torch.int64, device_id=rank
-)
-```
+    ```python
+    num_blocks_s = -(-S // COMM_BLOCK_S)
+    num_blocks_d = -(-D // COMM_BLOCK_D)
+    signal_mem_size = (
+        num_blocks_s * rank_size + buffer_num * num_blocks_d * H
+    ) * 8  # int64, 8 bytes per slot
+    signal_mem = ash.aclshmem_create_tensor(
+        [signal_mem_size], dtype=torch.int64, device_id=rank
+    )
+    ```
 
-##### 2. kernel launch前重置信号量
+- kernel launch前重置信号量
 
-```python
-for _ in range(iters):
-    signal_mem.fill_(0)  # 重置所有信号为 0
-    dist.barrier()        # 确保所有 rank 都已清零
-    launcher(...)
-    torch.npu.synchronize()
-    dist.barrier()        # 确保所有 rank 都已完成
-```
+    ```python
+    for _ in range(iters):
+        signal_mem.fill_(0)  # 重置所有信号为 0
+        dist.barrier()        # 确保所有 rank 都已清零
+        launcher(...)
+        torch.npu.synchronize()
+        dist.barrier()        # 确保所有 rank 都已完成
+    ```
 
 **关键点**：
+
 - 每次 launch 前必须 `fill_(0)`，否则残留信号会让下一次 `wait` 直接通过（race condition）
 - 清零前后各一个 `dist.barrier()`：前者防止本 rank 清零擦掉对端信号，后者防止下一轮清零擦掉本轮尾部信号

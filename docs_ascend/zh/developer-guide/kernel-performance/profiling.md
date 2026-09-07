@@ -2,7 +2,7 @@
 
 提供声明式的 Ascend 算子功能与 Torch Event 性能测试。算子文件负责声明 cases、Golden 和自定义执行路径；需要 aclshmem、特殊输入或进程级状态时，还要声明对应配置和生命周期接口。算子文件自身不再实现 warmup、Event、同步、统计或 CSV writer。
 
-## 1. 算子文件需要定义什么
+## 算子文件需要定义什么
 
 | 导出 | 使用场景 | 是否必需 |
 | --- | --- | --- |
@@ -157,7 +157,7 @@ return LaunchPlan(
 )
 ```
 
-## 2. 运行
+## 运行
 
 ```bash
 python3 perf_unified/launcher.py \
@@ -172,7 +172,7 @@ python3 perf_unified/launcher.py \
 
 `path/to/operator.py` 是triton算子文件。`--output` 是正确性与性能结果 CSV。
 
-## 3. 执行语义
+## 执行语义
 
 框架严格分两阶段：
 
@@ -184,7 +184,7 @@ python3 perf_unified/launcher.py \
 
 所有 shape 正确时，公共计时器按两个独立阶段测试每个 shape：先执行 5 次 Golden 预热和 50 次 Golden 计时，再执行 5 次 custom/Triton 预热和 50 次 custom/Triton 计时。计时器还负责 Event 外 barrier、NPU 同步、每次迭代跨 rank MAX，以及min/max/median/average 和 speedup。
 
-## 4. CSV 输出字段
+## CSV 输出字段
 
 | 字段 | 含义 |
 | --- | --- |
@@ -194,6 +194,6 @@ python3 perf_unified/launcher.py \
 
 需要出现在性能表中的维度应由算子通过 `labels` 明确声明。
 
-## 5. 示例
+## 示例
 
 QKV 的算子示例位于 `perf_unified/examples/qkv_all2all_udma.py`。

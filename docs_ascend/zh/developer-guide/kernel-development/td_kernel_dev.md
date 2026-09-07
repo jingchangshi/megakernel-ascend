@@ -2,7 +2,7 @@
 
 本章节说明如何在分布式 kernel 内部使用普通 Triton 算子——`tl.load` / `tl.store` / `tl.dot` 等标准算子如何与 `dl.*` 分布式原语组合，以及这种组合有哪些需要注意的地方。
 
-## 一、核心原则：远端指针就是普通指针
+## 核心原则：远端指针就是普通指针
 
 分布式 kernel 与普通 Triton kernel 之间只隔着一层：**`dl.symm_at()` 返回的远端指针，在语法和语义上都是一个普通的 Triton 指针。**
 
@@ -16,7 +16,7 @@ tl.store(remote_ptrs, data, mask=mask)               # 和写本地内存完全�
 
 这是整个编程模型的基础：**跨卡访问被表达为地址空间的扩展，而不是一组新的通信 API。**
 
-### 1.1 三条使用规则
+### 三条使用规则
 
 **规则 1：`symm_at` 只能作用在标量基址上**
 
@@ -50,9 +50,9 @@ data = tl.load(data_ptr + offs, mask=mask)
 
 详见第三节。
 
-## 二、普通算子在分布式 kernel 中的用法
+## 普通算子在分布式 kernel 中的用法
 
-### 2.1 `tl.dot`
+### `tl.dot`
 
 完全是标准写法，没有任何分布式相关的改动：
 
@@ -76,7 +76,7 @@ c = accumulator.to(dtype)
 
 > **重要影响**：kernel 中是否含有 `tl.dot`，`libshmem_device.barrier_all` 会隐式决定 launch 模式（cv0:1 还是 cv1:2）。
 
-### 2.2 `tl.atomic_add`
+### `tl.atomic_add`
 
 归约类通信的核心算子。用于把从远端拉回的 partial 结果累加到本地输出：
 
@@ -88,7 +88,7 @@ tl.atomic_add(c_ptr + c_offs, c_temp, mask=c_mask)     # 本地原子累加
 
 **`atomic_add` 的目标应当是本地内存**，源才是远端。反过来（每张卡都往同一个远端地址原子加）会造成严重的写端竞争。
 
-### 2.3 `tl.load` / `tl.store`
+### `tl.load` / `tl.store`
 
 对远端指针的读写与本地完全一致：
 
@@ -114,9 +114,9 @@ c_temp = tl.load(remote_ptrs)  # 从 buffer 读，无需 mask
 
 此时真实的输出边界靠最后写 C 时的 `c_mask` 保证。
 
-## 三、`dl.wait` 与数据访问的衔接
+## `dl.wait` 与数据访问的衔接
 
-### 3.1 为什么需要 `consume_token`
+### 为什么需要 `consume_token`
 
 `dl.wait` 返回一个 `token`，必须通过 `dl.consume_token(ptr, token)` 把它"注入"到后续要访问的数据指针上：
 
@@ -132,7 +132,7 @@ data = tl.load(data_ptr + offs, mask=mask)
 
 `consume_token` 在运行时**不做任何事**（实现就是把输入原样返回，零开销），它存在的唯一目的就是在 IR 上建立 `wait` 与数据访问之间的依赖边。
 
-## 四、Ascend 专属语言扩展
+## Ascend 专属语言扩展
 
 分布式 kernel 中会用到几个 Ascend 平台的语言扩展，它们来自上游 Triton 的 Ascend 语言扩展模块：
 
@@ -156,7 +156,7 @@ aivec_num  = NPUUtils().get_aivector_core_num()
 
 **不要硬编码核数**——不同产品型号与变体的核数不同，一律运行时查询。
 
-### 4.1 典型用法：门控通信段
+### 典型用法：门控通信段
 
 ```python
 subblock_idx = sub_vec_id()
@@ -170,11 +170,11 @@ if subblock_idx == 0:
 
 ---
 
-## 五、对称堆运行时
+## 对称堆运行时
 
-对称堆：所有 rank 上大小、相对布局一致的一段设备内存，堆内偏移在各 rank 间镜像对齐。对称张量：从对称堆分配出的普通 torch 张量，可直接参与运算和传参。二者的价值在于——任意 rank 都能用"本地偏移 + 目标 PE 堆基址"算出该张量在其他 rank 上的地址（见 5.3 `symm_at`），无需运行时地址交换即可跨卡读写。
+对称堆：所有 rank 上大小、相对布局一致的一段设备内存，堆内偏移在各 rank 间镜像对齐。对称张量：从对称堆分配出的普通 torch 张量，可直接参与运算和传参。二者的价值在于——任意 rank 都能用"本地偏移 + 目标 PE 堆基址"算出该张量在其他 rank 上的地址（见[symm_at 的远端地址解析](#symm_at-的远端地址解析核心机制)），无需运行时地址交换即可跨卡读写。
 
-### 5.1 Host 端初始化
+### Host 端初始化
 
 Ascend 的对称堆初始化由用户代码直接调用 `shmem` Python 包完成（惯例 `import shmem as ash`），分五步：
 
@@ -191,7 +191,7 @@ ash.aclshmem_init(attributes)                                      # 5. 初始�
 
 传输引擎枚举：`MTE` / `SDMA` / `ROCE` / `UDMA`，对应四条不同的数据通路。
 
-### 5.2 对称张量分配
+### 对称张量分配
 
 ```python
 peer_mem = ash.aclshmem_create_tensor(shape, dtype=torch.float16, device_id=rank)
@@ -203,7 +203,7 @@ ash.aclshmem_free_tensor(peer_mem)
 
 > 约束：`aclshmem_malloc` / `aclshmem_free` 必须在所有进程同步调用，且分配或释放相同大小的内存。
 
-### 5.3 symm_at 的远端地址解析（核心机制）
+### symm_at 的远端地址解析（核心机制）
 
 答案：查表 + 偏移算术的混合方案，两者缺一不可。
 
@@ -227,9 +227,9 @@ ACLSHMEM_DEVICE __gm__ void *aclshmem_ptr(__gm__ void *ptr, int pe)
 
 ---
 
-## 六、任务划分惯例
+## 任务划分惯例
 
-### 6.1 grid-stride 循环
+### grid-stride 循环
 
 分布式 kernel 中的所有 tile 循环一律采用 grid-stride 形式：
 
@@ -243,7 +243,7 @@ for task_idx in range(pid, total_tasks, ncore):
 
 好处是任务数与核数解耦，尾块自动处理，不需要额外的边界判断。
 
-### 6.2 多维任务号的线性化
+### 多维任务号的线性化
 
 当任务空间是多维的（如 rank × head × d-block），先线性化再解包：
 
@@ -259,7 +259,7 @@ for task_idx in range(pid, total_prod_tasks, ncore):
 
 **注意最后一行**：`target_rank = (rank + rank_loop_id) % rank_size` 而不是直接用 `rank_loop_id`。如果所有卡都按 `0, 1, 2, ...` 的顺序访问目标，任意时刻所有卡都在打同一个 peer，造成 incast 热点。加上自己的 `rank` 做旋转后，各卡在同一时刻打向不同的 peer，链路并发度最大化。
 
-### 6.3 任务空间要先展平
+### 任务空间要先展平
 
 一条从实践中总结的规则：**不要只沿某一个维度分核。**
 
@@ -277,7 +277,7 @@ for wid in range(logical_core_id, total_work, n_role_cores):
 
 ---
 
-## 七、边界处理：用 mask 而非 padding
+## 边界处理：用 mask 而非 padding
 
 分布式 kernel 处理非对齐形状时一律用动态 mask，不做 padding：
 

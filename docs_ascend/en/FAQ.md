@@ -13,9 +13,9 @@ torchrun --master_port=<MASTER_PORT> --nproc-per-node=<WORLD_SIZE> <SCRIPT> <ARG
 
 If the host has multiple network interfaces, select a network interface or IP that is reachable by all ranks; do not directly copy addresses from logs.
 
-## I. Installation and Build
+## Installation and Build
 
-### 1.1 Missing clang++
+### Missing clang++
 
 **Problem Description:**
 The build process reports that the `clang++` compiler cannot be found.
@@ -49,7 +49,7 @@ export PATH=<LLVM_INSTALL_ROOT>/bin:$PATH
 
 > It is recommended to add the above command to `~/.bashrc` or `~/.zshrc` to make it permanent.
 
-### 1.2 torch.distributed.DistNetworkError Port Conflict
+### torch.distributed.DistNetworkError Port Conflict
 
 **Problem Description:**
 The following error occurs when starting distributed training:
@@ -74,7 +74,7 @@ torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 
 Or select any available port from the deployment-allowed free port range (e.g., 20000-29999).
 
-### 1.3 No module named 'triton.backends.amd'
+### No module named 'triton.backends.amd'
 
 **Problem Description:**
 Error when importing the triton module:
@@ -99,7 +99,7 @@ pip install -e .
 
 > Reason: The initial installation may have incomplete folder copying.
 
-### 1.4 FileNotFoundError: bishengir-opt
+### FileNotFoundError: bishengir-opt
 
 **Problem Description:**
 Command execution reports that the `bishengir-opt` tool cannot be found.
@@ -121,7 +121,7 @@ export PATH=<ASCEND_NPU_IR_ROOT>/build/bin:$PATH
 
 > Please adjust according to the actual installation path.
 
-### 1.5 Cannot find hivmc under $PATH
+### Cannot find hivmc under $PATH
 
 **Problem Description:**
 The system reports that the `hivmc` tool cannot be found.
@@ -149,7 +149,7 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 source <CANN_ROOT>/set_env.sh
 ```
 
-### 1.6 Failed to enable listening for the NPU network adapter socket
+### Failed to enable listening for the NPU network adapter socket
 
 **Problem Description:**
 Startup reports that the NPU network adapter socket cannot listen.
@@ -193,7 +193,7 @@ export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
 
 > It is recommended to add this command to the startup script.
 
-### 1.7 error: 'hivm.hir.custom' op operand count mismatch
+### error: 'hivm.hir.custom' op operand count mismatch
 
 **Problem Description:**
 Compilation error reporting operand count mismatch.
@@ -215,7 +215,7 @@ AscendNPU-IR path is incorrectly configured. Re-source the environment variables
 source <ASCEND_NPU_IR_ROOT>/build/setup.sh
 ```
 
-### 1.8 unsupport operand type(s) for
+### unsupport operand type(s) for
 
 **Problem Description:**
 Runtime error with unsupported operator.
@@ -237,7 +237,7 @@ python3.11 -m venv venv
 source venv/bin/activate
 ```
 
-### 1.9 The following imported targets are referenced, but are missing: LLVMCGData
+### The following imported targets are referenced, but are missing: LLVMCGData
 
 **Problem Description:**
 Compiling triton-distributed-ascend reports missing LLVMCGData target.
@@ -264,7 +264,7 @@ cmake ..
 make -j$(nproc)
 ```
 
-### 1.10 Error building triton_dist
+### Error building triton_dist
 
 **Problem Description:**
 Linking fails when building triton_dist.
@@ -306,7 +306,7 @@ cmake_args = [
 
 3. Rebuild
 
-### 1.11 Failed to create conda environment
+### Failed to create conda environment
 
 **Problem Description:**
 Error when creating conda environment, reporting channel corruption.
@@ -350,9 +350,9 @@ and use `conda config --show-sources` to view config file locations.
 
 3. Recreate conda environment
 
-## II. Compilation
+## Compilation
 
-### 2.1 undefined symbol
+### undefined symbol
 
 **Problem Description:**
 `test/ascend/test_*.py` tests pass, but `tutorials/ascend/01-*.py` runtime error reporting cannot find symbol.
@@ -418,9 +418,9 @@ Execute the above command before running `.py` scripts to view the actual `bishe
 
 c. Ensure your self-compiled `bishengir-compile` is compatible with the `hivmc` version.
 
-## III. Runtime
+## Runtime
 
-### 3.1 npu function error: device error type 0, error code is 4
+### npu function error: device error type 0, error code is 4
 
 **Problem Description:**
 NPU device error occurs at runtime.
@@ -438,7 +438,7 @@ Update to CANN 9.1.0 official version:
 
 Reference: The corresponding CANN version's public release notes and project support matrix.
 
-### 3.2 Port conflict
+### Port conflict
 
 **Problem Description:**
 Port is occupied when starting torch-run.
@@ -465,7 +465,7 @@ torch-run --master_port=<FREE_PORT_IN_20000_29999> ...
 
 > Note: The `--master_port` parameter needs to be added immediately after the `torch-run` command. Ports should be selected from the deployment-allowed free range (e.g., 20000-29999).
 
-### 3.3 Card failure
+### Card failure
 
 **Problem Description:**
 Card failure occurs at runtime, NPU card cannot work normally.
@@ -504,7 +504,7 @@ npu-smi set -t reset -i ${CARD_ID} -m 1
 
 > Replace `${CARD_ID}` with the actual card number.
 
-### 3.4 AclOpKernelInit failed
+### AclOpKernelInit failed
 
 **Problem Description:**
 Runtime reports AclOpKernelInit failure.
@@ -544,11 +544,11 @@ source <CANN_ROOT>/set_env.sh
 
 3. Reinstall the correct CANN version
 
-## IV. Accuracy Issues
+## Accuracy Issues
 
-## V. Performance Issues
+## Performance Issues
 
-## VI. Appendix: Quick Reference for Common Commands
+## Appendix: Quick Reference for Common Commands
 
 ### Environment Variable Configuration
 

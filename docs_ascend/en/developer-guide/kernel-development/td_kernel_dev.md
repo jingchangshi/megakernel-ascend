@@ -2,7 +2,7 @@
 
 This chapter explains how to use regular Triton operators within distributed kernels—how standard operators like `tl.load` / `tl.store` / `tl.dot` combine with `dl.*` distributed primitives, and what considerations exist for such combinations.
 
-## 1. Core Principle: Remote Pointers Are Just Regular Pointers
+## Core Principle: Remote Pointers Are Just Regular Pointers
 
 Distributed kernels and regular Triton kernels are separated by only one layer: Remote pointers returned by `dl.symm_at()` are regular Triton pointers in both syntax and semantics.
 
@@ -16,7 +16,7 @@ All regular Triton operators—pointer arithmetic, `tl.load`, `tl.store`, `tl.at
 
 This is the foundation of the entire programming model: Cross-card access is expressed as address space extension, not as a new set of communication APIs.
 
-### 1.1 Three Usage Rules
+### Three Usage Rules
 
 **Rule 1: `symm_at` can only operate on scalar base addresses**
 
@@ -48,11 +48,11 @@ data_ptr = dl.consume_token(data_ptr, token)     # Cannot omit
 data = tl.load(data_ptr + offs, mask=mask)
 ```
 
-See Section 3 for details.
+See "Connection Between `dl.wait` and Data Access" for details.
 
-## 2. Usage of Regular Operators in Distributed Kernels
+## Usage of Regular Operators in Distributed Kernels
 
-### 2.1 `tl.dot`
+### `tl.dot`
 
 Completely standard usage, no distributed-related modifications:
 
@@ -76,7 +76,7 @@ Accumulator uniformly uses fp32, finally `.to(dtype)` to convert back. This is t
 
 > **Important impact**: Whether the kernel contains `tl.dot`, `libshmem_device.barrier_all` will implicitly decide launch mode (cv0:1 or cv1:2).
 
-### 2.2 `tl.atomic_add`
+### `tl.atomic_add`
 
 Core operator for reduction-type communication. Used to accumulate partial results pulled from remote to local output:
 
@@ -88,7 +88,7 @@ tl.atomic_add(c_ptr + c_offs, c_temp, mask=c_mask)     # Local atomic accumulati
 
 `atomic_add` target should be local memory, source is remote. The reverse (every card atomically adds to the same remote address) causes severe write-side contention.
 
-### 2.3 `tl.load` / `tl.store`
+### `tl.load` / `tl.store`
 
 Reading and writing remote pointers is exactly the same as local:
 
@@ -114,9 +114,9 @@ c_temp = tl.load(remote_ptrs)  # Read from buffer, no mask needed
 
 At this point, the real output boundary is guaranteed by `c_mask` when finally writing C.
 
-## 3. Connection Between `dl.wait` and Data Access
+## Connection Between `dl.wait` and Data Access
 
-### 3.1 Why `consume_token` Is Needed
+### Why `consume_token` Is Needed
 
 `dl.wait` returns a `token`, which must be "injected" into subsequently accessed data pointer through `dl.consume_token(ptr, token)`:
 
@@ -132,7 +132,7 @@ The reason is at IR level: `distributed.wait`'s memory effect is only `Read`, if
 
 `consume_token` does nothing at runtime (implementation just returns input as-is, zero overhead), its sole purpose is to establish dependency edge between `wait` and data access on IR.
 
-## 4. Ascend-Specific Language Extensions
+## Ascend-Specific Language Extensions
 
 Distributed kernels will use several Ascend platform language extensions, which come from upstream Triton's Ascend language extension module:
 
@@ -156,7 +156,7 @@ aivec_num  = NPUUtils().get_aivector_core_num()
 
 Don't hardcode core counts—different product models and variants have different core counts, always query at runtime.
 
-### 4.1 Typical Usage: Gated Communication Section
+### Typical Usage: Gated Communication Section
 
 ```python
 subblock_idx = sub_vec_id()
@@ -168,11 +168,11 @@ if subblock_idx == 0:
 
 Why only use half the Vector Cores for communication: One AI Core has two Vector Cores, half participating in communication is enough to saturate communication bandwidth, leaving the other for computation is more valuable. This is not wasteful.
 
-## 5. Symmetric Heap Runtime
+## Symmetric Heap Runtime
 
-Symmetric Heap: A segment of device memory with consistent size and relative layout across all ranks, where heap offsets are mirror-aligned across ranks. Symmetric Tensor: An ordinary torch tensor allocated from the symmetric heap, which can directly participate in computations and be passed as parameters. The value of both is that—any rank can calculate the address of that tensor on other ranks using "local offset + target PE heap base address" (see 5.3 `symm_at`), enabling cross-device read/write without runtime address exchange.
+Symmetric Heap: A segment of device memory with consistent size and relative layout across all ranks, where heap offsets are mirror-aligned across ranks. Symmetric Tensor: An ordinary torch tensor allocated from the symmetric heap, which can directly participate in computations and be passed as parameters. The value of both is that—any rank can calculate the address of that tensor on other ranks using "local offset + target PE heap base address" (see [Remote Address Resolution of symm_at](#remote-address-resolution-of-symm_at-core-mechanism)), enabling cross-device read/write without runtime address exchange.
 
-### 5.1 Host-side Initialization
+### Host-side Initialization
 
 Ascend's symmetric heap initialization is directly called by user code via the `shmem` Python package (conventionally `import shmem as ash`), in five steps:
 
@@ -189,7 +189,7 @@ ash.aclshmem_init(attributes)                                      # 5. Initiali
 
 Transport Engine Enumeration: `MTE` / `SDMA` / `ROCE` / `UDMA`, corresponding to four different data paths.
 
-### 5.2 Symmetric Tensor Allocation
+### Symmetric Tensor Allocation
 
 ```python
 peer_mem = ash.aclshmem_create_tensor(shape, dtype=torch.float16, device_id=rank)
@@ -201,7 +201,7 @@ The internal flow is `calc_nbytes` → `aclshmem_malloc` → `construct_tensor_f
 
 > Constraint: `aclshmem_malloc` / `aclshmem_free` must be synchronously called by all processes, allocating or freeing the same size of memory.
 
-### 5.3 Remote Address Resolution of symm_at (Core Mechanism)
+### Remote Address Resolution of symm_at (Core Mechanism)
 
 Answer: A hybrid scheme of lookup table + offset arithmetic, both are indispensable.
 
@@ -223,9 +223,9 @@ Three steps:
 
 The device state structure has three parallel base address tables—`p2p_device_heap_base`, `rdma_device_heap_base`, `sdma_device_heap_base`, and the runtime selects which one to use based on the transport mode bitmask of the target PE.
 
-## 6. Task Division Conventions
+## Task Division Conventions
 
-### 6.1 Grid-Stride Loop
+### Grid-Stride Loop
 
 All tile loops in distributed kernels uniformly adopt grid-stride form:
 
@@ -239,7 +239,7 @@ for task_idx in range(pid, total_tasks, ncore):
 
 The benefit is that task count decouples from core count, tail blocks are automatically handled, no extra boundary judgment needed.
 
-### 6.2 Linearization of Multi-Dimensional Task Numbers
+### Linearization of Multi-Dimensional Task Numbers
 
 When task space is multi-dimensional (like rank × head × d-block), first linearize then unpack:
 
@@ -255,7 +255,7 @@ for task_idx in range(pid, total_prod_tasks, ncore):
 
 **Note the last line**: `target_rank = (rank + rank_loop_id) % rank_size` rather than directly using `rank_loop_id`. If all cards access targets in order `0, 1, 2, ...`, all cards hit the same peer at any moment, causing incast hotspot. After adding own `rank` for rotation, each card hits different peer at same moment, maximizing link concurrency.
 
-### 6.3 Task Space Must Be Flattened First
+### Task Space Must Be Flattened First
 
 A rule summarized from practice: Don't distribute cores along only one dimension.
 
@@ -271,7 +271,7 @@ for wid in range(logical_core_id, total_work, n_role_cores):
     task_idx    = wid % total_prod_tasks
 ```
 
-## 7. Boundary Handling: Use Mask Not Padding
+## Boundary Handling: Use Mask Not Padding
 
 Distributed kernels uniformly use dynamic mask when handling non-aligned shapes, no padding:
 
