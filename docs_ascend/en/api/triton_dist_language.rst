@@ -35,8 +35,6 @@ wait
       # Wait on a barrier with acquire semantics
       status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
 
-   **Source:** ``python/triton_dist/language/distributed_ops.py:58-85``
-
 consume_token
 ^^^^^^^^^^^^^
 
@@ -50,8 +48,6 @@ consume_token
 
    This operation is used to establish ordering constraints in distributed pipelines.
    The returned value maintains the same shape and type as the input.
-
-   **Source:** ``python/triton_dist/language/distributed_ops.py:89-97``
 
 rank
 ^^^^
@@ -70,8 +66,6 @@ rank
       my_rank = tdl.rank()  # Get global rank
       rank_on_axis0 = tdl.rank(axis=0)  # Get rank along specific axis
 
-   **Source:** ``python/triton_dist/language/distributed_ops.py:101-103``
-
 num_ranks
 ^^^^^^^^^
 
@@ -88,8 +82,6 @@ num_ranks
 
       total_ranks = tdl.num_ranks()  # Get total number of ranks
       ranks_on_axis0 = tdl.num_ranks(axis=0)  # Get number of ranks along specific axis
-
-   **Source:** ``python/triton_dist/language/distributed_ops.py:107-109``
 
 symm_at
 ^^^^^^^
@@ -110,8 +102,6 @@ symm_at
 
       # Get symmetric address on rank 1
       remote_ptr = tdl.symm_at(local_ptr, rank=1)
-
-   **Source:** ``python/triton_dist/language/distributed_ops.py:113-116``
 
 notify
 ^^^^^^
@@ -153,8 +143,6 @@ notify
       # Notify rank 2 by incrementing signal
       tdl.notify(signal_ptr, rank=2, signal=1, sig_op="add", comm_scope="intra_node")
 
-   **Source:** ``python/triton_dist/language/distributed_ops.py:120-147``
-
 External Library Calls
 ----------------------
 
@@ -189,8 +177,6 @@ extern_call
           },
           is_pure=False
       )
-
-   **Source:** ``python/triton_dist/language/core.py:100-146``
 
 Notes
 -----

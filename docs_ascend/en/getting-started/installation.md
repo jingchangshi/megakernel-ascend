@@ -38,7 +38,7 @@ in `requirements.txt` (torch 2.7.1 with torch-npu 2.7.1.post8) is the combinatio
 project is tested with.
 ```
 
-## 1. Install CANN
+## Install CANN
 
 CANN supplies the Ascend toolkit, the Bisheng compiler used to build AscendNPU-IR, and the
 environment script that every later step sources. Follow the official guide for your OS and
@@ -71,13 +71,13 @@ Verify the driver can see your NPUs:
 npu-smi info
 ```
 
-## 2. Install PyTorch and torch_npu
+## Install PyTorch and torch_npu
 
 Install a PyTorch build and the matching torch_npu plugin for your environment. See the
 [Ascend Extension for PyTorch](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md)
 documentation for the compatibility matrix and installation options.
 
-## 3. Install Python dependencies
+## Install Python dependencies
 
 From the repository root:
 

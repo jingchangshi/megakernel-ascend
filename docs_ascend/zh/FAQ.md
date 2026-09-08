@@ -1,55 +1,28 @@
-# FAQ 文档
+# FAQ
 
-> 脱敏说明：文档中的用户名、工号、主机名、IP、PID、内部路径和内部链接均已替换为占位符。示例中的 <PORT_START>-<PORT_END>、<MASTER_PORT> 等参数必须替换为现场可用值。
+> 脱敏说明：文档中的用户名、工号、主机名、IP、PID、内部路径和内部链接均已替换为占位符。示例中的 \<PORT_START>-\<PORT_END>、\<MASTER_PORT> 等参数必须替换为现场可用值。
 
-### 端口与地址约定
+## 端口与地址约定
 
 分布式启动和 HCCL 通信均应使用部署允许的空闲端口区间，不固化某一个端口。以下以 20000-29999 为示例区间，实际范围以集群网络策略和 CANN 版本为准：
 
-~~~bash
+```bash
 export MASTER_PORT=<FREE_PORT_IN_20000_29999>
 torchrun --master_port=<MASTER_PORT> --nproc-per-node=<WORLD_SIZE> <SCRIPT> <ARGS>
-~~~
+```
 
 如果主机存在多张网卡，应选择所有 rank 均可达的网卡或 IP；不能直接复制日志中的地址。
 
-## 目录
+## 安装构建篇
 
-- [一、安装构建篇](#一安装构建篇)
-  - [1.1 clang++ 缺失](#11-clangxx-缺失)
-  - [1.2 torch.distributed.DistNetworkError 端口占用](#12-torchdistributeddistnetworkerror-端口占用)
-  - [1.3 No module named 'triton.backends.amd'](#13-no-module-named-tritonbackendsamd)
-  - [1.4 FileNotFoundError: bishengir-opt](#14-filenotfounderror-bishengiropt)
-  - [1.5 Cannot find hivmc under $PATH](#15-cannot-find-hivmc-under-path)
-  - [1.6 Failed to enable listening for the NPU network adapter socket](#16-failed-to-enable-listening-for-the-npu-network-adapter-socket)
-  - [1.7 error: 'hivm.hir.custom' op operand count mismatch](#17-error-hivmhircustom-op-operand-count-mismatch)
-  - [1.8 unsupport operand type(s) for](#18-unsupport-operand-types-for)
-  - [1.9 The following imported targets are referenced, but are missing: LLVMCGData](#19-the-following-imported-targets-are-referenced-but-are-missing-llvmcgdata)
-  - [1.10 构建 triton_dist 时报错](#110-构建-triton_dist-时报错)
-  - [1.11 创建 conda 环境失败](#111-创建-conda-环境失败)
-- [二、编译篇](#二编译篇)
-  - [2.1 undefined symbol](#21-undefined-symbol)
-- [三、运行时篇](#三运行时篇)
-  - [3.1 npu function error: device error type 0, error code is 4](#31-npu-function-error-device-error-type-0-error-code-is-4)
-  - [3.2 端口占用](#32-端口占用)
-  - [3.3 掉卡](#33-掉卡)
-  - [3.4 AclOpKernelInit failed](#34-aclopkernelinit-failed)
-- [四、精度问题篇](#四精度问题篇)
-- [五、性能问题篇](#五性能问题篇)
-- [六、附录：常用命令速查](#六附录常用命令速查)
-
----
-
-## 一、安装构建篇
-
-### 1.1 clang++ 缺失
+### clang++ 缺失
 
 **问题描述：**
 编译过程中提示找不到 `clang++` 编译器。
 
 **报错信息：**
 
-```
+```text
 CMake Error at CMakeLists.txt:45 (project):
 The CMAKE_C_COMPILER:
   clang
@@ -66,7 +39,7 @@ No CMAKE_ASM_COMPILER could be found.
 
 **解决方案:**  从 LLVM 官网下载对应版本的 clang++ 并配置环境变量：
 
-1. 下载地址：https://github.com/llvm/llvm-project/releases
+1. 下载地址：<https://github.com/llvm/llvm-project/releases>
 2. 下载对应版本后解压
 3. 配置环境变量：
 
@@ -76,16 +49,14 @@ export PATH=<LLVM_INSTALL_ROOT>/bin:$PATH
 
 > 建议将上述命令添加到 `~/.bashrc` 或 `~/.zshrc` 中永久生效。
 
----
-
-### 1.2 torch.distributed.DistNetworkError 端口占用
+### torch.distributed.DistNetworkError 端口占用
 
 **问题描述：**
 启动分布式训练时出现以下错误：
 
 **报错信息：**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/agent/server/api.py", line <LINE>, in _rendezvous
     rdzv_info = spec.rdzv_handler.next_rendezvous()
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/rendezvous/static_tcp_rendezvous.py", line <LINE>, in next_rendezvous
@@ -103,16 +74,14 @@ torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 
 或者从部署允许的空闲端口区间（例如 20000-29999）选择任意未被占用的端口。
 
----
-
-### 1.3 No module named 'triton.backends.amd'
+### No module named 'triton.backends.amd'
 
 **问题描述：**
 导入 triton 模块时报错：
 
 **报错信息：**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/triton/backends/__init__.py", line <LINE>, in _discover_backends
     compiler = importlib.import_module(f"{value}.compiler")
 File "<PYTHON_STDLIB>/importlib/__init__.py", line <LINE>, in import_module
@@ -130,16 +99,14 @@ pip install -e .
 
 > 原因：首次安装时可能存在文件夹拷贝不完整的情况。
 
----
-
-### 1.4 FileNotFoundError: bishengir-opt
+### FileNotFoundError: bishengir-opt
 
 **问题描述：**
 执行命令时提示找不到 `bishengir-opt` 工具。
 
 **报错信息：**
 
-```
+```text
 File "<PYTHON_PREFIX>/lib/python<PYTHON_VERSION>/subprocess.py", line <LINE>, in _execute_child
     raise child_exception_type(errno_num, err_msg, err_filename)
 FileNotFoundError: [Errno 2] No such file or directory: 'bishengir-opt'
@@ -154,16 +121,14 @@ export PATH=<ASCEND_NPU_IR_ROOT>/build/bin:$PATH
 
 > 请根据实际安装路径调整。
 
----
-
-### 1.5 Cannot find hivmc under $PATH
+### Cannot find hivmc under $PATH
 
 **问题描述：**
 系统提示找不到 `hivmc` 工具。
 
 **报错信息：**
 
-```
+```text
 [ERROR][Triton][BEG]-
 [ConvertLinalgIRToBinary] encounters error:
 [ERROR] Cannot find hivmc under $PATH
@@ -176,7 +141,7 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 
 **解决方案:** CANN 包版本不对，需从官网下载正确的 CANN 包：
 
-1. 下载地址：https://www.hiascend.com/developer/download
+1. 下载地址：<https://www.hiascend.com/developer/download>
 2. 下载并安装 CANN 9.1.0 正式版本
 3. 确保正确 source 环境脚本：
 
@@ -184,16 +149,14 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 source <CANN_ROOT>/set_env.sh
 ```
 
----
-
-### 1.6 Failed to enable listening for the NPU network adapter socket
+### Failed to enable listening for the NPU network adapter socket
 
 **问题描述：**
 启动时提示 NPU network adapter socket 无法监听。
 
 **报错信息：**
 
-```
+```text
 [rank0]: RuntimeError: create_config:build/cMakeFiles/torch_npu.dir/compiler_depend.ts:149 HccL function error: hcclCommInitRootInfoConfig(numRanks, &rootInfo, rank, config, &(comm->hcclcomm_)), error code is 7
 [rank0]: [ERROR] <TIMESTAMP> (PID:<PID>, Device:<DEVICE_ID>, RankID:0) ERR02200 DIST call hccl api failed
 [PID:<PID>]<TIMESTAMP> Communication_Error_Bind_IP_Port (EI0020):
@@ -227,19 +190,17 @@ export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
 ```
 
 > 实际端口区间以集群网络策略和 CANN 版本为准。所有 rank 应使用一致的端口策略；如果仍然失败，请同时检查监听网卡和残留进程。
-
+>
 > 建议将此命令添加到启动脚本中。
 
----
-
-### 1.7 error: 'hivm.hir.custom' op operand count mismatch
+### error: 'hivm.hir.custom' op operand count mismatch
 
 **问题描述：**
 编译时报错 operand count 不匹配。
 
 **报错信息：**
 
-```
+```text
 [rank0]: subprocess.CalledProcessError: Command ['<CANN_ROOT>/bin/bishengir-opt', '<TMP_DIR>/kernel.mlirbc', '-o', '<TMP_DIR>/kernel.mlir'] returned non-zero exit status 1.
 [rank0]: triton.compiler.errors.MLIRcompilationError:
 [ERROR][Triton][BEG]--
@@ -254,16 +215,14 @@ AscendNPU-IR 路径配置不正确，重新 source 环境变量：
 source <ASCEND_NPU_IR_ROOT>/build/setup.sh
 ```
 
----
-
-### 1.8 unsupport operand type(s) for
+### unsupport operand type(s) for
 
 **问题描述：**
 运行时出现运算符不支持的错误。
 
 **报错信息：**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/triton_dist/language/extra/language_extra.py", line <LINE>, in <module>
     from triton_dist.utils import is_ascend, is_cuda, is_hip, is_maca
 def rand_tensor(shape, dtype: torch.dtype, device: torch.device = "cuda" if type ...
@@ -278,16 +237,14 @@ python3.11 -m venv venv
 source venv/bin/activate
 ```
 
----
-
-### 1.9 The following imported targets are referenced, but are missing: LLVMCGData
+### The following imported targets are referenced, but are missing: LLVMCGData
 
 **问题描述：**
 编译 triton-distributed-ascend 时提示缺少 LLVMCGData 目标。
 
 **报错信息：**
 
-```
+```text
 CMake Error at 3rdparty/triton-ascend/third_party/amd/CMakeLists.txt:6 (find_package):
 Found package configuration file:
 <LLVM_INSTALL_ROOT>/lib/cmake/lld/LLDConfig.cmake
@@ -307,9 +264,7 @@ cmake ..
 make -j$(nproc)
 ```
 
----
-
-### 1.10 构建 triton_dist 时报错
+### 构建 triton_dist 时报错
 
 **问题描述：**
 构建 triton_dist 时链接失败。
@@ -331,7 +286,7 @@ if check_env_flag("TRITON_BUILD_WITH_CLANG_LLD"):
 
 **报错信息 2（链接失败）：**
 
-```
+```text
 FAILED: 3rdparty/triton-ascend/test/lib/Proton/libTritonTestProton.a
 <SHELL>: <LLVM_INSTALL_ROOT>/bin/llvm-ar: not found
 ninja: build stopped: subcommand failed.
@@ -349,18 +304,16 @@ cmake_args = [
 ]
 ```
 
-3. 重新构建
+1. 重新构建
 
----
-
-### 1.11 创建 conda 环境失败
+### 创建 conda 环境失败
 
 **问题描述：**
 创建 conda 环境时报错，提示 channel 损坏。
 
 **报错信息：**
 
-```
+```text
 Channels:
 defaults
 Platform: linux-64
@@ -376,39 +329,37 @@ and use `conda config --show-sources` to view config file locations.
 
 1. 移除损坏的 channel：
 
-```bash
-conda config --remove channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
-conda config --remove default_channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
-```
+    ```bash
+    conda config --remove channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
+    conda config --remove default_channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
+    ```
 
 2. 配置 pip 镜像源：
 
-```bash
-mkdir -p ~/.pip
-cat > ~/.pip/pip.conf << 'EOF'
-[global]
-index-url = http://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-extra-index-url = http://mirror.nju.edu.cn/pytorch/whl/cpu
-trusted-host =
-    mirrors.tuna.tsinghua.edu.cn
-    mirror.nju.edu.cn
-EOF
-```
+    ```bash
+    mkdir -p ~/.pip
+    cat > ~/.pip/pip.conf << 'EOF'
+    [global]
+    index-url = http://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
+    extra-index-url = http://mirror.nju.edu.cn/pytorch/whl/cpu
+    trusted-host =
+        mirrors.tuna.tsinghua.edu.cn
+        mirror.nju.edu.cn
+    EOF
+    ```
 
 3. 重新创建 conda 环境
 
----
+## 编译篇
 
-## 二、编译篇
-
-### 2.1 undefined symbol
+### undefined symbol
 
 **问题描述：**
 `test/ascend/test_*.py` 测试通过，但 `tutorials/ascend/01-*.py` 运行时报错，提示找不到符号。
 
 **报错信息 1（链接错误）：**
 
-```
+```text
 [rank1]: ld.lld: error: undefined symbol:
   mlir_ciface_aclshmem_barrier_all.cube
 [rank1]: >>> referenced by LLVMDialectModule
@@ -424,7 +375,7 @@ EOF
 
 **报错信息 2（版本兼容性问题）：**
 
-```
+```text
 Failed: Distributed worker error:
 [rank 0]
 [ERROR][Triton][BEG]---
@@ -467,18 +418,16 @@ export TRITON_DEBUG=1
 
 c. 确保自行编译的 `bishengir-compile` 与 `hivmc` 版本兼容。
 
----
+## 运行时篇
 
-## 三、运行时篇
-
-### 3.1 npu function error: device error type 0, error code is 4
+### npu function error: device error type 0, error code is 4
 
 **问题描述：**
 运行时出现 NPU 设备错误。
 
 **报错信息：**
 
-```
+```text
 [rank1]: File "<PYTHON_SITE_PACKAGES>/torch/distributed/distributed_c10d.py", line <LINE>, in barrier
 [rank1]: work = group.barrier(opts=opts)
 [rank1]: RuntimeError: create_config: <TORCH_NPU_ROOT>/csrc/distributed/HcCLUtils.cpp:<LINE> NPU function error: device error type 0, error code is 4
@@ -489,16 +438,14 @@ c. 确保自行编译的 `bishengir-compile` 与 `hivmc` 版本兼容。
 
 参考：对应 CANN 版本的公开发行说明和项目支持矩阵。
 
----
-
-### 3.2 端口占用
+### 端口占用
 
 **问题描述：**
 torch-run 启动时端口被占用。
 
 **报错信息：**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/metrics/api.py", line <LINE>, in wrapper
     result = f(*args, **kwargs)
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/agent/server/api.py", line <LINE>, in _rendezvous
@@ -518,16 +465,14 @@ torch-run --master_port=<FREE_PORT_IN_20000_29999> ...
 
 > 注意：`--master_port` 参数需紧挨着 `torch-run` 命令添加。端口应从部署允许的空闲区间（例如 20000-29999）中选择。
 
----
-
-### 3.3 掉卡
+### 掉卡
 
 **问题描述：**
 运行时出现掉卡现象，NPU 卡无法正常工作。
 
 **报错信息：**
 
-```
+```text
 [rank0]: RuntimeError: The Inner error is reported as above. The process exits for this inner error, and the current working operator name is HcclAllreduce.
 [rank0]: Since the operator is called asynchronously, the stacktrace may be inaccurate. If you want to get the accurate stacktrace, please set the environment variable ASCEND_LAUNCH_BLOCKING=1.
 [rank0]: [ERROR] <TIMESTAMP> (PID:<PID>, Device:0, RankID:0) ERR00100 PTA call acl api failed.
@@ -559,16 +504,14 @@ npu-smi set -t reset -i ${CARD_ID} -m 1
 
 > 将 `${CARD_ID}` 替换为实际的卡号。
 
----
-
-### 3.4 AclOpKernelInit failed
+### AclOpKernelInit failed
 
 **问题描述：**
 运行时提示 AclOpKernelInit 失败。
 
 **报错信息：**
 
-```
+```text
 <USER>@<HOST> $ HCCL_NPU_SOCKET_PORT_RANGE="auto" torchrun --nproc-per-node=2 <SCRIPT>
 ...
 [rank0]: RuntimeError: ones: <OP_PLUGIN_ROOT>/ops/opapi/OnesKernelNpuOpApi.cpp:<LINE> NPU function error: device error type 0, error code is 561103
@@ -599,19 +542,13 @@ npu-smi set -t reset -i ${CARD_ID} -m 1
 source <CANN_ROOT>/set_env.sh
 ```
 
-3. 重新安装正确的 CANN 版本
+1. 重新安装正确的 CANN 版本
 
----
+## 精度问题篇
 
-## 四、精度问题篇
+## 性能问题篇
 
----
-
-## 五、性能问题篇
-
----
-
-## 六、附录：常用命令速查
+## 附录：常用命令速查
 
 ### 环境变量配置
 

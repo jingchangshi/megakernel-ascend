@@ -1,8 +1,8 @@
-# Unified Ascend operator tests
+# Operator Test Suite
 
 Provides declarative Ascend operator functionality and Torch Event performance testing. Operator files are responsible for declaring cases, Golden reference, and custom execution paths; when aclshmem, special inputs, or process-level state are needed, corresponding configuration and lifecycle interfaces must also be declared. The operator file itself no longer implements warmup, Event, synchronization, statistics, or CSV writer.
 
-## 1. What the operator file needs to define
+## What the operator file needs to define
 
 | Export | Use Case | Required |
 | --- | --- | --- |
@@ -45,6 +45,7 @@ def make_cases(runtime):
             )
     return cases
 ```
+
 `input_shapes` and labels are decided by the user.
 
 `runtime` is the current worker's runtime context, containing:
@@ -89,6 +90,7 @@ SHMEM = ShmemConfig(
     local_mem_size=SHMEM_BYTES,
 )
 ```
+
 `SHMEM_BYTES` size must cover all aclshmem allocations alive for a single case simultaneously; after each case completes, the framework automatically releases Tensors created through `context.shmem_tensor()` and executes `aclshmem_finalize()` after all cases complete.
 
 ### Operator return values
@@ -157,7 +159,7 @@ return LaunchPlan(
 )
 ```
 
-## 2. Running
+## Running
 
 ```bash
 python3 perf_unified/launcher.py \
@@ -173,7 +175,7 @@ The above command defaults to using `0,1,2,3`. To specify other cards, set befor
 `path/to/operator.py` is the triton operator file.
 `--output` is the correctness and performance results CSV.
 
-## 3. Execution semantics
+## Execution semantics
 
 The framework strictly separates into two phases:
 
@@ -184,7 +186,7 @@ When any shape fails, the performance CSV only writes the header without data ro
 
 When all shapes are correct, the common timer tests each shape in two independent phases: first execute 5 Golden warmup and 50 Golden timing runs, then execute 5 custom/Triton warmup and 50 custom/Triton timing runs. The timer is also responsible for barrier outside Events, NPU synchronization, cross-rank MAX per iteration, and min/max/median/average and speedup.
 
-## 4. CSV output fields
+## CSV output fields
 
 | Field | Meaning |
 | --- | --- |
@@ -194,6 +196,6 @@ When all shapes are correct, the common timer tests each shape in two independen
 
 Dimensions that need to appear in the performance table should be explicitly declared by the operator through `labels`.
 
-## 5. Example
+## Example
 
 The QKV operator example is located at `perf_unified/examples/qkv_all2all_udma.py`.

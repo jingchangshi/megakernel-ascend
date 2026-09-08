@@ -1,16 +1,13 @@
-SHMEM 设备端 API
+SHMEM 设备端接口
 =================
 
-本模块提供可在运行于昇腾 NPU 上的 Triton kernel 内调用的设备端 ACLSHMEM 操作。这些 API
-支持对远程内存访问、同步以及 PE 间通信的细粒度控制。
+本模块提供可在运行于昇腾 NPU 上的 Triton kernel 内调用的设备端 ACLSHMEM 操作。这些 API 支持对远程内存访问、同步以及 PE 间通信的细粒度控制。
 
 所有设备端 API 可通过以下方式访问：
 
 .. code-block:: python
 
    from triton_dist.language.extra.ascend import libaclshmem_device as shmem
-
-**源文件：** ``python/triton_dist/language/extra/ascend/libaclshmem_device.py``
 
 关于底层 ACLSHMEM 库的更多信息，请参考 `ACLSHMEM 文档 <../../../3rdparty/shmem/docs/index.rst>`_。
 
@@ -479,8 +476,7 @@ ACLSHMEMTeam
 对称内存要求
 ^^^^^^^^^^^^
 
-大多数 RMA 操作需要对称内存——在所有 PE 上以相同虚拟地址偏移量分配的内存。使用主机端的
-``aclshmem_malloc()`` 分配对称内存（参见 :doc:`shmem_host`）。
+大多数 RMA 操作需要对称内存——在所有 PE 上以相同虚拟地址偏移量分配的内存。使用主机端的 ``aclshmem_malloc()`` 分配对称内存（参见 :doc:`shmem_host`）。
 
 错误处理
 ^^^^^^^^

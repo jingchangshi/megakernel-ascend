@@ -1,4 +1,4 @@
-# Reverse All2All (EP MoE Distributed Kernel)
+# Reverse All2All Distributed Kernel for EP MoE
 
 The Reverse All2All kernel implements the backward direction of the All2All communication pattern in EP (Expert Parallel) MoE models. In standard MoE All2All, tokens are dispatched from their home rank to the rank holding their assigned expert (forward All2All). Reverse All2All is the second half: after expert computation, results must be sent back from the expert's home rank to the token's original rank.
 
@@ -11,7 +11,7 @@ This document covers two implementation versions:
 
 In an EP MoE model with `world_size` ranks, each rank holds a subset of experts. The communication pattern is:
 
-```
+```text
 Forward All2All (dispatch):
   Input:  (S, H, D) per rank           # Tokens grouped by target expert rank
   Output: (S/world_size, H * world_size, D) per rank  # Tokens from all ranks
@@ -38,15 +38,13 @@ In a typical EP MoE layer (such as DeepSeek-V3 with 256 experts):
 
 The Reverse All2All kernel is the third step. A Producer-Consumer pipeline based on per-task signal synchronization achieves overlap between remote cross-card stores (Producer) and local reads/output writes (Consumer), obtaining higher bandwidth utilization than barrier-based approaches.
 
----
-
 ## MTE Implementation
 
 ### Producer-Consumer Pipeline
 
-The Reverse All2All kernel uses a **Vector Core-level Producer-Consumer pipeline** based on `program_id`, launching the kernel at Vector Core granularity (not AICore granularity):
+The Reverse All2All kernel uses a Vector Core-level Producer-Consumer pipeline based on `program_id`, launching the kernel at Vector Core granularity (not AICore granularity):
 
-```
+```text
 Even Vector Cores (role = pid % 2 == 0):  Producer
   - Read local input tensor data
   - Write data to remote symmetric memory via dl.symm_at
@@ -65,12 +63,13 @@ Odd Vector Cores (role = pid % 2 == 1):  Consumer
 ```
 
 This differs from the previous `sub_vec_id()` sub-block model. In the Vector Core PID model:
+
 - **logical_core_id** = `pid // 2` — Each Producer-Consumer pair shares a logical_core_id
 - **n_role_cores** = `ncore // 2` — Number of cores allocated to each role
 - Even pids handle all cross-card remote store operations (Producer)
 - Odd pids handle all local symmetric memory reads and output writes (Consumer)
 
-The kernel launches with the **total number of Vector Cores** rather than the number of AICores:
+The kernel launches with the total number of Vector Cores rather than the number of AICores:
 
 ```python
 from triton.backends.ascend.driver import NPUUtils
@@ -83,9 +82,10 @@ This allows each Vector Core to independently act as a Producer or Consumer, max
 
 #### Signal-Based Synchronization: dl.wait / dl.notify / fence
 
-Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), the Reverse All2All kernel uses **fine-grained per-task signal synchronization**:
+Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), the Reverse All2All kernel uses fine-grained per-task signal synchronization:
 
 **Producer side:**
+
 1. `dl.wait(remote_signal_ptr, 1, "sys", "acquire", waitValue=0)` — Wait for the target rank's signal slot to be cleared (value == 0), indicating the target rank's consumer has finished reading the previous buffer
 2. `dl.consume_token(remote_ptr, token)` — Enforce dependency, ensuring remote writes only occur after wait completes
 3. `tl.store(remote_ptr + offset, data, mask=mask)` — Write data to remote symmetric memory
@@ -93,6 +93,7 @@ Unlike barrier-based synchronization (`barrier_all()` / `barrier_all_vec()`), th
 5. `dl.notify(signal_mem_ptr, target_rank)` — Notify target rank that data is available
 
 **Consumer side:**
+
 1. `dl.wait(signal_mem_ptr, 1, "sys", "acquire")` — Wait for signal from source rank (data available)
 2. `dl.consume_token(local_peer_ptr, token)` — Enforce dependency, ensuring local reads only occur after wait completes
 3. `tl.load(local_peer_ptr + offset, mask=mask)` — Read data from local symmetric memory
@@ -106,7 +107,7 @@ This per-task signal mechanism achieves finer-grained overlap between Producer a
 
 Signal memory is organized as a per-task slot array:
 
-```
+```text
 signal_mem shape: [H * world_size * buffer_num * 8]  (int64, 8 bytes per slot)
 
 Layout: [buffer_id][num_blocks_d][H * rank_size][rank_factor]
@@ -295,9 +296,9 @@ def hccl_reverse_a2a_kernel_launcher(A, C, peer_mem, signal_mem, rank, rank_size
 
 ### Symmetric Memory Layout
 
-For Reverse All2All, the symmetric memory layout is organized at **block level** (rather than complete tensor level):
+For Reverse All2All, the symmetric memory layout is organized at block level (rather than complete tensor level):
 
-```
+```text
 peer_mem layout per buffer slot: [COMM_BLOCK_S, H * rank_size, D]
   - Each S dimension block has COMM_BLOCK_S rows
   - H * rank_size columns: Each rank's H experts each occupy a column slot
@@ -313,7 +314,7 @@ stride_pd = 1                    (stride along D depth)
 
 When the Producer writes to a remote rank's symmetric memory, the H dimension offset is `rank * H + h_id` (writing to the slot reserved for this rank's data). When the Consumer reads from local symmetric memory, the offset is `r * H + h_id` (reading the slot where rank `r` wrote data).
 
-This block-level layout supports **pipelined double buffering**: Each buffer slot holds only `COMM_BLOCK_S` rows at a time, rather than the entire `S * world_size` rows, significantly reducing symmetric memory usage.
+This block-level layout supports pipelined double buffering: Each buffer slot holds only `COMM_BLOCK_S` rows at a time, rather than the entire `S * world_size` rows, significantly reducing symmetric memory usage.
 
 ### Performance Considerations
 
@@ -321,17 +322,15 @@ This block-level layout supports **pipelined double buffering**: Each buffer slo
 - **Dynamic masking**: The kernel uses boundary masks `(offs_s < S)[:, None] & (offs_d < D)[None, :]` to correctly handle non-aligned S and D dimensions, avoiding out-of-bounds reads/writes.
 - **Double buffering**: The Producer-Consumer pattern with `buffer_num=2` allows the Producer to write data for iteration `i+1` while the Consumer reads data from iteration `i`, overlapping the two stages.
 
----
-
 ## UDMA Optimized Implementation (Ascend 950)
 
 Ascend 950 introduces UDMA links, which provide higher cross-card bandwidth compared to the original MTE links (`tl.load`/`tl.store` + `dl.symm_at` symmetric address mapping), but UDMA can only be accessed through RMA primitives like `libshmem_device.putmem`/`getmem`. This section covers the UDMA-optimized version of Reverse All2All (EP MoE combine phase) on 950.
 
-Core idea: **Split "cross-card data exchange" and "local data reordering" into two phases with different characteristics, handling each with the most suitable link** — cross-card bulk transfers are handled by UDMA (one-shot, large blocks, one core per pe), while local data movement (including the special case of "sending to self" which UDMA cannot express) is handled by MTE's fine-grained double-buffered pipeline.
+Core idea: Split "cross-card data exchange" and "local data reordering" into two phases with different characteristics, handling each with the most suitable link — cross-card bulk transfers are handled by UDMA (one-shot, large blocks, one core per pe), while local data movement (including the special case of "sending to self" which UDMA cannot express) is handled by MTE's fine-grained double-buffered pipeline.
 
 ### Two-Phase Data Copy
 
-```
+```text
 Phase 1 — UDMA cross-card bulk exchange (one-shot, core ↔ target rank one-to-one mapping):
   Each rank putmems the entire segment of (S, H, D) data in local A that belongs to target rank r to r in one shot.
   One core handles only one target rank, and moves all data for that rank in a single call (no tiling by s/h/d).
@@ -355,7 +354,7 @@ Phase 1 uses UDMA for higher cross-card bandwidth; Phase 2 and Consumer phase st
 
 The kernel continues to use the Vector Core-level sub-block programming model (`sub_vec_id()`/`sub_vec_num()`), and further divides even sub-blocks (`global_vec_id % 2 == 0`) into two role groups by physical core id:
 
-```
+```text
 role A (even sub-blocks, implemented by range(pid, rank_size, ncore) striping): UDMA sender
   When ncore >= rank_size (common case, e.g., on 950 ncore is much larger than rank_size),
   this loop is equivalent to cores with pid < rank_size each getting a unique target_rank == pid;
@@ -500,9 +499,9 @@ def launch_reverse_a2a_udma(A, C, peer_mem, rank, rank_size, buffer_num, COMM_BL
 
 ### Symmetric Memory Layout
 
-Unlike the pure MTE version (symmetric memory organized as `[buffer_num, COMM_BLOCK_S, H*rank_size, D]`, tile-by-tile double buffering), the UDMA version's symmetric memory is organized by **rank slots**, with double buffering only within the "local self-loop" slot:
+Unlike the pure MTE version (symmetric memory organized as `[buffer_num, COMM_BLOCK_S, H*rank_size, D]`, tile-by-tile double buffering), the UDMA version's symmetric memory is organized by rank slots, with double buffering only within the "local self-loop" slot:
 
-```
+```text
 peer_mem total size: rank_size * S * H * D
 
 per-rank slot: [S, H, D], slot starting offset = r * S * H * D
@@ -523,28 +522,35 @@ This layout separates "bulk one-shot arrival, no buffering needed" (remote UDMA 
 
 ### Common Issues
 
-#### 1. Directly applying MTE version's tile loop to putmem
-If you copy the pure MTE version's tile-by-tile `(s_block, h, d)` splitting and call `putmem` tile-by-tile, it will cause precision issues, because currently UDMA only supports single QP communication, and when multiple cores concurrently read/write the same rank, the single QP's signal slots are insufficient to guarantee all multi-core communication completes. **Solution**: Phase 1 must be redesigned as "one core per pe, one call for entire segment data", it cannot be a line-by-line replacement of the MTE tile loop.
+1. **Directly applying MTE version's tile loop to putmem**
 
-#### 2. Trying to use putmem to handle "send to self" data
-`putmem`'s dst must be a remote shmem address, it cannot express "send to self". **Solution**: This portion of data always goes through local MTE (`tl.load`/`tl.store`), as shown in Phase 2.
+    If you copy the pure MTE version's tile-by-tile `(s_block, h, d)` splitting and call `putmem` tile-by-tile, it will cause precision issues, because currently UDMA only supports single QP communication, and when multiple cores concurrently read/write the same rank, the single QP's signal slots are insufficient to guarantee all multi-core communication completes.
 
-#### 3. Still applying double-buffer indexing to bulk-arrived remote data
-After remote data arrives in one shot via UDMA as a complete `[S, H, D]`, Consumer should read directly using `global_id_s * COMM_BLOCK_S` indexing into the interior of that bulk, rather than using `buffer_id` for double-buffer offset like local self-loop data — the symmetric memory addressing methods for the two are different, mixing them will read wrong offsets. **Solution**: Consumer selects offset formula separately for `r == rank` vs `r != rank` (as shown in code example).
+    **Solution**: Phase 1 must be redesigned as "one core per pe, one call for entire segment data", it cannot be a line-by-line replacement of the MTE tile loop.
+
+2. **Trying to use putmem to handle "send to self" data**
+    `putmem`'s dst must be a remote shmem address, it cannot express "send to self".
+
+    **Solution**: This portion of data always goes through local MTE (`tl.load`/`tl.store`), as shown in Phase 2.
+
+3. **Still applying double-buffer indexing to bulk-arrived remote data**
+     After remote data arrives in one shot via UDMA as a complete `[S, H, D]`, Consumer should read directly using `global_id_s * COMM_BLOCK_S` indexing into the interior of that bulk, rather than using `buffer_id` for double-buffer offset like local self-loop data — the symmetric memory addressing methods for the two are different, mixing them will read wrong offsets.
+
+     **Solution**: Consumer selects offset formula separately for `r == rank` vs `r != rank` (as shown in code example).
 
 ### Wait/Notify Optimization
 
-The above UDMA + MTE dual-link implementation uses a **single `barrier_all()`** to synchronize Phase 1 (UDMA cross-card writes), Phase 2 (local MTE self-loop writes), and Consumer reads, which means Consumer must wait for **all Producer tasks (including all ranks' UDMA sends + local MTE self-loop) to complete** before starting reads, creating a global synchronization bottleneck.
+The above UDMA + MTE dual-link implementation uses a single `barrier_all()` to synchronize Phase 1 (UDMA cross-card writes), Phase 2 (local MTE self-loop writes), and Consumer reads, which means Consumer must wait for all Producer tasks (including all ranks' UDMA sends + local MTE self-loop) to complete before starting reads, creating a global synchronization bottleneck.
 
 #### Optimization Goal
 
-Replace `barrier_all()` with **fine-grained wait/notify signal synchronization**, allowing each Consumer task to start reading as soon as the Producer signal it depends on is ready, without being blocked by the slowest Producer.
+Replace `barrier_all()` with fine-grained wait/notify signal synchronization, allowing each Consumer task to start reading as soon as the Producer signal it depends on is ready, without being blocked by the slowest Producer.
 
 #### Core Changes
 
-##### 1. Dual Signal Memory Region Design
+##### Dual Signal Memory Region Design
 
-```
+```text
 signal_mem: flat int64 array, divided into two independent regions
 
 Region A — Cross-card UDMA signals [num_blocks_s, rank_size]:
@@ -570,11 +576,13 @@ region_b_base = num_blocks_s * rank_size * SIG_STRIDE.
 ```
 
 **Key design principles**:
+
 - **Independent signals for two links**: UDMA and MTE each have independent signal regions, no interference, Consumer waits for corresponding signal separately based on data source (`r == rank` vs `r != rank`)
 - **UDMA signals need no reset**: Each `(block, sender)` pair uses a unique address, write once use once, unlimited waiters
 - **MTE signals need bidirectional handshake**: Producer waits for signal clear (`wait(waitValue=0)`) → write → notify(1); Consumer waits for signal set (`wait()`) → read → notify(0) to return credit
 
-##### 2. UDMA Sender Stage
+##### UDMA Sender Stage
+
 No need to wait for signal, notify immediately after send
 
 ```python
@@ -599,10 +607,12 @@ if global_vec_id % 2 == 0 and logical_core_id < rank_size:
 ```
 
 **Key points**:
+
 - UDMA `putmem` is **synchronous** (call returns when data has reached remote), no `fence()` needed before notify
 - Each sender_rank sends signal to target rank's signal slot `(global_id_s, rank)`, indicating "this rank's this S-block has finished sending"
 
-##### 3. MTE Producer Stage
+##### MTE Producer Stage
+
 Bidirectional handshake: wait for clear → write → send signal
 
 ```python
@@ -641,10 +651,12 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
 ```
 
 **Key points**:
+
 - MTE needs `fence()` to ensure writes are visible, and `fence()` must be before `notify()`
 - Bidirectional handshake: Producer first `wait(waitValue=0)` to ensure Consumer has finished reading previous round, then write, then `notify(1)`
 
-##### 4. Consumer Stage
+##### Consumer Stage
+
 Wait for signal separately by data source + credit return
 
 ```python
@@ -708,7 +720,7 @@ if global_vec_id % 2 == 1:
 
 #### Host Side Modifications
 
-##### 1. Signal Memory Allocation
+##### Signal Memory Allocation
 
 ```python
 num_blocks_s = -(-S // COMM_BLOCK_S)
@@ -721,7 +733,7 @@ signal_mem = ash.aclshmem_create_tensor(
 )
 ```
 
-##### 2. Reset signal before kernel launch
+##### Reset signal before kernel launch
 
 ```python
 for _ in range(iters):
@@ -733,6 +745,7 @@ for _ in range(iters):
 ```
 
 **Key points**:
+
 - Must `fill_(0)` before each launch, otherwise residual signals will cause next `wait` to pass through immediately (race condition)
 - One `dist.barrier()` before and after clearing: former prevents this rank's clear from erasing peer's signals, latter prevents next round's clear from erasing current round's tail signals
 

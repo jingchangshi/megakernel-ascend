@@ -42,7 +42,7 @@ Architecture
 API Reference
 -------------
 
-The API documentation covers five main areas:
+The API documentation covers six main areas:
 
 - :doc:`api/triton_dist_semantics` — Design philosophy, semantic model, and programming patterns
   for tile-centric computation-communication overlap.
@@ -72,13 +72,13 @@ Developer Guide
   Operator performance testing and autotune feature usage.
 - :doc:`developer-guide/kernel-performance/profiling` — Kernel performance profiling guide.
 
-Tutorials
----------
+Tutorials & Examples
+--------
 
 - :doc:`tutorial/allgather_gemm` — AllGather+GEMM fusion optimization tutorial.
 - :doc:`tutorial/autotune_optimization_example` — Autotune example and optimization
   practices.
-- :doc:`tutorial/reverse_all2all` — Reverse All2All for MoE distributed kernels.
+- :doc:`tutorial/reverse_all2all` — Reverse All2All for EP MoE distributed kernels.
 
 FAQ
 ---
@@ -129,7 +129,7 @@ FAQ
 
 .. toctree::
    :maxdepth: 1
-   :caption: Tutorials
+   :caption: Tutorials & Examples
    :hidden:
 
    tutorial/allgather_gemm

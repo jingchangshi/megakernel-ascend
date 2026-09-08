@@ -1,20 +1,17 @@
 # 快速开始
 
-本页在昇腾 NPU 上运行第一个分布式 kernel。假设你已经完成
-[安装](installation.md)和[从源码构建](build.md)。
+本页在昇腾 NPU 上运行第一个分布式 kernel。假设你已经完成[安装](installation.md)和[从源码构建](build.md)。
 
 ## 配置运行环境
 
-每个运行 Triton-distributed-ascend 程序的 shell 需要两项环境配置：CANN 变量以及
-AscendNPU-IR 二进制文件。
+每个运行 Triton-distributed-ascend 程序的 shell 需要两项环境配置：CANN 变量以及 AscendNPU-IR 二进制文件。
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
 ```
 
-将 `{PATH_TO}` 替换为你克隆 AscendNPU-IR 的路径。如果 `PATH` 中缺少这些二进制文件，
-kernel 会在编译时而非导入时失败。
+将 `{PATH_TO}` 替换为你克隆 AscendNPU-IR 的路径。如果 `PATH` 中缺少这些二进制文件，kernel 会在编译时而非导入时失败。
 
 ## 运行 AllGather-GEMM 教程
 
@@ -24,8 +21,7 @@ kernel 会在编译时而非导入时失败。
 torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
 ```
 
-`--nproc-per-node` 设置 rank 数量，每个 NPU 对应一个进程。从 2 开始；这是能够验证通信的
-最小配置。不要将其设置为高于 `npu-smi info` 报告的 NPU 数量。
+`--nproc-per-node` 设置 rank 数量，每个 NPU 对应一个进程。从 2 开始；这是能够验证通信的最小配置。不要将其设置为高于 `npu-smi info` 报告的 NPU 数量。
 
 两 rank 运行的预期输出：
 
@@ -37,18 +33,13 @@ torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
 [INFO] Test passed successfully for 2 ranks!
 ```
 
-每个 rank 将自己的输出与参考结果比对（参考结果来自 `torch.distributed.all_gather` 接
-`torch.matmul`），然后各 rank 交换 pass/fail 状态，任何一个 rank 失败都会导致整体失败。
+每个 rank 将自己的输出与参考结果比对（参考结果通过 `torch.distributed.all_gather` 接口与 `torch.matmul` 计算得出），然后各 rank 交换 pass/fail 状态，任何一个 rank 失败都会导致整体失败。
 
 ## 示例做了什么
 
-该教程将 AllGather 与 GEMM 融合。每个 rank 持有形状为 `[M, K]` 的分片 `A_local` 和
-形状为 `[K, N]` 的完整 `B`，并生成形状为 `[M * world_size, N]` 的 `C`。默认问题规模为
-fp16，`M = N = K = 4096`。
+该教程将 AllGather 与 GEMM 融合。每个 rank 持有形状为 `[M, K]` 的分片 `A_local` 和形状为 `[K, N]` 的完整 `B`，并生成形状为 `[M * world_size, N]` 的 `C`。默认问题规模为 fp16，`M = N = K = 4096`。
 
-该 kernel 没有先聚集所有分片再相乘，而是将两者掩盖：在从 peer 拉取一个 `A` 块时，前一个
-块已经在进行乘法。掩盖是本项目的核心，也是 kernel 需要对称内存缓冲区而非普通设备 tensor
-的原因。
+该 kernel 没有先聚集所有分片再相乘，而是将两者掩盖：在从 peer 拉取一个 `A` 块时，前一个块已经在进行乘法。掩盖是本项目的核心，也是 kernel 需要对称内存缓冲区而非普通设备 tensor 的原因。
 
 以下结构需要认识，因为每个教程都遵循它：
 
@@ -97,21 +88,17 @@ torchrun --nproc-per-node=2 tutorials/ascend/02-ascend-gemm-reduce-scatter.py
 pytest python/triton_dist/test/ascend/ -m dist
 ```
 
-`dist` 标记选择需要多张 NPU 的测试。这些测试覆盖 barrier、wait/notify、对称内存寻址以及
-put/get。
+`dist` 标记选择需要多张 NPU 的测试。这些测试覆盖 barrier、wait/notify、对称内存寻址以及 put/get。
 
 ## 故障排查
 
 **Kernel 编译错误。** AscendNPU-IR 二进制文件不在 `PATH` 中。按上面所示重新导出。
 
-**`KeyError: 'LOCAL_RANK'`。** 脚本直接用 `python` 运行。这些教程必须通过 `torchrun`
-启动。
+**`KeyError: 'LOCAL_RANK'`。** 脚本直接用 `python` 运行。这些教程必须通过 `torchrun` 启动。
 
-**启动时挂起。** 通常是前次运行的残留进程占用了会合端口，或 `--nproc-per-node` 设置得
-高于可用 NPU 数量。检查残留进程并确认设备数量。
+**启动时挂起。** 通常是前次运行的残留进程占用了会合端口，或 `--nproc-per-node` 设置得高于可用 NPU 数量。检查残留进程并确认设备数量。
 
-**`aclshmem_init failed`。** shmem 无法设置对称堆。确认 shmem wheel 已安装且当前 shell
-已 source CANN。
+**`aclshmem_init failed`。** shmem 无法设置对称堆。确认 shmem wheel 已安装且当前 shell 已 source CANN。
 
 ## 后续步骤
 

@@ -1,10 +1,8 @@
-# Unified Ascend operator tests
+# 算子测试套件
 
-提供声明式的 Ascend 算子功能与 Torch Event 性能测试。算子文件负责声明 cases、Golden 和自定义执行路径；需要
-aclshmem、特殊输入或进程级状态时，还要声明对应配置和生命周期接口。算子文件自身
-不再实现 warmup、Event、同步、统计或 CSV writer。
+提供声明式的 Ascend 算子功能与 Torch Event 性能测试。算子文件负责声明 cases、Golden 和自定义执行路径；需要 aclshmem、特殊输入或进程级状态时，还要声明对应配置和生命周期接口。算子文件自身不再实现 warmup、Event、同步、统计或 CSV writer。
 
-## 1. 算子文件需要定义什么
+## 算子文件需要定义什么
 
 | 导出 | 使用场景 | 是否必需 |
 | --- | --- | --- |
@@ -47,6 +45,7 @@ def make_cases(runtime):
             )
     return cases
 ```
+
 `input_shapes` 和 labels 由用户决定。
 
 `runtime` 是当前 worker 的运行上下文，包含：
@@ -60,13 +59,11 @@ def make_cases(runtime):
 | `runtime.torch` | runner 已加载的 PyTorch 模块，可用于创建输入或查询 dtype |
 | `runtime.dist` | 已初始化的 `torch.distributed` 模块 |
 
-还可以调用 `runtime.barrier()` 执行多 rank 同步、`runtime.synchronize()` 等待当前
-NPU 完成。
+还可以调用 `runtime.barrier()` 执行多 rank 同步、`runtime.synchronize()` 等待当前 NPU 完成。
 
 ### 自定义输入
 
-需要自行控制输入创建方式时，实现 `input_factory(case, runtime)`。例如创建一个
-bfloat16 Tensor，并通过 rank 0 广播，保证所有 rank 使用相同输入：
+需要自行控制输入创建方式时，实现 `input_factory(case, runtime)`。例如创建一个 bfloat16 Tensor，并通过 rank 0 广播，保证所有 rank 使用相同输入：
 
 ```python
 def input_factory(case, runtime):
@@ -79,13 +76,11 @@ def input_factory(case, runtime):
     return (tensor,)
 ```
 
-返回值是传给 `golden(...)` 和 `custom_op(...)` 的位置参数；即使只有一个输入，也要
-写成 `(tensor,)`。需要同时传递 kwargs 时可以返回 `InputBundle(args=..., kwargs=...)`。
+返回值是传给 `golden(...)` 和 `custom_op(...)` 的位置参数；即使只有一个输入，也要写成 `(tensor,)`。需要同时传递 kwargs 时可以返回 `InputBundle(args=..., kwargs=...)`。
 
 ### aclshmem
 
-使用 MTE 或 UDMA 的算子需要声明 `SHMEM`，并在 `build_plan(context)` 中分配
-aclshmem Tensor、输出和 workspace：
+使用 MTE 或 UDMA 的算子需要声明 `SHMEM`，并在 `build_plan(context)` 中分配 aclshmem Tensor、输出和 workspace：
 
 ```python
 from operator_api import LaunchPlan, ShmemConfig, ShmemEngine
@@ -95,9 +90,8 @@ SHMEM = ShmemConfig(
     local_mem_size=SHMEM_BYTES,
 )
 ```
-`SHMEM_BYTES` 大小必须覆盖单个 case 同时存活的全部 aclshmem 分配；每个 case 结束后，
-框架自动释放通过 `context.shmem_tensor()` 创建的 Tensor，并在全部 case 结束后执行
-`aclshmem_finalize()`。
+
+`SHMEM_BYTES` 大小必须覆盖单个 case 同时存活的全部 aclshmem 分配；每个 case 结束后，框架自动释放通过 `context.shmem_tensor()` 创建的 Tensor，并在全部 case 结束后执行 `aclshmem_finalize()`。
 
 ### 算子返回值
 
@@ -105,9 +99,7 @@ SHMEM = ShmemConfig(
 
 ### build_plan(context)
 
-需要 workspace、输出 buffer、aclshmem Tensor 或提前生成 launcher 时，实现
-`build_plan(context)`。`context` 是框架创建的 `PrepareContext`，包含当前 case 的输入、
-运行环境和自动释放资源：
+需要 workspace、输出 buffer、aclshmem Tensor 或提前生成 launcher 时，实现 `build_plan(context)`。`context` 是框架创建的 `PrepareContext`，包含当前 case 的输入、运行环境和自动释放资源：
 
 | 字段 | 含义 |
 | --- | --- |
@@ -147,9 +139,7 @@ def build_plan(context):
     return LaunchPlan(launch=launcher, outputs=output)
 ```
 
-`LaunchPlan` 不是命令行参数或模块级配置，而是 `build_plan(context)` 的返回值。只有
-使用 `build_plan` 的算子需要创建它；直接实现 `custom_op(...)` 的简单算子不需要
-`LaunchPlan`。
+`LaunchPlan` 不是命令行参数或模块级配置，而是 `build_plan(context)` 的返回值。只有使用 `build_plan` 的算子需要创建它；直接实现 `custom_op(...)` 的简单算子不需要 `LaunchPlan`。
 
 | 字段 | 是否必需 | 含义 |
 | --- | --- | --- |
@@ -169,7 +159,7 @@ return LaunchPlan(
 )
 ```
 
-## 2. 运行
+## 运行
 
 ```bash
 python3 perf_unified/launcher.py \
@@ -178,17 +168,13 @@ python3 perf_unified/launcher.py \
   --output /tmp/operator_torch_event.csv
 ```
 
-默认同时运行正确性和 Torch Event 性能测试。只运行正确性测试时增加
-`--correctness-only`。
+默认同时运行正确性和 Torch Event 性能测试。只运行正确性测试时增加 `--correctness-only`。
 
-以上命令默认使用 `0,1,2,3`。如需指定其他卡，仍可在命令前设置，例如
-`ASCEND_RT_VISIBLE_DEVICES=3,4,5,6`；`--num-cards` 不能超过显式列出的卡数。
-launcher 不检测卡是否被其他进程占用。
+以上命令默认使用 `0,1,2,3`。如需指定其他卡，仍可在命令前设置，例如 `ASCEND_RT_VISIBLE_DEVICES=3,4,5,6`；`--num-cards` 不能超过显式列出的卡数。launcher 不检测卡是否被其他进程占用。
 
-`path/to/operator.py` 是triton算子文件。
-`--output` 是正确性与性能结果 CSV。
+`path/to/operator.py` 是triton算子文件。`--output` 是正确性与性能结果 CSV。
 
-## 3. 执行语义
+## 执行语义
 
 框架严格分两阶段：
 
@@ -196,15 +182,11 @@ launcher 不检测卡是否被其他进程占用。
 `rtol=1e-3`、`atol=1e-3`。
 2. 只有全部 shape 都正确，才重新准备输入并开始完整性能测试。
 
-任意 shape 失败时，性能 CSV 只写表头、不写数据行，进程最终返回非零退出码；具体失败 shape 和
-错误信息由终端输出。
+任意 shape 失败时，性能 CSV 只写表头、不写数据行，进程最终返回非零退出码；具体失败 shape 和错误信息由终端输出。
 
-所有 shape 正确时，公共计时器按两个独立阶段测试每个 shape：先执行 5 次 Golden
-预热和 50 次 Golden 计时，再执行 5 次 custom/Triton 预热和 50 次 custom/Triton
-计时。计时器还负责 Event 外 barrier、NPU 同步、每次迭代跨 rank MAX，以及
-min/max/median/average 和 speedup。
+所有 shape 正确时，公共计时器按两个独立阶段测试每个 shape：先执行 5 次 Golden 预热和 50 次 Golden 计时，再执行 5 次 custom/Triton 预热和 50 次 custom/Triton 计时。计时器还负责 Event 外 barrier、NPU 同步、每次迭代跨 rank MAX，以及min/max/median/average 和 speedup。
 
-## 4. CSV 输出字段
+## CSV 输出字段
 
 | 字段 | 含义 |
 | --- | --- |
@@ -214,7 +196,6 @@ min/max/median/average 和 speedup。
 
 需要出现在性能表中的维度应由算子通过 `labels` 明确声明。
 
-## 5. 示例
+## 示例
 
-QKV 的算子示例位于
-`perf_unified/examples/qkv_all2all_udma.py`。
+QKV 的算子示例位于 `perf_unified/examples/qkv_all2all_udma.py`。

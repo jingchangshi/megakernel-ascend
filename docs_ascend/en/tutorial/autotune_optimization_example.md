@@ -1,13 +1,8 @@
-# Autotuning Demo: UDMA Reverse All2All Optimization
+# UDMA Reverse All2All Autotune Practice
 
 ## Document Purpose
 
 This document uses Ascend UDMA Reverse All2All as an example to introduce how to incrementally integrate `triton_dist.tune.autotune` into an existing Host launcher without modifying the Triton Kernel body.
-
-Code locations in the repository:
-
-- Original operator: [`06-ascend-reverse-all2all-udma.py`](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py)
-- autotune example: [`06-ascend-reverse-all2all-udma-autotune.py`](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/06-ascend-reverse-all2all-udma-autotune-bare.py)
 
 This document only explains the code added or adjusted from the original operator to the autotune example: configuration space, cache key, configuration pruning, Host wrapper, distributed selection, and best configuration export. The Kernel's UDMA communication logic remains unchanged.
 
@@ -23,7 +18,7 @@ This document only explains the code added or adjusted from the original operato
 | Pass `autotune_pg` when calling | Select configuration based on multi-rank maximum time |
 | Read `best_configs` | Use and export best configuration for current shape |
 
-## 1. Define Configuration Space
+## Define Configuration Space
 
 Add the following configuration in the constants section of the original file:
 
@@ -48,7 +43,7 @@ TUNE_SPACE_VERSION = "reverse-a2a-udma-autotune-v1"
 
 This search space has `5 × 2 × 4 = 40` configurations. Dictionary field names correspond to same-named parameters of the Host launcher, and the tuner will automatically inject these values when testing each candidate.
 
-## 2. Add Cache Key
+## Add Cache Key
 
 ```python
 def _autotune_key(A, C, peer_mem, signal_mem, rank, rank_size):
@@ -64,7 +59,7 @@ Same key means the same best configuration can be reused. The example doesn't in
 
 The example uses fixed `torch.bfloat16`. If the operator extends to multiple dtypes or runtime modes, corresponding information should be added to the key.
 
-## 3. Add Configuration Pruning
+## Add Configuration Pruning
 
 `_prune` filters definitely invalid configurations before actual timing, reducing first search overhead:
 
@@ -99,7 +94,7 @@ def _prune(config_record, A, *args, **kwargs):
 
 Return `True` means keep the configuration and enter performance testing, return `False` means prune it. `_prune` only handles filtering; best configuration is still determined by actual timing.
 
-## 4. Wrap Existing Host Launcher
+## Wrap Existing Host Launcher
 
 The original Kernel doesn't need to add `triton.autotune`. Add a new regular Python Host function outside the Kernel and use function-level decorator:
 
@@ -153,7 +148,7 @@ def _function_autotuned_hccl_reverse_a2a_udma(
 
 Compared to the original launcher, there are mainly two changes: tuning parameters become injectable function parameters; signal memory reset and rank synchronization are moved into the wrapper to ensure consistent initial conditions for each candidate test.
 
-## 5. Prepare Resources According to Search Space
+## Prepare Resources According to Search Space
 
 Resource capacity needs to cover all candidates, not just satisfy the default configuration:
 
@@ -179,7 +174,7 @@ signal_mem_size = _signal_mem_size(
 
 This avoids larger candidates failing during tuning due to insufficient auxiliary memory.
 
-## 6. Initiate Distributed Tuning
+## Initiate Distributed Tuning
 
 In the existing benchmark flow, replace the location directly calling the Kernel with the autotune Host function:
 
@@ -208,7 +203,7 @@ Each configuration executes in the same order on all ranks. The framework perfor
 
 Currently, final timing reduction uses the default WORLD group, so the `process_group` created in the example contains the same ranks as WORLD.
 
-## 7. Use and Export Best Configuration
+## Use and Export Best Configuration
 
 After tuning completes, the example passes `best` to the steady-state performance launcher, and rank 0 saves each shape's configuration:
 
@@ -242,7 +237,7 @@ if rank == 0:
 
 autotune only handles performance selection. The example still uses PyTorch HCCL results to perform correctness validation and writes steady-state performance to CSV.
 
-## 8. Run Example
+## Run Example
 
 After completing Ascend, CANN, HCCL, and SHMEM environment configuration, execute from repository root directory:
 

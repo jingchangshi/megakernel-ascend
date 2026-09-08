@@ -23,7 +23,8 @@ Both `_redirects` and section-level `index.html` files are automatically generat
 #### Layer 1: `_redirects` (for Cloudflare Pages, Netlify, etc.)
 
 Fast server-side redirects:
-```
+
+```text
 /en/api/ → /en/api/triton_dist_semantics.html (302)
 /en/developer-guide/ → /en/developer-guide/kernel_debugging.html (302)
 ```
@@ -31,12 +32,14 @@ Fast server-side redirects:
 #### Layer 2: `index.html` files (for static servers)
 
 Fallback HTML meta-refresh redirects generated in each section directory:
+
 - `_build/html/en/api/index.html` → redirects to `triton_dist_semantics.html`
 - `_build/html/en/developer-guide/index.html` → redirects to `kernel_debugging.html`
 - `_build/html/zh/api/index.html` → redirects to `triton_dist_language.html`
 - etc.
 
 This ensures redirects work on:
+
 - ✅ Cloudflare Pages (uses `_redirects`)
 - ✅ Netlify (uses `_redirects`)
 - ✅ `python -m http.server` (uses `index.html`)
@@ -52,12 +55,14 @@ python3 generate_redirects.py
 ```
 
 This generates:
+
 - `_redirects` file in `_root/`
 - `index.html` files in `_build/html/<lang>/<section>/` (if `_build/html/` exists)
 
 ### How It Works
 
 The script looks for `.. toctree::` directives in each language's `index.rst` and:
+
 - Identifies sections by the path prefix (e.g., `api/`, `developer-guide/`)
 - Uses the first entry in each toctree as the default redirect target
 - Generates both `_redirects` rules and `index.html` fallbacks
@@ -72,7 +77,8 @@ When you add a new section to `index.rst`:
 3. The first document in the toctree becomes the default for that section
 
 Both redirect systems are updated automatically:
-```
+
+```text
 # _redirects
 /en/tutorial /en/tutorial/intro.html 302
 /en/tutorial/ /en/tutorial/intro.html 302

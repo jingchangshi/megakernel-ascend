@@ -1,13 +1,8 @@
-# autotune 样例：UDMA Reverse All2All 增量优化实践
+# UDMA Reverse All2All 算子自动调优实践
 
 ## 文档定位
 
 本文以 Ascend UDMA Reverse All2All 为例，介绍如何在不修改 Triton Kernel 主体的情况下，为已有 Host launcher 增量接入 `triton_dist.tune.autotune`。
-
-仓库内代码位置：
-
-- 原始算子：[`06-ascend-reverse-all2all-udma.py`](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py)
-- autotune 样例：[`06-ascend-reverse-all2all-udma-autotune.py`](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/06-ascend-reverse-all2all-udma-autotune-bare.py)
 
 本文仅说明从原始算子到 autotune 样例新增或调整的代码：配置空间、缓存 key、配置裁剪、Host 包装器、分布式选优以及最佳配置导出。Kernel 的 UDMA 通信逻辑保持不变。
 
@@ -23,7 +18,7 @@
 | 调用时传入 `autotune_pg` | 按多 rank 最大耗时选择配置 |
 | 读取 `best_configs` | 使用并导出当前 shape 的最佳配置 |
 
-## 1. 定义配置空间
+## 定义配置空间
 
 在原始文件的常量区域增加以下配置：
 
@@ -48,7 +43,7 @@ TUNE_SPACE_VERSION = "reverse-a2a-udma-autotune-v1"
 
 该搜索空间共有 `5 × 2 × 4 = 40` 组配置。字典字段名与 Host launcher 的同名参数对应，调优器会在测试每个候选时自动注入这些值。
 
-## 2. 增加缓存 key
+## 增加缓存 key
 
 ```python
 def _autotune_key(A, C, peer_mem, signal_mem, rank, rank_size):
@@ -64,7 +59,7 @@ key 相同表示可以复用同一最佳配置。样例不加入 `rank` 和 Tens
 
 样例固定使用 `torch.bfloat16`。如果算子扩展到多种 dtype 或运行模式，应将相应信息加入 key。
 
-## 3. 增加配置裁剪
+## 增加配置裁剪
 
 `_prune` 在实际计时前过滤确定无效的配置，减少首次搜索开销：
 
@@ -99,7 +94,7 @@ def _prune(config_record, A, *args, **kwargs):
 
 返回 `True` 表示保留配置并进入性能测试，返回 `False` 表示裁掉。`_prune` 只负责过滤，最佳配置仍由实际耗时决定。
 
-## 4. 包装原有 Host launcher
+## 包装原有 Host launcher
 
 原始 Kernel 不需要增加 `triton.autotune`。在 Kernel 外新增普通 Python Host 函数，并使用函数级装饰器：
 
@@ -153,7 +148,7 @@ def _function_autotuned_hccl_reverse_a2a_udma(
 
 与原始 launcher 相比，主要变化只有两点：调优参数改为可注入的函数参数；信号内存复位与 rank 同步移入包装器，保证每次候选测试的初始条件一致。
 
-## 5. 按搜索空间准备资源
+## 按搜索空间准备资源
 
 资源容量需要覆盖所有候选，而不是只满足默认配置：
 
@@ -179,7 +174,7 @@ signal_mem_size = _signal_mem_size(
 
 这样可以避免较大候选因辅助内存不足而在调优过程中失败。
 
-## 6. 发起分布式调优
+## 发起分布式调优
 
 在原有 benchmark 流程中，将直接调用 Kernel 的位置替换为 autotune Host 函数：
 
@@ -208,7 +203,7 @@ best = _function_autotuned_hccl_reverse_a2a_udma.best_configs.get(key)
 
 当前最终耗时归约使用默认 WORLD group，因此样例创建的 `process_group` 与 WORLD 包含相同 rank。
 
-## 7. 使用并导出最佳配置
+## 使用并导出最佳配置
 
 调优结束后，样例把 `best` 传给稳态性能 launcher，并由 rank 0 保存每个 shape 的配置：
 
@@ -242,7 +237,7 @@ if rank == 0:
 
 autotune 只负责性能选优。样例仍使用 PyTorch HCCL 结果执行正确性校验，并将稳态性能写入 CSV。
 
-## 8. 运行样例
+## 运行样例
 
 完成 Ascend、CANN、HCCL 和 SHMEM 环境配置后，从仓库根目录执行：
 

@@ -6,7 +6,7 @@ Triton-distributed 语义
 设计理念
 -----------------
 
-Triton-distributed 建立在 **以块为中心（Tile-Centric）** 的设计理念之上（如 `MLSys 2025 论文 <https://arxiv.org/abs/2503.20313>`_ 所述），这意味着：
+Triton-distributed 建立在以块为中心（Tile-Centric）的设计理念之上（如 `MLSys 2025 论文 <https://arxiv.org/abs/2503.20313>`_ 所述），这意味着：
 
 1. **块作为工作单元**：计算和通信都围绕块（数据块）组织。每个块是一个自包含的单元，可以独立地计算、传输和同步。
 
@@ -20,7 +20,7 @@ Triton-distributed 建立在 **以块为中心（Tile-Centric）** 的设计理�
 生产者-消费者模型
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Triton-distributed 使用 **生产者-消费者** 模型来实现计算与通信的重叠：
+Triton-distributed 使用生产者-消费者模型来实现计算与通信的重叠：
 
 - **生产者**：负责数据传输（例如 AllGather、All-to-All）。生产者将数据复制到共享缓冲区，并在每个块准备好时发出信号。
 
@@ -49,7 +49,7 @@ Triton-distributed 使用 **生产者-消费者** 模型来实现计算与通信
 基于信号的同步
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-同步模型基于 **信号** 而不是屏障：
+同步模型基于信号而不是屏障：
 
 - ``wait(ptr, n)``：等待直到 ptr 处的 n 个信号达到预期值
 - ``notify(ptr, rank, signal, sig_op)``：向特定 rank 发送信号
@@ -127,7 +127,7 @@ GEMM + ReduceScatter 重叠
 线程块交织
 ~~~~~~~~~~~~~~~~~~~~~
 
-为了最大化重叠并最小化同步，Triton-distributed 使用 **线程块交织（threadblock swizzling）**：
+为了最大化重叠并最小化同步，Triton-distributed 使用线程块交织（threadblock swizzling）：
 
 .. code-block:: python
 

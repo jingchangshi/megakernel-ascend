@@ -1,7 +1,6 @@
 # 从源码构建
 
-本页介绍如何构建 Triton-distributed-ascend 及其两个原生依赖项。假设你已经完成
-[安装](installation.md)，包括 source CANN 的 `set_env.sh`。
+本页介绍如何构建 Triton-distributed-ascend 及其两个原生依赖项。假设你已经完成[安装](installation.md)，包括 source CANN 的 `set_env.sh`。
 
 ## 使用 Makefile 快速构建（推荐）
 
@@ -21,8 +20,7 @@ make all
 pip install 3rdparty/shmem/dist/*.whl
 ```
 
-Makefile 会处理子模块初始化、shmem 编译以及使用正确标志构建 triton。默认情况下，
-triton 会自动下载兼容的预编译 LLVM。`make env` 命令会准确显示已配置的内容和缺少的内容。
+Makefile 会处理子模块初始化、shmem 编译以及使用正确标志构建 triton。默认情况下，triton 会自动下载兼容的预编译 LLVM。`make env` 命令会准确显示已配置的内容和缺少的内容。
 
 如果需要自定义 LLVM（很少见），先用 `make llvm` 构建，然后传递给主构建：
 
@@ -46,18 +44,16 @@ Makefile 会自动为每个构建步骤 source CANN 的 `set_env.sh`。
 3. 构建并安装 AscendNPU-IR
 4. 构建并安装 shmem
 
-第 3 步和第 4 步是必需的。AscendNPU-IR 提供将 kernel 降低到 NPU 的编译器后端，shmem
-提供设备侧通信运行时。缺少任何一个，软件包虽然能够导入但无法运行分布式 kernel。
+构建并安装 AscendNPU-IR 和构建并安装 shmem 这两个步骤是必需的。AscendNPU-IR 提供将 kernel 降低到 NPU 的编译器后端，shmem 提供设备侧通信运行时。缺少任何一个，软件包虽然能够导入但无法运行分布式 kernel。
 
 ```{note}
 以下每一步都需要 CANN 环境。每个 shell 都需要 source 一次：
 `source /usr/local/Ascend/ascend-toolkit/set_env.sh`
 ```
 
-## 1. 构建 LLVM（可选）
+## 构建 LLVM（可选）
 
-除非构建过程报告没有兼容的预编译 LLVM，或者你确实需要自定义 LLVM，否则可以跳过本步骤。
-构建 LLVM 耗时很长且占用大量磁盘空间。
+除非构建过程报告没有兼容的预编译 LLVM，或者你确实需要自定义 LLVM，否则可以跳过本步骤。构建 LLVM 耗时很长且占用大量磁盘空间。
 
 ### 检出固定的版本
 
@@ -116,12 +112,11 @@ cp {PATH_TO}/llvm-project/build/bin/llvm-lit ${LLVM_INSTALL_PREFIX}/bin/llvm-lit
 
 在下一步构建时通过 `LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}` 使用此 LLVM。
 
-## 2. 构建 Triton-distributed-ascend
+## 构建 Triton-distributed-ascend
 
 ### 克隆并初始化子模块
 
-子模块分两个阶段初始化：先初始化外层仓库，然后再初始化 `3rdparty/triton-ascend` 中的
-嵌套子模块。
+子模块分两个阶段初始化：先初始化外层仓库，然后再初始化 `3rdparty/triton-ascend` 中的嵌套子模块。
 
 ```bash
 git clone https://gitcode.com/Ascend/Triton-distributed-ascend.git
@@ -143,7 +138,7 @@ TRITON_BUILD_LITTLE_KERNEL=OFF \
 pip install ./python --no-build-isolation
 ```
 
-如果在第 1 步中构建了自定义 LLVM，请添加 `LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}`。
+如果你在前面构建了自定义 LLVM，请添加 `LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}`。
 
 ```{note}
 必须使用 `--no-build-isolation`。构建过程需要从你的环境中读取 torch 和 pybind11，
@@ -181,9 +176,9 @@ pip wheel ./python --no-build-isolation
 | `TRITON_BUILD_PROTON=OFF` | 禁用 Proton profiler 构建 |
 | `TRITON_BUILD_LITTLE_KERNEL=OFF` | 禁用 mega-kernel 构建 |
 | `TRITON_PLUGIN_DIRS` | Triton 插件目录路径 |
-| `LLVM_SYSPATH` | 自定义 LLVM 安装路径，来自第 1 步 |
+| `LLVM_SYSPATH` | 自定义 LLVM 安装路径，可参考[构建 LLVM](#构建-llvm可选) 章节 |
 
-## 3. 构建并安装 AscendNPU-IR
+## 构建并安装 AscendNPU-IR
 
 AscendNPU-IR 是独立的仓库。请在 Triton-distributed-ascend 目录树之外克隆它。
 
@@ -199,8 +194,7 @@ mkdir build
   --build-shmem-template
 ```
 
-`--bisheng-compiler` 指向 CANN 附带的毕昇编译器，因此 `ASCEND_HOME_PATH` 必须已设置。
-如果该变量为空，请重新 source `set_env.sh`。
+`--bisheng-compiler` 指向 CANN 附带的毕昇编译器，因此 `ASCEND_HOME_PATH` 必须已设置。如果该变量为空，请重新 source `set_env.sh`。
 
 构建会在 `AscendNPU-IR/build/bin` 中生成二进制文件，运行时必须将其加入 `PATH`：
 
@@ -210,7 +204,7 @@ export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
 
 请将其加入 shell 配置文件以便在多个会话间持久化。
 
-## 4. 构建并安装 shmem
+## 构建并安装 shmem
 
 shmem 位于仓库的子模块中，提供设备侧通信运行时。
 
@@ -253,17 +247,13 @@ pytest python/triton_dist/test/ascend/ -m dist
 
 ## 故障排查
 
-**`ASCEND_HOME_PATH` 为空。** 你没有在当前 shell 中 source `set_env.sh`，或者 CANN
-安装在 `/usr/local/Ascend` 以外的位置。调整路径后重新 source。
+**`ASCEND_HOME_PATH` 为空。** 你没有在当前 shell 中 source `set_env.sh`，或者 CANN 安装在 `/usr/local/Ascend` 以外的位置。调整路径后重新 source。
 
-**构建时找不到 LLVM。** 你的平台没有兼容的预编译 LLVM。请按第 1 步构建 LLVM 并传入
-`LLVM_SYSPATH`。
+**构建时找不到 LLVM。** 你的平台没有兼容的预编译 LLVM。请按[构建 LLVM](#构建-llvm可选) 构建 LLVM 并传入 `LLVM_SYSPATH`。
 
-**`import triton_dist` 成功但 kernel 编译失败。** AscendNPU-IR 二进制文件可能不在
-`PATH` 中。用 `which` 检查 `AscendNPU-IR/build/bin` 中的某个二进制文件。
+**`import triton_dist` 成功但 kernel 编译失败。** AscendNPU-IR 二进制文件可能不在 `PATH` 中。用 `which` 检查 `AscendNPU-IR/build/bin` 中的某个二进制文件。
 
-**构建时缺少 torch 或 pybind11。** 你可能丢掉了 `--no-build-isolation`，或者没有运行
-`pip install -r requirements.txt`。
+**构建时缺少 torch 或 pybind11。** 你可能丢掉了 `--no-build-isolation`，或者没有运行 `pip install -r requirements.txt`。
 
 ## 后续步骤
 

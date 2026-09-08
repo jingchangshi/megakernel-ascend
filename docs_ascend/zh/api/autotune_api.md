@@ -1,4 +1,4 @@
-# 自动调优 API
+# 自动调优接口
 
 本文说明 Triton-distributed 的函数级和 context 自动调优接口，并给出最小 Ascend 使用示例。context 方式内部 Kernel 所使用的 `triton.autotune` 参数请参考 [Triton-Ascend API 文档](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/generated/triton.autotune.html)。
 
@@ -112,7 +112,7 @@ result = tuned_func(
 
 当前最终耗时归约使用 PyTorch 默认 WORLD group，因此 `autotune_pg` 应与 WORLD 包含相同 rank。
 
-### [最小使用示例](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_autotune_ascend.py)
+### 最小使用示例
 
 以下示例省略 Kernel 实现，只展示 Host 接口的配置注入过程：
 
@@ -224,7 +224,7 @@ triton_dist.autotuner.contextual_autotune(
 
 返回可调用的 `ContextualAutoTuner` 对象。所有内部 Kernel 完成调优后，外层函数使用最佳配置再执行一次，并返回该次结果。
 
-### [最小使用示例](https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/python/triton_dist/test/ascend/test_contextual_autotune_ascend.py)
+### 最小使用示例
 
 ```python
 import torch

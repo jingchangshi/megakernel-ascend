@@ -1,55 +1,28 @@
-# FAQ Documentation
+# FAQ
 
-> Privacy Notice: Usernames, employee IDs, hostnames, IPs, PIDs, internal paths, and internal links in this document have been replaced with placeholders. Parameters such as <PORT_START>-<PORT_END>, <MASTER_PORT> in examples must be replaced with actual values available on site.
+> Privacy Notice: Usernames, employee IDs, hostnames, IPs, PIDs, internal paths, and internal links in this document have been replaced with placeholders. Parameters such as \<PORT_START>-\<PORT_END>, \<MASTER_PORT> in examples must be replaced with actual values available on site.
 
-### Port and Address Conventions
+## Port and Address Conventions
 
 Both distributed launch and HCCL communication should use available free port ranges allowed by deployment, without hardcoding a specific port. The following uses 20000-29999 as an example range; the actual range depends on cluster network policy and CANN version:
 
-~~~bash
+```bash
 export MASTER_PORT=<FREE_PORT_IN_20000_29999>
 torchrun --master_port=<MASTER_PORT> --nproc-per-node=<WORLD_SIZE> <SCRIPT> <ARGS>
-~~~
+```
 
 If the host has multiple network interfaces, select a network interface or IP that is reachable by all ranks; do not directly copy addresses from logs.
 
-## Table of Contents
+## Installation and Build
 
-- [I. Installation and Build](#i-installation-and-build)
-  - [1.1 Missing clang++](#11-missing-clang)
-  - [1.2 torch.distributed.DistNetworkError Port Conflict](#12-torchdistributeddistnetworkerror-port-conflict)
-  - [1.3 No module named 'triton.backends.amd'](#13-no-module-named-tritonbackendsamd)
-  - [1.4 FileNotFoundError: bishengir-opt](#14-filenotfounderror-bishengiropt)
-  - [1.5 Cannot find hivmc under $PATH](#15-cannot-find-hivmc-under-path)
-  - [1.6 Failed to enable listening for the NPU network adapter socket](#16-failed-to-enable-listening-for-the-npu-network-adapter-socket)
-  - [1.7 error: 'hivm.hir.custom' op operand count mismatch](#17-error-hivmhircustom-op-operand-count-mismatch)
-  - [1.8 unsupport operand type(s) for](#18-unsupport-operand-types-for)
-  - [1.9 The following imported targets are referenced, but are missing: LLVMCGData](#19-the-following-imported-targets-are-referenced-but-are-missing-llvmcgdata)
-  - [1.10 Error building triton_dist](#110-error-building-triton_dist)
-  - [1.11 Failed to create conda environment](#111-failed-to-create-conda-environment)
-- [II. Compilation](#ii-compilation)
-  - [2.1 undefined symbol](#21-undefined-symbol)
-- [III. Runtime](#iii-runtime)
-  - [3.1 npu function error: device error type 0, error code is 4](#31-npu-function-error-device-error-type-0-error-code-is-4)
-  - [3.2 Port conflict](#32-port-conflict)
-  - [3.3 Card failure](#33-card-failure)
-  - [3.4 AclOpKernelInit failed](#34-aclopkernelinit-failed)
-- [IV. Accuracy Issues](#iv-accuracy-issues)
-- [V. Performance Issues](#v-performance-issues)
-- [VI. Appendix: Quick Reference for Common Commands](#vi-appendix-quick-reference-for-common-commands)
-
----
-
-## I. Installation and Build
-
-### 1.1 Missing clang++
+### Missing clang++
 
 **Problem Description:**
 The build process reports that the `clang++` compiler cannot be found.
 
 **Error Message:**
 
-```
+```text
 CMake Error at CMakeLists.txt:45 (project):
 The CMAKE_C_COMPILER:
   clang
@@ -66,7 +39,7 @@ No CMAKE_ASM_COMPILER could be found.
 
 **Solution:** Download the corresponding version of clang++ from the LLVM official website and configure environment variables:
 
-1. Download URL: https://github.com/llvm/llvm-project/releases
+1. Download URL: <https://github.com/llvm/llvm-project/releases>
 2. Extract after downloading the corresponding version
 3. Configure environment variables:
 
@@ -76,16 +49,14 @@ export PATH=<LLVM_INSTALL_ROOT>/bin:$PATH
 
 > It is recommended to add the above command to `~/.bashrc` or `~/.zshrc` to make it permanent.
 
----
-
-### 1.2 torch.distributed.DistNetworkError Port Conflict
+### torch.distributed.DistNetworkError Port Conflict
 
 **Problem Description:**
 The following error occurs when starting distributed training:
 
 **Error Message:**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/agent/server/api.py", line <LINE>, in _rendezvous
     rdzv_info = spec.rdzv_handler.next_rendezvous()
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/rendezvous/static_tcp_rendezvous.py", line <LINE>, in next_rendezvous
@@ -103,16 +74,14 @@ torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 
 Or select any available port from the deployment-allowed free port range (e.g., 20000-29999).
 
----
-
-### 1.3 No module named 'triton.backends.amd'
+### No module named 'triton.backends.amd'
 
 **Problem Description:**
 Error when importing the triton module:
 
 **Error Message:**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/triton/backends/__init__.py", line <LINE>, in _discover_backends
     compiler = importlib.import_module(f"{value}.compiler")
 File "<PYTHON_STDLIB>/importlib/__init__.py", line <LINE>, in import_module
@@ -130,16 +99,14 @@ pip install -e .
 
 > Reason: The initial installation may have incomplete folder copying.
 
----
-
-### 1.4 FileNotFoundError: bishengir-opt
+### FileNotFoundError: bishengir-opt
 
 **Problem Description:**
 Command execution reports that the `bishengir-opt` tool cannot be found.
 
 **Error Message:**
 
-```
+```text
 File "<PYTHON_PREFIX>/lib/python<PYTHON_VERSION>/subprocess.py", line <LINE>, in _execute_child
     raise child_exception_type(errno_num, err_msg, err_filename)
 FileNotFoundError: [Errno 2] No such file or directory: 'bishengir-opt'
@@ -154,16 +121,14 @@ export PATH=<ASCEND_NPU_IR_ROOT>/build/bin:$PATH
 
 > Please adjust according to the actual installation path.
 
----
-
-### 1.5 Cannot find hivmc under $PATH
+### Cannot find hivmc under $PATH
 
 **Problem Description:**
 The system reports that the `hivmc` tool cannot be found.
 
 **Error Message:**
 
-```
+```text
 [ERROR][Triton][BEG]-
 [ConvertLinalgIRToBinary] encounters error:
 [ERROR] Cannot find hivmc under $PATH
@@ -176,7 +141,7 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 
 **Solution:** The CANN package version is incorrect. Download the correct CANN package from the official website:
 
-1. Download URL: https://www.hiascend.com/developer/download
+1. Download URL: <https://www.hiascend.com/developer/download>
 2. Download and install CANN 9.1.0 official version
 3. Ensure correct sourcing of the environment script:
 
@@ -184,16 +149,14 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 source <CANN_ROOT>/set_env.sh
 ```
 
----
-
-### 1.6 Failed to enable listening for the NPU network adapter socket
+### Failed to enable listening for the NPU network adapter socket
 
 **Problem Description:**
 Startup reports that the NPU network adapter socket cannot listen.
 
 **Error Message:**
 
-```
+```text
 [rank0]: RuntimeError: create_config:build/cMakeFiles/torch_npu.dir/compiler_depend.ts:149 HccL function error: hcclCommInitRootInfoConfig(numRanks, &rootInfo, rank, config, &(comm->hcclcomm_)), error code is 7
 [rank0]: [ERROR] <TIMESTAMP> (PID:<PID>, Device:<DEVICE_ID>, RankID:0) ERR02200 DIST call hccl api failed
 [PID:<PID>]<TIMESTAMP> Communication_Error_Bind_IP_Port (EI0020):
@@ -227,19 +190,17 @@ export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
 ```
 
 > The actual port range depends on cluster network policy and CANN version. All ranks should use a consistent port policy; if it still fails, also check the listening network interface and residual processes.
-
+>
 > It is recommended to add this command to the startup script.
 
----
-
-### 1.7 error: 'hivm.hir.custom' op operand count mismatch
+### error: 'hivm.hir.custom' op operand count mismatch
 
 **Problem Description:**
 Compilation error reporting operand count mismatch.
 
 **Error Message:**
 
-```
+```text
 [rank0]: subprocess.CalledProcessError: Command ['<CANN_ROOT>/bin/bishengir-opt', '<TMP_DIR>/kernel.mlirbc', '-o', '<TMP_DIR>/kernel.mlir'] returned non-zero exit status 1.
 [rank0]: triton.compiler.errors.MLIRcompilationError:
 [ERROR][Triton][BEG]--
@@ -254,16 +215,14 @@ AscendNPU-IR path is incorrectly configured. Re-source the environment variables
 source <ASCEND_NPU_IR_ROOT>/build/setup.sh
 ```
 
----
-
-### 1.8 unsupport operand type(s) for
+### unsupport operand type(s) for
 
 **Problem Description:**
 Runtime error with unsupported operator.
 
 **Error Message:**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/triton_dist/language/extra/language_extra.py", line <LINE>, in <module>
     from triton_dist.utils import is_ascend, is_cuda, is_hip, is_maca
 def rand_tensor(shape, dtype: torch.dtype, device: torch.device = "cuda" if type ...
@@ -278,16 +237,14 @@ python3.11 -m venv venv
 source venv/bin/activate
 ```
 
----
-
-### 1.9 The following imported targets are referenced, but are missing: LLVMCGData
+### The following imported targets are referenced, but are missing: LLVMCGData
 
 **Problem Description:**
 Compiling triton-distributed-ascend reports missing LLVMCGData target.
 
 **Error Message:**
 
-```
+```text
 CMake Error at 3rdparty/triton-ascend/third_party/amd/CMakeLists.txt:6 (find_package):
 Found package configuration file:
 <LLVM_INSTALL_ROOT>/lib/cmake/lld/LLDConfig.cmake
@@ -307,9 +264,7 @@ cmake ..
 make -j$(nproc)
 ```
 
----
-
-### 1.10 Error building triton_dist
+### Error building triton_dist
 
 **Problem Description:**
 Linking fails when building triton_dist.
@@ -331,7 +286,7 @@ if check_env_flag("TRITON_BUILD_WITH_CLANG_LLD"):
 
 **Error Message 2 (link failure):**
 
-```
+```text
 FAILED: 3rdparty/triton-ascend/test/lib/Proton/libTritonTestProton.a
 <SHELL>: <LLVM_INSTALL_ROOT>/bin/llvm-ar: not found
 ninja: build stopped: subcommand failed.
@@ -342,25 +297,23 @@ ninja: build stopped: subcommand failed.
 1. Delete the build directory
 2. Add the following link parameters to `cmake_args` in `setup.py`:
 
-```python
-cmake_args = [
-    "-DCMAKE_EXE_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>",
-    "-DCMAKE_SHARED_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>"
-]
-```
+    ```python
+    cmake_args = [
+        "-DCMAKE_EXE_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>"
+    ]
+    ```
 
 3. Rebuild
 
----
-
-### 1.11 Failed to create conda environment
+### Failed to create conda environment
 
 **Problem Description:**
 Error when creating conda environment, reporting channel corruption.
 
 **Error Message:**
 
-```
+```text
 Channels:
 defaults
 Platform: linux-64
@@ -376,39 +329,37 @@ and use `conda config --show-sources` to view config file locations.
 
 1. Remove the corrupted channel:
 
-```bash
-conda config --remove channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
-conda config --remove default_channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
-```
+    ```bash
+    conda config --remove channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
+    conda config --remove default_channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
+    ```
 
 2. Configure pip mirror source:
 
-```bash
-mkdir -p ~/.pip
-cat > ~/.pip/pip.conf << 'EOF'
-[global]
-index-url = http://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-extra-index-url = http://mirror.nju.edu.cn/pytorch/whl/cpu
-trusted-host =
-    mirrors.tuna.tsinghua.edu.cn
-    mirror.nju.edu.cn
-EOF
-```
+    ```bash
+    mkdir -p ~/.pip
+    cat > ~/.pip/pip.conf << 'EOF'
+    [global]
+    index-url = http://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
+    extra-index-url = http://mirror.nju.edu.cn/pytorch/whl/cpu
+    trusted-host =
+        mirrors.tuna.tsinghua.edu.cn
+        mirror.nju.edu.cn
+    EOF
+    ```
 
 3. Recreate conda environment
 
----
+## Compilation
 
-## II. Compilation
-
-### 2.1 undefined symbol
+### undefined symbol
 
 **Problem Description:**
 `test/ascend/test_*.py` tests pass, but `tutorials/ascend/01-*.py` runtime error reporting cannot find symbol.
 
 **Error Message 1 (link error):**
 
-```
+```text
 [rank1]: ld.lld: error: undefined symbol:
   mlir_ciface_aclshmem_barrier_all.cube
 [rank1]: >>> referenced by LLVMDialectModule
@@ -424,7 +375,7 @@ EOF
 
 **Error Message 2 (version compatibility issue):**
 
-```
+```text
 Failed: Distributed worker error:
 [rank 0]
 [ERROR][Triton][BEG]---
@@ -467,18 +418,16 @@ Execute the above command before running `.py` scripts to view the actual `bishe
 
 c. Ensure your self-compiled `bishengir-compile` is compatible with the `hivmc` version.
 
----
+## Runtime
 
-## III. Runtime
-
-### 3.1 npu function error: device error type 0, error code is 4
+### npu function error: device error type 0, error code is 4
 
 **Problem Description:**
 NPU device error occurs at runtime.
 
 **Error Message:**
 
-```
+```text
 [rank1]: File "<PYTHON_SITE_PACKAGES>/torch/distributed/distributed_c10d.py", line <LINE>, in barrier
 [rank1]: work = group.barrier(opts=opts)
 [rank1]: RuntimeError: create_config: <TORCH_NPU_ROOT>/csrc/distributed/HcCLUtils.cpp:<LINE> NPU function error: device error type 0, error code is 4
@@ -489,16 +438,14 @@ Update to CANN 9.1.0 official version:
 
 Reference: The corresponding CANN version's public release notes and project support matrix.
 
----
-
-### 3.2 Port conflict
+### Port conflict
 
 **Problem Description:**
 Port is occupied when starting torch-run.
 
 **Error Message:**
 
-```
+```text
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/metrics/api.py", line <LINE>, in wrapper
     result = f(*args, **kwargs)
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/agent/server/api.py", line <LINE>, in _rendezvous
@@ -518,16 +465,14 @@ torch-run --master_port=<FREE_PORT_IN_20000_29999> ...
 
 > Note: The `--master_port` parameter needs to be added immediately after the `torch-run` command. Ports should be selected from the deployment-allowed free range (e.g., 20000-29999).
 
----
-
-### 3.3 Card failure
+### Card failure
 
 **Problem Description:**
 Card failure occurs at runtime, NPU card cannot work normally.
 
 **Error Message:**
 
-```
+```text
 [rank0]: RuntimeError: The Inner error is reported as above. The process exits for this inner error, and the current working operator name is HcclAllreduce.
 [rank0]: Since the operator is called asynchronously, the stacktrace may be inaccurate. If you want to get the accurate stacktrace, please set the environment variable ASCEND_LAUNCH_BLOCKING=1.
 [rank0]: [ERROR] <TIMESTAMP> (PID:<PID>, Device:0, RankID:0) ERR00100 PTA call acl api failed.
@@ -559,16 +504,14 @@ npu-smi set -t reset -i ${CARD_ID} -m 1
 
 > Replace `${CARD_ID}` with the actual card number.
 
----
-
-### 3.4 AclOpKernelInit failed
+### AclOpKernelInit failed
 
 **Problem Description:**
 Runtime reports AclOpKernelInit failure.
 
 **Error Message:**
 
-```
+```text
 <USER>@<HOST> $ HCCL_NPU_SOCKET_PORT_RANGE="auto" torchrun --nproc-per-node=2 <SCRIPT>
 ...
 [rank0]: RuntimeError: ones: <OP_PLUGIN_ROOT>/ops/opapi/OnesKernelNpuOpApi.cpp:<LINE> NPU function error: device error type 0, error code is 561103
@@ -595,23 +538,17 @@ Runtime reports AclOpKernelInit failure.
 1. Check if CANN version matches the hardware
 2. Ensure correct sourcing of the environment script:
 
-```bash
-source <CANN_ROOT>/set_env.sh
-```
+    ```bash
+    source <CANN_ROOT>/set_env.sh
+    ```
 
 3. Reinstall the correct CANN version
 
----
+## Accuracy Issues
 
-## IV. Accuracy Issues
+## Performance Issues
 
----
-
-## V. Performance Issues
-
----
-
-## VI. Appendix: Quick Reference for Common Commands
+## Appendix: Quick Reference for Common Commands
 
 ### Environment Variable Configuration
 

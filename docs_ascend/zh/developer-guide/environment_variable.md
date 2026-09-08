@@ -1,6 +1,6 @@
 # 环境变量与编译选项
 
-Triton-distributed-ascend 环境变量与编译选项均来自 **Triton Ascend** 与 **shmem（aclshmem）**，开发 Triton 算子时可直接使用，详细清单见对应官方文档：
+Triton-distributed-ascend 环境变量与编译选项均来自 Triton Ascend 与 shmem（aclshmem），开发 Triton 算子时可直接使用，详细清单见对应官方文档：
 
 - **Triton Ascend**：调试/日志、编译控制、运行/调度等环境变量，见 [Triton Ascend 环境变量与编译选项参考](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html)。
 - **shmem（aclshmem）**：初始化、日志、多实例、Profiling 等环境变量，见 [shmem 日志与调试文档](https://shmem-doc.pages.dev/debug/log_debug)。
@@ -16,7 +16,7 @@ Triton-distributed-ascend 的环境变量分为以下两类：
 
 环境变量需在运行 Python 程序前设置，例如：
 
-```
+```bash
 export SHMEM_UID_SESSION_ID=192.168.1.100:1234
 python run_distributed_kernel.py
 ```
@@ -57,6 +57,4 @@ def wait_kernel(signal_ptr, world_size):
 
 ### 编译选项说明
 
-Triton distributed Ascend kernel 的 NPU 编译选项（通过 `triton.Config` / launch meta-parameter 传入）由 **Triton Ascend** 定义，开发 Triton 算子时可直接使用，详细清单见 [Triton Ascend 环境变量与编译选项参考](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html)。
-
----
+Triton distributed Ascend kernel 的 NPU 编译选项（通过 `triton.Config` / launch meta-parameter 传入）由 Triton Ascend 定义，开发 Triton 算子时可直接使用，详细清单见 [Triton Ascend 环境变量与编译选项参考](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html)。

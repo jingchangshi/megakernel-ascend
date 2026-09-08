@@ -1,8 +1,7 @@
 Kernel 调试
 ===========
 
-本指南涵盖为昇腾 NPU 编译的 Triton kernel 的调试技术，包括提取中间表示（IR）、
-分析编译器变换以及诊断同步问题。
+本指南涵盖为昇腾 NPU 编译的 Triton kernel 的调试技术，包括提取中间表示（IR）、分析编译器变换以及诊断同步问题。
 
 提取中间表示
 ------------
@@ -12,8 +11,7 @@ Triton 会缓存编译后的 kernel 和中间产物。通过检查缓存目录�
 默认缓存位置
 ^^^^^^^^^^^^
 
-默认情况下，Triton 将编译后的 kernel 缓存在 ``~/.triton/cache/`` 中。每个 kernel 存储在
-以基于 kernel 签名和编译选项的 MD5 哈希命名的子目录中。
+默认情况下，Triton 将编译后的 kernel 缓存在 ``~/.triton/cache/`` 中。每个 kernel 存储在以基于 kernel 签名和编译选项的 MD5 哈希命名的子目录中。
 
 .. code-block:: bash
 
@@ -87,8 +85,7 @@ Triton 会缓存编译后的 kernel 和中间产物。通过检查缓存目录�
 编译期间打印 IR
 ----------------
 
-昇腾后端使用 ``bishengir-compile`` 将适配器 IR 降低为 NPU 二进制文件。您可以向
-``bishengir-compile`` 传递 MLIR 调试标志以在每个编译器 pass 后打印 IR。
+昇腾后端使用 ``bishengir-compile`` 将适配器 IR 降低为 NPU 二进制文件。您可以向 ``bishengir-compile`` 传递 MLIR 调试标志以在每个编译器 pass 后打印 IR。
 
 使用调试标志手动调用
 ^^^^^^^^^^^^^^^^^^^^
@@ -192,14 +189,12 @@ Triton-Ascend 提供环境变量以在编译期间控制 IR 转储：
 
    python your_script.py
 
-注意：如果命中缓存，``MLIR_ENABLE_DUMP`` 可能不起作用。使用 ``TRITON_ALWAYS_COMPILE=1``
-强制重新编译，或使用 ``rm -rf ~/.triton/cache/`` 清除缓存。
+注意：如果命中缓存，``MLIR_ENABLE_DUMP`` 可能不起作用。使用 ``TRITON_ALWAYS_COMPILE=1`` 强制重新编译，或使用 ``rm -rf ~/.triton/cache/`` 清除缓存。
 
 调试同步问题
 ------------
 
-分布式 kernel 使用基于数据依赖关系的细粒度同步。编译器计算同步点，但这些计算可能存在
-错误或边界情况。要隔离编译器同步问题，您可以强制使用全局屏障。
+分布式 kernel 使用基于数据依赖关系的细粒度同步。编译器计算同步点，但这些计算可能存在错误或边界情况。要隔离编译器同步问题，您可以强制使用全局屏障。
 
 使用 ``--enable-hivm-inject-barrier-all-sync``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
