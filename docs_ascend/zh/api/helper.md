@@ -6,6 +6,8 @@
 
 默认按列对 tile 分组，相邻组反向遍历行，形成蛇形调度。`swizzle_direction` 也可以改为按行分组、遍历列。两个方向都会自动处理不足 `swizzle_offset` 的最后一组。
 
+`gemm_swizzle2d_Nz` 保持原有签名和默认值，继续支持现有代码。它是 `gemm_swizzle2d` 在 `swizzle_direction=1` 时的特例。新代码推荐使用 `gemm_swizzle2d`。
+
 ### 签名
 
 ```python
@@ -78,11 +80,26 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
         offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
 ```
 
+### 兼容接口
+
+```python
+gemm_swizzle2d_Nz(
+    iter_id,
+    data_row_shape,
+    data_col_shape,
+    tile_row_shape,
+    tile_col_shape,
+    swizzle_offset=7,
+)
+```
+
 ## `dist_swizzle2d`
 
 将通信迭代序号转换为数据 tile、目标 rank 和尾块大小。
 
 不同 tile 会从不同 rank 开始通信，避免多个 AI Core 集中访问同一 rank。
+
+`dist_swizzle2d_Nz` 保持原有签名和默认值，继续支持现有代码。它是 `dist_swizzle2d` 在 `comm_data_split=1`、`swizzle_direction=1` 时的特例。新代码推荐使用 `dist_swizzle2d`。
 
 ### 签名
 
@@ -155,4 +172,18 @@ def communication_kernel(rank_size, rows, cols,
         tile_m, tile_n, target_rank, tile_rows, tile_cols = dist_swizzle2d(
             iter_id, rank_size, rows, cols, TILE_M, TILE_N,
         )
+```
+
+### 兼容接口
+
+```python
+dist_swizzle2d_Nz(
+    iter_id,
+    rank_size,
+    data_row_shape,
+    data_col_shape,
+    tile_row_shape,
+    tile_col_shape,
+    comm_npu_split=1,
+)
 ```

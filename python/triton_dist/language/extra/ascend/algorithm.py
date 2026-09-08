@@ -116,3 +116,54 @@ def gemm_swizzle2d(
         col_idx = grouped_idx
 
     return row_idx, col_idx
+
+
+@triton.jit
+def dist_swizzle2d_Nz(
+    iter_id,
+    rank_size,
+    data_row_shape,
+    data_col_shape,
+    tile_row_shape,
+    tile_col_shape,
+    comm_npu_split=1,
+):
+    """Compatibility special case of ``dist_swizzle2d`` with direction 1.
+
+    Prefer ``dist_swizzle2d`` for new code.
+    """
+    return dist_swizzle2d(
+        iter_id,
+        rank_size,
+        data_row_shape,
+        data_col_shape,
+        tile_row_shape,
+        tile_col_shape,
+        comm_npu_split=comm_npu_split,
+        comm_data_split=1,
+        swizzle_direction=1,
+    )
+
+
+@triton.jit
+def gemm_swizzle2d_Nz(
+    iter_id,
+    data_row_shape,
+    data_col_shape,
+    tile_row_shape,
+    tile_col_shape,
+    swizzle_offset=7,
+):
+    """Compatibility special case of ``gemm_swizzle2d`` with direction 1.
+
+    Prefer ``gemm_swizzle2d`` for new code.
+    """
+    return gemm_swizzle2d(
+        iter_id,
+        data_row_shape,
+        data_col_shape,
+        tile_row_shape,
+        tile_col_shape,
+        swizzle_offset=swizzle_offset,
+        swizzle_direction=1,
+    )
