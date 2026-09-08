@@ -14,11 +14,18 @@ from triton_dist.language.extra.ascend.algorithm import (
     gemm_swizzle2d,
 )
 from triton.language.extra.cann.extension import sub_vec_id
-import numpy as np
 
 g_ash_size = 1024 * 1024 * 1024
 g_malloc_size = 8 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8666"
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
 
 # ANSI color codes
 GREEN = "\033[92m"
@@ -219,24 +226,18 @@ def gemm_allreduce(
     )
 
 
-def torch_gemm_allreduce(A_list, B_list, world_size):
+def torch_gemm_allreduce(A_rank, B_rank):
     """
     Compute golden reference using PyTorch's matmul and all_reduce.
 
     Args:
-        A_list: List of A matrices from all ranks (each on their respective device)
-        B_list: List of B matrices from all ranks (each on their respective device)
-        world_size: Number of ranks
+        A_rank: Local A matrix.
+        B_rank: Local B matrix.
 
     Returns:
         C_golden: The all-reduced result (C = sum(A_i @ B_i) for all ranks i)
     """
-    # Get local rank
-    rank = dist.get_rank()
-
     # Compute local C = A @ B
-    A_rank = A_list[rank]
-    B_rank = B_list[rank]
     C_local = torch.matmul(A_rank.to(torch.float32), B_rank.to(torch.float32))
 
     # Use torch.distributed.all_reduce to get the golden reference
@@ -244,6 +245,32 @@ def torch_gemm_allreduce(A_list, B_list, world_size):
     dist.all_reduce(C_golden, op=dist.ReduceOp.SUM)
 
     return C_golden.to(torch.float16)
+
+
+def _event_time(invoke, warmup, iterations, prepare=None):
+    """Warm up and time a distributed invocation with NPU events."""
+    for _ in range(warmup):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        invoke()
+        torch.npu.synchronize()
+        dist.barrier()
+    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    for index in range(iterations):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        starts[index].record()
+        invoke()
+        ends[index].record()
+        torch.npu.synchronize()
+        dist.barrier()
+    torch.npu.synchronize()
+    return [start.elapsed_time(end) for start, end in zip(starts, ends)]
 
 
 def generate_matrices_for_rank(rank, M, N, K, dtype, seed_base=42):
@@ -302,22 +329,17 @@ def run_test_distributed():
     )
     C = torch.zeros([M, N], dtype=torch.float32).npu()
 
-    # Generate A and B matrices for all ranks using seeds
-    A_list = []
-    B_list = []
-    for i in range(world_size):
-        A_i, B_i = generate_matrices_for_rank(i, M, N, K, dtype)
-        A_list.append(A_i.npu())
-        B_list.append(B_i.npu())
+    # Generate each rank's local matrices deterministically.
+    A_local, B_local = generate_matrices_for_rank(pe, M, N, K, dtype)
+    A_rank = A_local.npu()
+    B_rank = B_local.npu()
 
-    # Extract local matrices
-    A_rank = A_list[pe]
-    B_rank = B_list[pe]
-
-    # Compute golden reference using torch_gemm_allreduce
-    C_golden = torch_gemm_allreduce(A_list, B_list, world_size)
-
-    gemm_allreduce(
+    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
+    iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
+    if warmup < 0 or iterations <= 0:
+        raise ValueError("warmup must be non-negative and iterations positive")
+    golden = lambda: torch_gemm_allreduce(A_rank, B_rank)
+    kernel = lambda: gemm_allreduce(
         A_rank,
         B_rank,
         C,
@@ -332,6 +354,18 @@ def run_test_distributed():
         COMM_BLOCK_SIZE_M,
         COMM_BLOCK_SIZE_N,
     )
+    golden_times = _event_time(golden, warmup, iterations)
+    kernel_times = _event_time(kernel, warmup, iterations, prepare=C.zero_)
+    C_golden = golden()
+    torch.npu.synchronize()
+    if pe == 0:
+        golden_ms = sum(golden_times) / len(golden_times)
+        kernel_ms = sum(kernel_times) / len(kernel_times)
+        print(
+            f"EVENT_TIMING gemm_allreduce_oneshot golden={golden_ms:.4f}ms "
+            f"kernel={kernel_ms:.4f}ms speedup={golden_ms / kernel_ms:.3f}x",
+            flush=True,
+        )
 
     passed = torch.tensor([1], dtype=torch.int32).npu()
     error_msg = ""
@@ -340,7 +374,6 @@ def run_test_distributed():
     except AssertionError as e:
         passed[0] = 0
         error_msg = str(e)
-        raise
 
     # Gather all ranks' pass/fail status
     all_passed = [torch.zeros(1, dtype=torch.int32).npu() for _ in range(world_size)]
@@ -363,8 +396,9 @@ def run_test_distributed():
         dist.barrier()
     # Raise if any rank failed
     if any(r.item() == 0 for r in all_passed):
-        if passed.item() == 0:
-            raise AssertionError(error_msg)
+        raise AssertionError(
+            error_msg or "gemm_allreduce_oneshot correctness check failed"
+        )
 
     ash.aclshmem_free_tensor(peer_mem)
     _ = ash.aclshmem_finalize()

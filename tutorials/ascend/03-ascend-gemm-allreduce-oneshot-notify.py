@@ -15,12 +15,19 @@ from triton_dist.language.extra.ascend.algorithm import (
 )
 from triton.language.extra.cann.extension import sub_vec_id
 from triton.backends.ascend.driver import NPUUtils
-import numpy as np
 import math
 
 g_ash_size = 1024 * 1024 * 1024
 g_malloc_size = 8 * 1024 * 1024
-G_IP_PORT = "tcp://127.0.0.1:8666"
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
 
 # ANSI color codes
 GREEN = "\033[92m"
@@ -114,15 +121,20 @@ def kernel_gemm_allreduce_notify_wait_pull(
             # -----------------------------------------------------------
             # Write the block of the output matrix C with masks.
             global_signal_id = output_block_id_offset + block_id
-            peer_mem_ptrs = peer_mem_ptr + stride_cm * matmul_offs_am[:, None] + stride_cn * offs_bn[None, :]
+            peer_mem_ptrs = (
+                peer_mem_ptr
+                + stride_cm * matmul_offs_am[:, None]
+                + stride_cn * offs_bn[None, :]
+            )
             c_mask = (matmul_offs_am[:, None] < M) & (offs_bn[None, :] < N)
             tl.store(peer_mem_ptrs, c, mask=c_mask)
 
             libshmem_device.fence()
             for consumer in range(rank_size):
                 dl.notify(
-                    signal_mem_ptr + global_signal_id * rank_size * SIGNAL_STRIDE +
-                    rank * SIGNAL_STRIDE,
+                    signal_mem_ptr
+                    + global_signal_id * rank_size * SIGNAL_STRIDE
+                    + rank * SIGNAL_STRIDE,
                     consumer,
                 )
 
@@ -161,8 +173,9 @@ def kernel_gemm_allreduce_notify_wait_pull(
                 global_signal_id = output_block_id_offset + block_id
                 remote_signal_ptr = dl.symm_at(signal_mem_ptr, target_rank)
                 token = dl.wait(
-                    remote_signal_ptr + global_signal_id* rank_size * SIGNAL_STRIDE +
-                    target_rank * SIGNAL_STRIDE,
+                    remote_signal_ptr
+                    + global_signal_id * rank_size * SIGNAL_STRIDE
+                    + target_rank * SIGNAL_STRIDE,
                     1,
                     "sys",
                     "acquire",
@@ -198,7 +211,9 @@ def gemm_allreduce(
     """consume gemm"""
     M, K = A.shape
     _, N = B.shape
-    assert ncore <= NPUUtils().get_aicore_num(), "block num should less than or equal physical aicore num"
+    assert (
+        ncore <= NPUUtils().get_aicore_num()
+    ), "block num should less than or equal physical aicore num"
     kernel_gemm_allreduce_notify_wait_pull[ncore, 1, 1](
         A,
         B,
@@ -232,8 +247,8 @@ def torch_gemm_allreduce(A_rank, B_rank):
     Compute golden reference using PyTorch's matmul and all_reduce.
 
     Args:
-        A_list: List of A matrices from all ranks (each on their respective device)
-        B_list: List of B matrices from all ranks (each on their respective device)
+        A_rank: Local A matrix on this rank.
+        B_rank: Local B matrix on this rank.
 
     Returns:
         C_golden: The all-reduced result (C = sum(A_i @ B_i) for all ranks i)
@@ -246,6 +261,32 @@ def torch_gemm_allreduce(A_rank, B_rank):
     dist.all_reduce(C_golden, op=dist.ReduceOp.SUM)
 
     return C_golden.to(torch.float16)
+
+
+def _event_time(invoke, warmup, iterations, prepare=None):
+    """Warm up and time a distributed invocation with NPU events."""
+    for _ in range(warmup):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        invoke()
+        torch.npu.synchronize()
+        dist.barrier()
+    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
+    for index in range(iterations):
+        if prepare is not None:
+            prepare()
+        dist.barrier()
+        torch.npu.synchronize()
+        starts[index].record()
+        invoke()
+        ends[index].record()
+        torch.npu.synchronize()
+        dist.barrier()
+    torch.npu.synchronize()
+    return [start.elapsed_time(end) for start, end in zip(starts, ends)]
 
 
 def generate_matrices_for_rank(rank, M, N, K, dtype, seed_base=42):
@@ -321,11 +362,13 @@ def run_test_distributed():
     A_rank = A_r.npu()
     B_rank = B_r.npu()
 
-    # Compute golden reference using torch_gemm_allreduce
-    C_golden = torch_gemm_allreduce(A_rank, B_rank)
-
     C = torch.zeros([M, N], dtype=torch.float32).npu()
-    gemm_allreduce(
+    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
+    iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
+    if warmup < 0 or iterations <= 0:
+        raise ValueError("warmup must be non-negative and iterations positive")
+    golden = lambda: torch_gemm_allreduce(A_rank, B_rank)
+    kernel = lambda: gemm_allreduce(
         A_rank,
         B_rank,
         C,
@@ -343,6 +386,23 @@ def run_test_distributed():
         COMM_BLOCK_SIZE_N,
         SIGNAL_STRIDE,
     )
+
+    def reset_kernel_state():
+        C.zero_()
+        signal_mem.fill_(0)
+
+    golden_times = _event_time(golden, warmup, iterations)
+    kernel_times = _event_time(kernel, warmup, iterations, prepare=reset_kernel_state)
+    C_golden = golden()
+    torch.npu.synchronize()
+    if pe == 0:
+        golden_ms = sum(golden_times) / len(golden_times)
+        kernel_ms = sum(kernel_times) / len(kernel_times)
+        print(
+            f"EVENT_TIMING gemm_allreduce_oneshot_notify golden={golden_ms:.4f}ms "
+            f"kernel={kernel_ms:.4f}ms speedup={golden_ms / kernel_ms:.3f}x",
+            flush=True,
+        )
 
     passed = torch.tensor([1], dtype=torch.int32).npu()
     error_msg = ""
@@ -373,12 +433,14 @@ def run_test_distributed():
         dist.barrier()
     # Raise if any rank failed
     if any(r.item() == 0 for r in all_passed):
-        if passed.item() == 0:
-            raise AssertionError(error_msg)
+        raise AssertionError(
+            error_msg or "gemm_allreduce_oneshot_notify correctness check failed"
+        )
 
     ash.aclshmem_free_tensor(peer_mem)
     ash.aclshmem_free_tensor(signal_mem)
     _ = ash.aclshmem_finalize()
+
 
 ## as of 2026-07-24, performance of notify-wait approach is 10x faster than the barrier approach on A3 with CANN 9.0 on 4 NPUs
 ## dtype, M, N, K = [torch.float16, 128, 8192, 512] takes about 55us, barrier approach produced a huge runtime variation of[400us, 3ms]
