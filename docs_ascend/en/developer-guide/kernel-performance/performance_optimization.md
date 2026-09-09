@@ -190,7 +190,7 @@ Effect: When `rank_size = 8`, `comm_npu_split = 1`, inner 8 iterations simultane
 
 ### UDMA Programming
 
-> **Applicable scope**: Target hardware is Ascend 950, and `aclshmem` initialized with `data_op_engine_type = ash.OpEngineType.UDMA`.
+> **Applicable scope**: Target hardware is Ascend 950PR/Ascend 950DT, and `aclshmem` initialized with `data_op_engine_type = ash.OpEngineType.UDMA`.
 
 **Use Case**
 

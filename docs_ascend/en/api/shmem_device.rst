@@ -16,9 +16,6 @@ For more information about the underlying ACLSHMEM library, refer to the `ACLSHM
 Topology and Team Information
 ------------------------------
 
-my_pe
-^^^^^
-
 .. py:function:: my_pe() -> int32
 
    Get the processing element (PE) ID of the current PE.
@@ -30,9 +27,6 @@ my_pe
    .. code-block:: python
 
       pe_id = shmem.my_pe()
-
-n_pes
-^^^^^
 
 .. py:function:: n_pes() -> int32
 
@@ -46,9 +40,6 @@ n_pes
 
       total_pes = shmem.n_pes()
 
-team_my_pe
-^^^^^^^^^^
-
 .. py:function:: team_my_pe(team: int32) -> int32
 
    Get the PE number within a specific team.
@@ -56,18 +47,12 @@ team_my_pe
    :param team: Team handle (int32)
    :returns: int32 — PE number within the specified team
 
-team_n_pes
-^^^^^^^^^^
-
 .. py:function:: team_n_pes(team: int32) -> int32
 
    Get the number of PEs in a specific team.
 
    :param team: Team handle (int32)
    :returns: int32 — Number of PEs in the team
-
-team_translate_pe
-^^^^^^^^^^^^^^^^^
 
 .. py:function:: team_translate_pe(src_team: int32, pe_in_src_team: int32, dest_team: int32) -> int32
 
@@ -81,9 +66,6 @@ team_translate_pe
 Remote Memory Access (RMA)
 ---------------------------
 
-remote_ptr
-^^^^^^^^^^
-
 .. py:function:: remote_ptr(local_ptr, pe) -> pointer
 
    Get a pointer to a symmetric memory object on a remote PE.
@@ -93,9 +75,6 @@ remote_ptr
    :returns: Pointer of the same type as local_ptr, addressing the symmetric object on the remote PE
 
    Works with all supported data types. The local pointer must reference symmetric memory.
-
-int_p
-^^^^^
 
 .. py:function:: int_p(dest, value: int32, pe: int32) -> void
 
@@ -111,9 +90,6 @@ int_p
 
       shmem.int_p(remote_flag, tl.int32(1), target_pe)
 
-getmem
-^^^^^^
-
 .. py:function:: getmem(dest, source, bytes: uint32, pe: int32) -> void
 
    Blocking get (read) operation from remote memory.
@@ -125,9 +101,6 @@ getmem
 
    **Supported Types:** fp16, fp32, int8, int16, int32, int64, uint8, uint16, uint32, uint64, bf16
 
-putmem
-^^^^^^
-
 .. py:function:: putmem(dest, source, bytes: uint32, pe: int32) -> void
 
    Blocking put (write) operation to remote memory.
@@ -138,9 +111,6 @@ putmem
    :param pe: Destination PE number
 
    **Supported Types:** fp16, fp32, int8, int16, int32, int64, uint8, uint16, uint32, uint64, bf16
-
-getmem_nbi
-^^^^^^^^^^
 
 .. py:function:: getmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id: int = 0) -> void
 
@@ -154,9 +124,6 @@ getmem_nbi
 
    Operation may complete asynchronously. Use ``quiet()`` or ``fence()`` to ensure completion before
    accessing result.
-
-putmem_nbi
-^^^^^^^^^^
 
 .. py:function:: putmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id: int = 0) -> void
 
@@ -172,9 +139,6 @@ putmem_nbi
 
 Signaling Operations
 --------------------
-
-putmem_signal
-^^^^^^^^^^^^^
 
 .. py:function:: putmem_signal(dest, source, nbytes: uint32, sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
@@ -204,9 +168,6 @@ putmem_signal
       shmem.putmem_signal(remote_buf, local_buf, nbytes, signal_addr,
                           tl.int32(1), ACLSHMEMSignalOp.SET, target_pe)
 
-putmem_signal_nbi
-^^^^^^^^^^^^^^^^^
-
 .. py:function:: putmem_signal_nbi(dest, source, nbytes: uint32, sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
    Non-blocking put operation with atomic signal update on completion.
@@ -222,9 +183,6 @@ putmem_signal_nbi
    The signal operation occurs when the data transfer completes. Use ``quiet()`` to ensure all
    non-blocking operations have completed.
 
-signal_op
-^^^^^^^^^
-
 .. py:function:: signal_op(sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
    Perform an atomic signal operation on a remote PE without data transfer.
@@ -233,9 +191,6 @@ signal_op
    :param signal: Signal value to apply
    :param sig_op: Signal operation (SET or ADD)
    :param pe: Target PE number
-
-signal_wait_until
-^^^^^^^^^^^^^^^^^
 
 .. py:function:: signal_wait_until(sig_addr, cmp_: int32, cmp_val: int32) -> int32
 
@@ -269,17 +224,11 @@ signal_wait_until
 Synchronization
 ---------------
 
-barrier_all
-^^^^^^^^^^^
-
 .. py:function:: barrier_all() -> void
 
    Global barrier across all PEs in the system.
 
    All PEs must call this operation. Execution blocks until all PEs reach the barrier.
-
-barrier_all_vec
-^^^^^^^^^^^^^^^
 
 .. py:function:: barrier_all_vec() -> void
 
@@ -287,9 +236,6 @@ barrier_all_vec
 
    Ascend-specific optimized barrier implementation. Semantically equivalent to ``barrier_all``
    but may have better performance.
-
-barrier
-^^^^^^^
 
 .. py:function:: barrier(team: int32) -> void
 
@@ -300,17 +246,11 @@ barrier
    All PEs in the team must call this operation. Execution blocks until all team members reach
    the barrier.
 
-barrier_vec
-^^^^^^^^^^^
-
 .. py:function:: barrier_vec(team: int32) -> void
 
    Vectorized team barrier (optimized implementation).
 
    :param team: Team handle
-
-quiet
-^^^^^
 
 .. py:function:: quiet() -> void
 
@@ -318,9 +258,6 @@ quiet
 
    Ensures all preceding non-blocking put and get operations have completed. Does not guarantee
    remote visibility (use ``fence()`` for ordering).
-
-fence
-^^^^^
 
 .. py:function:: fence() -> void
 
@@ -366,9 +303,6 @@ The RMA operations support the following data types:
 Constants
 ---------
 
-ACLSHMEMSignalOp
-^^^^^^^^^^^^^^^^
-
 Signal operation types for signaling operations:
 
 .. py:class:: ACLSHMEMSignalOp
@@ -382,9 +316,6 @@ Signal operation types for signaling operations:
       :value: 1
 
       Add to signal value
-
-ACLSHMEMCmpOp
-^^^^^^^^^^^^^
 
 Comparison operations for ``signal_wait_until``:
 
@@ -419,9 +350,6 @@ Comparison operations for ``signal_wait_until``:
       :value: 5
 
       Less than or equal to
-
-ACLSHMEMTeam
-^^^^^^^^^^^^
 
 Team identifiers:
 

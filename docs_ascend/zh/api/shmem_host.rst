@@ -20,9 +20,6 @@ ACLSHMEM 包必须单独安装。使用以下命令安装：
 初始化与终止
 ------------
 
-aclshmem_init
-^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_init(attributes: InitAttr) -> InitStatus
 
    使用指定属性初始化 ACLSHMEM 运行时。
@@ -42,9 +39,6 @@ aclshmem_init
       attr.mem_size = 1024 * 1024 * 1024  # 1GB 对称堆
       status = shmem.aclshmem_init(attr)
 
-aclshmem_finalize
-^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_finalize() -> None
 
    终止并清理 ACLSHMEM 运行时。
@@ -57,9 +51,6 @@ aclshmem_finalize
 
       # 程序结束时
       shmem.aclshmem_finalize()
-
-aclshmem_init_using_unique_id
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_init_using_unique_id(rank: int, nranks: int, mem_size: int, uid: bytes) -> InitStatus
 
@@ -90,9 +81,6 @@ aclshmem_init_using_unique_id
           rank, nranks, mem_size=1024*1024*1024, uid=uid
       )
 
-aclshmem_get_unique_id
-^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_get_unique_id() -> bytes
 
    生成用于协调多进程 SHMEM 初始化的唯一 ID。
@@ -103,9 +91,6 @@ aclshmem_get_unique_id
 
 内存管理
 --------
-
-aclshmem_malloc
-^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_malloc(nbytes: int) -> int
 
@@ -125,9 +110,6 @@ aclshmem_malloc
       if ptr == 0:
           raise RuntimeError("对称内存分配失败")
 
-aclshmem_free
-^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_free(ptr: int) -> None
 
    释放先前使用 ``aclshmem_malloc`` 分配的对称内存。
@@ -135,9 +117,6 @@ aclshmem_free
    :param ptr: 要释放的内存指针（整数形式）
 
    所有 PE 必须集体释放对称分配。不要释放未使用 ``aclshmem_malloc`` 分配的内存。
-
-aclshmem_calloc
-^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_calloc(count: int, size: int) -> int
 
@@ -148,9 +127,6 @@ aclshmem_calloc
    :returns: int —— 指向已分配内存的指针，失败时返回 0
 
    等价于 ``aclshmem_malloc(count * size)`` 后进行清零。所有 PE 必须使用相同参数调用。
-
-aclshmem_align
-^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_align(alignment: int, size: int) -> int
 
@@ -167,9 +143,6 @@ aclshmem_align
       # 分配 1MB 内存，对齐到 4KB 边界
       ptr = shmem.aclshmem_align(4096, 1024 * 1024)
 
-aclshmem_ptr
-^^^^^^^^^^^^
-
 .. py:function:: aclshmem_ptr(local_ptr: int, pe: int) -> int
 
    获取远程 PE 上对称对象的指针（主机可访问）。
@@ -180,9 +153,6 @@ aclshmem_ptr
 
    对于节点间远程指针，如果不支持直接主机访问，可能返回 0。主要用于节点内场景。
 
-aclshmemx_get_heap_base
-^^^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmemx_get_heap_base() -> int
 
    获取对称堆的基地址。
@@ -192,18 +162,12 @@ aclshmemx_get_heap_base
 PE 信息
 -------
 
-my_pe
-^^^^^
-
 .. py:function:: my_pe() -> int
    :no-index:
 
    获取调用进程的 PE 编号。
 
    :returns: int —— PE 编号（0 到 pe_count()-1）
-
-pe_count
-^^^^^^^^
 
 .. py:function:: pe_count() -> int
 
@@ -213,9 +177,6 @@ pe_count
 
 主机 RMA 操作
 -------------
-
-aclshmem_putmem
-^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_putmem(dest: int, source: int, bytes: int, pe: int) -> None
 
@@ -242,9 +203,6 @@ aclshmem_putmem
       # 将数据写入 PE 1
       shmem.aclshmem_putmem(remote_buf, data.ctypes.data, data.nbytes, pe=1)
 
-aclshmem_getmem
-^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_getmem(dest: int, source: int, bytes: int, pe: int) -> None
 
    主机端阻塞读取（get）远程对称内存。
@@ -253,9 +211,6 @@ aclshmem_getmem
    :param source: 远程 PE 上的源指针
    :param bytes: 要传输的字节数
    :param pe: 源 PE 编号
-
-aclshmem_putmem_nbi
-^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_putmem_nbi(dest: int, source: int, bytes: int, pe: int) -> None
 
@@ -268,9 +223,6 @@ aclshmem_putmem_nbi
 
    操作可能异步完成。在重用源缓冲区或假设远程可见性之前，使用适当的同步。
 
-aclshmem_getmem_nbi
-^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_getmem_nbi(dest: int, source: int, bytes: int, pe: int) -> None
 
    主机端非阻塞读取远程对称内存。
@@ -279,9 +231,6 @@ aclshmem_getmem_nbi
    :param source: 远程 PE 上的源指针
    :param bytes: 要传输的字节数
    :param pe: 源 PE 编号
-
-aclshmemx_putmem_signal
-^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmemx_putmem_signal(dest: int, source: int, nbytes: int, sig_addr: int, signal: int, sig_op: int, pe: int) -> None
 
@@ -295,9 +244,6 @@ aclshmemx_putmem_signal
    :param sig_op: 信号操作（SET 或 ADD）
    :param pe: 目标 PE 编号
 
-aclshmemx_putmem_signal_nbi
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmemx_putmem_signal_nbi(dest: int, source: int, nbytes: int, sig_addr: int, signal: int, sig_op: int, pe: int) -> None
 
    主机端非阻塞写入，带信号。
@@ -310,9 +256,6 @@ aclshmemx_putmem_signal_nbi
    :param sig_op: 信号操作（SET 或 ADD）
    :param pe: 目标 PE 编号
 
-aclshmem_signal_wait_until
-^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_signal_wait_until(sig_addr: int, cmp: int, cmp_val: int) -> None
 
    主机端等待信号位置直到满足条件。
@@ -323,9 +266,6 @@ aclshmem_signal_wait_until
 
 团队管理
 --------
-
-team_split_strided
-^^^^^^^^^^^^^^^^^^
 
 .. py:function:: team_split_strided(start: int, stride: int, size: int, parent_team) -> team
 
@@ -346,9 +286,6 @@ team_split_strided
           start=0, stride=2, size=4, parent_team=shmem.SHMEM_TEAM_WORLD
       )
 
-team_split_2d
-^^^^^^^^^^^^^
-
 .. py:function:: team_split_2d(xdim: int, xaxis_teams, ydim: int, yaxis_teams) -> None
 
    将 PE 拆分为团队的 2D 网格。
@@ -357,9 +294,6 @@ team_split_2d
    :param xaxis_teams: X 轴团队的输出数组
    :param ydim: Y 维度大小
    :param yaxis_teams: Y 轴团队的输出数组
-
-team_translate_pe
-^^^^^^^^^^^^^^^^^
 
 .. py:function:: team_translate_pe(src_team, src_pe: int, dest_team) -> int
    :no-index:
@@ -371,9 +305,6 @@ team_translate_pe
    :param dest_team: 目标团队句柄
    :returns: int —— 目标团队中对应的 PE 编号
 
-team_my_pe
-^^^^^^^^^^
-
 .. py:function:: team_my_pe(team) -> int
    :no-index:
 
@@ -382,9 +313,6 @@ team_my_pe
    :param team: 团队句柄
    :returns: int —— 团队内的 PE 编号
 
-team_n_pes
-^^^^^^^^^^
-
 .. py:function:: team_n_pes(team) -> int
    :no-index:
 
@@ -392,9 +320,6 @@ team_n_pes
 
    :param team: 团队句柄
    :returns: int —— 团队中的 PE 数量
-
-team_destroy
-^^^^^^^^^^^^
 
 .. py:function:: team_destroy(team) -> None
 
@@ -407,9 +332,6 @@ team_destroy
 配置与信息
 ----------
 
-InitAttr
-^^^^^^^^
-
 .. py:class:: InitAttr
 
    用于配置 ACLSHMEM 运行时的初始化属性类。
@@ -420,22 +342,13 @@ InitAttr
 
       对称堆大小（字节）
 
-InitStatus
-^^^^^^^^^^
-
 .. py:class:: InitStatus
 
    初始化函数返回的状态对象。
 
-OpEngineType
-^^^^^^^^^^^^
-
 .. py:class:: OpEngineType
 
    操作引擎类型枚举。
-
-aclshmem_info_get_version
-^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_info_get_version() -> str
 
@@ -443,17 +356,11 @@ aclshmem_info_get_version
 
    :returns: str —— 版本字符串
 
-aclshmem_info_get_name
-^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_info_get_name() -> str
 
    获取 ACLSHMEM 库名称。
 
    :returns: str —— 库名称
-
-set_log_level
-^^^^^^^^^^^^^
 
 .. py:function:: set_log_level(level: int) -> None
 
@@ -464,9 +371,6 @@ set_log_level
 实用函数
 --------
 
-aclshmem_global_exit
-^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_global_exit(status: int) -> None
 
    使用指定状态代码执行所有 PE 的全局退出。
@@ -474,9 +378,6 @@ aclshmem_global_exit
    :param status: 退出状态代码
 
    终止 SHMEM 作业中的所有 PE。用于协调的错误处理。
-
-aclshmem_create_tensor
-^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_create_tensor(shape: tuple, dtype: torch.dtype = torch.float32, device_id: int = 0) -> torch.Tensor
 
@@ -501,9 +402,6 @@ aclshmem_create_tensor
 
       # 像使用任何其他 PyTorch 张量一样使用
       tensor.fill_(0.0)
-
-aclshmem_free_tensor
-^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_free_tensor(tensor: torch.Tensor) -> None
 

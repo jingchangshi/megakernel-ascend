@@ -14,9 +14,6 @@ triton_dist.language 接口
 分布式操作
 ----------
 
-wait
-^^^^
-
 .. py:function:: wait(barrierPtrs, numBarriers, scope: str, semantic: str, waitValue: int = 1) -> tensor
 
    等待屏障指针直到满足指定条件。
@@ -35,9 +32,6 @@ wait
       # 使用 acquire 语义等待屏障
       status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
 
-consume_token
-^^^^^^^^^^^^^
-
 .. py:function:: consume_token(value, token) -> tensor or tensor_descriptor
 
    消费一个 token 并将其与值关联，建立顺序依赖关系。
@@ -47,9 +41,6 @@ consume_token
    :returns: 附加了 token 依赖的输入值（类型与输入相同）
 
    此操作用于在分布式流水线中建立顺序约束。返回值保持与输入相同的形状和类型。
-
-rank
-^^^^
 
 .. py:function:: rank(axis: int = -1) -> tensor
 
@@ -65,9 +56,6 @@ rank
       my_rank = tdl.rank()  # 获取全局 rank
       rank_on_axis0 = tdl.rank(axis=0)  # 获取特定轴上的 rank
 
-num_ranks
-^^^^^^^^^
-
 .. py:function:: num_ranks(axis: int = -1) -> tensor
 
    获取系统中的总 rank 数（处理单元数）。
@@ -81,9 +69,6 @@ num_ranks
 
       total_ranks = tdl.num_ranks()  # 获取总 rank 数
       ranks_on_axis0 = tdl.num_ranks(axis=0)  # 获取特定轴上的 rank 数
-
-symm_at
-^^^^^^^
 
 .. py:function:: symm_at(ptr, rank) -> tensor
 
@@ -101,9 +86,6 @@ symm_at
 
       # 获取 rank 1 上的对称地址
       remote_ptr = tdl.symm_at(local_ptr, rank=1)
-
-notify
-^^^^^^
 
 .. py:function:: notify(ptr, rank, signal: int = 1, sig_op: str = "set", comm_scope: str = "inter_node") -> tensor
 
@@ -144,9 +126,6 @@ notify
 
 外部库调用
 ----------
-
-extern_call
-^^^^^^^^^^^
 
 .. py:function:: extern_call(lib_name: str, lib_path: str, args: list, arg_type_symbol_dict: dict, is_pure: bool) -> tensor
 

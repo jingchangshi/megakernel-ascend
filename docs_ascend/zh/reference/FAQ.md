@@ -1,6 +1,8 @@
 # FAQ
 
-> 脱敏说明：文档中的用户名、工号、主机名、IP、PID、内部路径和内部链接均已替换为占位符。示例中的 \<PORT_START>-\<PORT_END>、\<MASTER_PORT> 等参数必须替换为现场可用值。
+本文汇总 Triton-distributed-ascend 使用与开发过程中的常见问题，按类别整理，便于快速查找。
+
+> **说明**：文档内敏感信息已采用占位符处理。所有以`<>`标识的参数，需替换为现场实际可用取值。
 
 ## 端口与地址约定
 
@@ -13,14 +15,11 @@ torchrun --master_port=<MASTER_PORT> --nproc-per-node=<WORLD_SIZE> <SCRIPT> <ARG
 
 如果主机存在多张网卡，应选择所有 rank 均可达的网卡或 IP；不能直接复制日志中的地址。
 
-## 安装构建篇
+## 构建与安装
 
-### clang++ 缺失
+**Q：找不到 `clang++` 编译器**
 
-**问题描述：**
-编译过程中提示找不到 `clang++` 编译器。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 CMake Error at CMakeLists.txt:45 (project):
@@ -36,25 +35,21 @@ is not a full path and was not found in the PATH.
 CMake Error at CMakeLists.txt:45 (project):
 No CMAKE_ASM_COMPILER could be found.
 ```
+**解决方案**：
 
-**解决方案:**  从 LLVM 官网下载对应版本的 clang++ 并配置环境变量：
+从 LLVM 官网下载对应版本的 clang++ 并配置环境变量：
 
 1. 下载地址：<https://github.com/llvm/llvm-project/releases>
 2. 下载对应版本后解压
-3. 配置环境变量：
+3. 配置环境变量，建议将下述命令添加到 `~/.bashrc` 或 `~/.zshrc` 可实现永久生效：
 
-```bash
-export PATH=<LLVM_INSTALL_ROOT>/bin:$PATH
-```
+    ```bash
+    export PATH=<LLVM_INSTALL_ROOT>/bin:$PATH
+    ```
 
-> 建议将上述命令添加到 `~/.bashrc` 或 `~/.zshrc` 中永久生效。
+**Q：启动分布式训练时提示 `torch.distributed.DistNetworkError` 端口占用**
 
-### torch.distributed.DistNetworkError 端口占用
-
-**问题描述：**
-启动分布式训练时出现以下错误：
-
-**报错信息：**
+报错信息如下：
 
 ```text
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/agent/server/api.py", line <LINE>, in _rendezvous
@@ -65,7 +60,8 @@ torch.distributed.DistNetworkError: The server socket has failed to listen on an
 [ERROR] <TIMESTAMP> (PID:<PID>, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
 ```
 
-**解决方案：**
+**解决方案**：
+
 在 `torchrun` 命令中指定其他端口号：
 
 ```bash
@@ -74,12 +70,9 @@ torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 
 或者从部署允许的空闲端口区间（例如 20000-29999）选择任意未被占用的端口。
 
-### No module named 'triton.backends.amd'
+**Q：导入 triton 模块时，报错找不到 `triton.backends.amd` 模块**
 
-**问题描述：**
-导入 triton 模块时报错：
-
-**报错信息：**
+报错信息如下：
 
 ```text
 File "<PYTHON_SITE_PACKAGES>/triton/backends/__init__.py", line <LINE>, in _discover_backends
@@ -89,22 +82,19 @@ File "<PYTHON_STDLIB>/importlib/__init__.py", line <LINE>, in import_module
 ModuleNotFoundError: No module named 'triton.backends.amd'
 [ERROR] <TIMESTAMP> (PID:<PID>, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
 ```
+**原因**：首次安装时可能存在文件夹拷贝不完整的情况。
 
-**解决方案：**
+**解决方案**：
+
 重新执行 triton-dist 的 pip install 安装：
 
 ```bash
 pip install -e .
 ```
 
-> 原因：首次安装时可能存在文件夹拷贝不完整的情况。
+**Q：报错找不到 `bishengir-opt` 工具**
 
-### FileNotFoundError: bishengir-opt
-
-**问题描述：**
-执行命令时提示找不到 `bishengir-opt` 工具。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 File "<PYTHON_PREFIX>/lib/python<PYTHON_VERSION>/subprocess.py", line <LINE>, in _execute_child
@@ -112,21 +102,17 @@ File "<PYTHON_PREFIX>/lib/python<PYTHON_VERSION>/subprocess.py", line <LINE>, in
 FileNotFoundError: [Errno 2] No such file or directory: 'bishengir-opt'
 ```
 
-**解决方案：**
-配置 `bishengir-opt` 所在路径到环境变量：
+**解决方案**：
+
+配置 `bishengir-opt` 所在路径到环境变量，请根据实际安装路径替换占位符。配置示例如下：
 
 ```bash
 export PATH=<ASCEND_NPU_IR_ROOT>/build/bin:$PATH
 ```
 
-> 请根据实际安装路径调整。
+**Q：报错找不到 `hivmc` 工具**
 
-### Cannot find hivmc under $PATH
-
-**问题描述：**
-系统提示找不到 `hivmc` 工具。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 [ERROR][Triton][BEG]-
@@ -139,7 +125,9 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 [ERROR] Failed to run BishengIR pipeline
 ```
 
-**解决方案:** CANN 包版本不对，需从官网下载正确的 CANN 包：
+**解决方案**：
+
+CANN 包版本不对，需从官网下载正确的 CANN 包：
 
 1. 下载地址：<https://www.hiascend.com/developer/download>
 2. 下载并安装 CANN 9.1.0 正式版本
@@ -149,12 +137,9 @@ loc("<TMP_DIR>/kernel.mlir":<LINE>:<COLUMN>): error: External hivmc run fails, r
 source <CANN_ROOT>/set_env.sh
 ```
 
-### Failed to enable listening for the NPU network adapter socket
+**Q：启动时提示「Failed to enable listening for the NPU network adapter socket」**
 
-**问题描述：**
-启动时提示 NPU network adapter socket 无法监听。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 [rank0]: RuntimeError: create_config:build/cMakeFiles/torch_npu.dir/compiler_depend.ts:149 HccL function error: hcclCommInitRootInfoConfig(numRanks, &rootInfo, rank, config, &(comm->hcclcomm_)), error code is 7
@@ -164,41 +149,29 @@ Failed to enable listening for the NPU network adapter socket. Reason: The IP ad
 [rank0]: Solution: Check whether the single-card multi-process scenario is used. If yes, configure the port number using the environment variable HCCL_NPU_SOCKET_PORT_RANGE.
 ```
 
-**原因：**
-NPU socket 端口被其他进程占用。
+**原因**： NPU socket 端口被其他进程占用。
 
-**解决方案 1：**
-查看占用情况：
+**解决方案**：
 
-```bash
-npu-smi info
-```
+- **方案 1（推荐）：** 设置环境变量自动分配端口：
 
-找到占用进程并释放资源。
+  ```bash
+  export HCCL_NPU_SOCKET_PORT_RANGE="auto"
+  ```
 
-**解决方案 2（推荐）：**
-设置环境变量自动分配端口：
+  也可以指定部署允许的端口区间：
 
-```bash
-export HCCL_NPU_SOCKET_PORT_RANGE="auto"
-```
+  ```bash
+  export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
+  ```
 
-也可以指定部署允许的端口区间：
+  实际端口区间以集群网络策略和 CANN 版本为准。所有 rank 应使用一致的端口策略；如果仍然失败，请同时检查监听网卡和残留进程。建议将此命令添加到启动脚本中。
 
-```bash
-export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
-```
+- **方案 2：** 查看设备占用状态，使用 `npu‑smi info` 定位占用资源的进程后释放资源。
 
-> 实际端口区间以集群网络策略和 CANN 版本为准。所有 rank 应使用一致的端口策略；如果仍然失败，请同时检查监听网卡和残留进程。
->
-> 建议将此命令添加到启动脚本中。
+**Q：编译时报错 `'hivm.hir.custom' op operand count mismatch`**
 
-### error: 'hivm.hir.custom' op operand count mismatch
-
-**问题描述：**
-编译时报错 operand count 不匹配。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 [rank0]: subprocess.CalledProcessError: Command ['<CANN_ROOT>/bin/bishengir-opt', '<TMP_DIR>/kernel.mlirbc', '-o', '<TMP_DIR>/kernel.mlir'] returned non-zero exit status 1.
@@ -208,19 +181,17 @@ export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
 <SOURCE_ROOT>/tutorials/ascend/01-ascend-allgather-gemm.py:<LINE>:<COLUMN>: error: 'hivm.hir.custom' op operand count (2) does not match with the total size (0) specified in attribute 'operandSegmentSizes'
 ```
 
-**解决方案：**
+**解决方案**：
+
 AscendNPU-IR 路径配置不正确，重新 source 环境变量：
 
 ```bash
 source <ASCEND_NPU_IR_ROOT>/build/setup.sh
 ```
 
-### unsupport operand type(s) for
+**Q：运行时出现 `unsupport operand type(s) for` 错误**
 
-**问题描述：**
-运行时出现运算符不支持的错误。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 File "<PYTHON_SITE_PACKAGES>/triton_dist/language/extra/language_extra.py", line <LINE>, in <module>
@@ -229,7 +200,8 @@ def rand_tensor(shape, dtype: torch.dtype, device: torch.device = "cuda" if type
 [ERROR] <TIMESTAMP> (PID:<PID>, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
 ```
 
-**解决方案：**
+**解决方案**：
+
 Python 版本过低，建议使用 Python 3.11 或更高版本：
 
 ```bash
@@ -237,12 +209,9 @@ python3.11 -m venv venv
 source venv/bin/activate
 ```
 
-### The following imported targets are referenced, but are missing: LLVMCGData
+**Q：编译时提示 `missing: LLVMCGData`**
 
-**问题描述：**
-编译 triton-distributed-ascend 时提示缺少 LLVMCGData 目标。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 CMake Error at 3rdparty/triton-ascend/third_party/amd/CMakeLists.txt:6 (find_package):
@@ -254,7 +223,8 @@ The following imported targets are referenced, but are missing: LLVMCGData
 Configuring incomplete, errors occurred!
 ```
 
-**解决方案：**
+**解决方案**：
+
 构建残留导致，清理后重新构建：
 
 ```bash
@@ -264,12 +234,10 @@ cmake ..
 make -j$(nproc)
 ```
 
-### 构建 triton_dist 时报错
+**Q：构建 triton_dist 时链接失败**
 
-**问题描述：**
-构建 triton_dist 时链接失败。
 
-**报错信息 1（cmake_args 配置）：**
+**报错信息 1（cmake_args 配置）**：
 
 ```python
 if check_env_flag("TRITON_BUILD_WITH_CLANG_LLD"):
@@ -284,7 +252,7 @@ if check_env_flag("TRITON_BUILD_WITH_CLANG_LLD"):
     ]
 ```
 
-**报错信息 2（链接失败）：**
+**报错信息 2（链接失败日志）**：
 
 ```text
 FAILED: 3rdparty/triton-ascend/test/lib/Proton/libTritonTestProton.a
@@ -292,26 +260,23 @@ FAILED: 3rdparty/triton-ascend/test/lib/Proton/libTritonTestProton.a
 ninja: build stopped: subcommand failed.
 ```
 
-**解决方案：**
+**解决方案**：
 
 1. 删除 build 目录
 2. 在 `setup.py` 的 `cmake_args` 中添加以下链接参数：
 
-```python
-cmake_args = [
-    "-DCMAKE_EXE_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>",
-    "-DCMAKE_SHARED_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>"
-]
-```
+    ```python
+    cmake_args = [
+        "-DCMAKE_EXE_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-L<SYSTEM_LIBRARY_DIR>"
+    ]
+    ```
 
-1. 重新构建
+3. 重新构建
 
-### 创建 conda 环境失败
+**Q：创建 conda 环境报错 channel 损坏**
 
-**问题描述：**
-创建 conda 环境时报错，提示 channel 损坏。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 Channels:
@@ -325,7 +290,7 @@ Use `conda config --show channels` to view your configuration's current state,
 and use `conda config --show-sources` to view config file locations.
 ```
 
-**解决方案：**
+**解决方案**：
 
 1. 移除损坏的 channel：
 
@@ -350,9 +315,9 @@ and use `conda config --show-sources` to view config file locations.
 
 3. 重新创建 conda 环境
 
-## 编译篇
+## 编译
 
-### undefined symbol
+**Q：`test/ascend/test_*.py` 测试通过，但 `tutorials/ascend/01-*.py` 运行时报错 `undefined symbol`**
 
 **问题描述：**
 `test/ascend/test_*.py` 测试通过，但 `tutorials/ascend/01-*.py` 运行时报错，提示找不到符号。
@@ -385,47 +350,39 @@ add_convert_triton_distributed_to_hivm(): incompatible function arguments. The f
 Invoked with: <triton._C.libtriton.ir.pass_manager object at 0xfffcf8f67eb0>
 ```
 
-**背景：**
-自己构建的 `bishengir-compile` 存在兼容性问题。
+**原因**：构建的 `bishengir-compile` 存在兼容性问题。
 
-**解决方案：**
+**解决方案**：
 
-**方案 1（推荐）：**
-使用官方 daily 包，避免自行编译。
+- **方案 1（推荐）：** 使用官方 daily 包，避免自行编译。
+- **方案 2：** 如果必须自行编译，确保满足以下条件：
+    - 构建时添加 `--build-shmem-template` 参数：
 
-**方案 2：**
-如果必须自行编译，确保满足以下条件：
+      ```bash
+      ./build-tools/build.sh \
+        --build-shmem-template \
+        -o ./build \
+        -t \
+        --build-type Release \
+        --apply-patches \
+        --bisheng-compiler=<CANN_ROOT>/bin
+      ```
 
-a. 构建时添加 `--build-shmem-template` 参数：
+    - 确保使用了自己编译的 `bishengir-compile`：
 
-```bash
-./build-tools/build.sh \
-  --build-shmem-template \
-  -o ./build \
-  -t \
-  --build-type Release \
-  --apply-patches \
-  --bisheng-compiler=<CANN_ROOT>/bin
-```
+      ```bash
+      export TRITON_DEBUG=1
+      ```
 
-b. 确保使用了自己编译的 `bishengir-compile`：
+      运行 `.py` 脚本前执行上述命令，可查看实际使用的 `bishengir-compile` 路径。
 
-```bash
-export TRITON_DEBUG=1
-```
+    - 确保自行编译的 `bishengir-compile` 与 `hivmc` 版本兼容。
 
-运行 `.py` 脚本前执行上述命令，可查看实际使用的 `bishengir-compile` 路径。
+## 运行时
 
-c. 确保自行编译的 `bishengir-compile` 与 `hivmc` 版本兼容。
+**Q：运行时出现 `npu function error: device error type 0, error code is 4`**
 
-## 运行时篇
-
-### npu function error: device error type 0, error code is 4
-
-**问题描述：**
-运行时出现 NPU 设备错误。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 [rank1]: File "<PYTHON_SITE_PACKAGES>/torch/distributed/distributed_c10d.py", line <LINE>, in barrier
@@ -433,17 +390,13 @@ c. 确保自行编译的 `bishengir-compile` 与 `hivmc` 版本兼容。
 [rank1]: RuntimeError: create_config: <TORCH_NPU_ROOT>/csrc/distributed/HcCLUtils.cpp:<LINE> NPU function error: device error type 0, error code is 4
 ```
 
-**解决方案：**
-更新到 CANN 9.1.0 正式版本：
+**解决方案**：
 
-参考：对应 CANN 版本的公开发行说明和项目支持矩阵。
+更新到 CANN 9.1.0 正式版本。参考：对应 CANN 版本的公开发行说明和项目支持矩阵。
 
-### 端口占用
+**Q：torchrun 启动时端口被占用**
 
-**问题描述：**
-torch-run 启动时端口被占用。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 File "<PYTHON_SITE_PACKAGES>/torch/distributed/elastic/metrics/api.py", line <LINE>, in wrapper
@@ -456,21 +409,17 @@ torch.distributed.DistNetworkError: The server socket has failed to listen on an
 [ERROR] <TIMESTAMP> (PID:<PID>, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
 ```
 
-**解决方案：**
-在 `torch-run` 命令后添加 `--master_port` 参数指定其他端口：
+**解决方案**：
+
+在 `torchrun` 命令后添加 `--master_port` 参数指定空闲端口。`--master_port` 参数必须紧跟在 `torchrun` 命令之后；端口需要选用部署环境允许的空闲区间，如 20000‑29999。
 
 ```bash
-torch-run --master_port=<FREE_PORT_IN_20000_29999> ...
+torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 ```
 
-> 注意：`--master_port` 参数需紧挨着 `torch-run` 命令添加。端口应从部署允许的空闲区间（例如 20000-29999）中选择。
+**Q：运行时出现掉卡现象，NPU 卡无法正常工作**
 
-### 掉卡
-
-**问题描述：**
-运行时出现掉卡现象，NPU 卡无法正常工作。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 [rank0]: RuntimeError: The Inner error is reported as above. The process exits for this inner error, and the current working operator name is HcclAllreduce.
@@ -480,36 +429,29 @@ torch-run --master_port=<FREE_PORT_IN_20000_29999> ...
 [rank0]: Solution: Check whether the single-card multi-process scenario is used. If yes, configure the port number using the environment variable HCCL_NPU_SOCKET_PORT_RANGE.
 ```
 
-**解决方案 1：**
-设置环境变量自动分配端口：
+**解决方案**：
 
-```bash
-export HCCL_NPU_SOCKET_PORT_RANGE="auto"
-```
+- **方案 1：** 设置环境变量自动分配端口：
 
-也可以显式指定部署允许的端口区间：
+  ```bash
+  export HCCL_NPU_SOCKET_PORT_RANGE="auto"
+  ```
 
-```bash
-export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
-```
+  也可以显式指定部署允许的端口区间。端口区间应符合当前集群网络策略和 CANN 版本要求，并确保未被其他进程占用。
 
-> 端口区间应符合当前集群网络策略和 CANN 版本要求，并确保未被其他进程占用。
+  ```bash
+  export HCCL_NPU_SOCKET_PORT_RANGE="<PORT_START>-<PORT_END>"
+  ```
 
-**解决方案 2：**
-重置 NPU 卡：
+- **方案 2：** 重置 NPU 卡，请将 `${CARD_ID}` 替换为实际卡号。
 
-```bash
-npu-smi set -t reset -i ${CARD_ID} -m 1
-```
+  ```bash
+  npu-smi set -t reset -i ${CARD_ID} -m 1
+  ```
 
-> 将 `${CARD_ID}` 替换为实际的卡号。
+**Q：运行时提示 `AclOpKernelInit failed`**
 
-### AclOpKernelInit failed
-
-**问题描述：**
-运行时提示 AclOpKernelInit 失败。
-
-**报错信息：**
+报错信息如下：
 
 ```text
 <USER>@<HOST> $ HCCL_NPU_SOCKET_PORT_RANGE="auto" torchrun --nproc-per-node=2 <SCRIPT>
@@ -527,30 +469,34 @@ npu-smi set -t reset -i ${CARD_ID} -m 1
 [rank0]: OnesLike ADD_TO_LAUNCHER_LIST_AICORE failed.
 ```
 
-**可能原因：**
+**可能原因**：
 
 1. CANN 未正确安装
-2. 未 source `set_env.sh`
-3. CANN 版本与硬件不匹配（如在 A5 机器上安装了 A3/A2 的 CANN 包）
+2. 未执行 `source set_env.sh` 配置环境。
+3. CANN 版本与硬件不匹配，例如在 Ascend 950PR/Ascend 950DT 设备上安装了 Atlas A3/Atlas A2 系列产品对应的 CANN 安装包。
 
-**解决方案：**
+**解决方案**：
 
-1. 检查 CANN 版本是否与硬件匹配
-2. 确保正确 source 环境脚本：
+1. 检查 CANN 版本是否与硬件匹配。
+2. 确保正确配置环境：
 
-```bash
-source <CANN_ROOT>/set_env.sh
-```
+    ```bash
+    source <CANN_ROOT>/set_env.sh
+    ```
 
-1. 重新安装正确的 CANN 版本
+3. 重新安装适配硬件的 CANN 版本。
 
-## 精度问题篇
+## 问题反馈
 
-## 性能问题篇
+**Q：如何反馈问题？**
 
-## 附录：常用命令速查
+提交问题，请提供关键报错、软件版本、芯片型号、rank数、shape、dtype、复现命令和已尝试方案。
 
-### 环境变量配置
+> **注意**：提交前需剔除敏感信息（例如：用户名、工号、主机名、IP/MAC、PID、内部路径、访问令牌、业务数据）。
+
+## 常用命令速查
+
+### 环境变量配置命令
 
 ```bash
 # clang++ 路径
@@ -585,7 +531,7 @@ torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 pip install -e .
 ```
 
-### 清理重建
+### 清理重建命令
 
 ```bash
 # 清理构建目录
@@ -600,9 +546,3 @@ cmake -DCMAKE_EXE_LINKER_FLAGS="-L<SYSTEM_LIBRARY_DIR>" ..
 # 编译
 make -j$(nproc)
 ```
-
-### 问题反馈
-
-提交问题时请提供脱敏后的关键报错、软件版本、芯片型号、rank 数、shape、dtype、复现命令和已尝试方案。
-
-提交前请删除用户名、工号、主机名、IP/MAC、PID、内部路径、访问令牌和业务数据。

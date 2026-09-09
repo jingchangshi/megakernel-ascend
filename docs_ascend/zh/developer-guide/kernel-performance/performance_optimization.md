@@ -188,7 +188,7 @@ row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d(
 
 ### UDMA 编程
 
-> **适用范围**：目标硬件为 Ascend 950，且 `aclshmem` 以 `data_op_engine_type = ash.OpEngineType.UDMA` 初始化。
+> **适用范围**：目标硬件为 Ascend 950PR/Ascend 950DT，且 `aclshmem` 以 `data_op_engine_type = ash.OpEngineType.UDMA` 初始化。
 
 **使用场景**
 

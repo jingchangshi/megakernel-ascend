@@ -11,9 +11,9 @@ means building from source. Work through this page first, then follow
 
 Triton-distributed-ascend targets Ascend products:
 
-- Atlas A2
-- Atlas A3
-- Ascend 950
+- Ascend 950PR / Ascend 950DT
+- Atlas A3 Training Series Products / Atlas A3 Inference Series Products
+- Atlas A2 Training Series Products / Atlas A2 Inference Series Products
 
 Distributed kernels need at least two NPUs visible to the host, since every tutorial and
 test launches one process per device. A single-device machine is enough to build the
@@ -33,21 +33,26 @@ project, but not to run the communication examples.
 
 ```{note}
 The PyTorch and torch_npu versions must match. A torch_npu release is built against one
-specific PyTorch minor version and will fail to import against any other. The pinned pair
-in `requirements.txt` (torch 2.7.1 with torch-npu 2.7.1.post8) is the combination this
-project is tested with.
+specific PyTorch minor version and will fail to import against any other.
+
+The pinned pair in `requirements.txt` (torch 2.7.1 with torch-npu 2.7.1.post8) is the
+combination this project is tested with.
 ```
 
 ## Install CANN
 
-CANN supplies the Ascend toolkit, the Bisheng compiler used to build AscendNPU-IR, and the
-environment script that every later step sources. Follow the official guide for your OS and
-install mode:
+The Bisheng compiler is a built-in component of CANN and is distributed together with the
+CANN package without a standalone installer. The compiler takes AscendNPU IR as input and,
+after compilation and optimization, outputs executable binaries for Ascend NPUs, providing
+core support for this project's build.
 
-- [CANN Community Edition quick installation](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0)
+Go to the [CANN quick installation](https://www.hiascend.com/cann/download) page and follow
+the instructions to complete the installation.
 
-Install the `toolkit` package, not just the runtime, because the build needs headers and
-the compiler binaries.
+> **Note**: You must install the `toolkit` development package, not just the runtime
+> package. The `toolkit` targets development and compilation scenarios and supports the
+> development and compilation of operators and applications; the runtime package targets
+> inference and deployment scenarios and does not support source compilation.
 
 After installation, source the environment script. The default root is `/usr/local/Ascend`:
 
@@ -55,7 +60,8 @@ After installation, source the environment script. The default root is `/usr/loc
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 ```
 
-This sets `ASCEND_HOME_PATH`, which later build steps rely on. Confirm it is populated:
+This sets `ASCEND_HOME_PATH`, which later build steps rely on. Run the following command to
+verify that the environment variable is set correctly:
 
 ```bash
 echo $ASCEND_HOME_PATH

@@ -217,14 +217,14 @@ pip install dist/shmem-*.whl
 
 `-python_extension` 标志会构建 Python 扩展并在 `dist/` 中生成 wheel 包。
 
-对于昇腾 Ascend 950 硬件，需添加 SOC 类型：
+对于昇腾 Ascend 950PR/Ascend 950DT 硬件，需添加 SOC 类型：
 
 ```bash
 bash scripts/build.sh -python_extension -soc_type Ascend950
 ```
 
 ```{note}
-默认构建面向 Ascend910B 后端，覆盖 A2 和 A3 系列。运行 `bash scripts/build.sh --help`
+默认构建面向 Ascend910B 后端，覆盖 Atlas A3/Atlas A2 系列产品。运行 `bash scripts/build.sh --help`
 可查看其他选项，包括 RDMA 支持。
 ```
 
@@ -247,13 +247,21 @@ pytest python/triton_dist/test/ascend/ -m dist
 
 ## 故障排查
 
-**`ASCEND_HOME_PATH` 为空。** 你没有在当前 shell 中 source `set_env.sh`，或者 CANN 安装在 `/usr/local/Ascend` 以外的位置。调整路径后重新 source。
+- `ASCEND_HOME_PATH` 为空。
 
-**构建时找不到 LLVM。** 你的平台没有兼容的预编译 LLVM。请按[构建 LLVM](#构建-llvm可选) 构建 LLVM 并传入 `LLVM_SYSPATH`。
+  你没有在当前 shell 中 source `set_env.sh`，或者 CANN 安装在 `/usr/local/Ascend` 以外的位置。调整路径后重新 source。
 
-**`import triton_dist` 成功但 kernel 编译失败。** AscendNPU-IR 二进制文件可能不在 `PATH` 中。用 `which` 检查 `AscendNPU-IR/build/bin` 中的某个二进制文件。
+- 构建时找不到 LLVM。
 
-**构建时缺少 torch 或 pybind11。** 你可能丢掉了 `--no-build-isolation`，或者没有运行 `pip install -r requirements.txt`。
+  你的平台没有兼容的预编译 LLVM。请按[构建 LLVM](#构建-llvm可选) 构建 LLVM 并传入 `LLVM_SYSPATH`。
+
+- `import triton_dist` 成功但 kernel 编译失败。
+
+  AscendNPU-IR 二进制文件可能不在 `PATH` 中。用 `which` 检查 `AscendNPU-IR/build/bin` 中的某个二进制文件。
+
+- 构建时缺少 torch 或 pybind11。
+
+  你可能丢掉了 `--no-build-isolation`，或者没有运行 `pip install -r requirements.txt`。
 
 ## 后续步骤
 

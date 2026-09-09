@@ -5,7 +5,7 @@ The Reverse All2All kernel implements the backward direction of the All2All comm
 This document covers two implementation versions:
 
 - **MTE Version** (general purpose, see "MTE Implementation" section): The kernel uses a Producer-Consumer pipeline pattern on Vector Cores, with even Vector Cores acting as Producers (remote cross-card stores via `tl.store` + `dl.symm_at` symmetric address mapping), and odd Vector Cores acting as Consumers (local reads and output writes).
-- **UDMA Optimized Version** (Ascend 950, see "UDMA Optimized Implementation" section): Leverages the new UDMA link on 950 for higher cross-card bandwidth, splitting "cross-card data exchange" and "local data reordering" into two separate phases for respective processing.
+- **UDMA Optimized Version** (Ascend 950PR/Ascend 950DT, see "UDMA Optimized Implementation" section): Leverages the new UDMA link on Ascend 950PR/Ascend 950DT for higher cross-card bandwidth, splitting "cross-card data exchange" and "local data reordering" into two separate phases for respective processing.
 
 ## Reverse All2All Operator Semantics
 
@@ -322,9 +322,9 @@ This block-level layout supports pipelined double buffering: Each buffer slot ho
 - **Dynamic masking**: The kernel uses boundary masks `(offs_s < S)[:, None] & (offs_d < D)[None, :]` to correctly handle non-aligned S and D dimensions, avoiding out-of-bounds reads/writes.
 - **Double buffering**: The Producer-Consumer pattern with `buffer_num=2` allows the Producer to write data for iteration `i+1` while the Consumer reads data from iteration `i`, overlapping the two stages.
 
-## UDMA Optimized Implementation (Ascend 950)
+## UDMA Optimized Implementation (Ascend 950PR/Ascend 950DT)
 
-Ascend 950 introduces UDMA links, which provide higher cross-card bandwidth compared to the original MTE links (`tl.load`/`tl.store` + `dl.symm_at` symmetric address mapping), but UDMA can only be accessed through RMA primitives like `libshmem_device.putmem`/`getmem`. This section covers the UDMA-optimized version of Reverse All2All (EP MoE combine phase) on 950.
+Ascend 950PR/Ascend 950DT introduces UDMA links, which provide higher cross-card bandwidth compared to the original MTE links (`tl.load`/`tl.store` + `dl.symm_at` symmetric address mapping), but UDMA can only be accessed through RMA primitives like `libshmem_device.putmem`/`getmem`. This section covers the UDMA-optimized version of Reverse All2All (EP MoE combine phase) on Ascend 950PR/Ascend 950DT.
 
 Core idea: Split "cross-card data exchange" and "local data reordering" into two phases with different characteristics, handling each with the most suitable link — cross-card bulk transfers are handled by UDMA (one-shot, large blocks, one core per pe), while local data movement (including the special case of "sending to self" which UDMA cannot express) is handled by MTE's fine-grained double-buffered pipeline.
 
@@ -356,7 +356,7 @@ The kernel continues to use the Vector Core-level sub-block programming model (`
 
 ```text
 role A (even sub-blocks, implemented by range(pid, rank_size, ncore) striping): UDMA sender
-  When ncore >= rank_size (common case, e.g., on 950 ncore is much larger than rank_size),
+  When ncore >= rank_size (common case, e.g., on Ascend 950PR/Ascend 950DT ncore is much larger than rank_size),
   this loop is equivalent to cores with pid < rank_size each getting a unique target_rank == pid;
   When ncore < rank_size, the same core may handle multiple target_ranks, but each target_rank
   is still handled by only one core (Constraint 2's one-core-one-pe semantics is guaranteed by stride ncore).

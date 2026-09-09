@@ -14,9 +14,6 @@ SHMEM 设备端接口
 拓扑与团队信息
 --------------
 
-my_pe
-^^^^^
-
 .. py:function:: my_pe() -> int32
 
    获取当前 PE 的处理单元（PE）ID。
@@ -28,9 +25,6 @@ my_pe
    .. code-block:: python
 
       pe_id = shmem.my_pe()
-
-n_pes
-^^^^^
 
 .. py:function:: n_pes() -> int32
 
@@ -44,9 +38,6 @@ n_pes
 
       total_pes = shmem.n_pes()
 
-team_my_pe
-^^^^^^^^^^
-
 .. py:function:: team_my_pe(team: int32) -> int32
 
    获取特定团队内的 PE 编号。
@@ -54,18 +45,12 @@ team_my_pe
    :param team: 团队句柄（int32）
    :returns: int32 —— 指定团队内的 PE 编号
 
-team_n_pes
-^^^^^^^^^^
-
 .. py:function:: team_n_pes(team: int32) -> int32
 
    获取特定团队中的 PE 数量。
 
    :param team: 团队句柄（int32）
    :returns: int32 —— 团队中的 PE 数量
-
-team_translate_pe
-^^^^^^^^^^^^^^^^^
 
 .. py:function:: team_translate_pe(src_team: int32, pe_in_src_team: int32, dest_team: int32) -> int32
 
@@ -79,9 +64,6 @@ team_translate_pe
 远程内存访问（RMA）
 -------------------
 
-remote_ptr
-^^^^^^^^^^
-
 .. py:function:: remote_ptr(local_ptr, pe) -> pointer
 
    获取远程 PE 上对称内存对象的指针。
@@ -91,9 +73,6 @@ remote_ptr
    :returns: 与 local_ptr 类型相同的指针，指向远程 PE 上的对称对象
 
    支持所有数据类型。本地指针必须引用对称内存。
-
-int_p
-^^^^^
 
 .. py:function:: int_p(dest, value: int32, pe: int32) -> void
 
@@ -109,12 +88,9 @@ int_p
 
       shmem.int_p(remote_flag, tl.int32(1), target_pe)
 
-getmem
-^^^^^^
-
 .. py:function:: getmem(dest, source, bytes: uint32, pe: int32) -> void
 
-   从远程内存阻塞获取（读取）操作。
+   从远程内存阻塞获取（read）操作。
 
    :param dest: 本地目标缓冲区指针
    :param source: 远程 PE 上的源指针
@@ -122,9 +98,6 @@ getmem
    :param pe: 源 PE 编号
 
    **支持的类型：** fp16、fp32、int8、int16、int32、int64、uint8、uint16、uint32、uint64、bf16
-
-putmem
-^^^^^^
 
 .. py:function:: putmem(dest, source, bytes: uint32, pe: int32) -> void
 
@@ -137,12 +110,9 @@ putmem
 
    **支持的类型：** fp16、fp32、int8、int16、int32、int64、uint8、uint16、uint32、uint64、bf16
 
-getmem_nbi
-^^^^^^^^^^
-
 .. py:function:: getmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id: int = 0) -> void
 
-   从远程内存非阻塞获取（读取）操作。
+   从远程内存非阻塞获取（read）操作。
 
    :param dest: 本地目标缓冲区指针
    :param source: 远程 PE 上的源指针
@@ -151,9 +121,6 @@ getmem_nbi
    :param qp_id: 队列对 ID（默认：0，当前未使用）
 
    操作可能异步完成。使用 ``quiet()`` 或 ``fence()`` 确保在访问结果前操作完成。
-
-putmem_nbi
-^^^^^^^^^^
 
 .. py:function:: putmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id: int = 0) -> void
 
@@ -169,9 +136,6 @@ putmem_nbi
 
 信号操作
 --------
-
-putmem_signal
-^^^^^^^^^^^^^
 
 .. py:function:: putmem_signal(dest, source, nbytes: uint32, sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
@@ -201,9 +165,6 @@ putmem_signal
       shmem.putmem_signal(remote_buf, local_buf, nbytes, signal_addr,
                           tl.int32(1), ACLSHMEMSignalOp.SET, target_pe)
 
-putmem_signal_nbi
-^^^^^^^^^^^^^^^^^
-
 .. py:function:: putmem_signal_nbi(dest, source, nbytes: uint32, sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
    非阻塞的 put 操作，完成时原子性更新信号。
@@ -218,9 +179,6 @@ putmem_signal_nbi
 
    信号操作在数据传输完成时发生。使用 ``quiet()`` 确保所有非阻塞操作已完成。
 
-signal_op
-^^^^^^^^^
-
 .. py:function:: signal_op(sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
    在远程 PE 上执行原子信号操作，不传输数据。
@@ -229,9 +187,6 @@ signal_op
    :param signal: 要应用的信号值
    :param sig_op: 信号操作（SET 或 ADD）
    :param pe: 目标 PE 编号
-
-signal_wait_until
-^^^^^^^^^^^^^^^^^
 
 .. py:function:: signal_wait_until(sig_addr, cmp_: int32, cmp_val: int32) -> int32
 
@@ -265,26 +220,17 @@ signal_wait_until
 同步
 ----
 
-barrier_all
-^^^^^^^^^^^
-
 .. py:function:: barrier_all() -> void
 
    系统中所有 PE 的全局屏障。
 
    所有 PE 必须调用此操作。执行阻塞直到所有 PE 到达屏障。
 
-barrier_all_vec
-^^^^^^^^^^^^^^^
-
 .. py:function:: barrier_all_vec() -> void
 
    所有 PE 的向量化全局屏障（优化实现）。
 
    昇腾特定的优化屏障实现。语义上等价于 ``barrier_all``，但可能具有更好的性能。
-
-barrier
-^^^^^^^
 
 .. py:function:: barrier(team: int32) -> void
 
@@ -294,26 +240,17 @@ barrier
 
    团队中的所有 PE 必须调用此操作。执行阻塞直到所有团队成员到达屏障。
 
-barrier_vec
-^^^^^^^^^^^
-
 .. py:function:: barrier_vec(team: int32) -> void
 
    向量化团队屏障（优化实现）。
 
    :param team: 团队句柄
 
-quiet
-^^^^^
-
 .. py:function:: quiet() -> void
 
    等待本地 PE 发起的所有未完成 RMA 操作完成。
 
    确保所有先前的非阻塞 put 和 get 操作已完成。不保证远程可见性（使用 ``fence()`` 进行顺序控制）。
-
-fence
-^^^^^
 
 .. py:function:: fence() -> void
 
@@ -358,9 +295,6 @@ RMA 操作支持以下数据类型：
 常量
 ----
 
-ACLSHMEMSignalOp
-^^^^^^^^^^^^^^^^
-
 信号操作的信号操作类型：
 
 .. py:class:: ACLSHMEMSignalOp
@@ -374,9 +308,6 @@ ACLSHMEMSignalOp
       :value: 1
 
       将值加到信号上
-
-ACLSHMEMCmpOp
-^^^^^^^^^^^^^
 
 ``signal_wait_until`` 的比较操作：
 
@@ -411,9 +342,6 @@ ACLSHMEMCmpOp
       :value: 5
 
       小于或等于
-
-ACLSHMEMTeam
-^^^^^^^^^^^^
 
 团队标识符：
 

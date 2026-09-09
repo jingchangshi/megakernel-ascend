@@ -5,7 +5,7 @@ Reverse All2All kernel 实现 EP（Expert Parallel）MoE 模型中反向方向�
 本文档包含两个实现版本：
 
 - **MTE 版本**（通用，见「MTE 实现」一节）：kernel 在 Vector Core 上采用 Producer-Consumer 流水线模式，偶数 Vector Core 充当 Producer（跨卡远程 store，通过 `tl.store` + `dl.symm_at` 对称地址映射），奇数 Vector Core 充当 Consumer（本地读取与输出写入）。
-- **UDMA 优化版本**（Ascend 950，见「UDMA 优化实现」一节）：利用 950 上新增的 UDMA 链路提供更高跨卡带宽，把"跨卡数据交换"与"本地数据重排"拆成两个阶段分别处理。
+- **UDMA 优化版本**（Ascend 950PR/Ascend 950DT，见「UDMA 优化实现」一节）：利用 Ascend 950PR/Ascend 950DT 上新增的 UDMA 链路提供更高跨卡带宽，把"跨卡数据交换"与"本地数据重排"拆成两个阶段分别处理。
 
 ## Reverse All2All 算子语义
 
@@ -322,9 +322,9 @@ Producer 写入远端 rank 对称内存时，H 维 offset 为 `rank * H + h_id`�
 - **动态 mask**：kernel 用边界 mask `(offs_s < S)[:, None] & (offs_d < D)[None, :]` 正确处理非对齐 S 与 D 维，避免越界读/写。
 - **双缓冲**：`buffer_num=2` 的 Producer-Consumer 模式允许 Producer 为迭代 `i+1` 写数据的同时 Consumer 读迭代 `i` 的数据，重叠两阶段。
 
-## UDMA 优化实现（Ascend 950）
+## UDMA 优化实现（Ascend 950PR/Ascend 950DT）
 
-Ascend 950 引入了 UDMA 链路，相比原有 MTE 链路（`tl.load`/`tl.store` + `dl.symm_at` 对称地址映射）能提供更高的跨卡带宽，但 UDMA 只能通过 `libshmem_device.putmem`/`getmem` 这类 RMA 原语访问。本节是 Reverse All2All（EP MoE combine 阶段）在 950 上的 UDMA 优化版本。
+Ascend 950PR/Ascend 950DT 引入了 UDMA 链路，相比原有 MTE 链路（`tl.load`/`tl.store` + `dl.symm_at` 对称地址映射）能提供更高的跨卡带宽，但 UDMA 只能通过 `libshmem_device.putmem`/`getmem` 这类 RMA 原语访问。本节是 Reverse All2All（EP MoE combine 阶段）在 Ascend 950PR/Ascend 950DT 上的 UDMA 优化版本。
 
 核心思路：把"跨卡数据交换"和"本地数据重排"拆成两个性质不同的阶段，分别用最适合的链路处理——跨卡整块传输交给 UDMA（一次性、大块、一核一 pe），本地数据搬运（包括无法用 UDMA 表达的"发给自己"这一特例）留给 MTE 的细粒度双缓冲流水线。
 
@@ -356,7 +356,7 @@ Kernel 沿用 Vector Core 级 sub-block 编程模型（`sub_vec_id()`/`sub_vec_n
 
 ```text
 role A（偶数子块，由 range(pid, rank_size, ncore) 条带化实现）：UDMA 发送者
-  当 ncore >= rank_size（常见情况，如 950 上 ncore 远大于 rank_size）时，
+  当 ncore >= rank_size（常见情况，如 Ascend 950PR/Ascend 950DT 上 ncore 远大于 rank_size）时，
   该循环等价于 pid < rank_size 的核各分到唯一一个 target_rank == pid；
   ncore < rank_size 时同一核可能处理多个 target_rank，但每个 target_rank
   仍只被唯一一个核处理（Constraint 2 的一核一 pe 语义由步长 ncore 保证）。
