@@ -170,7 +170,7 @@ Memory Hierarchy
 Ascend NPUs have a distinct memory hierarchy optimized for AI workloads:
 
 - **Global Memory (GM/HBM)**: Main device memory with high bandwidth
-- **L1 (Unified Buffer/UB)**: Local scratchpad memory for element-wise, reduction, and vector operations. Size: 192 KB on Atlas 800T/I A2 series
+- **L1 (Unified Buffer/UB)**: Local scratchpad memory for element-wise, reduction, and vector operations. Size: 192 KB on Atlas 800T A2/Atlas 800I A2.
 - **Symmetric Memory**: Allocated via ACLSHMEM from Global Memory, accessible across PEs for distributed communication
 
 **Architecture Overview:**
@@ -188,7 +188,7 @@ When using symmetric memory for distributed operations:
 
 **Memory Constraints:**
 
-- UB size is limited (192 KB on A2 series, further reduced with doublebuffer enabled)
+- UB size is limited (192 KB on Atlas A2 Training Series Products / Atlas A2 Inference Series Products, further reduced with doublebuffer enabled)
 - Use tiling to fit data within UB constraints
 
 Synchronization Implementation

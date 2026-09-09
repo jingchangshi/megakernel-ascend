@@ -14,9 +14,6 @@ For more background on the original Triton-distributed project, refer to the `tr
 Distributed Operations
 ----------------------
 
-wait
-^^^^
-
 .. py:function:: wait(barrierPtrs, numBarriers, scope: str, semantic: str, waitValue: int = 1) -> tensor
 
    Wait on barrier pointers until the specified condition is met.
@@ -35,9 +32,6 @@ wait
       # Wait on a barrier with acquire semantics
       status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
 
-consume_token
-^^^^^^^^^^^^^
-
 .. py:function:: consume_token(value, token) -> tensor or tensor_descriptor
 
    Consume a token and associate it with a value, establishing an ordering dependency.
@@ -48,9 +42,6 @@ consume_token
 
    This operation is used to establish ordering constraints in distributed pipelines.
    The returned value maintains the same shape and type as the input.
-
-rank
-^^^^
 
 .. py:function:: rank(axis: int = -1) -> tensor
 
@@ -66,9 +57,6 @@ rank
       my_rank = tdl.rank()  # Get global rank
       rank_on_axis0 = tdl.rank(axis=0)  # Get rank along specific axis
 
-num_ranks
-^^^^^^^^^
-
 .. py:function:: num_ranks(axis: int = -1) -> tensor
 
    Get the total number of ranks (processing elements) in the system.
@@ -82,9 +70,6 @@ num_ranks
 
       total_ranks = tdl.num_ranks()  # Get total number of ranks
       ranks_on_axis0 = tdl.num_ranks(axis=0)  # Get number of ranks along specific axis
-
-symm_at
-^^^^^^^
 
 .. py:function:: symm_at(ptr, rank) -> tensor
 
@@ -102,9 +87,6 @@ symm_at
 
       # Get symmetric address on rank 1
       remote_ptr = tdl.symm_at(local_ptr, rank=1)
-
-notify
-^^^^^^
 
 .. py:function:: notify(ptr, rank, signal: int = 1, sig_op: str = "set", comm_scope: str = "inter_node") -> tensor
 
@@ -145,9 +127,6 @@ notify
 
 External Library Calls
 ----------------------
-
-extern_call
-^^^^^^^^^^^
 
 .. py:function:: extern_call(lib_name: str, lib_path: str, args: list, arg_type_symbol_dict: dict, is_pure: bool) -> tensor
 

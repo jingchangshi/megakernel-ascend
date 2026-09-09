@@ -36,8 +36,8 @@ Key Features
 Architecture
 ------------
 
-- :doc:`architecture` — Distributed architecture design, terminology, compilation pipeline,
-  and communication engine details.
+- :doc:`architecture` — Distributed architecture design, compilation pipeline, and
+  communication engine details.
 
 API Reference
 -------------
@@ -80,10 +80,11 @@ Tutorials & Examples
   practices.
 - :doc:`tutorial/reverse_all2all` — Reverse All2All for EP MoE distributed kernels.
 
-FAQ
----
+Reference
+---------
 
-- :doc:`FAQ` — Frequently asked questions and troubleshooting.
+- :doc:`reference/FAQ` — Frequently asked questions and troubleshooting.
+- :doc:`reference/glossary` — Professional terms and abbreviations used in this document.
 
 .. toctree::
    :maxdepth: 1
@@ -138,7 +139,8 @@ FAQ
 
 .. toctree::
    :maxdepth: 1
-   :caption: FAQ
+   :caption: Reference
    :hidden:
 
-   FAQ
+   reference/FAQ
+   reference/glossary

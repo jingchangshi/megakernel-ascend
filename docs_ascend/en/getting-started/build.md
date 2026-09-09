@@ -230,14 +230,14 @@ pip install dist/shmem-*.whl
 
 The `-python_extension` flag builds the Python extension and produces a wheel in `dist/`.
 
-For Ascend 950 hardware, add the SOC type:
+For Ascend 950PR/Ascend 950DT hardware, add the SOC type:
 
 ```bash
 bash scripts/build.sh -python_extension -soc_type Ascend950
 ```
 
 ```{note}
-The default build targets the Ascend910B backend, which covers the A2 and A3 series.
+The default build targets the Ascend910B backend, which covers the Atlas A3/Atlas A2 series products.
 Run `bash scripts/build.sh --help` to see the other options, including RDMA support.
 ```
 
@@ -261,19 +261,24 @@ memory addressing, put/get) and need at least two NPUs.
 
 ## Troubleshooting
 
-**`ASCEND_HOME_PATH` is empty.** You did not source `set_env.sh` in the current shell, or
-CANN is installed somewhere other than `/usr/local/Ascend`. Adjust the path and source it
-again.
+- `ASCEND_HOME_PATH` is empty.
 
-**Build fails looking for LLVM.** No compatible prebuilt LLVM was found for your platform.
-Build LLVM following the [Build LLVM](#build-llvm-optional) section and pass `LLVM_SYSPATH`.
+  You did not source `set_env.sh` in the current shell, or CANN is installed somewhere other
+  than `/usr/local/Ascend`. Adjust the path and source it again.
 
-**`import triton_dist` succeeds but kernels fail to compile.** The AscendNPU-IR binaries are
-probably not on `PATH`. Confirm with `which` against a binary in
-`AscendNPU-IR/build/bin`.
+- Build fails looking for LLVM.
 
-**Missing torch or pybind11 during the build.** You likely dropped
-`--no-build-isolation`, or `pip install -r requirements.txt` was not run.
+  No compatible prebuilt LLVM was found for your platform. Build LLVM following the
+  [Build LLVM](#build-llvm-optional) section and pass `LLVM_SYSPATH`.
+
+- `import triton_dist` succeeds but kernels fail to compile.
+
+  The AscendNPU-IR binaries are probably not on `PATH`. Confirm with `which` against a binary
+  in `AscendNPU-IR/build/bin`.
+
+- Missing torch or pybind11 during the build.
+
+  You likely dropped `--no-build-isolation`, or `pip install -r requirements.txt` was not run.
 
 ## Next steps
 

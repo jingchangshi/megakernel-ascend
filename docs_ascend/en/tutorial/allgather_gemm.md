@@ -1,8 +1,6 @@
-# AllGather-GEMM (Allgather Gemm)
+# All‑Gather + GEMM Fused Distributed Kernel Implementation
 
 In this section, we will use Triton distribute to write a program that fuses the AllGather and general matrix multiplication operators.
-
-## AllGather + GEMM (Fused Distributed Kernel)
 
 The AllGather+GEMM fused kernel merges the AllGather communication primitive with GEMM computation into a single kernel launch on Ascend NPU, eliminating the intermediate DDR write between the communication phase and computation phase. In the standard decomposed approach, AllGather first collects all ranks' sharded input matrices into DDR to form a complete matrix, which is then read from DDR by a separate GEMM kernel. The fused approach keeps the gathered data in on-chip symmetric memory and feeds it directly into the Cube Engine pipeline, achieving pipeline overlap between allgather and cube computation.
 

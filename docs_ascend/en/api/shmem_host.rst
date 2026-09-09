@@ -22,9 +22,6 @@ For comprehensive ACLSHMEM documentation, refer to the `ACLSHMEM docs <../../../
 Initialization and Finalization
 --------------------------------
 
-aclshmem_init
-^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_init(attributes: InitAttr) -> InitStatus
 
    Initialize the ACLSHMEM runtime with specified attributes.
@@ -44,9 +41,6 @@ aclshmem_init
       attr.mem_size = 1024 * 1024 * 1024  # 1GB symmetric heap
       status = shmem.aclshmem_init(attr)
 
-aclshmem_finalize
-^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_finalize() -> None
 
    Finalize and clean up the ACLSHMEM runtime.
@@ -60,9 +54,6 @@ aclshmem_finalize
 
       # At program end
       shmem.aclshmem_finalize()
-
-aclshmem_init_using_unique_id
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_init_using_unique_id(rank: int, nranks: int, mem_size: int, uid: bytes) -> InitStatus
 
@@ -93,9 +84,6 @@ aclshmem_init_using_unique_id
           rank, nranks, mem_size=1024*1024*1024, uid=uid
       )
 
-aclshmem_get_unique_id
-^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_get_unique_id() -> bytes
 
    Generate a unique ID for coordinating multi-process SHMEM initialization.
@@ -107,9 +95,6 @@ aclshmem_get_unique_id
 
 Memory Management
 -----------------
-
-aclshmem_malloc
-^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_malloc(nbytes: int) -> int
 
@@ -131,9 +116,6 @@ aclshmem_malloc
       if ptr == 0:
           raise RuntimeError("Symmetric memory allocation failed")
 
-aclshmem_free
-^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_free(ptr: int) -> None
 
    Free symmetric memory previously allocated with ``aclshmem_malloc``.
@@ -142,9 +124,6 @@ aclshmem_free
 
    All PEs must free symmetric allocations collectively. Do not free memory that was not allocated
    with ``aclshmem_malloc``.
-
-aclshmem_calloc
-^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_calloc(count: int, size: int) -> int
 
@@ -156,9 +135,6 @@ aclshmem_calloc
 
    Equivalent to ``aclshmem_malloc(count * size)`` followed by zeroing. All PEs must call with
    the same parameters.
-
-aclshmem_align
-^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_align(alignment: int, size: int) -> int
 
@@ -175,9 +151,6 @@ aclshmem_align
       # Allocate 1MB aligned to 4KB boundary
       ptr = shmem.aclshmem_align(4096, 1024 * 1024)
 
-aclshmem_ptr
-^^^^^^^^^^^^
-
 .. py:function:: aclshmem_ptr(local_ptr: int, pe: int) -> int
 
    Get a pointer to a symmetric object on a remote PE (host-accessible).
@@ -189,9 +162,6 @@ aclshmem_ptr
    May return 0 for inter-node remote pointers if direct host access is not supported. Primarily
    useful for intra-node scenarios.
 
-aclshmemx_get_heap_base
-^^^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmemx_get_heap_base() -> int
 
    Get the base address of the symmetric heap.
@@ -201,18 +171,12 @@ aclshmemx_get_heap_base
 PE Information
 --------------
 
-my_pe
-^^^^^
-
 .. py:function:: my_pe() -> int
    :no-index:
 
    Get the PE number of the calling process.
 
    :returns: int — PE number (0 to pe_count()-1)
-
-pe_count
-^^^^^^^^
 
 .. py:function:: pe_count() -> int
 
@@ -222,9 +186,6 @@ pe_count
 
 Host RMA Operations
 -------------------
-
-aclshmem_putmem
-^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_putmem(dest: int, source: int, bytes: int, pe: int) -> None
 
@@ -251,9 +212,6 @@ aclshmem_putmem
       # Put data to PE 1
       shmem.aclshmem_putmem(remote_buf, data.ctypes.data, data.nbytes, pe=1)
 
-aclshmem_getmem
-^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_getmem(dest: int, source: int, bytes: int, pe: int) -> None
 
    Host-side blocking get (read) from remote symmetric memory.
@@ -262,9 +220,6 @@ aclshmem_getmem
    :param source: Source pointer on remote PE
    :param bytes: Number of bytes to transfer
    :param pe: Source PE number
-
-aclshmem_putmem_nbi
-^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_putmem_nbi(dest: int, source: int, bytes: int, pe: int) -> None
 
@@ -278,9 +233,6 @@ aclshmem_putmem_nbi
    Operation may complete asynchronously. Use appropriate synchronization before reusing source
    buffer or assuming remote visibility.
 
-aclshmem_getmem_nbi
-^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_getmem_nbi(dest: int, source: int, bytes: int, pe: int) -> None
 
    Host-side non-blocking get from remote symmetric memory.
@@ -289,9 +241,6 @@ aclshmem_getmem_nbi
    :param source: Source pointer on remote PE
    :param bytes: Number of bytes to transfer
    :param pe: Source PE number
-
-aclshmemx_putmem_signal
-^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmemx_putmem_signal(dest: int, source: int, nbytes: int, sig_addr: int, signal: int, sig_op: int, pe: int) -> None
 
@@ -305,9 +254,6 @@ aclshmemx_putmem_signal
    :param sig_op: Signal operation (SET or ADD)
    :param pe: Target PE number
 
-aclshmemx_putmem_signal_nbi
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmemx_putmem_signal_nbi(dest: int, source: int, nbytes: int, sig_addr: int, signal: int, sig_op: int, pe: int) -> None
 
    Host-side non-blocking put with signal.
@@ -320,9 +266,6 @@ aclshmemx_putmem_signal_nbi
    :param sig_op: Signal operation (SET or ADD)
    :param pe: Target PE number
 
-aclshmem_signal_wait_until
-^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_signal_wait_until(sig_addr: int, cmp: int, cmp_val: int) -> None
 
    Host-side wait on a signal location until a condition is met.
@@ -333,9 +276,6 @@ aclshmem_signal_wait_until
 
 Team Management
 ---------------
-
-team_split_strided
-^^^^^^^^^^^^^^^^^^
 
 .. py:function:: team_split_strided(start: int, stride: int, size: int, parent_team) -> team
 
@@ -356,9 +296,6 @@ team_split_strided
           start=0, stride=2, size=4, parent_team=shmem.SHMEM_TEAM_WORLD
       )
 
-team_split_2d
-^^^^^^^^^^^^^
-
 .. py:function:: team_split_2d(xdim: int, xaxis_teams, ydim: int, yaxis_teams) -> None
 
    Split PEs into 2D grid of teams.
@@ -367,9 +304,6 @@ team_split_2d
    :param xaxis_teams: Output array for X-axis teams
    :param ydim: Size of Y dimension
    :param yaxis_teams: Output array for Y-axis teams
-
-team_translate_pe
-^^^^^^^^^^^^^^^^^
 
 .. py:function:: team_translate_pe(src_team, src_pe: int, dest_team) -> int
    :no-index:
@@ -381,9 +315,6 @@ team_translate_pe
    :param dest_team: Destination team handle
    :returns: int — Corresponding PE number in destination team
 
-team_my_pe
-^^^^^^^^^^
-
 .. py:function:: team_my_pe(team) -> int
    :no-index:
 
@@ -392,9 +323,6 @@ team_my_pe
    :param team: Team handle
    :returns: int — PE number within the team
 
-team_n_pes
-^^^^^^^^^^
-
 .. py:function:: team_n_pes(team) -> int
    :no-index:
 
@@ -402,9 +330,6 @@ team_n_pes
 
    :param team: Team handle
    :returns: int — Number of PEs in the team
-
-team_destroy
-^^^^^^^^^^^^
 
 .. py:function:: team_destroy(team) -> None
 
@@ -417,9 +342,6 @@ team_destroy
 Configuration and Info
 ----------------------
 
-InitAttr
-^^^^^^^^
-
 .. py:class:: InitAttr
 
    Initialization attributes class for configuring ACLSHMEM runtime.
@@ -430,22 +352,13 @@ InitAttr
 
       Size of symmetric heap in bytes
 
-InitStatus
-^^^^^^^^^^
-
 .. py:class:: InitStatus
 
    Status object returned by initialization functions.
 
-OpEngineType
-^^^^^^^^^^^^
-
 .. py:class:: OpEngineType
 
    Enum for operation engine types.
-
-aclshmem_info_get_version
-^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_info_get_version() -> str
 
@@ -453,17 +366,11 @@ aclshmem_info_get_version
 
    :returns: str — Version string
 
-aclshmem_info_get_name
-^^^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_info_get_name() -> str
 
    Get the ACLSHMEM library name.
 
    :returns: str — Library name
-
-set_log_level
-^^^^^^^^^^^^^
 
 .. py:function:: set_log_level(level: int) -> None
 
@@ -474,9 +381,6 @@ set_log_level
 Utility Functions
 -----------------
 
-aclshmem_global_exit
-^^^^^^^^^^^^^^^^^^^^
-
 .. py:function:: aclshmem_global_exit(status: int) -> None
 
    Perform a global exit of all PEs with the specified status code.
@@ -484,9 +388,6 @@ aclshmem_global_exit
    :param status: Exit status code
 
    Terminates all PEs in the SHMEM job. Use for coordinated error handling.
-
-aclshmem_create_tensor
-^^^^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_create_tensor(shape: tuple, dtype: torch.dtype = torch.float32, device_id: int = 0) -> torch.Tensor
 
@@ -511,9 +412,6 @@ aclshmem_create_tensor
 
       # Use like any other PyTorch tensor
       tensor.fill_(0.0)
-
-aclshmem_free_tensor
-^^^^^^^^^^^^^^^^^^^^
 
 .. py:function:: aclshmem_free_tensor(tensor: torch.Tensor) -> None
 

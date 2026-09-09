@@ -107,18 +107,23 @@ wait/notify, symmetric memory addressing, and put/get.
 
 ## Troubleshooting
 
-**Kernel compilation errors.** The AscendNPU-IR binaries are not on `PATH`. Re-export it as
-shown above.
+- Kernel compilation errors.
 
-**`KeyError: 'LOCAL_RANK'`.** The script was run directly with `python`. These tutorials
-must be launched through `torchrun`.
+   The AscendNPU-IR binaries are not on `PATH`. Re-export it as shown above.
 
-**Hangs at startup.** Usually a stale process holding the rendezvous port from a previous
-run, or `--nproc-per-node` set higher than the number of available NPUs. Check for leftover
-processes and confirm your device count.
+- `KeyError: 'LOCAL_RANK'`.
 
-**`aclshmem_init failed`.** shmem could not set up the symmetric heap. Confirm the shmem
-wheel is installed and CANN is sourced in the current shell.
+   The script was run directly with `python`. These tutorials must be launched through `torchrun`.
+
+- Hangs at startup.
+
+   Usually a stale process holding the rendezvous port from a previous run, or `--nproc-per-node`
+   set higher than the number of available NPUs. Check for leftover processes and confirm your device count.
+
+- `aclshmem_init failed`.
+
+   shmem could not set up the symmetric heap. Confirm the shmem wheel is installed and CANN is
+   sourced in the current shell.
 
 ## Next steps
 

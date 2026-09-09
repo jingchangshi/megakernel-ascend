@@ -39,7 +39,7 @@ torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
 
 该教程将 AllGather 与 GEMM 融合。每个 rank 持有形状为 `[M, K]` 的分片 `A_local` 和形状为 `[K, N]` 的完整 `B`，并生成形状为 `[M * world_size, N]` 的 `C`。默认问题规模为 fp16，`M = N = K = 4096`。
 
-该 kernel 没有先聚集所有分片再相乘，而是将两者掩盖：在从 peer 拉取一个 `A` 块时，前一个块已经在进行乘法。掩盖是本项目的核心，也是 kernel 需要对称内存缓冲区而非普通设备 tensor 的原因。
+该 kernel 没有先聚集所有分片再相乘，而是将两者重叠：在从 peer 拉取一个 `A` 块时，前一个块已经在进行乘法。重叠是本项目的核心，也是 kernel 需要对称内存缓冲区而非普通设备 tensor 的原因。
 
 以下结构需要认识，因为每个教程都遵循它：
 
@@ -59,7 +59,7 @@ torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
 
 ## 其他教程
 
-`tutorials/ascend/` 目录涵盖其余原语与掩盖模式：
+`tutorials/ascend/` 目录涵盖其余原语与重叠模式：
 
 | 教程 | 主题 |
 | --- | --- |
@@ -92,13 +92,21 @@ pytest python/triton_dist/test/ascend/ -m dist
 
 ## 故障排查
 
-**Kernel 编译错误。** AscendNPU-IR 二进制文件不在 `PATH` 中。按上面所示重新导出。
+- Kernel 编译错误。
 
-**`KeyError: 'LOCAL_RANK'`。** 脚本直接用 `python` 运行。这些教程必须通过 `torchrun` 启动。
+   AscendNPU-IR 二进制文件不在 `PATH` 中。按上面所示重新导出。
 
-**启动时挂起。** 通常是前次运行的残留进程占用了会合端口，或 `--nproc-per-node` 设置得高于可用 NPU 数量。检查残留进程并确认设备数量。
+- `KeyError: 'LOCAL_RANK'`。
 
-**`aclshmem_init failed`。** shmem 无法设置对称堆。确认 shmem wheel 已安装且当前 shell 已 source CANN。
+   脚本直接用 `python` 运行。这些教程必须通过 `torchrun` 启动。
+
+- 启动时挂起。
+
+   通常是前次运行的残留进程占用了会合端口，或 `--nproc-per-node` 设置得高于可用 NPU 数量。检查残留进程并确认设备数量。
+
+- `aclshmem_init failed`。
+
+   shmem 无法设置对称堆。确认 shmem wheel 已安装且当前 shell 已 source CANN。
 
 ## 后续步骤
 

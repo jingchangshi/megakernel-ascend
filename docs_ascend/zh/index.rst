@@ -2,7 +2,7 @@
 Triton-distributed-ascend 文档
 =========================================
 
-Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 AI 处理器优化的分布式计算框架。它在昇腾 NPU 上实现高效的分布式计算，提供通信原语以及计算通信掩盖优化，面向大规模分布式训练与推理场景。
+Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 AI 处理器优化的分布式计算框架。它在昇腾 NPU 上实现高效的分布式计算，提供通信原语以及计算通信-重叠优化，面向大规模分布式训练与推理场景。
 
 本项目基于 MLIR 的多层抽象能力，将使用 Triton 编写的分布式算子映射到昇腾 AI 处理器上，并暴露细粒度接口用于控制片上内存与流水线同步。
 
@@ -19,21 +19,21 @@ Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 
 --------
 
 - **分布式通信原语** —— AllReduce、AllGather、ReduceScatter、All2All。
-- **计算通信掩盖** —— 通过重叠执行提升吞吐量。
+- **计算通信重叠** —— 通过重叠执行提升吞吐量。
 - **基于 AscendNPU IR 的编译优化** —— 直接利用昇腾硬件特性的优化。
 - **友好的 Python 接口** —— 简洁的 Python API，可集成到现有深度学习框架中。
 
 架构
 ----
 
-- :doc:`architecture` —— 分布式架构设计、术语表、编译流程与通信引擎详解。
+- :doc:`architecture` —— 分布式架构设计、编译流程与通信引擎详解。
 
 API 参考
 --------
 
 API 文档涵盖六个主要部分：
 
-- :doc:`api/triton_dist_semantics` —— 设计理念、语义模型与以块为中心的计算通信掩盖编程模式。
+- :doc:`api/triton_dist_semantics` —— 设计理念、语义模型与以块为中心的计算通信重叠编程模式。
 - :doc:`api/triton_dist_language` —— 用于 Triton kernel 的分布式操作（``wait``、``consume_token``、``rank``、``num_ranks``、``symm_at``、``notify``、``extern_call``）。
 - :doc:`api/shmem_device` —— 在 kernel 内使用的设备端 ACLSHMEM 接口（RMA 操作、信号、屏障与同步）。
 - :doc:`api/shmem_host` —— 用于初始化、内存管理与主机发起通信的主机端 ACLSHMEM 接口。
@@ -58,10 +58,11 @@ API 文档涵盖六个主要部分：
 - :doc:`tutorial/autotune_optimization_example` —— Autotune 示例与优化实践。
 - :doc:`tutorial/reverse_all2all` —— 用于 MoE 分布式 kernel 的反向 All2All。
 
-常见问题
---------
+参考
+----
 
-- :doc:`FAQ` —— 常见问题与故障排除。
+- :doc:`reference/FAQ` —— 常见问题与故障排除。
+- :doc:`reference/glossary` —— 文档涉及的专业术语与缩写定义。
 
 .. toctree::
    :maxdepth: 1
@@ -116,7 +117,8 @@ API 文档涵盖六个主要部分：
 
 .. toctree::
    :maxdepth: 1
-   :caption: 常见问题
+   :caption: 参考
    :hidden:
 
-   FAQ
+   reference/FAQ
+   reference/glossary
