@@ -34,7 +34,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-p", "--platform",
-        default="950",
+        required=True,
         choices=sorted(_PLATFORM_OP_NAME),
         help="Ascend platform: A3 exports Matmul; 950 exports matmulA5",
     )
