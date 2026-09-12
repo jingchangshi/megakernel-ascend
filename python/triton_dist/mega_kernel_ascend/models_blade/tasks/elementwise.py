@@ -5,7 +5,7 @@
 # ``(ios, args, tileid, tilecnt)`` where TD passes ``(task_base_info, scoreboard)``.
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.elementwise import add_compute, add_compute_1D
+from ...kernels.elementwise import add_compute, add_1d_compute
 
 
 def codegen_add(task: OpTask) -> str:
@@ -16,7 +16,7 @@ add_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, B
 
 def codegen_add_1d(task: OpTask) -> str:
     return f"""
-add_compute_1D(ios, args, tileid, tilecnt, BLOCK_N={task.inner_block["BLOCK_N"]})
+add_1d_compute(ios, args, tileid, tilecnt, BLOCK_N={task.inner_block["BLOCK_N"]})
 """
 
 
@@ -25,7 +25,7 @@ registry.register_op(op_type="add", compute=add_compute,
                      tiling_spec_key="add.rows",
                      io_policy=OpIOPolicy(external=True))
 
-registry.register_op(op_type="add_1d", compute=add_compute_1D,
+registry.register_op(op_type="add_1d", compute=add_1d_compute,
                      codegen_func=codegen_add_1d, wire_op_name="Add",
                      tiling_spec_key="add.1d",
                      io_policy=OpIOPolicy(external=True))

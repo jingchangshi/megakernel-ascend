@@ -124,12 +124,11 @@ class MegaKernelLauncher:
 
     def __call__(self, device_id, block_dim, aicpu_block_dim,
                  object_path, graph_path, callback_path, kernel_type=2,
-                 tilegraph_path="", tiling_data=b""):
-        # tilegraph_path defaults to empty so an older caller still launches;
-        # the driver says loudly which path it took.
+                 tilegraph_path="", tiling_data=b"", op_kernel_types=()):
         self.launch(device_id, block_dim, aicpu_block_dim,
                     object_path, graph_path, tilegraph_path,
-                    callback_path, kernel_type, tiling_data)
+                    callback_path, kernel_type, tiling_data,
+                    list(op_kernel_types))
 
 
 class MegaKernelDriver(DriverBase):
