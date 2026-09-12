@@ -16,7 +16,7 @@ BLOCK_N, TILE_N = 256, 512
 
 def check_codegen(builder: ModelBuilder, src: str) -> None:
     resolved = builder.tiling_table()[0]
-    assert f"add_compute_1D(ios, args, tileid, tilecnt, BLOCK_N={BLOCK_N})" in src
+    assert f"add_1d_compute(ios, args, tileid, tilecnt, BLOCK_N={BLOCK_N})" in src
     assert resolved.inner_block == {"BLOCK_N": BLOCK_N}
     assert resolved.tile_geometry == {"TILE_N": TILE_N}
     assert resolved.tilecnt == M * ((N + TILE_N - 1) // TILE_N)

@@ -96,13 +96,17 @@ TRITON_FLAG = 0x100
 
 _BLADE_KERNEL_TYPE = {"aiv": 1, "mix": 2, "aic": 0}
 
-_KERNEL_TYPE_MAP = {
-    "add": 1 | TRITON_FLAG,
-    "matmul": 0 | TRITON_FLAG,
-    "linear": 0 | TRITON_FLAG,
-    "rmsnorm": 1 | TRITON_FLAG,
-    "silu_mul_up": 1 | TRITON_FLAG,
-    "flash_attn": 0 | TRITON_FLAG,
+# Per-op dispatch type for the AICPU manager: base value only (0=aic, 1=aiv,
+# 2=mix); driver.cpp adds TRITON_FLAG.  Ops not listed fall back to the
+# compiled megakernel type.
+_OP_KERNEL_TYPE = {
+    "add": _BLADE_KERNEL_TYPE["aiv"],
+    "add_1d": _BLADE_KERNEL_TYPE["aiv"],
+    "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
+    "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
+    "matmul": _BLADE_KERNEL_TYPE["aic"],
+    "linear": _BLADE_KERNEL_TYPE["aic"],
+    "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
 }
 
 
@@ -1589,7 +1593,7 @@ class ModelBuilder:
             sig = {"ctxData": "i64"}
             compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
                                       target=mega_target(),
-                                      options={'inject_barrier_all': True})
+                                      options={'disable_auto_inject_block_sync': True, 'debug': True})
         finally:
             # The generated DSL is already returned as a string and lives on in
             # ``self._dsl_src``; the file existed only so importlib could load
@@ -1739,6 +1743,14 @@ class ModelBuilder:
 
         driver = MegaKernelDriver()
         launcher = driver.launcher_cls()
+        # op_id == Graph node index == OpGraph op.id, so a list indexed by
+        # sorted op_id lines up with bind_op_handles' op_kernel_types[op.id].
+        op_kernel_types = [
+            _OP_KERNEL_TYPE.get(self._op_table[op_id].op_type, self._blade_kernel_type)
+            for op_id in sorted(self._op_table)
+        ]
+        assert len(op_kernel_types) == len(self._graph._nodes)
+        print(f"[INFO] per-op kernel types: {op_kernel_types}")
         launcher(
             device_id=device_id,
             block_dim=block_dim,
@@ -1749,6 +1761,7 @@ class ModelBuilder:
             callback_path=callback_path,
             tiling_data=tiling_data,
             kernel_type=self._blade_kernel_type,
+            op_kernel_types=op_kernel_types,
         )
 
     def finalize(self) -> None:
