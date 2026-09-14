@@ -28,6 +28,7 @@ from typing import List, Iterable
 import triton
 from triton import TritonError
 from triton.runtime.autotuner import Autotuner, Config
+from triton_dist.utils import current_device_str
 
 
 class _TuningContext:
@@ -58,7 +59,10 @@ class ContextualAutoTuner:
         import torch
         import os
 
-        rank = torch.distributed.get_rank()
+        # dist_print runs for both modes. is_dist=True requires an initialized
+        # process group (same contract as the all_reduce below). is_dist=False
+        # is single-process and must not call get_rank().
+        rank = torch.distributed.get_rank() if self.is_dist else 0
         file = self._log_file.get(rank, None)
         if file is None:
             os.makedirs("./.autotune_logs", exist_ok=True)
@@ -220,8 +224,12 @@ def _contextual_tuning_run(self: Autotuner, *args, **kwargs):
             if ctx_tuner.is_dist:
                 import torch
 
-                times_tensor = torch.tensor(ctx.config_times, device="cuda")
-                torch.distributed.all_reduce(times_tensor, torch.distributed.ReduceOp.MAX)
+                times_tensor = torch.tensor(
+                    ctx.config_times, device=current_device_str()
+                )
+                torch.distributed.all_reduce(
+                    times_tensor, torch.distributed.ReduceOp.MAX
+                )
                 ctx.config_times = times_tensor.tolist()
 
             (self.best_config_id, self.best_config), self.best_time = min(zip(ctx.okay_configs, ctx.config_times),

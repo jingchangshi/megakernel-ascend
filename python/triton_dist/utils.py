@@ -93,6 +93,27 @@ def is_maca():
         return False
 
 
+@functools.lru_cache()
+def torch_device_backend():
+    """Accelerator backend string: ``'npu'`` on Ascend, ``'cuda'`` otherwise.
+
+    CUDA/HIP(MACA) all expose the ``torch.cuda`` API (ROCm/Metax alias it to
+    HIP), so only Ascend needs the ``torch.npu`` branch. Only Ascend is special.
+    """
+    if is_ascend():
+        return "npu"
+    return "cuda"
+
+
+def torch_device_api():
+    """Return ``torch.cuda`` or ``torch.npu`` module for Event/synchronize."""
+    return getattr(torch, torch_device_backend())
+
+
+def current_device_str():
+    return f"{torch_device_backend()}:{torch_device_api().current_device()}"
+
+
 def get_shmem_backend():
     if is_cuda():
         return 'nvshmem'
@@ -103,8 +124,10 @@ def get_shmem_backend():
                              f"Must be 'rocshmem' or 'mori_shmem'. "
                              f"Set via: export TRITON_DIST_SHMEM_BACKEND=<backend>")
         return backend
+    elif is_ascend():
+        return "aclshmem"
     else:
-        raise Exception("either CUDA or HIP platform is supported")
+        raise Exception("either CUDA, HIP or Ascend platform is supported")
 
 
 def is_rocshmem():
@@ -150,9 +173,18 @@ elif is_hip():
 elif is_maca():
     from maca import macart
 elif is_ascend():
-    pass
+    import torch_npu  # noqa: F401  registers torch.npu
+    from .ascend_utils import (  # noqa: F401
+        _npu_smi_index,
+        get_max_gpu_clock_rate_in_khz,
+        get_current_gpu_clock_rate_in_khz,
+        get_aclshmem_home,
+        get_aclshmem_version,
+        get_aclshmem_lib_path,
+        get_aclshmem_hash,
+    )
 else:
-    raise Exception("either CUDA or HIP platform is supported")
+    raise Exception("either CUDA, HIP or Ascend platform is supported")
 
 # Some code from python/flux/util.py in flux project
 
@@ -703,6 +735,8 @@ def get_shmem_version():
             return get_rocshmem_version()
         elif backend == 'mori_shmem':
             return get_mori_version()
+    elif is_ascend():
+        return get_aclshmem_version()
     return "unknown"
 
 
@@ -718,6 +752,8 @@ def get_shmem_hash():
             return get_mori_shmem_hash()
     elif is_maca():
         return get_mxshmem_hash()
+    elif is_ascend():
+        return get_aclshmem_hash()
     return "unknown"
 
 
@@ -908,7 +944,9 @@ def warn_if_cuda_launch_blocking():
 
 
 def barrier_async(pg: torch.distributed.ProcessGroup):
-    x = torch.empty((1, ), device="cuda", dtype=torch.int32, requires_grad=False)
+    x = torch.empty(
+        (1,), device=current_device_str(), dtype=torch.int32, requires_grad=False
+    )
     pg.allreduce(x)
 
 
@@ -919,6 +957,8 @@ _LAST_MAX_CLOCK_RATE_KHz = None
 def get_smi_device_index(device_id):
     if is_cuda():
         return _get_pynvml_device_id(device_id)
+    elif is_ascend():
+        return _npu_smi_index(device_id)
     else:
         return _get_amdsmi_device_index(device_id)
 

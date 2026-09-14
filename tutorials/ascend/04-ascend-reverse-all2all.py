@@ -286,8 +286,10 @@ def run_test_distributed():
         list(range(2040, 2049))  # 2040 to 2048 (9 values)
         + list(range(4088, 4097))  # 4088 to 4096 (9 values)
         + list(range(8184, 8193))  # 8184 to 8192 (9 values)
+        + list(range(32760, 32769))  # 32760 to 32768 (9 values)
+        + list(range(131064, 131073))  # 131064 to 131072 (9 values)
     )
-    H_list = [8, 12, 24, 28, 32, 40, 48, 56]
+    local_h_list = [3, 6, 8, 12, 16, 24, 28, 32, 40, 48, 56]
     D = 128
     warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
     iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
@@ -308,11 +310,11 @@ def run_test_distributed():
     if ret != 0:
         raise ValueError("[ERROR] aclshmem_init failed")
 
-    # Generate 216 shape combinations for full Cartesian sweep testing
-    test_cases = []
-    for s_val in S_ranges:
-        for h_val in H_list:
-            test_cases.append((s_val, h_val))
+    test_cases = [
+        (s_val, h_local)
+        for s_val in S_ranges
+        for h_local in local_h_list
+    ]
 
     total_cases = len(test_cases)
     if pe == 0:
@@ -323,11 +325,14 @@ def run_test_distributed():
 
     # Iterate over all shape combinations for verification
     try:
-        for case_idx, (S, H) in enumerate(test_cases):
+        for case_idx, (S, H_local) in enumerate(test_cases):
             dist.barrier()
+            H_global = H_local * world_size
             if pe == 0:
                 print(
-                    f"\n{BOLD}Test Case {case_idx + 1}/{total_cases}:{RESET} S={S}, H={H}, D={D} (Aligned and Non-aligned shapes)",
+                    f"\n{BOLD}Test Case {case_idx + 1}/{total_cases}:{RESET} "
+                    f"S={S}, H_local={H_local}, H_global={H_global}, D={D} "
+                    "(Aligned and Non-aligned shapes)",
                     flush=True,
                 )
 
@@ -338,21 +343,21 @@ def run_test_distributed():
             COMM_BLOCK_D = 128
             buffer_num = 2
 
-            peer_mem_size = COMM_BLOCK_S * (H * world_size) * D * buffer_num
+            peer_mem_size = COMM_BLOCK_S * H_global * D * buffer_num
             peer_mem = ash.aclshmem_create_tensor(
                 [peer_mem_size],
                 dtype=dtype,
                 device_id=pe,
             )
             signal_mem = ash.aclshmem_create_tensor(
-                [H * world_size * buffer_num * SIGNAL_SLOT_STRIDE],
+                [H_global * buffer_num * SIGNAL_SLOT_STRIDE],
                 dtype=torch.int32,
                 device_id=pe,
             )
             signal_mem.fill_(0)
 
-            A_local = torch.ones([S_total, H, D], dtype=dtype).npu()
-            C_local = torch.zeros([S, H * world_size, D], dtype=dtype).npu()
+            A_local = torch.ones([S_total, H_local, D], dtype=dtype).npu()
+            C_local = torch.zeros([S, H_global, D], dtype=dtype).npu()
 
             C_golden, golden_times = _event_time(
                 lambda: torch_reverse_a2a(A_local, world_size), warmup, iterations
@@ -401,12 +406,15 @@ def run_test_distributed():
                 if pe == rank_id:
                     if all_passed[rank_id].item() == 1:
                         print(
-                            f"  {GREEN}[PASS]{RESET} Rank {pe}: S={S}, H={H} matches golden.",
+                            f"  {GREEN}[PASS]{RESET} Rank {pe}: S={S}, "
+                            f"H_local={H_local}, H_global={H_global} matches golden.",
                             flush=True,
                         )
                     else:
                         print(
-                            f"  {RED}[FAIL]{RESET} Rank {pe}: S={S}, H={H} failed. Details:\n{error_msg}",
+                            f"  {RED}[FAIL]{RESET} Rank {pe}: S={S}, "
+                            f"H_local={H_local}, H_global={H_global} failed. "
+                            f"Details:\n{error_msg}",
                             flush=True,
                         )
                 dist.barrier()
@@ -416,7 +424,10 @@ def run_test_distributed():
             ash.aclshmem_free_tensor(signal_mem)
 
             if any(r.item() == 0 for r in all_passed):
-                raise AssertionError(f"Parameter Sweep failed at case: S={S}, H={H}")
+                raise AssertionError(
+                    f"Parameter Sweep failed at case: S={S}, H_local={H_local}, "
+                    f"H_global={H_global}"
+                )
     finally:
         _ = ash.aclshmem_finalize()
 
@@ -432,5 +443,5 @@ if __name__ == "__main__":
     run_test_distributed()
     if local_pe == 0:
         print(
-            f"\n{GREEN}[SUCCESS]{RESET} All 216 swept shapes have been verified successfully!"
+            f"\n{GREEN}[SUCCESS]{RESET} All requested shapes have been verified successfully!"
         )
