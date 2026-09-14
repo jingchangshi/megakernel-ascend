@@ -41,10 +41,34 @@ import torch
 
 import triton
 import triton_dist
-from triton_dist.utils import (is_cuda, get_nvshmem_hash, get_nvshmem_version, get_rocshmem_hash, get_rocshmem_version,
-                               get_triton_dist_world, get_cpu_info_linux, triton_dist_key, warn_if_cuda_launch_blocking,
-                               get_bool_env, get_int_env, barrier_async, wait_until_max_gpu_clock_or_warning,
-                               get_triton_dist_local_world_size)
+from triton_dist.utils import (
+    is_cuda,
+    is_ascend,
+    torch_device_api,
+    current_device_str,
+    get_nvshmem_hash,
+    get_nvshmem_version,
+    get_rocshmem_hash,
+    get_rocshmem_version,
+    get_aclshmem_hash,
+    get_aclshmem_version,
+    get_triton_dist_world,
+    get_cpu_info_linux,
+    triton_dist_key,
+    warn_if_cuda_launch_blocking,
+    get_bool_env,
+    get_int_env,
+    barrier_async,
+    wait_until_max_gpu_clock_or_warning,
+    get_triton_dist_local_world_size,
+)
+
+if is_ascend():
+    # Triton-Ascend 3.6 moved it to runtime.cache.
+    from triton.runtime.cache import triton_key
+else:
+    # Official Triton keeps this on compiler (original path).
+    from triton.compiler.compiler import triton_key
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -155,6 +179,7 @@ def _torch_dtype_from_str(s: str):
     return {
         "torch.float16": torch.float16,
         "torch.float": torch.float,
+        "torch.float32": torch.float32,
         "torch.bfloat16": torch.bfloat16,
         "torch.float8_e4m3fn": torch.float8_e4m3fn,
         "torch.float8_e5m2": torch.float8_e5m2,
@@ -224,6 +249,23 @@ def get_rocm_extra_args():
     }
 
 
+def _get_torch_npu_version():
+    try:
+        import torch_npu
+
+        return torch_npu.__version__
+    except Exception:
+        return "unknown"
+
+
+def get_ascend_extra_args():
+    return {
+        "aclshmem.version": get_aclshmem_version(),
+        "aclshmem.hash": get_aclshmem_hash(),
+        "torch_npu.version": _get_torch_npu_version(),
+    }
+
+
 @functools.lru_cache()
 def get_deps():
     args = {
@@ -232,12 +274,14 @@ def get_deps():
         # software version
         "torch.version": torch.__version__,
         "triton.version": triton.__version__,
-        "triton.hash": triton.compiler.compiler.triton_key(),
+        "triton.hash": triton_key(),
         "triton_dist.version": get_triton_dist_version(),
         "triton_dist.hash": triton_dist_key(),
     }
     if is_cuda():
         args.update(get_cuda_extra_args())
+    elif is_ascend():
+        args.update(get_ascend_extra_args())
     else:
         args.update(get_rocm_extra_args())
     return args
@@ -253,9 +297,10 @@ def _compare_deps(deps):
 
 
 def get_hardware_info(with_nic):
+    dev_api = torch_device_api()
     hw_info = {
-        "gpu.count": torch.cuda.device_count(),
-        "gpu.name": torch.cuda.get_device_name(),
+        "gpu.count": dev_api.device_count(),
+        "gpu.name": dev_api.get_device_name(),
     }
     if is_cuda():
         from triton_dist.utils import has_fullmesh_nvlink
@@ -432,9 +477,12 @@ class AutoTuner:
             suffix = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         else:
             import time
-            t = torch.tensor([time.time_ns()], device="cuda", dtype=torch.int64)
+
+            t = torch.tensor(
+                [time.time_ns()], device=current_device_str(), dtype=torch.int64
+            )
             pg.broadcast(t, 0)
-            torch.cuda.synchronize()
+            torch_device_api().synchronize()
             suffix = datetime.datetime.fromtimestamp(t.item() / 1e9,
                                                      tz=datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
             suffix = f"{suffix}-rank{pg.rank()}"
@@ -443,6 +491,7 @@ class AutoTuner:
     def tune(self, config_space, autotune_pg, *args, **kwargs):
 
         timings = []
+        dev_api = torch_device_api()  # resolved once; backend is fixed per process
         for config in config_space:
             # this is not so efficient in python. in case CPU bound, do this once.
             merged_args = {**config, **kwargs}
@@ -450,11 +499,12 @@ class AutoTuner:
             def bench_func():
                 self.fn(*args, **merged_args)
 
-            # Benchmarking using torch.cuda.Event for GPU, with a fallback to timeit for CPU.
+            # Benchmarking using the backend-agnostic Event API
+            # (torch.cuda on CUDA/HIP, torch.npu on Ascend), fallback to timeit for CPU.
             try:
                 logger.info(f"tune with config {config}")
-                start_event = torch.cuda.Event(enable_timing=True)
-                end_event = torch.cuda.Event(enable_timing=True)
+                start_event = dev_api.Event(enable_timing=True)
+                end_event = dev_api.Event(enable_timing=True)
 
                 # Warmup runs
                 if autotune_pg:
@@ -472,7 +522,7 @@ class AutoTuner:
                 for _ in range(repeats):
                     bench_func()
                 end_event.record()
-                torch.cuda.synchronize()
+                dev_api.synchronize()
                 elapsed_time = start_event.elapsed_time(end_event) / repeats
                 logger.info(f"Timing for config {config}: {elapsed_time} ms")
                 timings.append((elapsed_time, config))
@@ -485,7 +535,11 @@ class AutoTuner:
         if autotune_pg:
             # collect data and check the max
             barrier_async(autotune_pg)
-            x = torch.tensor([x[0] for x in timings], dtype=torch.float32).cuda()
+            x = torch.tensor(
+                [x[0] for x in timings],
+                dtype=torch.float32,
+                device=current_device_str(),
+            )
             torch.distributed.all_reduce(x, op=torch.distributed.ReduceOp.MAX)
             x = x.cpu().numpy().tolist()
             timings = [(x[i], timings[i][1]) for i in range(len(timings))]
