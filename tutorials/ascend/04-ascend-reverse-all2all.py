@@ -382,7 +382,7 @@ def run_test_distributed():
                 golden_mean = sum(golden_times) / len(golden_times)
                 kernel_mean = sum(kernel_times) / len(kernel_times)
                 print(
-                    f"EVENT_TIMING reverse_all2all S={S} H={H} "
+                    f"EVENT_TIMING reverse_all2all S={S} H={H_global} "
                     f"golden={golden_mean:.4f}ms kernel={kernel_mean:.4f}ms "
                     f"speedup={golden_mean / kernel_mean:.3f}x",
                     flush=True,
