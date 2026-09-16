@@ -60,6 +60,7 @@ struct DevEnv {
     bool cbDataCopied = false;
     bool scoreboardPreCleared = false;
     uint32_t ioTableOffset = 0;
+    uint32_t tilingTableOffset = 0;
 
     int64_t aicDim = 0, aivDim = 0;
     uint32_t devId = 0;
@@ -232,13 +233,23 @@ static int mega_launch_aicore(const DevEnv &env, uint32_t blockDim) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// fill_op_ctx_table (simplified: only io pointers, no nm parsing)
+// fill_op_ctx_table
 // ════════════════════════════════════════════════════════════════════════════
 
+// Per-op slot in the tiling area following the io table; each OpCtx.tiling_offset
+// points at its own slot. Keep in sync with _TILING_SLOTS in model_builder.py.
+#define MEGA_TILING_BYTES_PER_OP 64
+
 static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, AicCtx *ctx,
-                              char *io_start, char *&args_start, size_t ioBytes) {
+                              char *io_start, char *&args_start, size_t ioBytes,
+                              const void *tilingData, size_t tilingBytes) {
     char *ctx_base = reinterpret_cast<char*>(ctx);
     env.ioTableOffset = static_cast<uint32_t>(io_start - ctx_base);
+    env.tilingTableOffset = static_cast<uint32_t>(args_start - ctx_base);
+    if (tilingData) {
+        MK_ASSERT(tilingBytes == opLen * MEGA_TILING_BYTES_PER_OP);
+        MK_ASSERT(args_start + tilingBytes <= ctx_base + MEGA_MAX_AIC_CTX_SIZE);
+    }
     for (size_t i = 0; i < opLen; i++) {
         OpCtx &y = ctx->opCtx[i];
         y.addr = env.aicHdl;
@@ -246,9 +257,15 @@ static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opL
         char *io_ptr = io_start + i * ioBytes;
         memcpy(io_ptr, oh[i].io, ioBytes);
         y.args_offset = static_cast<uint32_t>(io_ptr - ctx_base);
-        y.tiling_offset = static_cast<uint32_t>(args_start - ctx_base);
+        y.tiling_offset = static_cast<uint32_t>(args_start - ctx_base)
+                        + static_cast<uint32_t>(i * MEGA_TILING_BYTES_PER_OP);
         y.type = OP_TYPE_CUBE + (static_cast<uint32_t>(oh[i].kernel_type) & OP_TYPE_MASK);
         y.kernel_type = oh[i].kernel_type;
+        if (tilingData) {
+            memcpy(args_start + i * MEGA_TILING_BYTES_PER_OP,
+                   static_cast<const char*>(tilingData) + i * MEGA_TILING_BYTES_PER_OP,
+                   MEGA_TILING_BYTES_PER_OP);
+        }
     }
     return 0;
 }
@@ -342,7 +359,8 @@ static int setup_cb_data(DevEnv &env, void *cbData, size_t cbDataSize) {
 // ════════════════════════════════════════════════════════════════════════════
 
 static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
-                        const std::string &cbSoName, bool refreshCtx) {
+                        const std::string &cbSoName, bool refreshCtx,
+                        const void *tilingData, size_t tilingBytes) {
     if ((!env.ctxCopied) || refreshCtx) {
         if (!g_aicCopyBuf) {
             aclrtMallocHost(&g_aicCopyBuf, MEGA_MAX_AIC_CTX_SIZE);
@@ -353,11 +371,13 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
         const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
         char *io_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(&ctx->opCtx[opLen]), 8));
         char *args_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(io_start + opLen * ioBytes), 8));
-        int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes);
+        int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes, tilingData, tilingBytes);
         if (ret != 0) return ret;
 
+        size_t copyBytes = static_cast<size_t>(args_start - reinterpret_cast<char *>(ctx));
+        if (tilingData) copyBytes += opLen * MEGA_TILING_BYTES_PER_OP;
         MK_ASSERT(0 == aclrtMemcpyAsync(env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ctx,
-            args_start - reinterpret_cast<char *>(ctx), ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+            copyBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
         env.ctxCopied = true;
     } else {
         const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
@@ -367,6 +387,12 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
         }
         MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.ioTableOffset,
             opLen * ioBytes, io_start, opLen * ioBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        if (tilingData) {
+            char *tiling_dst = static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset;
+            memcpy(tiling_dst, tilingData, tilingBytes);
+            MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.tilingTableOffset,
+                tilingBytes, tiling_dst, tilingBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        }
     }
     return 0;
 }
@@ -428,7 +454,8 @@ static int load_and_launch_callback(DevEnv &env, const std::string &cb, const st
 
 static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
                   const std::string &cb, void *cbData, size_t cbDataSize,
-                  aclrtStream aicpuStream, bool refreshCtx) {
+                  aclrtStream aicpuStream, bool refreshCtx,
+                  const void *tilingData, size_t tilingBytes) {
     int ret;
     const std::string cbSoName = cb + std::to_string(env.devId);
     dump_core_info(env, blockDim);
@@ -439,7 +466,7 @@ static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, 
     }
     ret = setup_cb_data(env, cbData, cbDataSize);
     if (ret != 0) return ret;
-    ret = setup_or_update_ctx(env, oh, opLen, blockDim, cbSoName, refreshCtx);
+    ret = setup_or_update_ctx(env, oh, opLen, blockDim, cbSoName, refreshCtx, tilingData, tilingBytes);
     if (ret != 0) return ret;
     MK_ASSERT(0 == aclrtRecordEvent(env.ev, env.aicStream));
     if (env.cbMap.find(cb) == env.cbMap.end()) {
@@ -788,7 +815,8 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph, int kerne
 
 static int launch(int device_id, int block_dim, int aicpu_block_dim,
                    std::string object_path, std::string graph_path,
-                   std::string callback_path, int kernel_type) {
+                   std::string callback_path, int kernel_type,
+                   const py::bytes &tiling_data) {
     int ret;
     if ((ret = aclrtSetDevice(device_id))) {
         printf("aclrtSetDevice failed: 0x%x\n", ret);
@@ -828,9 +856,17 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
     }
 
     // 5. Init ctx (setup_cb_data + setup_or_update_ctx + load_and_launch_callback)
+    // tiling_data: flat per-op int32 rows (MEGA_TILING_BYTES_PER_OP each), empty = legacy path
+    char *tilingBuf = nullptr;
+    py::ssize_t tilingLen = 0;
+    if (PyBytes_AsStringAndSize(tiling_data.ptr(), &tilingBuf, &tilingLen) != 0) {
+        throw py::error_already_set();
+    }
+    const char *tilingPtr = tilingLen > 0 ? tilingBuf : nullptr;
+    size_t tilingBytes = static_cast<size_t>(tilingLen);
     if ((ret = mega_init_ctx(env, plan.opHandles.data(), plan.opHandles.size(), block_dim,
                       callback_path, plan.serializedCbCtx.data(), plan.serializedCbCtx.size(),
-                      stream, false))) {
+                      stream, false, tilingPtr, tilingBytes))) {
         printf("mega_init_ctx failed: %d\n", ret);
         return ret;
     }
@@ -863,5 +899,6 @@ PYBIND11_MODULE(megakernel_driver, m) {
           py::arg("device_id"), py::arg("block_dim"),
           py::arg("aicpu_block_dim"),
           py::arg("object_path"), py::arg("graph_path"),
-          py::arg("callback_path"), py::arg("kernel_type") = 2);
+          py::arg("callback_path"), py::arg("kernel_type") = 2,
+          py::arg("tiling_data") = py::bytes());
 }
