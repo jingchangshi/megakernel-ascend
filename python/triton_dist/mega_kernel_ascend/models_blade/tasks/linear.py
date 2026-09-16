@@ -7,6 +7,7 @@
 # they are the same kernel family.
 import dataclasses
 from dataclasses import dataclass
+from typing import Optional, Tuple
 
 from triton import cdiv
 
@@ -26,6 +27,8 @@ class LinearConfig(ConfigBase):
     BLOCK_SIZE_N: int = 128
     BLOCK_SIZE_K: int = 128
     NUM_STAGES: int = 4
+    TILE_M: Optional[int] = None
+    TILE_N: Optional[int] = None
 
 
 @dataclass
@@ -85,22 +88,34 @@ def default_tiling_strategy(m, n, l1m_block=64, l1n_block=256):
     return tm, tn, tilesM, tilesN
 
 
-def codegen_linear(task: OpTask) -> str:
+def resolve_tile_sizes(config: LinearConfig) -> Tuple[int, int]:
+    tile_m = config.TILE_M if config.TILE_M is not None else config.BLOCK_SIZE_M
+    tile_n = config.TILE_N if config.TILE_N is not None else config.BLOCK_SIZE_N
+    return tile_m, tile_n
+
+
+def matmul_tile_count(M: int, N: int, config: LinearConfig) -> int:
+    tile_m, tile_n = resolve_tile_sizes(config)
+    return cdiv(M, tile_m) * cdiv(N, tile_n)
+
+
+def _codegen_matmul_call(task: OpTask) -> str:
+    """Shared call-site emitter: every matmul-family op takes the same args."""
     config: LinearConfig = task.config
     a = task.io_tensors[0][0]
     b = task.io_tensors[0][1]
     M, K = a.shape
     _, N = b.shape
 
-    tm, tn, tilesM, tilesN = default_tiling_strategy(M, N)
-
-    code = f"""
+    return f"""
 matmul_compute(ios, args, tileid, tilecnt, M={M}, N={N}, K={K},
-                TM={tm}, TN={tn}, tilesN={tilesN},
                 BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
                 BLOCK_SIZE_K={config.BLOCK_SIZE_K})
 """
-    return code
+
+
+def codegen_linear(task: OpTask) -> str:
+    return _codegen_matmul_call(task)
 
 
 def codegen_matmul(task: OpTask) -> str:
@@ -109,39 +124,19 @@ def codegen_matmul(task: OpTask) -> str:
 
 
 def codegen_mlp_fc1(task: OpTask) -> str:
-    config: MLPFC1Config = task.config
-    code = f"""
-matmul_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
-                BLOCK_SIZE_K={config.BLOCK_SIZE_K})
-"""
-    return code
+    return _codegen_matmul_call(task)
 
 
 def codegen_mlp_fc2(task: OpTask) -> str:
-    config: MLPFC2Config = task.config
-    code = f"""
-matmul_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
-                BLOCK_SIZE_K={config.BLOCK_SIZE_K})
-"""
-    return code
+    return _codegen_matmul_call(task)
 
 
 def codegen_qkv_proj(task: OpTask) -> str:
-    config: LinearConfig = task.config
-    code = f"""
-matmul_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
-                BLOCK_SIZE_K={config.BLOCK_SIZE_K})
-"""
-    return code
+    return _codegen_matmul_call(task)
 
 
 def codegen_o_proj(task: OpTask) -> str:
-    config: LinearConfig = task.config
-    code = f"""
-matmul_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
-                BLOCK_SIZE_K={config.BLOCK_SIZE_K})
-"""
-    return code
+    return _codegen_matmul_call(task)
 
 
 def codegen_matmul_lmhead(task: OpTask) -> str:

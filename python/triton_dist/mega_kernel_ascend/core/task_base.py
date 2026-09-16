@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .config import ConfigBase
 
@@ -24,6 +24,7 @@ class OpTask:
     config: ConfigBase  # kernel config (e.g. BLOCK_SIZE/NUM_STAGES)
     io_tensors: List[List['torch.Tensor']]  # inputs and outputs
     extra_params: Dict[str, Any]
+    tiling: Optional[List[int]] = None
 
     def __str__(self):
         return (f"{self.__class__.__name__}(op_id={self.op_id}, op_type={self.op_type}, "
