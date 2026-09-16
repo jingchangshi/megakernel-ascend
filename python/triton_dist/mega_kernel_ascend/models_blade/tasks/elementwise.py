@@ -14,25 +14,27 @@ from ...core.task_base import OpTask
 from ...kernels.elementwise import add_compute
 
 
-
 @dataclass
 class ElementwiseConfig(ConfigBase):
-    BLOCK_M: int = 32
-    BLOCK_N: int = 256
+    BLOCK_SIZE: int = 1024
 
 
 def elementwise_config_factory(**kwargs) -> ElementwiseConfig:
     return dataclasses.replace(ElementwiseConfig(), **kwargs)
 
 
+def elementwise_tile_count(n_elements: int, config: ElementwiseConfig) -> int:
+    """Tiles emitted for one elementwise op: one tile per BLOCK_SIZE elements."""
+    return cdiv(n_elements, config.BLOCK_SIZE)
+
+
 def codegen_add(task: OpTask) -> str:
     config: ElementwiseConfig = task.config
     lhs = task.io_tensors[0][0]
-    M, N = lhs.shape
-    BLOCK_ROWS = task.extra_params.get("tile_count")
+    n_elements = lhs.numel()
 
     code = f"""
-add_compute(ios, args, tileid, tilecnt, M={M}, N={N}, BLOCK_ROWS={BLOCK_ROWS}, BLOCK_M={config.BLOCK_M}, BLOCK_N={config.BLOCK_N})
+add_compute(ios, args, tileid, tilecnt, n_elements={n_elements}, BLOCK_SIZE={config.BLOCK_SIZE})
 """
     return code
 

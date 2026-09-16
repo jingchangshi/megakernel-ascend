@@ -9,25 +9,43 @@ import triton.language as tl
 
 
 @triton.jit
-def add_compute(ios, args, tileid, tilecnt, M: tl.constexpr, N: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def add_compute(ios, args, tileid, tilecnt, n_elements: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+    """Blade add tile compute, mirroring ``add_task_compute`` on the
+    mega_triton_kernel side: 1D contiguous tiles of BLOCK_SIZE elements."""
     x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
     x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
     out_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
 
-    row_start = tileid * BLOCK_ROWS
-    for i in range(0, BLOCK_ROWS, BLOCK_M):
-        row_offs = row_start + i + tl.arange(0, BLOCK_M)
-        # Bound by this tile's own row window as well as by M: BLOCK_M lanes are
-        # emitted regardless of BLOCK_ROWS, so without the second term a tile
-        # would also rewrite rows owned by the tiles after it.
-        row_mask = (row_offs < M) & (row_offs < row_start + BLOCK_ROWS)
-        for col in range(0, N, BLOCK_N):
-            col_offs = col + tl.arange(0, BLOCK_N)
-            mask = row_mask[:, None] & (col_offs[None, :] < N)
-            offs = row_offs[:, None] * N + col_offs[None, :]
-            x1 = tl.load(x1_ptr + offs, mask=mask)
-            x2 = tl.load(x2_ptr + offs, mask=mask)
-            tl.store(out_ptr + offs, x1 + x2, mask=mask)
+    block_start = tileid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+
+    x = tl.load(x1_ptr + offsets, mask=mask)
+    y = tl.load(x2_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, x + y, mask=mask)
+
+
+@triton.jit
+def add_2d_compute(ios, args, tileid, tilecnt, M: tl.constexpr, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Blade add tile compute, 2D blocks: one tile == one BLOCK_M x BLOCK_N
+    output block, the same mapping ``matmul_compute`` uses. Excess tiles
+    (tileid >= tilecnt) are fully masked out."""
+    x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+    x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+    out_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    pid_m = tileid // num_pid_n
+    pid_n = tileid % num_pid_n
+
+    row_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (row_offs[:, None] < M) & (col_offs[None, :] < N)
+
+    offs = row_offs[:, None] * N + col_offs[None, :]
+    x1 = tl.load(x1_ptr + offs, mask=mask)
+    x2 = tl.load(x2_ptr + offs, mask=mask)
+    tl.store(out_ptr + offs, x1 + x2, mask=mask)
 
 
 @triton.jit

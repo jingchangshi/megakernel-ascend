@@ -119,9 +119,9 @@ class MegaKernelLauncher:
         self.launch = MegaKernelUtils().launch
 
     def __call__(self, device_id, block_dim, aicpu_block_dim,
-                 object_path, graph_path, callback_path, kernel_type=2):
+                 object_path, graph_path, callback_path, kernel_type=2, tiling_data=b""):
         self.launch(device_id, block_dim, aicpu_block_dim,
-                    object_path, graph_path, callback_path, kernel_type)
+                    object_path, graph_path, callback_path, kernel_type, tiling_data)
 
 
 class MegaKernelDriver(DriverBase):
