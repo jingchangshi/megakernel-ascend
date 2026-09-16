@@ -156,6 +156,7 @@ class ModelBuilder:
         extra_params: Optional[Dict[str, Any]] = None,
         config_args: Optional[Dict[str, Any]] = None,
         external: bool = False,
+        tiling: Optional[List[int]] = None,
     ) -> int:
         """Declare the io tensors, append a Graph node, and register its OpTask.
 
@@ -192,6 +193,7 @@ class ModelBuilder:
             config=registry.get_config_factory(op_type)(**(config_args or {})),
             io_tensors=io_tensors,
             extra_params=node_extra_params,
+            tiling=list(tiling) if tiling is not None else None,
         )
         return op_id
 
@@ -210,22 +212,40 @@ class ModelBuilder:
         output: torch.Tensor,
         layer_id: int = 0,
         op_name: str = "add",
-        block_m: int = 32,
-        block_n: int = 256,
+        block_size: int = 1024,
     ) -> int:
         del layer_id
         assert lhs.shape == rhs.shape == output.shape
-        M, _ = lhs.shape
-        num_core = min(M, NUM_CORES)
-        tile_count = (M + num_core - 1) // num_core
+        assert lhs.dtype == rhs.dtype == output.dtype == torch.bfloat16
+        # Match the TD make_add contract: flatten to 1D so the kernel's
+        # contiguous BLOCK_SIZE tiling is valid for any input shape.
+        lhs = lhs.reshape(-1)
+        rhs = rhs.reshape(-1)
+        output = output.reshape(-1)
+        from .tasks.elementwise import ElementwiseConfig, elementwise_tile_count
+        n_elements = lhs.numel()
         return self._register_op(
             "add",
             [[lhs, rhs], [output]],
             wire_op_name=op_name,
-            config_args={"BLOCK_M": block_m, "BLOCK_N": block_n},
+            config_args={"BLOCK_SIZE": block_size},
             external=True,
-            extra_params={"tile_count": tile_count},
+            extra_params={
+                "opgraph_omit_attrs": False,
+                "tile_count": elementwise_tile_count(n_elements, ElementwiseConfig(BLOCK_SIZE=block_size)),
+            },
         )
+
+    def _matmul_tiling(self, op_type: str, M: int, N: int,
+                       config_args: Optional[Dict[str, Any]] = None):
+        """Resolve the TILE grid for a matmul-family op.
+        """
+        from .tasks.linear import resolve_tile_sizes
+        config = registry.get_config_factory(op_type)(**(config_args or {}))
+        tile_m, tile_n = resolve_tile_sizes(config)
+        grid_m = (M + tile_m - 1) // tile_m
+        grid_n = (N + tile_n - 1) // tile_n
+        return [tile_m, tile_n], grid_m * grid_n
 
     def make_matmul(
         self,
@@ -234,22 +254,24 @@ class ModelBuilder:
         output: torch.Tensor,
         layer_id: int = 0,
         op_name: Optional[str] = None,
+        config_args: Optional[Dict[str, Any]] = None,
     ) -> int:
         del layer_id
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
         assert output.shape[0] == a.shape[0] and output.shape[1] == b.shape[1]
-        M, _ = a.shape
+        M, K = a.shape
         _, N = b.shape
-        from .tasks.linear import default_tiling_strategy
-        _, _, tilesM, tilesN = default_tiling_strategy(M, N)
+        tiling, tile_count = self._matmul_tiling("Matmul", M, N, config_args)
         return self._register_op(
             "Matmul",
             [[a, b], [output]],
             wire_op_name=self._default_matmul_wire_name(op_name),
             weight_input_indices={1},
             external=True,
-            extra_params={"tile_count": tilesM * tilesN},
+            extra_params={"tile_count": tile_count},
+            config_args=config_args,
+            tiling=tiling,
         )
 
     def make_linear(
@@ -264,11 +286,14 @@ class ModelBuilder:
         M, K = input.shape
         N, wK = weight.shape
         assert K == wK and output.shape == (M, N)
+        tiling, tile_count = self._matmul_tiling("linear", M, N)
         return self._register_op(
             "linear",
             [[input, weight], [output]],
             wire_op_name=self._default_matmul_wire_name(),
             weight_input_indices={1},
+            extra_params={"tile_count": tile_count},
+            tiling=tiling,
         )
 
     def _make_fc(
@@ -284,11 +309,14 @@ class ModelBuilder:
         M, K = input.shape
         N, wK = weight.shape
         assert K == wK and output.shape == (M, N)
+        tiling, tile_count = self._matmul_tiling(op_type, M, N)
         return self._register_op(
             op_type,
             [[input, weight], [output]],
             wire_op_name=self._default_matmul_wire_name(),
             weight_input_indices={1},
+            extra_params={"tile_count": tile_count},
+            tiling=tiling,
         )
 
     def make_fc1(self, input, weight, output, layer_id: int = 0) -> int:
@@ -444,6 +472,27 @@ class ModelBuilder:
         )
 
     # ---------------------------------------------------------- compile / run
+    # int32 slots per op in the driver tiling area; keep in sync with
+    # MEGA_TILING_BYTES_PER_OP in driver.cpp (16 * 4 == 64).
+    _TILING_SLOTS = 16
+
+    def _pack_tiling_data(self) -> bytes:
+        """Pack per-op tiling rows (OpTask.tiling) into the flat bytes blob the
+        driver memcpy's into each OpCtx.tiling_offset slot. Ops without tiling
+        get a zeroed slot so every row has the same fixed width."""
+        import struct
+        rows = []
+        for op_id in range(len(self._op_table)):
+            t = list(self._op_table[op_id].tiling or [])
+            if len(t) > self._TILING_SLOTS:
+                raise ValueError(
+                    f"op {op_id} ({self._op_table[op_id].op_type}) tiling has "
+                    f"{len(t)} entries, max is {self._TILING_SLOTS}")
+            rows.append(t + [0] * (self._TILING_SLOTS - len(t)))
+        if not rows:
+            return b""
+        return b"".join(struct.pack(f"<{self._TILING_SLOTS}i", *row) for row in rows)
+
     def build_opgraph(self) -> bytes:
         from triton_dist.mega_triton_kernel.core.op_graph import (
             build_opgraph_from_graph,
@@ -515,4 +564,5 @@ class ModelBuilder:
             graph_path=graph_path,
             callback_path=callback_path,
             kernel_type=self._blade_kernel_type,
+            tiling_data=self._pack_tiling_data(),
         )

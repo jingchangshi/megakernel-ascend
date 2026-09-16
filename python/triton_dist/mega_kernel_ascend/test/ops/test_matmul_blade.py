@@ -7,11 +7,10 @@ import os
 import torch
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-from triton_dist.mega_kernel_ascend.models_blade.tasks.linear import default_tiling_strategy
+from triton_dist.mega_kernel_ascend.models_blade.tasks.linear import LinearConfig, matmul_tile_count
 
 
 def main():
-    os.environ["TRITON_MEGAKERNEL"] = "1"
     device_id = 0
     torch.npu.set_device(device_id)
 
@@ -26,9 +25,7 @@ def main():
     builder.compile()
     print(builder._dsl_src)
 
-    _, _, tilesM, tilesN = default_tiling_strategy(M, N)
-    block_dim = tilesM * tilesN
-    print(f"[INFO] block_dim={block_dim} (tilesM={tilesM}, tilesN={tilesN})")
+    block_dim = min(24, matmul_tile_count(M, N, LinearConfig()))
     builder.run(device_id=device_id, block_dim=block_dim)
 
     # torch reference

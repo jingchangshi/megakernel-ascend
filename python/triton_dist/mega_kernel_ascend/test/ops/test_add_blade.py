@@ -27,13 +27,16 @@ def main():
     builder.make_add(lhs, rhs, out)
     builder.compile()
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in builder._dsl_src
-    assert f"add_compute(ios, args, tileid, tilecnt, M={M}, N={N}, BLOCK_ROWS={(M+23)//24}, BLOCK_M=32, BLOCK_N=256)" in builder._dsl_src
+    n_elements = M * N
+    n_tiles = (n_elements + 1023) // 1024
+    assert (f"add_compute(ios, args, tileid, tilecnt, n_elements={n_elements}, "
+            f"BLOCK_SIZE=1024)") in builder._dsl_src
     assert "if op_id == 0:" in builder._dsl_src
 
-    print(f"[OK] megakernel add codegen registered add_compute ({M}x{N}, bf16)")
+    print(f"[OK] megakernel add codegen registered add_compute ({M}x{N}, bf16, {n_tiles} tiles)")
     print(builder._dsl_src)
 
-    builder.run(device_id=device_id)
+    builder.run(device_id=device_id, block_dim=min(24, n_tiles))
 
     # torch reference
     add_out_ref = lhs + rhs
