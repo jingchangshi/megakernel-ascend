@@ -3,9 +3,12 @@
 # Blade elementwise codegen, laid out like ``mega_triton_kernel.tasks.elementwise``.
 # Only the call site differs: blade passes the megakernel locals
 # ``(ios, args, tileid, tilecnt)`` where TD passes ``(task_base_info, scoreboard)``.
+import torch
+
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.elementwise import add_compute, add_1d_compute
+from ...kernels.elementwise import (
+    abs_compute, add_compute, add_1d_compute, concat_d_compute)
 
 
 def codegen_add(task: OpTask) -> str:
@@ -20,6 +23,22 @@ add_1d_compute(ios, args, tileid, tilecnt, BLOCK_N={task.inner_block["BLOCK_N"]}
 """
 
 
+def codegen_abs(task: OpTask) -> str:
+    """Emit row-tiled abs using the dtype selected by the input tensor."""
+    dtype_map = {torch.int32: "tl.int32", torch.float32: "tl.float32"}
+    input_tensor = task.io_tensors[0][0]
+    return f"""
+abs_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]}, DTYPE={dtype_map[input_tensor.dtype]})
+"""
+
+
+def codegen_concat_d(task: OpTask) -> str:
+    """Emit row-tiled BF16 column concatenation."""
+    return f"""
+concat_d_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]})
+"""
+
+
 registry.register_op(op_type="add", compute=add_compute,
                      codegen_func=codegen_add, wire_op_name="Add",
                      tiling_spec_key="add.rows",
@@ -28,4 +47,14 @@ registry.register_op(op_type="add", compute=add_compute,
 registry.register_op(op_type="add_1d", compute=add_1d_compute,
                      codegen_func=codegen_add_1d, wire_op_name="Add",
                      tiling_spec_key="add.1d",
+                     io_policy=OpIOPolicy(external=True))
+
+registry.register_op(op_type="abs", compute=abs_compute,
+                     codegen_func=codegen_abs, wire_op_name="Abs",
+                     tiling_spec_key="add.rows",
+                     io_policy=OpIOPolicy(external=True))
+
+registry.register_op(op_type="concat_d", compute=concat_d_compute,
+                     codegen_func=codegen_concat_d, wire_op_name="ConcatD",
+                     tiling_spec_key="concat_d.rows",
                      io_policy=OpIOPolicy(external=True))

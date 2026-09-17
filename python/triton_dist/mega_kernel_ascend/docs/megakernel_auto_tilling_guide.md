@@ -303,6 +303,9 @@ contract 不负责“选哪个值”。插件负责生成/接受 selection，并
 | 1D elementwise | `BLOCK_N` | `TILE_N` | `N, TILE_N` | leading rows × `ceil(N / TILE_N)` |
 | row elementwise | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
 | add + RMS norm | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
+| row argmax | `BLOCK_N` | `TILE_ROWS` | `BATCH, VOCAB_SIZE, TILE_ROWS` | `ceil(BATCH / TILE_ROWS)` |
+| row cumsum | `BLOCK_N` | `TILE_ROWS` | `ROWS, N, TILE_ROWS` | `ceil(ROWS / TILE_ROWS)` |
+| row concat | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N1, N2, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
 | MN matmul | `BLOCK_SIZE_M/N/K` | `TILE_M, TILE_N` | `M, N, K, TILE_M, TILE_N, NUM_TILES_N` | `ceil(M/TILE_M) × ceil(N/TILE_N)` |
 | N-only matmul | `BLOCK_SIZE_M/N/K` | `TILE_N` | 与 MN matmul 相同；`TILE_M=M` 由 shape 推导 | `ceil(N / TILE_N)` |
 
@@ -321,8 +324,12 @@ row 类算子中，`TILE_ROWS` 是一个 tile 覆盖的外层行数，`BLOCK_M/B
 | `add` | `add.rows` | 二维 row elementwise |
 | `add_1d` | `add.1d` | 最后一维切分的 1D elementwise |
 | `equal_scalar_1d` | `equal.1d` | 最后一维切分的 1D equal |
+| `abs` | `add.rows` | 与 add 相同的二维 row elementwise 调度 |
+| `concat_d` | `concat_d.rows` | 两个输入列宽均为 runtime shape 的 row copy |
 | `silu_mul_up` | `silu_mul_up.rows` | row elementwise，输入最后一维由 gate/up 两半组成 |
 | `add_rms_norm` | `add_rms_norm.rows` | row reduction |
+| `arg_max_v2` | `arg_max_v2.rows` | 按 batch row 切分，词表宽度通过 runtime args 传入 |
+| `cumsum` | `cumsum.rows` | 合并前导维度为 rows，沿最后一维逐行 scan |
 | `Matmul`, `matmulA5` | `matmul.mn.kn` | B 为 `[K, N]`，MN tile-id 分解 |
 | `linear`, `qkv_proj`, `o_proj` | `matmul.mn.nk` | weight 为 `[N, K]`，MN tile-id 分解 |
 | `mlp_fc1` | `matmul.mn.nk.fc1` | FC1 专用 compiled block，weight 为 `[N, K]` |
