@@ -6,7 +6,7 @@
 
 ## 🎯 项目介绍
 
-Triton-distributed-ascend 是基于 Triton 语言扩展的分布式计算框架，专门为昇腾（Ascend）AI处理器优化。该项目提供了在昇腾NPU上进行高效分布式计算的能力，支持多种通信原语和计算-通信重叠优化，旨在提升大规模分布式训练和推理的性能。
+Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 AI 处理器优化的分布式计算框架。该项目提供了在昇腾NPU上进行高效分布式计算的能力，支持多种通信原语和计算-通信重叠优化，旨在提升大规模分布式训练和推理的性能。
 
 该项目利用 MLIR（Multi-Level Intermediate Representation）的多级抽象能力，为昇腾硬件提供完备的表达能力。通过编译优化，将 Triton 语言编写的分布式算子高效映射到昇腾AI处理器，同时提供细粒度的性能控制接口，支持对片上内存、流水同步等进行精准控制。
 
@@ -32,7 +32,7 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 ├── include               // 头文件
 ├── lib                   // 库文件
 │   ├── Conversion        // 转换层实现
-│   │   └── TritonDistributedToFunc
+│   │   └── TritonDistributedToHIVM
 │   │       └── ASCEND   // 昇腾后端转换
 ├── python                // Python 绑定和接口
 │   └── triton_dist       // 主要 Python 模块
@@ -70,7 +70,7 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 
 ### 1. CANN 包安装
 
-参考 [快速安装 CANN](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0)，要求CANN >= 8.5.0
+参考 [快速安装 CANN](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0)，要求CANN >= 9.1.0
 
 
 ### 2. 其他软件依赖
@@ -202,11 +202,11 @@ pip install dist/shmem-xxx.whl
 ## 运行Triton-distributed示例
 
 ```bash
-   # 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
-   source /usr/local/Ascend/ascend-toolkit/set_env.sh
-   export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
-   # 运行tutorials示例：
-   torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
+# 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
+# 运行tutorials示例：
+torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
 ```
 
 ## 🤝 贡献指南
@@ -236,8 +236,8 @@ pip install dist/shmem-xxx.whl
 
 如有问题或建议，请通过以下方式联系：
 
-- 提交 [Issue](https://github.com/Ascend/Triton-distributed-ascend/issues)
-- 提交 [Pull Request](https://github.com/Ascend/Triton-distributed-ascend/pulls)
+- 提交 [Issue](https://gitcode.com/Ascend/Triton-distributed-ascend/issues)
+- 提交 [Pull Request](https://gitcode.com/Ascend/Triton-distributed-ascend/pulls)
 
 ## 🙏 致谢
 

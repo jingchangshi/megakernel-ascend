@@ -32,7 +32,7 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 ├── include               // Header files
 ├── lib                   // Libraries
 │   ├── Conversion        // Conversion layer implementation
-│   │   └── TritonDistributedToFunc
+│   │   └── TritonDistributedToHIVM
 │   │       └── ASCEND   // Ascend backend conversion
 ├── python                // Python bindings and interfaces
 │   └── triton_dist       // Main Python module
@@ -70,7 +70,7 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 
 ### 1. Install CANN
 
-See [Quick CANN Installation](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0). CANN >= 8.5.0 is required.
+See [Quick CANN Installation](https://www.hiascend.com/developer/download/community/result?module=cann&cann=9.1.0). CANN >= 9.1.0 is required.
 
 
 ### 2. Install Other Software Dependencies
@@ -179,7 +179,7 @@ TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRIT
 ### 5. Build and Install AscendNPU-IR
 
 ```bash
-# Set the CANN environment variables (using the default installation path as example)
+# Set the CANN environment variables (using the default installation path as an example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone https://gitcode.com/Ascend/AscendNPU-IR.git
 cd AscendNPU-IR
@@ -191,7 +191,7 @@ mkdir build
 ### 6. Build and Install shmem
 
 ```bash
-# Set the CANN environment variables (using the default installation path as example)
+# Set the CANN environment variables (using the default installation path as an example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 cd Triton-distributed-ascend/3rdparty/shmem/
 # Build shmem. To build for A5, additionally pass `-soc_type Ascend950`.
@@ -237,8 +237,8 @@ Community contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for 
 
 For questions or suggestions:
 
-- Submit an [Issue](https://github.com/Ascend/Triton-distributed-ascend/issues)
-- Submit a [Pull Request](https://github.com/Ascend/Triton-distributed-ascend/pulls)
+- Submit an [Issue](https://gitcode.com/Ascend/Triton-distributed-ascend/issues)
+- Submit a [Pull Request](https://gitcode.com/Ascend/Triton-distributed-ascend/pulls)
 
 ## 🙏 Acknowledgments
 

@@ -120,13 +120,12 @@ Reference
    :caption: Developer Guide
    :hidden:
 
-   developer-guide/kernel_debugging
-   developer-guide/environment_variable
-   developer-guide/kernel-debugging/precision
    developer-guide/kernel-development/td_kernel_dev
+   developer-guide/environment_variable
+   developer-guide/kernel_debugging
+   developer-guide/kernel-debugging/precision
    developer-guide/kernel-performance/performance_optimization
    developer-guide/kernel-performance/operator_performance_testing_and_tuning_autotune_guide
-   developer-guide/kernel-performance/profiling
 
 .. toctree::
    :maxdepth: 1
