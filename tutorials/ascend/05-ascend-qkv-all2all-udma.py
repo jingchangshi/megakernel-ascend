@@ -17,15 +17,12 @@ contiguous payload per target PE in each buffer::
 The ordinary-GM output uses the same combined ``(rank_size*S, 3*H, D)``
 layout as Torch Golden.  Its Q/K/V results are zero-copy views of that tensor.
 
-This standalone entry point times the Golden and UDMA benchmark loops with
-``torch.npu.Event(enable_timing=True)`` and prints a per-case speedup summary.
-The harness ordering is Golden warmup/iterations first, UDMA warmup/iterations
-second, then one accuracy check.  Defaults are
-warmup=5, iterations=50, overridable through ``ASCEND_PROFILE_WARMUP`` and
-``ASCEND_PROFILE_ITERS``.  This s32k variant also sweeps 32768/131072 sequence
-lengths in addition to the original 2k/4k/8k cases.  The remote UDMA read is
-batched into ``MAX_GET_BYTES`` chunks instead of one ``getmem`` per S-block,
-which is the main fix for the large-S/small-H slowdown.
+This standalone entry point runs the Golden reference and the UDMA kernel once
+per swept shape and checks accuracy.  Event timing for this example lives in
+``perf/05-ascend-qkv-all2all-udma.py``.  This s32k variant also sweeps
+32768/131072 sequence lengths in addition to the original 2k/4k/8k cases.  The
+remote UDMA read is batched into ``MAX_GET_BYTES`` chunks instead of one
+``getmem`` per S-block, which is the main fix for the large-S/small-H slowdown.
 """
 
 import math
@@ -60,7 +57,6 @@ if COMM_HEAD_GROUP_OVERRIDE not in (0, 1, 2):
     raise ValueError("QKV_UDMA_HEAD_GROUP must be 0 (auto), 1, or 2")
 GREEN = "\033[92m"
 RED = "\033[91m"
-CYAN = "\033[96m"
 RESET = "\033[0m"
 
 
@@ -612,13 +608,6 @@ def _parse_int_list(name, default_values):
     return values
 
 
-def _summarize_times(events_ms):
-    """Return (mean, min) over a list of per-iteration elapsed-ms values."""
-    if not events_ms:
-        return 0.0, 0.0
-    return sum(events_ms) / len(events_ms), min(events_ms)
-
-
 def _check_accuracy(
     q,
     q_golden,
@@ -663,57 +652,8 @@ def _check_accuracy(
         raise AssertionError("UDMA QKV output does not match Torch Golden")
 
 
-def _event_time_golden(q, k, v, rank_size, warmup, bench_iters):
-    """Warm up then time the Torch Golden reference with npu events."""
-    for _ in range(warmup):
-        torch.npu.synchronize()
-        dist.barrier()
-        _ = qkv_fuse_a2a_golden(q, k, v, rank_size)
-        torch.npu.synchronize()
-        del _
-        dist.barrier()
-
-    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    q_golden = k_golden = v_golden = None
-    for i in range(bench_iters):
-        dist.barrier()
-        torch.npu.synchronize()
-        start_events[i].record()
-        q_golden, k_golden, v_golden = qkv_fuse_a2a_golden(q, k, v, rank_size)
-        end_events[i].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    times_ms = [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
-    return q_golden, k_golden, v_golden, times_ms
-
-
-def _event_time_udma(udma_call, warmup, bench_iters):
-    """Warm up then time the UDMA launcher with npu events."""
-    for _ in range(warmup):
-        torch.npu.synchronize()
-        dist.barrier()
-        udma_call()
-        torch.npu.synchronize()
-        dist.barrier()
-
-    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    for i in range(bench_iters):
-        dist.barrier()
-        torch.npu.synchronize()
-        start_events[i].record()
-        udma_call()
-        end_events[i].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    return [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
-
-
 def run_hccl_benchmark():
-    """Time Golden and UDMA with torch.npu.Event and print the speedup."""
+    """Run Golden and UDMA per shape and check accuracy."""
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl")
@@ -722,11 +662,6 @@ def run_hccl_benchmark():
     device = torch.device(f"npu:{local_rank}")
 
     # Same knobs and defaults as 05-ascend-qkv-all2all.py.
-    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
-    bench_iters = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
-    if warmup < 0 or bench_iters <= 0:
-        raise ValueError("warmup must be non-negative and iterations positive")
-
     default_sequence_lengths = (
         list(range(2040, 2049))
         + list(range(4088, 4097))
@@ -746,13 +681,7 @@ def run_hccl_benchmark():
             f"vector_cores={NPUUtils().get_aivector_core_num()} "
             f"block_s={COMM_BLOCK_S} "
             f"head_group_override={COMM_HEAD_GROUP_OVERRIDE} "
-            f"warmup={warmup} iterations={bench_iters} "
             f"cases={expected_cases}",
-            flush=True,
-        )
-        print(
-            f"{CYAN}event timing: torch.npu.Event per iteration, "
-            f"speedup = golden / udma{RESET}",
             flush=True,
         )
 
@@ -769,7 +698,6 @@ def run_hccl_benchmark():
         raise RuntimeError("aclshmem_init failed")
 
     try:
-        speedups = []
         for sequence_length in sequence_lengths:
             for heads_per_rank in local_heads:
                 n_head = heads_per_rank * rank_size
@@ -797,10 +725,7 @@ def run_hccl_benchmark():
                 )
                 q_out, k_out, v_out = qkv_out.split([heads_per_rank] * 3, dim=1)
 
-                q_golden, k_golden, v_golden, golden_times = _event_time_golden(
-                    q, k, v, rank_size, warmup, bench_iters
-                )
-                golden_mean_ms, golden_min_ms = _summarize_times(golden_times)
+                q_golden, k_golden, v_golden = qkv_fuse_a2a_golden(q, k, v, rank_size)
 
                 peer_elements = workspace_size(
                     sequence_length,
@@ -828,25 +753,8 @@ def run_hccl_benchmark():
                     comm_block_s=case_block_s,
                 )
                 try:
-                    udma_times = _event_time_udma(udma_call, warmup, bench_iters)
-                    udma_mean_ms, udma_min_ms = _summarize_times(udma_times)
-                    speedup = golden_mean_ms / udma_mean_ms
-                    speedups.append(speedup)
-
-                    if rank == 0:
-                        print(
-                            f"EVENT_TIMING qkv_all2all_udma S={sequence_length} "
-                            f"H={heads_per_rank} "
-                            f"block_s={udma_call.block_s} "
-                            f"hgroup={udma_call.heads_per_group} "
-                            f"cores={udma_call.launch_ai_cores} "
-                            f"golden={golden_mean_ms:.4f}ms "
-                            f"(min {golden_min_ms:.4f}) "
-                            f"udma={udma_mean_ms:.4f}ms "
-                            f"(min {udma_min_ms:.4f}) "
-                            f"{CYAN}speedup={speedup:.2f}x{RESET}",
-                            flush=True,
-                        )
+                    udma_call()
+                    torch.npu.synchronize()
 
                     _check_accuracy(
                         q,
@@ -862,14 +770,6 @@ def run_hccl_benchmark():
                 finally:
                     ash.aclshmem_free_tensor(peer_mem)
                     dist.barrier()
-
-        mean_speedup, _ = _summarize_times(speedups)
-        if rank == 0:
-            print(
-                f"{CYAN}SUMMARY: mean speedup over {len(speedups)} cases "
-                f"= {mean_speedup:.3f}x{RESET}",
-                flush=True,
-            )
     finally:
         ash.aclshmem_finalize()
         dist.destroy_process_group()

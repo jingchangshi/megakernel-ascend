@@ -48,32 +48,6 @@ def torch_transpose_a2a(tensor, dsp_size, group=None):
     return recv
 
 
-def _event_time(invoke, warmup, iterations, prepare=None):
-    """Warm up and time a collective invocation with torch.npu.Event."""
-    result = None
-    for _ in range(warmup):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        result = invoke()
-        torch.npu.synchronize()
-        dist.barrier()
-    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    for index in range(iterations):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        torch.npu.synchronize()
-        starts[index].record()
-        result = invoke()
-        ends[index].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    return result, [start.elapsed_time(end) for start, end in zip(starts, ends)]
-
-
 @triton.jit
 def kernel_hccl_transpose_a2a(
     a_ptr,
@@ -202,7 +176,7 @@ def kernel_hccl_transpose_a2a(
             token = dl.wait(
                 signal_mem_ptr + r * signal_rank_stride + chunk_id * signal_slot_stride,
                 1,
-                "sys",
+                "gpu",
                 "acquire",
                 waitValue=1,
             )
@@ -338,45 +312,27 @@ def run_test_distributed():
                 dtype=torch.int32,
                 device_id=pe,
             )
-            signal_mem.fill_(0)
 
             # Create input/output tensors with seeded data
             torch.manual_seed(42 + case_idx * world_size + pe)
             A_local = torch.randn([S, n_head, D], dtype=dtype).npu()
             C_local = torch.zeros([S * world_size, H, D], dtype=dtype).npu()
 
-            warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
-            iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
-            if warmup < 0 or iterations <= 0:
-                raise ValueError("warmup must be non-negative and iterations positive")
-            C_golden, golden_times = _event_time(
-                lambda: torch_transpose_a2a(A_local, world_size), warmup, iterations
+            C_golden = torch_transpose_a2a(A_local, world_size)
+            signal_mem.fill_(0)
+            dist.barrier()
+            hccl_transpose_a2a_kernel_launcher(
+                A_local,
+                C_local,
+                peer_mem,
+                signal_mem,
+                pe,
+                world_size,
+                buffer_num,
+                COMM_BLOCK_S,
+                COMM_BLOCK_D,
             )
-            _, kernel_times = _event_time(
-                lambda: hccl_transpose_a2a_kernel_launcher(
-                    A_local,
-                    C_local,
-                    peer_mem,
-                    signal_mem,
-                    pe,
-                    world_size,
-                    buffer_num,
-                    COMM_BLOCK_S,
-                    COMM_BLOCK_D,
-                ),
-                warmup,
-                iterations,
-                lambda: signal_mem.fill_(0),
-            )
-            if pe == 0:
-                golden_mean = sum(golden_times) / len(golden_times)
-                kernel_mean = sum(kernel_times) / len(kernel_times)
-                print(
-                    f"EVENT_TIMING transpose_all2all S={S} H={H} "
-                    f"golden={golden_mean:.4f}ms kernel={kernel_mean:.4f}ms "
-                    f"speedup={golden_mean / kernel_mean:.3f}x",
-                    flush=True,
-                )
+            torch.npu.synchronize()
 
             # Accuracy check
             passed = torch.tensor([1], dtype=torch.int32).npu()
