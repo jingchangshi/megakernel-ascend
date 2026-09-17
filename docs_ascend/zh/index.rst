@@ -49,7 +49,6 @@ API 文档涵盖六个主要部分：
 - :doc:`developer-guide/kernel-development/td_kernel_dev` —— 使用分布式 kernel 进行单算子开发。
 - :doc:`developer-guide/kernel-performance/performance_optimization` —— 性能优化技术与最佳实践。
 - :doc:`developer-guide/kernel-performance/operator_performance_testing_and_tuning_autotune_guide` —— 算子性能测试与 autotune 功能使用指南。
-- :doc:`developer-guide/kernel-performance/profiling` —— Kernel 性能分析指南。
 
 教程与样例
 ----
@@ -98,10 +97,10 @@ API 文档涵盖六个主要部分：
    :caption: 开发者指南
    :hidden:
 
-   developer-guide/kernel_debugging
-   developer-guide/environment_variable
-   developer-guide/kernel-debugging/precision
    developer-guide/kernel-development/td_kernel_dev
+   developer-guide/environment_variable
+   developer-guide/kernel_debugging
+   developer-guide/kernel-debugging/precision
    developer-guide/kernel-performance/performance_optimization
    developer-guide/kernel-performance/operator_performance_testing_and_tuning_autotune_guide
    developer-guide/kernel-performance/profiling

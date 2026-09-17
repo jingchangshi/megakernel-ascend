@@ -98,9 +98,9 @@ torchrun --standalone --nproc_per_node=2 \
 
 `04` 默认会遍历脚本内定义的 shape 集合并校验每个 case。
 
-#### 04 UDMA autotune
+#### 04 UDMA Autotune
 
-该用例实现reverse-alltoall算子的自动调优功能：
+该用例实现 reverse-all-to-all 算子的自动调优功能：
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
