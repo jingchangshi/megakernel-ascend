@@ -261,31 +261,6 @@ def torch_allgather_gemm(A_local, B, world_size):
     return C_golden
 
 
-def _event_time(invoke, warmup, iterations, prepare=None):
-    """Warm up and time a distributed invocation with NPU events."""
-    for _ in range(warmup):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        invoke()
-        torch.npu.synchronize()
-        dist.barrier()
-    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    for index in range(iterations):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        torch.npu.synchronize()
-        starts[index].record()
-        invoke()
-        ends[index].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    return [start.elapsed_time(end) for start, end in zip(starts, ends)]
-
-
 def run_test_distributed():
     BLOCK_SIZE_M = 128
     BLOCK_SIZE_N = 256
@@ -326,12 +301,8 @@ def run_test_distributed():
     B = torch.randn([K, N], dtype=dtype).npu()
     C = torch.zeros([M * world_size, N], dtype=dtype).npu()
 
-    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
-    iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
-    if warmup < 0 or iterations <= 0:
-        raise ValueError("warmup must be non-negative and iterations positive")
-    golden = lambda: torch_allgather_gemm(A_local, B, world_size)
-    kernel = lambda: allgather_gemm(
+    C_golden = torch_allgather_gemm(A_local, B, world_size)
+    allgather_gemm(
         A_local,
         B,
         C,
@@ -346,18 +317,7 @@ def run_test_distributed():
         COMM_BLOCK_SIZE_M,
         COMM_BLOCK_SIZE_K,
     )
-    golden_times = _event_time(golden, warmup, iterations)
-    kernel_times = _event_time(kernel, warmup, iterations)
-    C_golden = golden()
     torch.npu.synchronize()
-    if pe == 0:
-        golden_ms = sum(golden_times) / len(golden_times)
-        kernel_ms = sum(kernel_times) / len(kernel_times)
-        print(
-            f"EVENT_TIMING allgather_gemm golden={golden_ms:.4f}ms "
-            f"kernel={kernel_ms:.4f}ms speedup={golden_ms / kernel_ms:.3f}x",
-            flush=True,
-        )
 
     passed = torch.tensor([1], dtype=torch.int32).npu()
     error_msg = ""

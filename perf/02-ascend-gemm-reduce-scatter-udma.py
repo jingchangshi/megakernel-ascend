@@ -1,0 +1,130 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Perf script for 02-ascend-gemm-reduce-scatter-udma.py (UDMA GEMM + ReduceScatter).
+
+Correctness path lives in tutorials/ascend/02-ascend-gemm-reduce-scatter-udma.py;
+this script re-uses its kernel and golden functions and only adds event timing:
+
+    ASCEND_RT_VISIBLE_DEVICES=0,1 \
+    torchrun --standalone --nproc_per_node=2 \
+      perf/02-ascend-gemm-reduce-scatter-udma.py
+"""
+
+import os
+
+import torch
+import torch_npu
+import shmem as ash
+import torch.distributed as dist
+
+from prof import load_tutorial, prof, prof_report
+
+tut = load_tutorial("02-ascend-gemm-reduce-scatter-udma")
+
+g_ash_size = 8 * 1024 * 1024 * 1024
+
+
+def _get_ash_ip_port():
+    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
+    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
+    return f"tcp://{ash_addr}:{ash_port}"
+
+
+G_IP_PORT = _get_ash_ip_port()
+
+
+def main():
+    dtype, M, N, K = torch.float16, 4096, 4096, 4096
+    BLOCK_SIZE_M = 128
+    BLOCK_SIZE_N = 256
+    BLOCK_SIZE_K = 256
+    pe = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    ret = ash.set_conf_store_tls(False, "")
+    if ret != 0:
+        raise ValueError("[ERROR] set_conf_store_tls failed")
+    attributes = ash.InitAttr()
+    attributes.my_rank = pe
+    attributes.n_ranks = world_size
+    attributes.local_mem_size = g_ash_size
+    attributes.ip_port = G_IP_PORT
+    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
+    ret = ash.aclshmem_init(attributes)
+    if ret != 0:
+        raise ValueError("[ERROR] aclshmem_init failed")
+
+    dist.barrier()
+
+    recv_mem = ash.aclshmem_create_tensor(
+        [M * N],
+        dtype=torch.float32,
+        device_id=pe,
+    )
+
+    A_local = torch.rand([M, K], dtype=dtype).npu()
+    B_local = torch.rand([K, N], dtype=dtype).npu()
+    C_local = torch.empty([M, N], dtype=torch.float32).npu()
+    C = torch.zeros([M // world_size, N], dtype=torch.float32).npu()
+
+    def reset_outputs():
+        C.zero_()
+        C_local.zero_()
+
+    @prof(label="gemm_reduce_scatter_udma", prepare=reset_outputs)
+    def run_kernel():
+        tut.gemm_reduce_scatter(
+            A_local,
+            B_local,
+            C,
+            C_local,
+            recv_mem,
+            pe,
+            world_size,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+        )
+
+    @prof(label="torch_gemm_reduce_scatter")
+    def run_golden():
+        return tut.torch_gemm_reduce_scatter(A_local, B_local, pe, world_size)
+
+    C_golden = run_golden()
+    run_kernel()
+    prof_report(run_golden, run_kernel)
+
+    # Same normalized-error check as the tutorial.
+    rtol = 2 ** (-7) if K >= 2048 else 2 ** (-8)
+    diff = torch.abs(C - C_golden)
+    scale = torch.clamp(torch.abs(C_golden), min=1.0)
+    normalized_error = diff / scale
+    bad_count = int((normalized_error > rtol).sum().item())
+    if bad_count:
+        raise AssertionError(
+            f"{bad_count}/{C_golden.numel()} elements exceed "
+            f"{bad_count / C_golden.numel() * 100}%the normalized error threshold; "
+            f"max_normalized_error={float(normalized_error.max().item())}, "
+            f"rtol={rtol}."
+        )
+    if pe == 0:
+        print(
+            f"[PASS] Rank {pe}: C and C_golden match within the normalized "
+            f"threshold (rtol={rtol}).",
+            flush=True,
+        )
+
+    ash.aclshmem_free_tensor(recv_mem)
+    _ = ash.aclshmem_finalize()
+
+
+if __name__ == "__main__":
+    local_pe = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(local_pe)
+    dist.init_process_group(backend="hccl", rank=local_pe)
+
+    print(f"[INFO] Rank {local_pe} of {dist.get_world_size()} initialized")
+    dist.barrier()
+    main()
+    if local_pe == 0:
+        print(f"[INFO] Perf run passed successfully for {dist.get_world_size()} ranks!")

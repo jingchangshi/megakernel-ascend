@@ -10,8 +10,8 @@ import triton.language as tl
 import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend.algorithm import (
-    dist_swizzle2d,
-    gemm_swizzle2d,
+    dist_swizzle2d_Nz,
+    gemm_swizzle2d_Nz,
 )
 from triton.language.extra.cann.extension import sub_vec_id
 from triton.backends.ascend.driver import NPUUtils
@@ -91,7 +91,7 @@ def kernel_gemm_allreduce_notify_wait_pull(
             actual_loop_num_per_comm = total_loops - global_id * loop_num_per_comm
         num_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
         for block_id in range(pid, actual_loop_num_per_comm, ncore):
-            block_id_m, block_id_n = gemm_swizzle2d(
+            block_id_m, block_id_n = gemm_swizzle2d_Nz(
                 output_block_id_offset + block_id,
                 M,
                 N,
@@ -145,7 +145,7 @@ def kernel_gemm_allreduce_notify_wait_pull(
         if subblock_idx == 0:
             for idx in range(pid, comm_block_num * rank_size, ncore):
                 block_id_m, block_id_n, target_rank, comm_row_shape, comm_col_shape = (
-                    dist_swizzle2d(
+                    dist_swizzle2d_Nz(
                         idx,
                         rank_size,
                         comm_problem_size_m,
@@ -155,7 +155,7 @@ def kernel_gemm_allreduce_notify_wait_pull(
                     )
                 )
                 block_id = block_id_m * COMM_BLOCK_SIZE_M // BLOCK_SIZE_M
-                block_id_gemm_m, block_id_gemm_n = gemm_swizzle2d(
+                block_id_gemm_m, block_id_gemm_n = gemm_swizzle2d_Nz(
                     output_block_id_offset + block_id, M, N, BLOCK_SIZE_M, BLOCK_SIZE_N
                 )
                 m_offset_in_block = (block_id_m * COMM_BLOCK_SIZE_M) % BLOCK_SIZE_M
@@ -263,32 +263,6 @@ def torch_gemm_allreduce(A_rank, B_rank):
     return C_golden.to(torch.float16)
 
 
-def _event_time(invoke, warmup, iterations, prepare=None):
-    """Warm up and time a distributed invocation with NPU events."""
-    for _ in range(warmup):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        torch.npu.synchronize()
-        invoke()
-        torch.npu.synchronize()
-        dist.barrier()
-    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    for index in range(iterations):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        torch.npu.synchronize()
-        starts[index].record()
-        invoke()
-        ends[index].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    return [start.elapsed_time(end) for start, end in zip(starts, ends)]
-
-
 def generate_matrices_for_rank(rank, M, N, K, dtype, seed_base=42):
     """
     Generate consistent A and B matrices for a given rank using a seed.
@@ -355,7 +329,6 @@ def run_test_distributed():
         dtype=signal_dtype,
         device_id=pe,
     )
-    signal_mem.fill_(0)
 
     # Extract local matrices
     A_r, B_r = generate_matrices_for_rank(pe, M, N, K, dtype)
@@ -363,12 +336,14 @@ def run_test_distributed():
     B_rank = B_r.npu()
 
     C = torch.zeros([M, N], dtype=torch.float32).npu()
-    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
-    iterations = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
-    if warmup < 0 or iterations <= 0:
-        raise ValueError("warmup must be non-negative and iterations positive")
-    golden = lambda: torch_gemm_allreduce(A_rank, B_rank)
-    kernel = lambda: gemm_allreduce(
+
+    def reset_kernel_state():
+        C.zero_()
+        signal_mem.fill_(0)
+
+    C_golden = torch_gemm_allreduce(A_rank, B_rank)
+    reset_kernel_state()
+    gemm_allreduce(
         A_rank,
         B_rank,
         C,
@@ -386,23 +361,7 @@ def run_test_distributed():
         COMM_BLOCK_SIZE_N,
         SIGNAL_STRIDE,
     )
-
-    def reset_kernel_state():
-        C.zero_()
-        signal_mem.fill_(0)
-
-    golden_times = _event_time(golden, warmup, iterations)
-    kernel_times = _event_time(kernel, warmup, iterations, prepare=reset_kernel_state)
-    C_golden = golden()
     torch.npu.synchronize()
-    if pe == 0:
-        golden_ms = sum(golden_times) / len(golden_times)
-        kernel_ms = sum(kernel_times) / len(kernel_times)
-        print(
-            f"EVENT_TIMING gemm_allreduce_oneshot_notify golden={golden_ms:.4f}ms "
-            f"kernel={kernel_ms:.4f}ms speedup={golden_ms / kernel_ms:.3f}x",
-            flush=True,
-        )
 
     passed = torch.tensor([1], dtype=torch.int32).npu()
     error_msg = ""

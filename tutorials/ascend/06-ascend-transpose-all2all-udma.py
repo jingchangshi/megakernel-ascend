@@ -28,7 +28,6 @@ G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
-CYAN = "\033[96m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 
@@ -336,13 +335,6 @@ def make_symmetric_output(world_size, S, H, D, dtype, pe):
         return None
 
 
-def _summarize_times(events_ms):
-    """Return (mean, min) over a list of per-iteration elapsed-ms values."""
-    if not events_ms:
-        return 0.0, 0.0
-    return sum(events_ms) / len(events_ms), min(events_ms)
-
-
 def _parse_int_list(name, default_values):
     raw = os.environ.get(name)
     if raw is None:
@@ -351,54 +343,6 @@ def _parse_int_list(name, default_values):
     if not values:
         raise ValueError(f"{name} must contain at least one integer")
     return values
-
-
-def _event_time_golden(A, dsp_size, warmup, bench_iters):
-    """Warm up then time the Torch Golden reference with npu events."""
-    for _ in range(warmup):
-        torch.npu.synchronize()
-        dist.barrier()
-        torch_transpose_a2a(A, dsp_size)
-        torch.npu.synchronize()
-        dist.barrier()
-
-    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    C_golden = None
-    for i in range(bench_iters):
-        dist.barrier()
-        torch.npu.synchronize()
-        start_events[i].record()
-        C_golden = torch_transpose_a2a(A, dsp_size)
-        end_events[i].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    times_ms = [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
-    return C_golden, times_ms
-
-
-def _event_time_udma(udma_call, warmup, bench_iters):
-    """Warm up then time the UDMA launcher with npu events."""
-    for _ in range(warmup):
-        torch.npu.synchronize()
-        dist.barrier()
-        udma_call()
-        torch.npu.synchronize()
-        dist.barrier()
-
-    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    for i in range(bench_iters):
-        dist.barrier()
-        torch.npu.synchronize()
-        start_events[i].record()
-        udma_call()
-        end_events[i].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    return [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
 
 
 def run_test_distributed():
@@ -419,12 +363,6 @@ def run_test_distributed():
     if ret != 0:
         raise ValueError("[ERROR] aclshmem_init failed")
 
-    # Standalone Event timing knobs.
-    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
-    bench_iters = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
-    if warmup < 0 or bench_iters <= 0:
-        raise ValueError("warmup must be non-negative and iterations positive")
-
     # Optional subset filter for quick validation / tuning sweeps.
     bench_s = _parse_int_list("A2A_BENCH_S", SWEEP_S)
     bench_h = _parse_int_list("A2A_BENCH_H", SWEEP_H)
@@ -438,17 +376,10 @@ def run_test_distributed():
             flush=True,
         )
         print(
-            f"CONFIG warmup={warmup} iterations={bench_iters} "
-            f"pool={g_ash_size >> 20}MiB",
-            flush=True,
-        )
-        print(
-            f"{CYAN}event timing: torch.npu.Event per iteration, "
-            f"speedup = golden / udma{RESET}",
+            f"CONFIG pool={g_ash_size >> 20}MiB",
             flush=True,
         )
 
-    speedups = []
     try:
         for case_idx, (S, H) in enumerate(sweep_cases):
             dist.barrier()
@@ -482,34 +413,16 @@ def run_test_distributed():
             torch.manual_seed(42 + case_idx * world_size + pe)
             A_local = torch.randn([S, n_head, D], dtype=dtype).npu()
 
-            # Golden reference: warmup + event-timed iterations
-            C_golden, golden_times = _event_time_golden(
-                A_local, world_size, warmup, bench_iters
+            # Golden reference.
+            C_golden = torch_transpose_a2a(A_local, world_size)
+
+            # UDMA kernel.  quiet() inside the kernel means kernel completion
+            # implies every put landed, so back-to-back launches are safe on
+            # the same stream.
+            hccl_transpose_a2a_kernel_launcher(
+                A_local, C_local, staging, pe, world_size
             )
-            golden_mean_ms, golden_min_ms = _summarize_times(golden_times)
-
-            # UDMA kernel: warmup + event-timed iterations.  quiet() inside
-            # the kernel means kernel completion implies every put landed,
-            # so back-to-back launches are safe on the same stream.
-            def udma_call():
-                return hccl_transpose_a2a_kernel_launcher(
-                    A_local, C_local, staging, pe, world_size
-                )
-
-            udma_times = _event_time_udma(udma_call, warmup, bench_iters)
-            udma_mean_ms, udma_min_ms = _summarize_times(udma_times)
-            launch_ai_cores = udma_call()
-            speedup = golden_mean_ms / udma_mean_ms
-            speedups.append(speedup)
-
-            if pe == 0:
-                print(
-                    f"EVENT_TIMING transpose_all2all_udma S={S} H={H} cores={launch_ai_cores} "
-                    f"golden={golden_mean_ms:.4f}ms (min {golden_min_ms:.4f}) "
-                    f"udma={udma_mean_ms:.4f}ms (min {udma_min_ms:.4f}) "
-                    f"{CYAN}speedup={speedup:.2f}x{RESET}",
-                    flush=True,
-                )
+            torch.npu.synchronize()
 
             # Accuracy check
             passed = torch.tensor([1], dtype=torch.int32).npu()
@@ -561,14 +474,6 @@ def run_test_distributed():
 
             if any(r.item() == 0 for r in all_passed):
                 raise AssertionError(f"Parameter sweep failed at case: S={S}, H={H}")
-
-        mean_speedup, _ = _summarize_times(speedups)
-        if pe == 0:
-            print(
-                f"{CYAN}SUMMARY: mean speedup over {len(speedups)} cases "
-                f"= {mean_speedup:.3f}x{RESET}",
-                flush=True,
-            )
     finally:
         # Skip explicit aclshmem_finalize — it SIGABRTs on this environment
         # after a clean run; the OS reclaims resources at process exit.

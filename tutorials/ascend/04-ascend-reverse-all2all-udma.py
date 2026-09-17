@@ -1,17 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Reverse All-to-All HCCL kernel benchmark with torch.npu.Event timing.
+"""Reverse All-to-All HCCL kernel correctness check (UDMA).
 
-This is the event-timed sibling of ``reverse-alltoall-wait-notify.py``.  The
-kernel itself is identical (pipelined wait/notify double-buffered reverse
-all-to-all); the difference is that both the Torch Golden reference and the
-Triton kernel are timed with ``torch.npu.Event(enable_timing=True)`` and a per
-case speedup / latency summary is printed, mirroring ``test-event.py``.
-
-Harness ordering matches the msprof sibling: Golden warmup/iterations first,
-kernel warmup/iterations second, then one accuracy check.  Defaults are
-warmup=5, iterations=50, overridable through ``ASCEND_PROFILE_WARMUP`` and
-``ASCEND_PROFILE_ITERS``.
+This is the UDMA sibling of ``04-ascend-reverse-all2all.py``.  The kernel is a
+pipelined wait/notify double-buffered reverse all-to-all.  For every swept
+shape the Torch Golden reference runs first, then the Triton kernel, then the
+accuracy check.  Event timing for this example lives in
+``perf/04-ascend-reverse-all2all-udma.py``.
 """
 
 import os
@@ -40,7 +35,6 @@ G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
-CYAN = "\033[96m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 
@@ -276,13 +270,6 @@ def torch_reverse_a2a(tensor, dsp_size, group=None):
     return recv
 
 
-def _summarize_times(events_ms):
-    """Return (mean, min) over a list of per-iteration elapsed-ms values."""
-    if not events_ms:
-        return 0.0, 0.0
-    return sum(events_ms) / len(events_ms), min(events_ms)
-
-
 def _prepare_reverse_launch(
     A,
     C,
@@ -329,58 +316,6 @@ def _prepare_reverse_launch(
     return launch
 
 
-def _event_time_golden(A, rank_size, warmup, bench_iters):
-    """Warm up then time the Torch Golden reference with npu events."""
-    for _ in range(warmup):
-        dist.barrier()
-        torch_reverse_a2a(A, rank_size)
-        torch.npu.synchronize()
-        dist.barrier()
-
-    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    C_golden = None
-    for i in range(bench_iters):
-        dist.barrier()
-        torch.npu.synchronize()
-        start_events[i].record()
-        C_golden = torch_reverse_a2a(A, rank_size)
-        end_events[i].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    times_ms = [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
-    return C_golden, times_ms
-
-
-def _event_time_kernel(signal_mem, launch, warmup, bench_iters):
-    """Warm up then time the reverse A2A launcher with npu events.
-
-    ``signal_mem`` is zeroed before every launch, outside the recorded event
-    window, so the reset cost is excluded from the measured kernel time.
-    """
-    for _ in range(warmup):
-        signal_mem.fill_(0)
-        dist.barrier()
-        launch()
-        torch.npu.synchronize()
-        dist.barrier()
-
-    start_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    end_events = [torch.npu.Event(enable_timing=True) for _ in range(bench_iters)]
-    for i in range(bench_iters):
-        signal_mem.fill_(0)
-        dist.barrier()
-        torch.npu.synchronize()
-        start_events[i].record()
-        launch()
-        end_events[i].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    return [start_events[i].elapsed_time(end_events[i]) for i in range(bench_iters)]
-
-
 def _check_accuracy(C_golden, C_local, rank, rank_size, S, H):
     """Compare the final benchmark outputs collectively on every rank."""
     passed = torch.tensor([1], dtype=torch.int32, device=C_local.device)
@@ -423,11 +358,6 @@ def run_reverse_benchmark():
     rank_size = dist.get_world_size()
     device = torch.device(f"npu:{local_rank}")
 
-    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
-    bench_iters = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
-    if warmup < 0 or bench_iters <= 0:
-        raise ValueError("warmup must be non-negative and iterations positive")
-
     # Default sweeps match reverse-alltoall-wait-notify.py.
     S_ranges = (
         list(range(2040, 2049))  # 2040 to 2048 (9 values)
@@ -450,13 +380,7 @@ def run_reverse_benchmark():
             f"vector_cores={NPUUtils().get_aivector_core_num()} "
             f"block_s={COMM_BLOCK_S} block_d={COMM_BLOCK_D} "
             f"buffer_num={buffer_num} "
-            f"warmup={warmup} iterations={bench_iters} "
             f"cases={len(S_ranges) * len(H_list)}",
-            flush=True,
-        )
-        print(
-            f"{CYAN}event timing: torch.npu.Event per iteration, "
-            f"speedup = golden / kernel{RESET}",
             flush=True,
         )
 
@@ -473,7 +397,6 @@ def run_reverse_benchmark():
         raise RuntimeError("aclshmem_init failed")
 
     try:
-        speedups = []
         for S in S_ranges:
             for H in H_list:
                 S_total = S * rank_size
@@ -500,11 +423,8 @@ def run_reverse_benchmark():
                     [S, H * rank_size, D], dtype=torch.bfloat16, device=device
                 )
 
-                # Warm up and time the Torch Golden reference first.
-                C_golden, golden_times = _event_time_golden(
-                    A_local, rank_size, warmup, bench_iters
-                )
-                golden_mean_ms, golden_min_ms = _summarize_times(golden_times)
+                # Run the Torch Golden reference first.
+                C_golden = torch_reverse_a2a(A_local, rank_size)
 
                 launch = _prepare_reverse_launch(
                     A_local,
@@ -521,37 +441,15 @@ def run_reverse_benchmark():
                     COMM_BLOCK_D,
                 )
                 try:
-                    kernel_times = _event_time_kernel(
-                        signal_mem, launch, warmup, bench_iters
-                    )
-                    kernel_mean_ms, kernel_min_ms = _summarize_times(kernel_times)
-                    speedup = golden_mean_ms / kernel_mean_ms
-                    speedups.append(speedup)
-
-                    if rank == 0:
-                        print(
-                            f"EVENT_TIMING reverse_all2all_udma S={S} H={H} "
-                            f"golden={golden_mean_ms:.4f}ms "
-                            f"(min {golden_min_ms:.4f}) "
-                            f"kernel={kernel_mean_ms:.4f}ms "
-                            f"(min {kernel_min_ms:.4f}) "
-                            f"{CYAN}speedup={speedup:.2f}x{RESET}",
-                            flush=True,
-                        )
-
+                    signal_mem.fill_(0)
+                    dist.barrier()
+                    launch()
+                    torch.npu.synchronize()
                     _check_accuracy(C_golden, C_local, rank, rank_size, S, H)
                 finally:
                     ash.aclshmem_free_tensor(peer_mem)
                     ash.aclshmem_free_tensor(signal_mem)
                     dist.barrier()
-
-        mean_speedup, _ = _summarize_times(speedups)
-        if rank == 0:
-            print(
-                f"{CYAN}SUMMARY: mean speedup over {len(speedups)} cases "
-                f"= {mean_speedup:.3f}x{RESET}",
-                flush=True,
-            )
     finally:
         ash.aclshmem_finalize()
         dist.destroy_process_group()

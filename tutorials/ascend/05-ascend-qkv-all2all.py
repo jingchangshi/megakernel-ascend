@@ -238,7 +238,7 @@ def kernel_qkv_fuse_a2a_block_flat(
                 token = dl.wait(
                     signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                     1,
-                    "sys",
+                    "gpu",
                     "acquire",
                     waitValue=1,
                 )
@@ -455,7 +455,7 @@ def kernel_qkv_fuse_a2a_rank_batched(
                     token = dl.wait(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
-                        "sys",
+                        "gpu",
                         "acquire",
                         waitValue=1,
                     )
@@ -679,7 +679,7 @@ def kernel_qkv_fuse_a2a_head_grouped(
                     token = dl.wait(
                         signal_mem_ptr + signal_slot * SIGNAL_STRIDE,
                         1,
-                        "sys",
+                        "gpu",
                         "acquire",
                         waitValue=1,
                     )
@@ -850,34 +850,8 @@ def qkv_fuse_a2a(
         )
 
 
-def _event_time(invoke, warmup, iterations, prepare=None):
-    """Warm up and time a collective invocation with torch.npu.Event."""
-    result = None
-    for _ in range(warmup):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        result = invoke()
-        torch.npu.synchronize()
-        dist.barrier()
-    starts = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    ends = [torch.npu.Event(enable_timing=True) for _ in range(iterations)]
-    for index in range(iterations):
-        if prepare is not None:
-            prepare()
-        dist.barrier()
-        torch.npu.synchronize()
-        starts[index].record()
-        result = invoke()
-        ends[index].record()
-        torch.npu.synchronize()
-        dist.barrier()
-    torch.npu.synchronize()
-    return result, [start.elapsed_time(end) for start, end in zip(starts, ends)]
-
-
 def run_hccl_benchmark():
-    """Small correctness/performance harness; shape lists are configurable."""
+    """Small correctness harness; shape lists are configurable."""
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl")
@@ -894,10 +868,6 @@ def run_hccl_benchmark():
             f"block_s={COMM_BLOCK_S} s_wave=4"
         )
     device = torch.npu.current_device()
-    warmup = int(os.environ.get("ASCEND_PROFILE_WARMUP", "5"))
-    bench_iters = int(os.environ.get("ASCEND_PROFILE_ITERS", "50"))
-    if warmup < 0 or bench_iters <= 0:
-        raise ValueError("warmup must be non-negative and iterations positive")
     default_sequence_lengths = (
         list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 8193))
     )
@@ -949,11 +919,7 @@ def run_hccl_benchmark():
                 k_out = torch.empty_like(q_out)
                 v_out = torch.empty_like(q_out)
 
-                (q_golden, k_golden, v_golden), golden_times = _event_time(
-                    lambda: qkv_fuse_a2a_golden(q, k, v, rank_size),
-                    warmup,
-                    bench_iters,
-                )
+                q_golden, k_golden, v_golden = qkv_fuse_a2a_golden(q, k, v, rank_size)
 
                 peer_elements, signal_elements, buffer_num = workspace_sizes(
                     sequence_length, n_head, rank_size
@@ -965,36 +931,23 @@ def run_hccl_benchmark():
                     [signal_elements], dtype=torch.int32, device_id=rank
                 )
                 peer_mem.zero_()
+
                 signal_mem.zero_()
                 dist.barrier()
-
-                _, kernel_times = _event_time(
-                    lambda: qkv_fuse_a2a(
-                        q,
-                        k,
-                        v,
-                        q_out,
-                        k_out,
-                        v_out,
-                        peer_mem,
-                        signal_mem,
-                        rank,
-                        rank_size,
-                        buffer_num,
-                    ),
-                    warmup,
-                    bench_iters,
-                    signal_mem.zero_,
+                qkv_fuse_a2a(
+                    q,
+                    k,
+                    v,
+                    q_out,
+                    k_out,
+                    v_out,
+                    peer_mem,
+                    signal_mem,
+                    rank,
+                    rank_size,
+                    buffer_num,
                 )
-                if rank == 0:
-                    golden_mean = sum(golden_times) / len(golden_times)
-                    kernel_mean = sum(kernel_times) / len(kernel_times)
-                    print(
-                        f"EVENT_TIMING qkv_all2all S={sequence_length} H={n_head} "
-                        f"golden={golden_mean:.4f}ms kernel={kernel_mean:.4f}ms "
-                        f"speedup={golden_mean / kernel_mean:.3f}x",
-                        flush=True,
-                    )
+                torch.npu.synchronize()
 
                 # Accuracy check
                 passed = torch.tensor([1], dtype=torch.int32, device=device)
