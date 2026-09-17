@@ -48,7 +48,10 @@ static const llvm::DenseMap<llvm::StringRef, hivm::TCoreType> coreTypeMap = {
     {"aclshmem_putmem_nbi", hivm::TCoreType::VECTOR},
     {"aclshmem_getmem_nbi", hivm::TCoreType::VECTOR},
     {"aclshmem_putmem_signal", hivm::TCoreType::VECTOR},
-    {"aclshmem_putmem_signal_nbi", hivm::TCoreType::VECTOR}};
+    {"aclshmem_putmem_signal_nbi", hivm::TCoreType::VECTOR},
+    {"aclshmemi_udma_put_nbi", hivm::TCoreType::VECTOR},
+    {"aclshmemx_udma_put_signal_nbi", hivm::TCoreType::VECTOR},
+    {"aclshmemx_udma_quiet", hivm::TCoreType::VECTOR}};
 static const llvm::DenseMap<llvm::StringRef, hivm::PIPE> pipeMap;
 static const int distributedDialectPrefixLen = 12;
 void populateDistributedOpToHIVMPatterns(RewritePatternSet &patterns,

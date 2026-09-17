@@ -302,6 +302,76 @@ def putmem_nbi(dest, source, bytes, pe, qp_id=0, _semantic=None):
 
 
 @core.extern
+def udma_put_nbi(dest, source, num_elements, pe, _semantic=None):
+    """Submit an element-counted PIPE_S UDMA put without a UB buffer."""
+    return extern_call(
+        "libshmem_device",
+        "",
+        [
+            dest,
+            source,
+            tl.cast(num_elements, tl.uint32, _semantic=_semantic),
+            tl.cast(pe, tl.int32, _semantic=_semantic),
+        ],
+        {
+            (
+                core.pointer_type(core.dtype(core_dtype)),
+                core.pointer_type(core.dtype(core_dtype)),
+                tl.uint32,
+                tl.int32,
+            ): (
+                f"aclshmemi_udma_put_nbi_{DTYPE_TO_KERNEL_SUFFIX[core_dtype]}",
+                (),
+            )
+            for core_dtype in RMA_DTYPES
+        },
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@core.extern
+def udma_put_signal_nbi(
+    dest,
+    source,
+    num_elements,
+    sig_addr,
+    signal,
+    pe,
+    _semantic=None,
+):
+    """Submit a PIPE_S UDMA request with a uint64 signal address and value."""
+    return extern_call(
+        "libshmem_device",
+        "",
+        [
+            dest,
+            source,
+            tl.cast(num_elements, tl.uint32, _semantic=_semantic),
+            sig_addr,
+            tl.cast(signal, tl.uint64, _semantic=_semantic),
+            tl.cast(pe, tl.int32, _semantic=_semantic),
+        ],
+        {
+            (
+                core.pointer_type(core.dtype(core_dtype)),
+                core.pointer_type(core.dtype(core_dtype)),
+                tl.uint32,
+                pi_u64_t,
+                tl.uint64,
+                tl.int32,
+            ): (
+                f"aclshmemx_udma_put_signal_nbi_{DTYPE_TO_KERNEL_SUFFIX[core_dtype]}",
+                (),
+            )
+            for core_dtype in RMA_DTYPES
+        },
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
+
+@core.extern
 def _putmem_signal_impl(dest, source, nbytes, sig_addr, signal, sig_op, pe, op: core.constexpr, _semantic=None):
     _check_enum_value(sig_op, ACLSHMEMSignalOp, "sig_op", op.value)
     return extern_call(
@@ -423,6 +493,22 @@ def quiet(_semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+
+
+@core.extern
+def udma_quiet(pe, _semantic=None):
+    """Wait for UDMA work previously submitted to one destination PE."""
+    return extern_call(
+        "libshmem_device",
+        "",
+        [tl.cast(pe, tl.int32, _semantic=_semantic)],
+        {
+            (tl.int32,): ("aclshmemx_udma_quiet", ()),
+        },
+        is_pure=False,
+        _semantic=_semantic,
+    )
+
 
 @core.extern
 def fence(_semantic=None):

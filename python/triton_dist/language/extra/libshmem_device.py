@@ -165,6 +165,12 @@ def quiet_pe(): ...
 
 
 @_shmem_module.dispatch
+def udma_quiet(pe):
+    """Ascend only: wait for PIPE_S UDMA work sent to one destination PE."""
+    ...
+
+
+@_shmem_module.dispatch
 def fence(): ...
 
 
@@ -238,6 +244,18 @@ def putmem_wg(dest, source, bytes, pe): ...
 
 @_shmem_module.dispatch
 def putmem_nbi(dest, source, bytes, pe, qp_id=0): ...
+
+
+@_shmem_module.dispatch
+def udma_put_nbi(dest, source, num_elements, pe):
+    """Ascend only: submit an element-counted PIPE_S UDMA put."""
+    ...
+
+
+@_shmem_module.dispatch
+def udma_put_signal_nbi(dest, source, num_elements, sig_addr, signal, pe):
+    """Ascend only: submit a PIPE_S UDMA put with arrival notification."""
+    ...
 
 
 @_shmem_module.dispatch
