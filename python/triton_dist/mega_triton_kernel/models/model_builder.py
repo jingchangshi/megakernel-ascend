@@ -86,7 +86,7 @@ def check_alignment(tensors):
 class ModelBuilder:
 
     def __init__(self, rank=0, world_size=1, local_world_size=1, num_warps=4, enable_profiling=False,
-                 enable_dep_opt=True, enable_runtime_scheduler=False):
+                 enable_dep_opt=True, enable_runtime_scheduler=False, enable_graph_passes=False):
         self.reset()
         self._registry = registry
         self._code_generator = CodeGenerator()
@@ -126,6 +126,7 @@ class ModelBuilder:
                                                enable_runtime_scheduler=enable_runtime_scheduler)
         self.task_types_to_str = None
         self._graph = Graph()
+        self._enable_graph_passes = enable_graph_passes
 
     def create_symm_tensor(self, shape, dtype) -> torch.Tensor:
         tensor = nvshmem_create_tensor(shape, dtype)
@@ -513,6 +514,8 @@ class ModelBuilder:
 
     def compile(self):
         self.logger.log(f"num_total_tasks = {len(self.megakernel_tasks)}", level="debug")
+        if self._enable_graph_passes:
+            self._graph.run_passes()
         if self._enable_dep_opt:
             megakernel_tasks = self._graph.to_tasks()
         else:
