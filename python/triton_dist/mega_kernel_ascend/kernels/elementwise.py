@@ -1,7 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Named elementwise compute kernels for Blade megakernel (no scheduling).
-# Constexpr params are filled in by the matching ``codegen_<op>`` in
+# Runtime shape/geometry values are loaded from ``args``. Only inner block
+# sizes remain compile-time parameters filled in by the matching ``codegen_<op>`` in
 # ``models_blade/tasks``; keep the two in sync.
 
 import triton
@@ -9,47 +10,75 @@ import triton.language as tl
 
 
 @triton.jit
-def add_compute(ios, args, tileid, tilecnt, n_elements: tl.constexpr, BLOCK_SIZE: tl.constexpr):
-    """Blade add tile compute, mirroring ``add_task_compute`` on the
-    mega_triton_kernel side: 1D contiguous tiles of BLOCK_SIZE elements."""
+def add_compute_1D(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
+    """Add one runtime TILE_N segment in BLOCK_N-wide column chunks."""
+    arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+    N = tl.load(arg_ptr + 0)
+    TILE_N = tl.load(arg_ptr + 1)
     x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
     x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
     out_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
 
-    block_start = tileid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    x = tl.load(x1_ptr + offsets, mask=mask)
-    y = tl.load(x2_ptr + offsets, mask=mask)
-    tl.store(out_ptr + offsets, x + y, mask=mask)
+    num_tiles_n = (N + TILE_N - 1) // TILE_N
+    row_id = tileid // num_tiles_n
+    n_tile_id = tileid % num_tiles_n
+    n_start = n_tile_id * TILE_N
+    for col in tl.range(0, TILE_N, BLOCK_N):
+        cols = n_start + col + tl.arange(0, BLOCK_N)
+        # A non-multiple TILE_N needs both the tensor tail and the outer-tile
+        # bound: the final BLOCK_N vector must not spill into its neighbour.
+        mask = (tileid < tilecnt) & (cols < N) & (cols < n_start + TILE_N)
+        offsets = row_id * N + cols
+        x = tl.load(x1_ptr + offsets, mask=mask, other=0.0)
+        y = tl.load(x2_ptr + offsets, mask=mask, other=0.0)
+        tl.store(out_ptr + offsets, x + y, mask=mask)
 
 
 @triton.jit
-def add_2d_compute(ios, args, tileid, tilecnt, M: tl.constexpr, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    """Blade add tile compute, 2D blocks: one tile == one BLOCK_M x BLOCK_N
-    output block, the same mapping ``matmul_compute`` uses. Excess tiles
-    (tileid >= tilecnt) are fully masked out."""
+def add_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Add one runtime row window in compiled BLOCK_M x BLOCK_N chunks."""
+    arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+    M = tl.load(arg_ptr + 0)
+    N = tl.load(arg_ptr + 1)
+    TILE_ROWS = tl.load(arg_ptr + 2)
     x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
     x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
     out_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
 
-    num_pid_n = tl.cdiv(N, BLOCK_N)
-    pid_m = tileid // num_pid_n
-    pid_n = tileid % num_pid_n
-
-    row_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = (row_offs[:, None] < M) & (col_offs[None, :] < N)
-
-    offs = row_offs[:, None] * N + col_offs[None, :]
-    x1 = tl.load(x1_ptr + offs, mask=mask)
-    x2 = tl.load(x2_ptr + offs, mask=mask)
-    tl.store(out_ptr + offs, x1 + x2, mask=mask)
+    row_start = tileid * TILE_ROWS
+    for row in tl.range(0, TILE_ROWS, BLOCK_M):
+        rows = row_start + row + tl.arange(0, BLOCK_M)
+        row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
+        for col in tl.range(0, N, BLOCK_N):
+            cols = col + tl.arange(0, BLOCK_N)
+            mask = row_mask[:, None] & (cols[None, :] < N)
+            offsets = rows[:, None] * N + cols[None, :]
+            x = tl.load(x1_ptr + offsets, mask=mask, other=0.0)
+            y = tl.load(x2_ptr + offsets, mask=mask, other=0.0)
+            tl.store(out_ptr + offsets, x + y, mask=mask)
 
 
 @triton.jit
-def silu_mul_up_compute(ios, args, tileid, tilecnt, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr):
-    """Blade silu*up tile compute. Body placeholder until tiling is wired."""
-    _ = tileid + tilecnt
+def silu_mul_up_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Compute ``silu(gate) * up`` over one runtime row window."""
+    arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+    M = tl.load(arg_ptr + 0)
+    N = tl.load(arg_ptr + 1)
+    TILE_ROWS = tl.load(arg_ptr + 2)
+    input_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+    output_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+
+    row_start = tileid * TILE_ROWS
+    for row in tl.range(0, TILE_ROWS, BLOCK_M):
+        rows = row_start + row + tl.arange(0, BLOCK_M)
+        row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
+        for col in tl.range(0, N, BLOCK_N):
+            cols = col + tl.arange(0, BLOCK_N)
+            mask = row_mask[:, None] & (cols[None, :] < N)
+            input_row = rows[:, None] * (2 * N)
+            gate = tl.load(input_ptr + input_row + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(input_ptr + input_row + N + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            value = gate * tl.sigmoid(gate) * up
+            output_offs = rows[:, None] * N + cols[None, :]
+            tl.store(output_ptr + output_offs, value.to(tl.bfloat16), mask=mask)
 

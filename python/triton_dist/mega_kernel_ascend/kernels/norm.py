@@ -14,9 +14,6 @@ def add_rms_norm_compute(
     args,
     tileid,
     tilecnt,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EPSILON: tl.constexpr,
@@ -34,13 +31,16 @@ def add_rms_norm_compute(
         args: pointer to tiling data
         tileid: current tile/block index
         tilecnt: total number of tiles/blocks
-        M: number of rows
-        N: number of columns
-        BLOCK_ROWS: number of rows per tile (tile height)
+        M/N and TILE_ROWS are loaded from the runtime packed args slot.
         BLOCK_M: row block size
         BLOCK_N: column block size
         EPSILON: RMS normalization epsilon
     """
+    arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+    M = tl.load(arg_ptr + 0)
+    N = tl.load(arg_ptr + 1)
+    TILE_ROWS = tl.load(arg_ptr + 2)
+
     # Load tensor pointers from ios array
     x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
     x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
@@ -51,8 +51,8 @@ def add_rms_norm_compute(
 
     avg_factor = 1.0 / N
 
-    row_start = tileid * BLOCK_ROWS
-    row_end = tl.minimum(row_start + BLOCK_ROWS, M)
+    row_start = tileid * TILE_ROWS
+    row_end = tl.minimum(row_start + TILE_ROWS, M)
 
     for row_base in tl.range(row_start, row_end, BLOCK_M):
         row_offs = row_base + tl.arange(0, BLOCK_M)
@@ -60,7 +60,7 @@ def add_rms_norm_compute(
 
         sum_sq = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-        for col in range(0, N, BLOCK_N):
+        for col in tl.range(0, N, BLOCK_N):
             col_offs = col + tl.arange(0, BLOCK_N)
             col_mask = col_offs < N
 
@@ -81,7 +81,7 @@ def add_rms_norm_compute(
 
         tl.store(rstd_out_ptr + row_offs, rstd, mask=row_mask)
 
-        for col in range(0, N, BLOCK_N):
+        for col in tl.range(0, N, BLOCK_N):
             col_offs = col + tl.arange(0, BLOCK_N)
             col_mask = col_offs < N
 
