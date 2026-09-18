@@ -28,6 +28,7 @@ from dataclasses import dataclass
 import torch
 from triton_dist.logger import logger
 from .task_base import TaskDependency
+from .passes import DepPrunePass
 
 
 def _list_to_intervals(nums):
@@ -122,6 +123,11 @@ class DeclaredTensor:
 
 class Graph:
 
+    # Optimization passes owned by the Graph, applied in order by
+    # ``run_passes()``. Each entry is a ``Pass`` subclass constructed with
+    # the Graph instance.
+    passes = [DepPrunePass]
+
     def __init__(self):
         self._logger = logger
         self._nodes: List[Node] = []
@@ -160,6 +166,17 @@ class Graph:
 
         self._nodes.append(cur_node)
         return cur_node
+
+    def run_passes(self) -> bool:
+        """Apply this Graph's optimization passes in place.
+
+        Returns ``True`` if any pass modified the Graph.
+        """
+        changed = False
+        for pass_cls in self.passes:
+            if pass_cls(self).run():
+                changed = True
+        return changed
 
     def to_tasks(self):
         all_tasks_after_build_deps = []
