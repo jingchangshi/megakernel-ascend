@@ -40,6 +40,10 @@ def _build_npu_ext(obj_name, src_path, defines=None):
     cc_cmd = [cxx, src_path, "-w"]
     cc_cmd += [f"-I{py_include_dir}"]
     cc_cmd += [f"-I{str(_include_dir)}"]
+    # The driver includes the repository-level TritonDistributed headers.
+    repo_include = _dir.parents[3] / "include"
+    if repo_include.exists():
+        cc_cmd += [f"-I{str(repo_include)}"]
     if defines:
         for d in defines:
             cc_cmd.append(f"-D{d}")
@@ -119,9 +123,13 @@ class MegaKernelLauncher:
         self.launch = MegaKernelUtils().launch
 
     def __call__(self, device_id, block_dim, aicpu_block_dim,
-                 object_path, graph_path, callback_path, kernel_type=2, tiling_data=b""):
+                 object_path, graph_path, callback_path, kernel_type=2,
+                 tilegraph_path="", tiling_data=b""):
+        # tilegraph_path defaults to empty so an older caller still launches;
+        # the driver says loudly which path it took.
         self.launch(device_id, block_dim, aicpu_block_dim,
-                    object_path, graph_path, callback_path, kernel_type, tiling_data)
+                    object_path, graph_path, tilegraph_path,
+                    callback_path, kernel_type, tiling_data)
 
 
 class MegaKernelDriver(DriverBase):
