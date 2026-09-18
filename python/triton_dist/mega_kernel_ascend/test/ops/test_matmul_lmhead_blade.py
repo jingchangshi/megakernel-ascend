@@ -4,21 +4,42 @@
 # Run: python test_matmul_lmhead.py
 
 import os
+import struct
 
 import torch
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
+M, K, N = 128, 256, 256
+BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 128, 128, 64
+TILE_N = 128
+
+
+def check_codegen(builder: ModelBuilder, src: str) -> None:
+    resolved = builder.tiling_table()[0]
+    assert "matmul_lmhead_compute(ios, args, tileid, tilecnt," in src
+    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in src
+    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in src
+    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in src
+    assert resolved.inner_block == {
+        "BLOCK_SIZE_M": BLOCK_SIZE_M,
+        "BLOCK_SIZE_N": BLOCK_SIZE_N,
+        "BLOCK_SIZE_K": BLOCK_SIZE_K,
+    }
+    assert resolved.tile_geometry == {"TILE_N": TILE_N}
+    assert resolved.tilecnt == (N + TILE_N - 1) // TILE_N
+    assert struct.unpack("<6i", resolved.packed_args) == (
+        M, N, K, M, TILE_N, resolved.tilecnt)
+
+
 def main():
     os.environ["TRITON_MEGAKERNEL"] = "1"
 
-    device_id = 1
+    device_id = 0
     torch.npu.set_device(device_id)
     print("torch.npu.set_device: success")
 
     dtype = torch.bfloat16
-    M, K, N = 128, 256, 256
-
     print(f"Testing matmul_lmhead: M={M}, K={K}, N={N}")
 
     a = torch.randn(M, K, dtype=dtype, device="npu")
@@ -28,12 +49,13 @@ def main():
     builder = ModelBuilder()
     print("ModelBuilder: success")
 
-    builder.make_matmul_lmhead(a, b, output)
+    builder.make_matmul_lmhead(a, b, output, TILE_N=TILE_N)
     print("make_matmul_lmhead: success")
 
     builder.compile()
     print("compile: success")
     assert "if op_id == 0:" in builder._dsl_src
+    check_codegen(builder, builder._dsl_src)
     print(builder._dsl_src)
 
     builder.run(device_id=device_id)
@@ -41,7 +63,7 @@ def main():
 
     output_ref = torch.matmul(a, b)
     torch.testing.assert_close(output_ref, output, atol=0, rtol=0)
-    print(f"[PASS] add precision check passed ({M}x{N}, bf16)")
-        
+    print(f"[PASS] lmhead precision check passed ({M}x{K}) @ ({K}x{N})")
+
 if __name__ == "__main__":
     main()

@@ -1,184 +1,97 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Blade matmul-family codegen, laid out like ``mega_triton_kernel.tasks.linear``:
-# one codegen per op even where several share a compute, and the same
-# config / factory names. ``Matmul`` / ``matmulA5`` / ``matmul_lmhead`` have no
+# one codegen per op even where several share a compute. ``Matmul`` /
+# ``matmulA5`` / ``matmul_lmhead`` have no
 # TD counterpart -- they are the Ascend docking ops -- and live here because
 # they are the same kernel family.
-import dataclasses
-from dataclasses import dataclass
-from typing import Optional, Tuple
-
-from triton import cdiv
-
-from ...core.config import ConfigBase
-from ...core.registry import registry
+from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.matmul import matmul_compute, matmul_lmhead_compute
+from ...kernels.matmul import linear_compute, matmul_compute, matmul_lmhead_compute
 
-# Rows are split across the cores the megakernel is launched with
-# (``ModelBuilder.run(block_dim=24)``).
-NUM_CORES = 24
-
-
-@dataclass
-class LinearConfig(ConfigBase):
-    BLOCK_SIZE_M: int = 16
-    BLOCK_SIZE_N: int = 128
-    BLOCK_SIZE_K: int = 128
-    NUM_STAGES: int = 4
-    TILE_M: Optional[int] = None
-    TILE_N: Optional[int] = None
-
-
-@dataclass
-class MLPFC1Config(LinearConfig):
-    pass
-
-
-@dataclass
-class MLPFC2Config(LinearConfig):
-    pass
-
-
-def linear_config_factory(**kwargs) -> LinearConfig:
-    return dataclasses.replace(LinearConfig(), **kwargs)
-
-
-def mlp_fc1_config_factory(**kwargs) -> MLPFC1Config:
-    default = {
-        'BLOCK_SIZE_M': 16,
-        'BLOCK_SIZE_N': 64,
-        'BLOCK_SIZE_K': 128,
-        'NUM_STAGES': 6,
-    }
-    default.update(kwargs)
-    return MLPFC1Config(**default)
-
-
-def mlp_fc2_config_factory(**kwargs) -> MLPFC2Config:
-    default = {
-        'BLOCK_SIZE_M': 16,
-        'BLOCK_SIZE_N': 64,
-        'BLOCK_SIZE_K': 256,
-        'NUM_STAGES': 6,
-    }
-    default.update(kwargs)
-    return MLPFC2Config(**default)
-
-
-def default_tiling_strategy(m, n, l1m_block=64, l1n_block=256):
-    """Replicates DefaultTilingStrategy from register_matmul.cpp:21-43."""
-    tm = min(l1m_block, m)
-    if (n // l1n_block) > 24:
-        tn = ((n // 24 + 128 - 1) // 128) * 128
-    else:
-        tn = min(l1n_block, n)
-    tn = min(tn, n)
-    tilesN = cdiv(n, tn)
-    if 0 < tilesN <= 12:
-        tilesM = NUM_CORES // tilesN
-        maxTilesM = cdiv(m, l1m_block)
-        tilesM = min(tilesM, maxTilesM)
-        if tilesM > 0:
-            tm = cdiv(m, tilesM)
-            tm = min(tm, m)
-    else:
-        tilesM = cdiv(m, tm)
-    return tm, tn, tilesM, tilesN
-
-
-def resolve_tile_sizes(config: LinearConfig) -> Tuple[int, int]:
-    tile_m = config.TILE_M if config.TILE_M is not None else config.BLOCK_SIZE_M
-    tile_n = config.TILE_N if config.TILE_N is not None else config.BLOCK_SIZE_N
-    return tile_m, tile_n
-
-
-def matmul_tile_count(M: int, N: int, config: LinearConfig) -> int:
-    tile_m, tile_n = resolve_tile_sizes(config)
-    return cdiv(M, tile_m) * cdiv(N, tile_n)
-
-
-def _codegen_matmul_call(task: OpTask) -> str:
-    """Shared call-site emitter: every matmul-family op takes the same args."""
-    config: LinearConfig = task.config
-    a = task.io_tensors[0][0]
-    b = task.io_tensors[0][1]
-    M, K = a.shape
-    _, N = b.shape
-
+def _codegen_matmul(task: OpTask, compute_name: str) -> str:
+    """Emit a matmul call; shape and outer geometry arrive in ``args``."""
     return f"""
-matmul_compute(ios, args, tileid, tilecnt, M={M}, N={N}, K={K},
-                BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
-                BLOCK_SIZE_K={config.BLOCK_SIZE_K})
+{compute_name}(ios, args, tileid, tilecnt,
+               BLOCK_SIZE_M={task.inner_block["BLOCK_SIZE_M"]},
+               BLOCK_SIZE_N={task.inner_block["BLOCK_SIZE_N"]},
+               BLOCK_SIZE_K={task.inner_block["BLOCK_SIZE_K"]})
 """
 
 
 def codegen_linear(task: OpTask) -> str:
-    return _codegen_matmul_call(task)
+    return _codegen_matmul(task, "linear_compute")
 
 
 def codegen_matmul(task: OpTask) -> str:
-    # Ascend "Matmul" / "matmulA5" emit exactly what linear does.
-    return codegen_linear(task)
+    return _codegen_matmul(task, "matmul_compute")
 
 
 def codegen_mlp_fc1(task: OpTask) -> str:
-    return _codegen_matmul_call(task)
+    return codegen_linear(task)
 
 
 def codegen_mlp_fc2(task: OpTask) -> str:
-    return _codegen_matmul_call(task)
+    return codegen_linear(task)
 
 
 def codegen_qkv_proj(task: OpTask) -> str:
-    return _codegen_matmul_call(task)
+    return codegen_linear(task)
 
 
 def codegen_o_proj(task: OpTask) -> str:
-    return _codegen_matmul_call(task)
+    return codegen_linear(task)
 
 
 def codegen_matmul_lmhead(task: OpTask) -> str:
-    config: LinearConfig = task.config
-    a_tensor = task.io_tensors[0][0]
-    b_tensor = task.io_tensors[0][1]
-    M = a_tensor.shape[0]
-    K = a_tensor.shape[1]
-    N = b_tensor.shape[1]
-    TM = task.extra_params.get("TM")
-    TN = task.extra_params.get("TN")
-    tilesN = task.extra_params.get("tilesN")
-    code = f"""
-matmul_lmhead_compute(ios, args, tileid, tilecnt, M={M}, N={N}, K={K},
-                       TM={TM}, TN={TN}, tilesN={tilesN},
-                       BLOCK_SIZE_M={config.BLOCK_SIZE_M}, BLOCK_SIZE_N={config.BLOCK_SIZE_N},
-                       BLOCK_SIZE_K={config.BLOCK_SIZE_K})
-"""
-    return code
+    return _codegen_matmul(task, "matmul_lmhead_compute")
 
 
-registry.register_op(op_type="linear", compute=matmul_compute, config_factory=linear_config_factory,
-                     codegen_func=codegen_linear, wire_op_name="Matmul")
+registry.register_op(op_type="linear", compute=linear_compute,
+                     codegen_func=codegen_linear, wire_op_name="Matmul",
+                     tiling_spec_key="matmul.mn.nk",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="mlp_fc1", compute=matmul_compute, config_factory=mlp_fc1_config_factory,
-                     codegen_func=codegen_mlp_fc1, wire_op_name="Matmul")
+registry.register_op(op_type="mlp_fc1", compute=linear_compute,
+                     codegen_func=codegen_mlp_fc1, wire_op_name="Matmul",
+                     tiling_spec_key="matmul.mn.nk.fc1",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="mlp_fc2", compute=matmul_compute, config_factory=mlp_fc2_config_factory,
-                     codegen_func=codegen_mlp_fc2, wire_op_name="Matmul")
+registry.register_op(op_type="mlp_fc2", compute=linear_compute,
+                     codegen_func=codegen_mlp_fc2, wire_op_name="Matmul",
+                     tiling_spec_key="matmul.mn.nk.fc2",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="qkv_proj", compute=matmul_compute, config_factory=linear_config_factory,
-                     codegen_func=codegen_qkv_proj, wire_op_name="Matmul")
+registry.register_op(op_type="qkv_proj", compute=linear_compute,
+                     codegen_func=codegen_qkv_proj, wire_op_name="Matmul",
+                     tiling_spec_key="matmul.mn.nk",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="o_proj", compute=matmul_compute, config_factory=linear_config_factory,
-                     codegen_func=codegen_o_proj, wire_op_name="Matmul")
+registry.register_op(op_type="o_proj", compute=linear_compute,
+                     codegen_func=codegen_o_proj, wire_op_name="Matmul",
+                     tiling_spec_key="matmul.mn.nk",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
 
 # Ascend docking ops: same kernel family, wire names fixed by the ops:: side.
-registry.register_op(op_type="Matmul", compute=matmul_compute, config_factory=linear_config_factory,
-                     codegen_func=codegen_matmul, wire_op_name="Matmul")
+registry.register_op(op_type="Matmul", compute=matmul_compute,
+                     codegen_func=codegen_matmul, wire_op_name="Matmul",
+                     tiling_spec_key="matmul.mn.kn",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="matmulA5", compute=matmul_compute, config_factory=linear_config_factory,
-                     codegen_func=codegen_matmul, wire_op_name="matmulA5")
+registry.register_op(op_type="matmulA5", compute=matmul_compute,
+                     codegen_func=codegen_matmul, wire_op_name="matmulA5",
+                     tiling_spec_key="matmul.mn.kn",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="matmul_lmhead", compute=matmul_lmhead_compute, config_factory=linear_config_factory,
-                     codegen_func=codegen_matmul_lmhead, wire_op_name="matmul_lmhead")
+registry.register_op(op_type="matmul_lmhead", compute=matmul_lmhead_compute,
+                     codegen_func=codegen_matmul_lmhead, wire_op_name="matmul_lmhead",
+                     tiling_spec_key="matmul.n.kn",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))

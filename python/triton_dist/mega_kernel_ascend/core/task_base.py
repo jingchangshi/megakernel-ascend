@@ -2,17 +2,15 @@
 #
 # What a blade ``codegen_<op>`` receives.
 #
-# Blade counterpart of ``mega_triton_kernel.core.task_base.TaskBase``: same
-# ``config`` / ``io_tensors`` / ``extra_params`` fields so the two families of
-# codegen functions read identically. Blade does not tile or schedule -- Blade
-# itself does -- so tile_id / num_tiles / dependency / inputs_dep /
-# outs_tile_mapping have no counterpart here.
+# Blade counterpart of ``mega_triton_kernel.core.task_base.TaskBase``. It keeps
+# graph IO and semantic extras, while compiled tiling values come only from
+# ``inner_block``. Runtime geometry is carried by the per-op args slot, so the
+# TD tile_id / dependency fields have no counterpart here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
-
-from .config import ConfigBase
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping
 
 
 @dataclass
@@ -21,14 +19,19 @@ class OpTask:
     op_id: int
     # Registry key (make_* op_type), not the OpGraph wire name.
     op_type: str
-    config: ConfigBase  # kernel config (e.g. BLOCK_SIZE/NUM_STAGES)
-    io_tensors: List[List['torch.Tensor']]  # inputs and outputs
-    extra_params: Dict[str, Any]
-    tiling: Optional[List[int]] = None
+    io_tensors: List[List['torch.Tensor']]  # [inputs, outputs], in make_* order
+    extra_params: Dict[str, Any]  # op semantics a codegen needs, e.g. rms_eps
+    # The only tiling values codegen may read. Runtime TileGeometry lives in the
+    # per-op args slot and must never be copied into this mapping.
+    inner_block: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.inner_block, type(MappingProxyType({}))):
+            self.inner_block = MappingProxyType(dict(self.inner_block))
 
     def __str__(self):
         return (f"{self.__class__.__name__}(op_id={self.op_id}, op_type={self.op_type}, "
-                f"config = {self.config})")
+                f"inner_block={dict(self.inner_block)})")
 
     def __repr__(self):
         return self.__str__()

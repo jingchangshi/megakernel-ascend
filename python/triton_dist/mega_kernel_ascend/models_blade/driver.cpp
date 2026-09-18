@@ -16,9 +16,11 @@
 
 #include "securec.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,6 +28,8 @@
 #include <dlfcn.h>
 
 namespace py = pybind11;
+
+static constexpr size_t TILING_BYTES_PER_OP = 64;
 
 // ════════════════════════════════════════════════════════════════════════════
 // DevEnv + globals
@@ -61,6 +65,7 @@ struct DevEnv {
     bool scoreboardPreCleared = false;
     uint32_t ioTableOffset = 0;
     uint32_t tilingTableOffset = 0;
+    size_t tilingTableBytes = 0;
 
     int64_t aicDim = 0, aivDim = 0;
     uint32_t devId = 0;
@@ -233,23 +238,30 @@ static int mega_launch_aicore(const DevEnv &env, uint32_t blockDim) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// fill_op_ctx_table
+// fill_op_ctx_table (simplified: only io pointers, no nm parsing)
 // ════════════════════════════════════════════════════════════════════════════
-
-// Per-op slot in the tiling area following the io table; each OpCtx.tiling_offset
-// points at its own slot. Keep in sync with _TILING_SLOTS in model_builder.py.
-#define MEGA_TILING_BYTES_PER_OP 64
 
 static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, AicCtx *ctx,
                               char *io_start, char *&args_start, size_t ioBytes,
-                              const void *tilingData, size_t tilingBytes) {
-    char *ctx_base = reinterpret_cast<char*>(ctx);
-    env.ioTableOffset = static_cast<uint32_t>(io_start - ctx_base);
-    env.tilingTableOffset = static_cast<uint32_t>(args_start - ctx_base);
-    if (tilingData) {
-        MK_ASSERT(tilingBytes == opLen * MEGA_TILING_BYTES_PER_OP);
-        MK_ASSERT(args_start + tilingBytes <= ctx_base + MEGA_MAX_AIC_CTX_SIZE);
+                              const std::string &tiling_data) {
+    if (tiling_data.size() != opLen * TILING_BYTES_PER_OP) {
+        printf("invalid tiling_data size=%zu expected=%zu\n", tiling_data.size(),
+               opLen * TILING_BYTES_PER_OP);
+        return -1;
     }
+    char *ctx_base = reinterpret_cast<char*>(ctx);
+    const size_t tiling_offset = static_cast<size_t>(args_start - ctx_base);
+    if (tiling_offset > MEGA_MAX_AIC_CTX_SIZE ||
+        tiling_data.size() > MEGA_MAX_AIC_CTX_SIZE - tiling_offset) {
+        printf("tiling table exceeds AIC context: offset=%zu bytes=%zu limit=%lu\n",
+               tiling_offset, tiling_data.size(),
+               static_cast<unsigned long>(MEGA_MAX_AIC_CTX_SIZE));
+        return -1;
+    }
+    env.ioTableOffset = static_cast<uint32_t>(io_start - ctx_base);
+    env.tilingTableOffset = static_cast<uint32_t>(tiling_offset);
+    env.tilingTableBytes = tiling_data.size();
+    memcpy(args_start, tiling_data.data(), tiling_data.size());
     for (size_t i = 0; i < opLen; i++) {
         OpCtx &y = ctx->opCtx[i];
         y.addr = env.aicHdl;
@@ -257,15 +269,9 @@ static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opL
         char *io_ptr = io_start + i * ioBytes;
         memcpy(io_ptr, oh[i].io, ioBytes);
         y.args_offset = static_cast<uint32_t>(io_ptr - ctx_base);
-        y.tiling_offset = static_cast<uint32_t>(args_start - ctx_base)
-                        + static_cast<uint32_t>(i * MEGA_TILING_BYTES_PER_OP);
+        y.tiling_offset = static_cast<uint32_t>(args_start - ctx_base + i * TILING_BYTES_PER_OP);
         y.type = OP_TYPE_CUBE + (static_cast<uint32_t>(oh[i].kernel_type) & OP_TYPE_MASK);
         y.kernel_type = oh[i].kernel_type;
-        if (tilingData) {
-            memcpy(args_start + i * MEGA_TILING_BYTES_PER_OP,
-                   static_cast<const char*>(tilingData) + i * MEGA_TILING_BYTES_PER_OP,
-                   MEGA_TILING_BYTES_PER_OP);
-        }
     }
     return 0;
 }
@@ -359,8 +365,8 @@ static int setup_cb_data(DevEnv &env, void *cbData, size_t cbDataSize) {
 // ════════════════════════════════════════════════════════════════════════════
 
 static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
-                        const std::string &cbSoName, bool refreshCtx,
-                        const void *tilingData, size_t tilingBytes) {
+                        const std::string &cbSoName, const std::string &tiling_data,
+                        bool refreshCtx) {
     if ((!env.ctxCopied) || refreshCtx) {
         if (!g_aicCopyBuf) {
             aclrtMallocHost(&g_aicCopyBuf, MEGA_MAX_AIC_CTX_SIZE);
@@ -371,11 +377,11 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
         const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
         char *io_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(&ctx->opCtx[opLen]), 8));
         char *args_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(io_start + opLen * ioBytes), 8));
-        int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes, tilingData, tilingBytes);
+        int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes, tiling_data);
         if (ret != 0) return ret;
 
-        size_t copyBytes = static_cast<size_t>(args_start - reinterpret_cast<char *>(ctx));
-        if (tilingData) copyBytes += opLen * MEGA_TILING_BYTES_PER_OP;
+        const size_t copyBytes = static_cast<size_t>(args_start -
+            reinterpret_cast<char *>(ctx)) + tiling_data.size();
         MK_ASSERT(0 == aclrtMemcpyAsync(env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ctx,
             copyBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
         env.ctxCopied = true;
@@ -387,12 +393,15 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
         }
         MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.ioTableOffset,
             opLen * ioBytes, io_start, opLen * ioBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
-        if (tilingData) {
-            char *tiling_dst = static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset;
-            memcpy(tiling_dst, tilingData, tilingBytes);
-            MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.tilingTableOffset,
-                tilingBytes, tiling_dst, tilingBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        if (tiling_data.size() != env.tilingTableBytes) {
+            return -1;
         }
+        memcpy(static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset,
+               tiling_data.data(), tiling_data.size());
+        MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.tilingTableOffset,
+            tiling_data.size(), static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset,
+            tiling_data.size(),
+            ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
     }
     return 0;
 }
@@ -415,7 +424,7 @@ static int load_and_launch_callback(DevEnv &env, const std::string &cb, const st
     fseek(fp, 0, SEEK_END);
     size_t size = static_cast<size_t>(ftell(fp));
     CbLoadArgs *args = reinterpret_cast<CbLoadArgs *>(malloc(sizeof(CbLoadArgs) + size));
-    if (!args) { 
+    if (!args) {
         fclose(fp);
         return -1;
     }
@@ -454,8 +463,7 @@ static int load_and_launch_callback(DevEnv &env, const std::string &cb, const st
 
 static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
                   const std::string &cb, void *cbData, size_t cbDataSize,
-                  aclrtStream aicpuStream, bool refreshCtx,
-                  const void *tilingData, size_t tilingBytes) {
+                  aclrtStream aicpuStream, const std::string &tiling_data, bool refreshCtx) {
     int ret;
     const std::string cbSoName = cb + std::to_string(env.devId);
     dump_core_info(env, blockDim);
@@ -466,7 +474,7 @@ static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, 
     }
     ret = setup_cb_data(env, cbData, cbDataSize);
     if (ret != 0) return ret;
-    ret = setup_or_update_ctx(env, oh, opLen, blockDim, cbSoName, refreshCtx, tilingData, tilingBytes);
+    ret = setup_or_update_ctx(env, oh, opLen, blockDim, cbSoName, tiling_data, refreshCtx);
     if (ret != 0) return ret;
     MK_ASSERT(0 == aclrtRecordEvent(env.ev, env.aicStream));
     if (env.cbMap.find(cb) == env.cbMap.end()) {
@@ -561,6 +569,7 @@ static int launch_kernels_and_finish(DevEnv &env, int32_t devId, uint32_t blockD
 
 struct PlanData {
     std::vector<triton_dist::OpHandle> opHandles;
+    std::vector<triton_dist::TileOpIoPlan> tileOpIoByOp;
     triton_dist::SerializedCbCtx serializedCbCtx;
 };
 
@@ -569,14 +578,23 @@ struct PlanData {
 // ════════════════════════════════════════════════════════════════════════════
 
 static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
-                            const triton_dist::OpGraph &graph, int kernel_type) {
+                            const triton_dist::OpGraph &graph,
+                            int kernel_type) {
     std::unordered_map<int, void*> tensorAddrs;
     for (const auto &t : graph.tensors)
         tensorAddrs[t.id] = t.desc.externalAddr;
 
     for (const auto &op : graph.ops) {
         triton_dist::OpHandle &handle = opHandles[op.id];
+        // Truncating would silently produce a different name, so refuse instead.
+        if (op.type.size() >= triton_dist::OpHandle::kNameCapacity) {
+            throw std::runtime_error("op type name exceeds OpHandle::kNameCapacity: " + op.type);
+        }
+        std::snprintf(handle.kernelName, sizeof(handle.kernelName), "%s", op.type.c_str());
+        // The object path is registered once at launch level.
         handle.kernel_type = static_cast<MK_KernelType>(kernel_type | TRITON_FLAG);
+        // Runtime tile payloads are copied into the per-op AicCtx table by
+        // setup_or_update_ctx; OpHandle itself owns no tiling buffer.
         size_t ioIdx = 0;
         for (int tid : op.inputs)
             if (ioIdx < triton_dist::OpHandle::kIoCapacity) handle.io[ioIdx++] = tensorAddrs[tid];
@@ -586,8 +604,7 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// emitNodesForOp
-// Simplified: 24 tiles per op, no tiling/partition logic
+// Fallback when no tile graph is supplied.
 // ════════════════════════════════════════════════════════════════════════════
 
 static void emitNodesForOp(const triton_dist::OpNode &op,
@@ -602,6 +619,9 @@ static void emitNodesForOp(const triton_dist::OpNode &op,
     for (uint32_t t = 0; t < tileCount; ++t) {
         triton_dist::TileNode n;
         n.id = start + t;
+        // Narrowed on purpose: buildCbCtxData uses UINT16_MAX as the
+        // virtual-node sentinel for opId, so widening these silently breaks
+        // that test.
         n.opId = static_cast<uint16_t>(op.id);
         n.tileId = static_cast<uint16_t>(t);
         n.outputIndex = 0;
@@ -611,8 +631,7 @@ static void emitNodesForOp(const triton_dist::OpNode &op,
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// buildTileGraphEdges
-// Simplified: if op B depends on op A, all tiles of B depend on all tiles of A
+// Conservative fallback edges when no tile graph is supplied.
 // ════════════════════════════════════════════════════════════════════════════
 
 static void buildTileGraphEdges(const triton_dist::OpGraph &g,
@@ -635,7 +654,53 @@ static void buildTileGraphEdges(const triton_dist::OpGraph &g,
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// BuiltCbCtxData
+// Adopt the resolved split and dependencies from Blade's tile graph.
+// ════════════════════════════════════════════════════════════════════════════
+
+static void adoptTileGraph(const triton_dist::TileGraph &tg, size_t opCount,
+                           std::vector<triton_dist::TileNode> &nodes,
+                           std::vector<triton_dist::TileEdge> &edges,
+                           std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges) {
+    nodes = tg.nodes;
+    edges = tg.edges;
+
+    // Verify dense ids, per-op contiguity, and tile-id order.
+    opTileRanges.assign(opCount, {0u, 0u});
+    std::vector<char> seen(opCount, 0);
+    for (uint32_t i = 0; i < nodes.size(); ++i) {
+        const auto &n = nodes[i];
+        if (n.id != i) {
+            throw std::runtime_error("tile graph node ids must be dense and in order");
+        }
+        if (n.opId >= opCount) {
+            throw std::runtime_error("tile graph references an op outside the op graph");
+        }
+        auto &range = opTileRanges[n.opId];
+        if (!seen[n.opId]) {
+            seen[n.opId] = 1;
+            range.first = i;
+        } else if (i != range.first + range.second) {
+            throw std::runtime_error("tile graph tiles of one op are not contiguous");
+        }
+        if (n.tileId != range.second) {
+            throw std::runtime_error("tile graph tile ids must run 0..n-1 within an op");
+        }
+        range.second += 1;
+    }
+    for (size_t i = 0; i < opCount; ++i) {
+        if (!seen[i]) {
+            throw std::runtime_error("tile graph has no tiles for op " + std::to_string(i));
+        }
+    }
+    for (const auto &e : edges) {
+        if (e.src >= nodes.size() || e.dst >= nodes.size()) {
+            throw std::runtime_error("tile graph edge references a tile outside the graph");
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Built callback context data.
 // ════════════════════════════════════════════════════════════════════════════
 
 struct BuiltCbCtxData {
@@ -729,10 +794,17 @@ static BuiltCbCtxData buildCbCtxData(
         info.skipPreDispatch = 0;
         info.nextTileSkipPreDispatch = 0;
 
+        // Guard fixed-size dependency arrays.
         bool hasMySelf = false;
         for (uint32_t prev : tileToPrevTiles[i]) {
             uint32_t prevOpId = storage.tilesBuf[prev].opId;
             if (prevOpId == UINT16_MAX) {
+                if (info.myCount >= MY_COUNTER_MAX_NUM) {
+                    throw std::runtime_error(
+                        "tile " + std::to_string(i) + " has more than " +
+                        std::to_string(MY_COUNTER_MAX_NUM) +
+                        " virtual predecessors; raise MY_COUNTER_MAX_NUM");
+                }
                 info.myCounter[info.myCount++] = static_cast<uint64_t>(prev * 64);
             } else {
                 if (!hasMySelf) {
@@ -741,9 +813,16 @@ static BuiltCbCtxData buildCbCtxData(
                 }
             }
         }
-        for (uint32_t post : tileToPostTiles[i]) {
-            info.depList[info.depCount++] = static_cast<uint64_t>(post * 64);
-        }
+        // A3 Platform fine-grained control needs
+        // for (uint32_t post : tileToPostTiles[i]) {
+        //     if (info.depCount >= COUNTER_DEP_MAX_NUM) {
+        //         throw std::runtime_error(
+        //             "tile " + std::to_string(i) + " has more than " +
+        //             std::to_string(COUNTER_DEP_MAX_NUM) +
+        //             " successors; raise COUNTER_DEP_MAX_NUM or tile coarser");
+        //     }
+        //     info.depList[info.depCount++] = static_cast<uint64_t>(post * 64);
+        // }
     }
 
     // expand counters to nodeCount*16
@@ -785,20 +864,46 @@ static Ctx makeCbCtxView(BuiltCbCtxData &storage) {
 // ════════════════════════════════════════════════════════════════════════════
 
 template <class Ctx = triton_dist::CbCtxBase>
-static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph, int kernel_type = 2) {
+static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
+                                    const std::string &tilegraph_path,
+                                    int kernel_type = 2) {
     PlanData plan;
 
     plan.opHandles.resize(graph.ops.size());
     bind_op_handles(plan.opHandles, graph, kernel_type);
 
-    std::vector<triton_dist::TileNode> nodes;
-    std::vector<std::pair<uint32_t, uint32_t>> opTileRanges;
+    // TileOpIoPlan per op, straight off the graph.
+    plan.tileOpIoByOp.resize(graph.ops.size());
     for (const auto &op : graph.ops) {
-        emitNodesForOp(op, nodes, opTileRanges);
+        const size_t ioCount = op.inputs.size() + op.outputs.size() + op.workspaces.size();
+        if (ioCount > triton_dist::OpHandle::kIoCapacity) {
+            throw std::runtime_error("op IO count exceeds OpHandle capacity for op: " + op.type);
+        }
+        plan.tileOpIoByOp[static_cast<size_t>(op.id)] =
+            triton_dist::TileOpIoPlan{op.inputs, op.outputs, op.workspaces};
     }
 
+    std::vector<triton_dist::TileNode> nodes;
     std::vector<triton_dist::TileEdge> edges;
-    buildTileGraphEdges(graph, opTileRanges, edges);
+    std::vector<std::pair<uint32_t, uint32_t>> opTileRanges;
+
+    if (!tilegraph_path.empty()) {
+        triton_dist::TileGraph tg;
+        std::string err;
+        if (!triton_dist::load_tilegraph_from_file(tilegraph_path, tg, &err)) {
+            throw std::runtime_error("load_tilegraph failed: " + err);
+        }
+        adoptTileGraph(tg, graph.ops.size(), nodes, edges, opTileRanges);
+    } else {
+        // Without a tile graph, use the legacy per-op fallback.
+        printf("[WARN] no tilegraph_path; falling back to per-op tile_count from "
+               "OpGraph attrs (default 24). Ops resolving to more tiles than that "
+               "will leave their tail unwritten.\n");
+        for (const auto &op : graph.ops) {
+            emitNodesForOp(op, nodes, opTileRanges);
+        }
+        buildTileGraphEdges(graph, opTileRanges, edges);
+    }
 
     BuiltCbCtxData cbData = buildCbCtxData(graph, nodes, edges, opTileRanges);
 
@@ -815,6 +920,7 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph, int kerne
 
 static int launch(int device_id, int block_dim, int aicpu_block_dim,
                    std::string object_path, std::string graph_path,
+                   std::string tilegraph_path,
                    std::string callback_path, int kernel_type,
                    const py::bytes &tiling_data) {
     int ret;
@@ -837,7 +943,8 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
     }
 
     // 2. Build plan manually
-    auto plan = buildLaunchPlanBase<triton_dist::callbacks::PrintCtx>(graph, kernel_type);
+    auto plan = buildLaunchPlanBase<triton_dist::callbacks::PrintCtx>(
+        graph, tilegraph_path, kernel_type);
 
     // 3. Get device
     int32_t devId;
@@ -856,17 +963,17 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
     }
 
     // 5. Init ctx (setup_cb_data + setup_or_update_ctx + load_and_launch_callback)
-    // tiling_data: flat per-op int32 rows (MEGA_TILING_BYTES_PER_OP each), empty = legacy path
     char *tilingBuf = nullptr;
     py::ssize_t tilingLen = 0;
     if (PyBytes_AsStringAndSize(tiling_data.ptr(), &tilingBuf, &tilingLen) != 0) {
         throw py::error_already_set();
     }
-    const char *tilingPtr = tilingLen > 0 ? tilingBuf : nullptr;
-    size_t tilingBytes = static_cast<size_t>(tilingLen);
+    const size_t tilingBytes = static_cast<size_t>(tilingLen);
+    const std::string tilingPayload = tilingBytes == 0
+        ? std::string() : std::string(tilingBuf, tilingBytes);
     if ((ret = mega_init_ctx(env, plan.opHandles.data(), plan.opHandles.size(), block_dim,
                       callback_path, plan.serializedCbCtx.data(), plan.serializedCbCtx.size(),
-                      stream, false, tilingPtr, tilingBytes))) {
+                      stream, tilingPayload, false))) {
         printf("mega_init_ctx failed: %d\n", ret);
         return ret;
     }
@@ -899,6 +1006,33 @@ PYBIND11_MODULE(megakernel_driver, m) {
           py::arg("device_id"), py::arg("block_dim"),
           py::arg("aicpu_block_dim"),
           py::arg("object_path"), py::arg("graph_path"),
+          py::arg("tilegraph_path") = std::string(),
           py::arg("callback_path"), py::arg("kernel_type") = 2,
           py::arg("tiling_data") = py::bytes());
+
+    // Host-only launch-plan validation entrypoint.
+    m.def("build_plan_simulated", [](const std::string &graph_path,
+                                      const std::string &object_path,
+                                      const std::string &tilegraph_path,
+                                      int kernel_type) {
+        triton_dist::OpGraph graph;
+        std::string err;
+        if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err))
+            throw std::runtime_error("load_opgraph failed: " + err);
+        auto plan = buildLaunchPlanBase<triton_dist::callbacks::PrintCtx>(
+            graph, tilegraph_path, kernel_type);
+        py::dict out;
+        out["op_count"] = graph.ops.size();
+        out["tensor_count"] = graph.tensors.size();
+        out["handle_count"] = plan.opHandles.size();
+        out["tile_io_count"] = plan.tileOpIoByOp.size();
+        out["serialized_cbctx_bytes"] = plan.serializedCbCtx.size();
+        out["kernel_names"] = py::make_tuple([&]() {
+            py::list names;
+            for (const auto &h : plan.opHandles) names.append(h.kernelName);
+            return names;
+        }());
+        return out;
+    }, py::arg("graph_path"), py::arg("object_path") = std::string(),
+       py::arg("tilegraph_path") = std::string(), py::arg("kernel_type") = 2);
 }

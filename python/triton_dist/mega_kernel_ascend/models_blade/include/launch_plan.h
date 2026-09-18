@@ -7,10 +7,18 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "utils.h"
 
 namespace triton_dist {
+
+// Host-side IO contract for one tiled operation.
+struct TileOpIoPlan {
+    std::vector<int> inputs;
+    std::vector<int> outputs;
+    std::vector<int> workspaces;
+};
 
 struct OpHandle {
     static constexpr size_t kNameCapacity = 256;

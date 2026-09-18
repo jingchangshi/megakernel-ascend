@@ -1,20 +1,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# Blade ModelBuilder: TD-compatible make_* surface without TaskBase/scoreboard.
-#
-# Relationship to ``mega_kernel_ascend.models.ModelBuilder``:
-# - ``models``: scoreboard / TaskBase NPU port.
-# - ``models_blade`` (this file): make_* appends a Graph node (op_id = node
-#   index) and registers its OpTask; compile() emits if/elif megakernel source,
-#   each branch produced by that op's ``codegen_<op>`` (``models_blade/tasks``).
-#   Shares Graph / OpGraph helpers only.
-#
-# User scripts can call the same make_* / compile / run sequence; tensors are
-# auto-declared for OpGraph unless explicitly declare_tensor()'d.
+# Blade ModelBuilder: make_* → compile() → run() without scoreboard tasks.
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Set
+from dataclasses import replace as _dataclass_replace
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+import logging
 import os
+import shutil
 
 import torch
 import triton
@@ -35,17 +28,73 @@ from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
     QUIT_OPCODE, TASK_RING_SIZE,
 )
 from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator
+from triton_dist.mega_kernel_ascend.models_blade.op_registry import (
+    OP_REGISTRY, OpSpec, get_op_spec,
+)
+from triton_dist.mega_kernel_ascend.models_blade.tiling import (
+    OpTilingSpec,
+    ResolvedTiling,
+    TILING_BYTES_PER_OP,
+    TilingProblem,
+    TilingRequest,
+    TilingSelection,
+    coerce_tiling,
+    get_tiling_spec,
+    validate_resolved_assertions,
+    validate_user_tiling_fields,
+    validate_resolved_tiling,
+    validate_spec,
+)
 from triton_dist.mega_kernel_ascend.core.registry import registry
 from triton_dist.mega_kernel_ascend.core.task_base import OpTask
 from triton_dist.mega_triton_kernel.core.graph import Graph
-from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
+from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool, _tensor_key
 from .compiler import mega_target
+from .tiling.plan import (
+    PlanEntry, PlanError, PlanSelectionSource,
+    build_plan, check_plan_hardware,
+    dump_plan, load_plan, model_structure_signature, profile_from_snapshot,
+    profile_to_json, EXPORTABLE_ORIGINS,
+    tensor_shape_key,
+)
+from .tiling.selector import (
+    HardwareProfile, SelectionSourceChain, TilingDecision, TilingOptions,
+    candidate_key, candidate_score, estimate_resources, fits_hardware,
+    CANDIDATE_SPACE_VERSION, RESOURCE_MODEL_VERSION,
+    default_intended_block_dim, generate_candidates, normalize_configs,
+    resolve_request, resolve_selection,
+)
+
+
+_LOGGER = logging.getLogger(__name__)
+
+def _pins_every_dimension(user_tiling: TilingRequest, contract) -> bool:
+    """Whether every runtime geometry dimension is pinned."""
+    return (bool(contract.tile_geometry_fields) and
+            contract.tile_geometry_fields <= user_tiling.pinned_names())
+
+
+def _apply_fixed_dims(pairs, user_tiling: TilingRequest):
+    """Overlay explicit pins and deduplicate while preserving order."""
+    # Explicit user constraints override generated values in their own role.
+    fixed_inner = dict(user_tiling.inner_block or {})
+    fixed_geometry = dict(user_tiling.tile_geometry or {})
+    if not fixed_inner and not fixed_geometry:
+        return pairs
+    out, seen = [], set()
+    for tiling, label in pairs:
+        merged = tiling.with_inner_block(**fixed_inner).with_tile_geometry(**fixed_geometry)
+        key = candidate_key(merged)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((merged, label))
+    return out
 
 
 TRITON_FLAG = 0x100
 
 _BLADE_KERNEL_TYPE = {"aiv": 1, "mix": 2, "aic": 0}
-NUM_CORES = 24 #FIXME: should be configurable, but for now we hardcode to 24 cores for the megakernel launch.
 
 _KERNEL_TYPE_MAP = {
     "add": 1 | TRITON_FLAG,
@@ -75,18 +124,58 @@ class ModelBuilder:
         enable_runtime_scheduler: bool = False,
         auto_declare: bool = True,
         platform: Optional[str] = None,
+        autotune: Optional[bool] = None,
+        prune: Optional[bool] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        hardware: Optional[HardwareProfile] = None,
+        intended_block_dim: Optional[int] = None,
+        mix_mode: Optional[str] = None,
+        tiling_plan: Optional[str] = None,
     ):
         del rank, world_size, local_world_size
         del enable_profiling, enable_dep_opt, enable_runtime_scheduler
         self.num_warps = num_warps
         self._auto_declare = auto_declare
-        # Optional default Matmul wire name override (e.g. "950" -> matmulA5).
         self._platform = platform
+        hardware = self._configure_tiling(
+            autotune=autotune, prune=prune,
+            tiling_options=tiling_options,
+            tiling_plan=tiling_plan, hardware=hardware)
+        # Candidate exploration requires a complete hardware profile.
+        self._hardware = hardware
+        if hardware is None and self._tiling_options.selection_path() != "builtin":
+            self._hardware = hardware = self._acquire_hardware()
+        if self._tiling_options.explores_candidates():
+            if hardware is None:
+                raise RuntimeError(
+                    "candidate selection needs a HardwareProfile: the device query "
+                    "and the model table both came up empty. Pass "
+                    "HardwareProfile.pinned(<arch>), or drop prune=/autotune= "
+                    "to use each tiling spec's built-in selection."
+                )
+            self._require_complete_hardware(hardware)
+        # Derive launch width from the profile, retaining the 24-core fallback.
+        self._intended_block_dim_explicit = intended_block_dim is not None
+        if intended_block_dim is None:
+            intended_block_dim = default_intended_block_dim(hardware, mix_mode)
+        self._intended_block_dim = 24 if intended_block_dim is None else int(intended_block_dim)
+        if self._intended_block_dim <= 0:
+            raise ValueError("intended_block_dim must be positive")
+        self._mix_mode = mix_mode
+        self._compiled_mix_mode = None
+        self._tiling_decisions: Dict[int, TilingDecision] = {}
         self._code_generator = CodeGenerator()
         self._op_table: Dict[int, OpTask] = {}
+        self._tiling: Dict[int, ResolvedTiling] = {}
+        self._tiling_specs: Dict[int, Any] = {}
+        self._tiling_spec_overrides: Dict[str, OpTilingSpec] = {}
         self._dsl_src: Optional[str] = None
         self._graph = Graph()
-        self._declared: Set[int] = set()
+        # id(tensor) -> declaration metadata.
+        self._declared: Dict[int, Tuple[str, int, int]] = {}
+        self._compiled_tiling: Optional[Dict[int, tuple]] = None
+        self._compiled_intended_block_dim: Optional[int] = None
+        self._dump_dir: Optional[str] = None
 
     # ------------------------------------------------------------------ helpers
     def declare_tensor(
@@ -100,51 +189,97 @@ class ModelBuilder:
         self._graph.declare_tensor(
             tensor, name, pool_hint=pool_hint, external_addr=external_addr
         )
-        self._declared.add(id(tensor))
+        self._declared[id(tensor)] = (name, int(pool_hint), int(external_addr))
 
-    def _ensure_declared(
-        self,
-        tensor: torch.Tensor,
-        *,
-        name: str,
-        pool_hint: int,
-        external_addr: int = 0,
-    ) -> None:
-        if not self._auto_declare:
-            return
-        if id(tensor) in self._declared:
-            return
-        self.declare_tensor(tensor, name, pool_hint=pool_hint, external_addr=external_addr)
-
-    def _declare_io(
+    def _plan_io_declarations(
         self,
         op_type: str,
         inputs: List[torch.Tensor],
         outputs: List[torch.Tensor],
         *,
         weight_input_indices: Optional[Set[int]] = None,
-        external: bool = False,
-    ) -> None:
+        external: Optional[bool] = None,
+    ) -> List[Tuple[torch.Tensor, str, int, int]]:
+        """Compute the tensor declarations this op needs, mutating nothing.
+
+        Kept separate from the commit so a tiling failure cannot leave stray
+        declarations behind (see _register_op).
+
+        ``external`` marks the op's io as caller-owned NPU memory: the wire keeps
+        MemoryPool.External and the real address, because build_opgraph_from_graph()
+        prefers declared metadata over data_ptr() and zeroes the address of every
+        other pool.  Without it the runtime would treat the caller's buffers as
+        recyclable and never bind them.
+        """
+        if not self._auto_declare:
+            return []
         weight_input_indices = weight_input_indices or set()
+        candidates: List[Tuple[torch.Tensor, str, int, int]] = []
         for i, t in enumerate(inputs):
-            if external:
-                self._ensure_declared(t, name=f"{op_type}.in{i}",
-                    pool_hint=int(MemoryPool.External), external_addr=t.data_ptr())
-            else:
-                pool = (
-                    int(MemoryPool.Persistent)
-                    if i in weight_input_indices
-                    else int(MemoryPool.Recyclable)
-                )
-                self._ensure_declared(t, name=f"{op_type}.in{i}", pool_hint=pool)
+            # Produced intermediates remain pool-managed.
+            if external and self._graph.find_producer(t) is None:
+                candidates.append((t, f"{op_type}.in{i}",
+                                   int(MemoryPool.External), int(t.data_ptr())))
+                continue
+            pool = (
+                int(MemoryPool.Persistent)
+                if i in weight_input_indices
+                else int(MemoryPool.Recyclable)
+            )
+            candidates.append((t, f"{op_type}.in{i}", pool, 0))
         for i, t in enumerate(outputs):
             if external:
-                self._ensure_declared(t, name=f"{op_type}.out{i}",
-                    pool_hint=int(MemoryPool.External), external_addr=t.data_ptr())
+                candidates.append((t, f"{op_type}.out{i}",
+                                   int(MemoryPool.External), int(t.data_ptr())))
             else:
-                self._ensure_declared(
-                    t, name=f"{op_type}.out{i}", pool_hint=int(MemoryPool.Recyclable)
-                )
+                candidates.append((t, f"{op_type}.out{i}",
+                                   int(MemoryPool.Recyclable), 0))
+        plan: List[Tuple[torch.Tensor, str, int, int]] = []
+        pending: Set[int] = set()
+        for tensor, name, pool, addr in candidates:
+            key = id(tensor)
+            if key in pending:
+                continue
+            existing = self._declared.get(key)
+            if existing is not None:
+                self._check_declaration_agrees(existing, (name, pool, addr))
+                continue
+            pending.add(key)
+            plan.append((tensor, name, pool, addr))
+        return plan
+
+    @staticmethod
+    def _check_declaration_agrees(existing, wanted) -> None:
+        """An already-declared tensor keeps its metadata; losing an address is fatal.
+
+        The name is cosmetic -- the first op to touch a shared tensor gets to
+        name it.  The direction of a pool difference is not symmetric:
+
+        - the existing declaration already carries a real address and the new
+          one would not: keeping the existing loses nothing, because a bound
+          buffer stays bindable;
+        - the existing declaration has no address and the new one does: keeping
+          the existing throws the caller's device address away, and the runtime
+          can no longer bind that buffer.  That is the failure, and it is
+          silent, so it is refused.
+        """
+        _, pool, addr = existing
+        name, want_pool, want_addr = wanted
+        if (pool, addr) == (want_pool, want_addr) or want_addr == 0:
+            return
+        raise ValueError(
+            f"tensor already declared as pool={MemoryPool(pool).name} "
+            f"addr={addr:#x}, but {name!r} needs "
+            f"pool={MemoryPool(want_pool).name} addr={want_addr:#x}. "
+            "Declare it once with declare_tensor() before the make_* calls, "
+            "so the wire metadata does not depend on op order."
+        )
+
+    def _commit_io_declarations(
+        self, plan: Sequence[Tuple[torch.Tensor, str, int, int]]
+    ) -> None:
+        for tensor, name, pool, addr in plan:
+            self.declare_tensor(tensor, name, pool_hint=pool, external_addr=addr)
 
     def _register_op(
         self,
@@ -153,27 +288,114 @@ class ModelBuilder:
         *,
         wire_op_name: Optional[str] = None,
         weight_input_indices: Optional[Set[int]] = None,
+        tiling: Optional[TilingRequest] = None,
+        # Explicit contract fields collected by make_*.
+        tiling_fields: Optional[Dict[str, Optional[int]]] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
         extra_params: Optional[Dict[str, Any]] = None,
-        config_args: Optional[Dict[str, Any]] = None,
-        external: bool = False,
-        tiling: Optional[List[int]] = None,
+        external: Optional[bool] = None,
     ) -> int:
-        """Declare the io tensors, append a Graph node, and register its OpTask.
-
-        ``extra_params`` carries op semantics (eps, flags) into codegen and, for
-        ops that export attrs, into OpGraph. ``config_args`` overrides the
-        kernel config the op's ``config_factory`` builds.
-        """
-        spec = registry.get_op_mapping(op_type)
+        """Resolve tiling, then append the graph node and OpTask."""
+        spec = get_op_spec(op_type)
         graph_op_type = wire_op_name or spec.wire_op_name or op_type
         inputs, outputs = io_tensors
-        self._declare_io(
+        registered_tiling_spec = get_tiling_spec(spec.tiling_spec_key)
+        contract = registered_tiling_spec.contract
+        user_tiling = coerce_tiling(contract, tiling, **(tiling_fields or {}))
+        tiling_spec = self._tiling_spec_for(
+            op_type, user_tiling, spec, registered_tiling_spec)
+        validate_spec(
+            op_type, tiling_spec, contract,
+            expected_key=registered_tiling_spec.key)
+        validate_user_tiling_fields(op_type, user_tiling, contract)
+        resolve_tiling = user_tiling
+        options = self._effective_options(tiling_options, configs=configs)
+        path = options.selection_path()
+        op_configs = options.configs
+        op_ignore = tuple(options.ignore_config_keys)
+        if op_configs is None:
+            registered = self._op_configs.get(op_type)
+            if registered is not None:
+                op_configs, registered_ignore = registered
+                op_ignore = op_ignore or registered_ignore
+        if op_configs is not None and path == "builtin":
+            raise ValueError(
+                f"configs= for op_type={op_type!r} needs an explicit switch: "
+                "pass prune=True to order them by the cost model, or "
+                "autotune=False to take the first one that fits the hardware"
+            )
+        # Default configs are used only by autotune=False, not as a search space.
+        configs_from_caller = op_configs is not None
+        if (
+            op_configs is None
+            and path == "default_config"
+            and tiling_spec.default_configs
+        ):
+            op_configs = tiling_spec.default_configs
+        decision = None
+        fallback_decision = None
+        # Occurrence is stable across graph ids and spec compatibility is
+        # validated separately through key, policy version and packed fields.
+        occurrence = self._op_occurrences.get(op_type, 0)
+        locator = (op_type, occurrence)
+        if (
+            self._hardware is None
+            and (self._selection_source is not None or options.explores_candidates())
+        ):
+            self._acquire_hardware()
+        selection_problem = self._tiling_problem(
+            op_type, inputs, outputs, extra_params=extra_params)
+        selection_record = (
+            self._selection_source.lookup(
+                locator,
+                selection_problem,
+                tiling_spec,
+            )
+            if self._selection_source is not None
+            else None
+        )
+        if selection_record is not None:
+            decision = self._decide_from_selection_source(
+                op_type, tiling_spec, contract, user_tiling, locator,
+                selection_record, selection_problem)
+        if decision is None and options.explores_candidates():
+            decision, fallback_decision = self._select_candidate_decision(
+                op_type, tiling_spec, contract, user_tiling, resolve_tiling, options,
+                op_configs, op_ignore, path, selection_problem,
+                configs_from_caller)
+        if decision is None:
+            # No plan or candidate search: use the same spec resolve path
+            # with the caller's structured constraints.
+            resolved = resolve_request(tiling_spec, selection_problem, resolve_tiling)
+            resolved = validate_resolved_tiling(op_type, tiling_spec, resolved, contract)
+        else:
+            resolved = decision.resolved
+        try:
+            validate_resolved_assertions(op_type, tiling_spec.key, user_tiling,
+                                         resolved, contract)
+        except ValueError as exc:
+            if fallback_decision is None:
+                raise
+            raise ValueError(
+                f"{exc}; pruning had already fallen back: "
+                f"{fallback_decision['fallback_reason']}"
+            ) from exc
+
+        # Commit declarations, graph node, dispatch entry, and tiling together.
+        io_policy = spec.io_policy
+        if weight_input_indices is None:
+            weight_input_indices = set(io_policy.weight_input_indices)
+        if external is None:
+            external = io_policy.external
+        declarations = self._plan_io_declarations(
             op_type,
             list(inputs),
             list(outputs),
             weight_input_indices=weight_input_indices,
-            external=external,
+            external=bool(external),
         )
+        self._commit_io_declarations(declarations)
         node_extra_params: Dict[str, Any] = {
             "opgraph_op_name": graph_op_type,
             "opgraph_omit_attrs": spec.opgraph_omit_attrs,
@@ -190,12 +412,599 @@ class ModelBuilder:
         self._op_table[op_id] = OpTask(
             op_id=op_id,
             op_type=op_type,
-            config=registry.get_config_factory(op_type)(**(config_args or {})),
             io_tensors=io_tensors,
             extra_params=node_extra_params,
-            tiling=list(tiling) if tiling is not None else None,
+            inner_block=resolved.inner_block,
         )
+        self._tiling[op_id] = resolved
+        self._tiling_specs[op_id] = tiling_spec
+        if decision is None:
+            hw_key = self._hardware.fingerprint if self._hardware is not None else "builtin"
+            decision = TilingDecision(
+                resolved, hardware_key=hw_key,
+                hardware_source=getattr(self._hardware, "source", None),
+                **(fallback_decision or dict(
+                    origin="builtin", rationale="built-in spec geometry",
+                    rejected_reasons={}, candidate_count=1)))
+        self._tiling_decisions[op_id] = decision
+        self._op_types[op_id] = op_type
+        self._op_occurrences[op_type] = occurrence + 1
+        if selection_record is not None and selection_record.origin == "plan":
+            self._plan_consumed.add(locator)
+        self._tiling_frozen = True
         return op_id
+
+    def _model_structure_signature(self) -> str:
+        """Signature over the committed ops, in registration order."""
+        ops = []
+        for op_id in sorted(self._tiling):
+            op_type = self._op_types[op_id]
+            resolved = self._tiling[op_id]
+            tiling_spec = self._tiling_specs[op_id]
+            ops.append((
+                op_type,
+                tiling_spec.key,
+                tiling_spec.policy_version,
+                *tiling_spec.contract.packed_layout.fields,
+            ))
+        return model_structure_signature(ops)
+
+    def _finalize_plan(self) -> None:
+        """compile()-time plan checks: signature first, then leftovers.
+
+        Both are fatal.  A plan that does not describe this model, or describes
+        more than this model, cannot be the reproducible input it exists to be.
+        """
+        if self._plan is None:
+            return
+        check_plan_hardware(self._plan, self._hardware, self._plan_path)
+        actual = self._model_structure_signature()
+        if self._plan.model_signature != actual:
+            raise PlanError(
+                "the loaded tiling plan was exported for a different model: "
+                f"plan signature {self._plan.model_signature}, current model "
+                f"{actual}. Re-export the plan from the current model."
+            )
+        leftovers = [entry.locator for entry in self._plan.entries
+                     if entry.locator not in self._plan_consumed]
+        if leftovers:
+            raise PlanError(
+                f"the loaded tiling plan has {len(leftovers)} entr(ies) that never "
+                f"matched an op: {leftovers}. The plan and the model disagree; no "
+                "binary is produced."
+            )
+
+    def export_tiling_plan(self, path: str) -> None:
+        """Write the committed decisions to a plan file.
+
+        Only caller-owned or measured results are exportable: a ``provisional``
+        value is the pre-compile() placeholder (invariant 7), while a builtin
+        value has not been selected or measured for the current hardware.
+        """
+        if not self._tiling:
+            raise PlanError("nothing to export: register ops with make_*() first")
+        entries, occurrence = [], {}
+        for op_id in sorted(self._tiling):
+            op_type = self._op_types[op_id]
+            resolved = self._tiling[op_id]
+            tiling_spec = self._tiling_specs[op_id]
+            decision = self._tiling_decisions[op_id]
+            if decision.origin not in EXPORTABLE_ORIGINS:
+                raise PlanError(
+                    f"op_id={op_id} ({op_type}) has origin={decision.origin!r}, which "
+                    f"a committed plan may not carry ({sorted(EXPORTABLE_ORIGINS)}). "
+                    "Build with autotune=False to get default_config values, or fix "
+                    "the tiling explicitly with tile_*."
+                )
+            index = occurrence.get(op_type, 0)
+            occurrence[op_type] = index + 1
+            entries.append(PlanEntry(
+                op_type=op_type, occurrence_index=index, origin=decision.origin,
+                shape_key=tensor_shape_key(*self._op_table[op_id].io_tensors),
+                tiling_spec_key=tiling_spec.key,
+                policy_version=tiling_spec.policy_version,
+                packed_fields=tiling_spec.contract.packed_layout.fields,
+                inner_block=dict(resolved.inner_block),
+                tile_geometry=dict(resolved.tile_geometry)))
+        plan = build_plan(
+            entries,
+            model_signature=self._model_structure_signature(),
+            hardware=profile_to_json(self._hardware),
+            tiling_versions={"candidate_space": CANDIDATE_SPACE_VERSION,
+                             "resource_model": RESOURCE_MODEL_VERSION})
+        dump_plan(plan, path)
+        _LOGGER.info("exported tiling plan with %d entries to %s",
+                     len(entries), path)
+
+    def _acquire_hardware(self):
+        """Explicit profile > runtime query > model table (design section 3).
+
+        Shared by the constructor and per-op ``prune=True`` so both honour the
+        same chain; a builder using builtin geometry must not lose device detection just
+        because pruning was requested on a single make_*().  Resolving the profile
+        also re-derives the launch width, otherwise the same configuration would
+        score candidates against 24 when pruning is requested per-op but against
+        ``aiv_count`` when it is requested on the builder.
+        """
+        if self._hardware is not None:
+            return self._hardware
+        profile = HardwareProfile.detect()
+        if profile is None:
+            return None
+        # A first resolution, not a change: nothing committed so far consulted
+        # either value (builtin signatures exclude both), so bypass the freeze.
+        object.__setattr__(self, "_hardware", profile)
+        if not self._intended_block_dim_explicit:
+            derived = default_intended_block_dim(profile, self._mix_mode)
+            if derived:
+                object.__setattr__(self, "_intended_block_dim", int(derived))
+        return profile
+
+    # Tiling decisions bake these in, so a later change would silently
+    # invalidate every already-committed op (design section 3).
+    _FROZEN_AFTER_FIRST_OP = ("_hardware", "_intended_block_dim", "_mix_mode")
+
+    def __setattr__(self, name, value):
+        if name in self._FROZEN_AFTER_FIRST_OP and getattr(self, "_tiling_frozen", False):
+            raise RuntimeError(
+                f"{name.lstrip('_')} is frozen after the first make_*(); tiling "
+                "decisions already used it. Build a new ModelBuilder instead."
+            )
+        object.__setattr__(self, name, value)
+
+    # What each engine's constraints actually read.  Demanding the union would
+    # reject a legitimate vector-only or cube-only profile.
+    _ENGINE_REQUIRED = {
+        "aiv": ("ub_bytes", "aiv_count"),
+        "aic": ("l1_bytes", "l0a_bytes", "l0b_bytes", "l0c_bytes", "aic_count"),
+    }
+
+    @classmethod
+    def _require_complete_hardware(cls, hardware) -> None:
+        """At construction we do not yet know which engines the model uses, so
+        require that at least one is fully described; the per-op check then
+        enforces the fields that op's engine really needs."""
+        if any(all(getattr(hardware, f) is not None for f in fields)
+               for fields in cls._ENGINE_REQUIRED.values()):
+            return
+        raise ValueError(
+            "prune=True requires a HardwareProfile describing at least "
+            f"one engine; provide {cls._ENGINE_REQUIRED['aiv']} for vector ops "
+            f"or {cls._ENGINE_REQUIRED['aic']} for cube ops"
+        )
+
+    def _require_hardware_for(self, engine, op_type) -> None:
+        """Missing capacities must fail loudly: fits_hardware() would otherwise
+        reject every candidate and the miss would read as a capacity problem."""
+        fields = self._ENGINE_REQUIRED.get(engine)
+        if fields is None:
+            raise ValueError(
+                f"op_type={op_type!r} does not declare a usable engine "
+                f"(got {engine!r}); tiling pruning cannot size its resources"
+            )
+        missing = [f for f in fields if getattr(self._hardware, f) is None]
+        if missing:
+            raise ValueError(
+                f"prune=True for op_type={op_type!r} needs {missing} in "
+                f"the HardwareProfile (engine={engine!r})"
+            )
+
+    def _tiling_spec_for(
+        self,
+        op_type: str,
+        user_tiling: TilingRequest,
+        spec: Optional[OpSpec] = None,
+        registered_tiling_spec=None,
+    ) -> OpTilingSpec:
+        """Choose request key, builder override, or the registered default."""
+        if user_tiling.tiling_spec_key is not None:
+            return get_tiling_spec(user_tiling.tiling_spec_key)
+        if op_type in self._tiling_spec_overrides:
+            return self._tiling_spec_overrides[op_type]
+        spec = spec or get_op_spec(op_type)
+        return registered_tiling_spec or get_tiling_spec(spec.tiling_spec_key)
+
+    def _tiling_problem(
+        self, op_type, inputs, outputs, *, extra_params=None
+    ) -> TilingProblem:
+        """Build the generic read-only context interpreted by an op plugin."""
+        return TilingProblem(
+            op_type=op_type,
+            inputs=tuple(inputs),
+            outputs=tuple(outputs),
+            hardware=self._hardware,
+            intended_block_dim=self._intended_block_dim,
+            semantic_attrs=extra_params,
+        )
+
+    def _configure_tiling(self, *, autotune, prune, tiling_options,
+                          tiling_plan, hardware):
+        """Resolve the tiling configuration and load the plan, if any.
+
+        Returns the profile the rest of ``__init__`` should use: an offline build
+        adopts the one recorded in the plan (design section 7.2), so a machine
+        without a device can still re-validate what it commits.
+        """
+        flat = {"autotune": autotune, "prune": prune}
+        given = {k: v for k, v in flat.items() if v is not None}
+        for name in given:
+            if (tiling_options is not None
+                    and getattr(tiling_options, name) is not None):
+                raise ValueError(
+                    f"{name}= was given both directly and inside "
+                    "tiling_options; keep one of the two")
+        if tiling_options is not None:
+            self._tiling_options = (
+                _dataclass_replace(tiling_options, **given)
+                if given else tiling_options)
+        elif given:
+            self._tiling_options = TilingOptions(**given)
+        else:
+            self._tiling_options = TilingOptions()
+        # Per-op_type candidate spaces registered via set_configs().
+        self._op_configs: Dict[str, Tuple[Sequence, Tuple[str, ...]]] = {}
+        # Plan handling has three moments (design section 2.1): parse metadata
+        # here, match and mark consumed during make_*(), verify the model
+        # signature and leftovers in compile().
+        self._plan = (
+            load_plan(tiling_plan, expect_hardware=hardware)
+            if tiling_plan is not None else None)
+        sources = (
+            (PlanSelectionSource(self._plan),)
+            if self._plan is not None else ()
+        )
+        self._selection_source = (
+            SelectionSourceChain(sources) if sources else None)
+        self._plan_path = tiling_plan
+        self._plan_consumed: Set[Tuple[str, int]] = set()
+        self._op_occurrences: Dict[str, int] = {}
+        self._op_types: Dict[int, str] = {}
+        if self._plan is not None and hardware is None:
+            return profile_from_snapshot(self._plan.hardware)
+        return hardware
+
+    def _recheck_selection_resources(
+        self, op_type, tiling_spec, resolved, locator, problem, origin
+    ) -> None:
+        """Re-run capacity checks for a selection supplied by an external source."""
+        error_type = PlanError if origin == "plan" else ValueError
+        if self._hardware is None:
+            raise error_type(
+                f"cannot re-validate the {origin} selection for {locator}: no "
+                "HardwareProfile is available"
+            )
+        try:
+            self._require_hardware_for(getattr(tiling_spec, "engine", None), op_type)
+        except ValueError as exc:
+            raise error_type(
+                f"cannot re-validate the {origin} selection for {locator}: {exc}"
+            ) from exc
+        ok, why = fits_hardware(
+            self._hardware,
+            estimate_resources(tiling_spec, problem, resolved.selection))
+        if not ok:
+            raise error_type(
+                f"the {origin} selection for {locator} does not fit the current "
+                f"hardware ({why})"
+            )
+
+    def tile_dependency_gap(self) -> Optional[str]:
+        """Which producer/consumer pairs got no tile edges, and why.
+
+        ``_pair_edges()`` drops a pair when one side has no tileid decode for the
+        shared tensor, or when the pair would exceed ``MAX_TILE_EDGE_PAIRS``.
+        Both cases turn a real dependency into "no edge", which is the shape a
+        satisfied dependency also has -- so the omission has to be reported
+        somewhere a caller can see, not only in the debug SVG.
+
+        Rebuilds the tile graph so the answer reflects the current model, and
+        returns rather than prints so it can be asserted without a device.
+        ``run()`` warns on this today and refuses once
+        ``BLADE_TILING_DISPATCH_READY=1`` says the runtime consumes the graph.
+        """
+        if not self._tiling:
+            return None
+        self._tilegraph()
+        if not self._tile_edge_skipped:
+            return None
+        rows = "\n".join(f"    {line}" for line in self._tile_edge_skipped)
+        return (
+            "tile dependencies are incomplete: the pairs below produced no "
+            "edges, so nothing distinguishes them from pairs that are genuinely "
+            "independent:\n"
+            f"{rows}\n"
+            "    Raise MAX_TILE_EDGE_PAIRS, give the tiling spec a tile_footprint, "
+            "or accept that these pairs carry no ordering.")
+
+    def _decide_from_selection_source(
+        self, op_type, tiling_spec, contract, user_tiling, locator,
+        selection_record, problem
+    ) -> TilingDecision:
+        """Validate and resolve a structured selection returned by any source."""
+        origin = selection_record.origin
+        error_type = PlanError if origin == "plan" else ValueError
+        validation_key = selection_record.validation_key
+        expected = {
+            "tiling_spec_key": tiling_spec.key,
+            "policy_version": tiling_spec.policy_version,
+            "packed_fields": contract.packed_layout.fields,
+        }
+        for name, current in expected.items():
+            recorded = validation_key.get(name)
+            if recorded != current:
+                raise error_type(
+                    f"the {origin} selection for {locator} uses {name}="
+                    f"{recorded!r}, current tiling uses {current!r}")
+        current_shape_key = tensor_shape_key(problem.inputs, problem.outputs)
+        if validation_key.get("shape_key") != current_shape_key:
+            raise error_type(
+                f"the {origin} selection for {locator} targets a different exact "
+                "tensor shape/dtype/layout")
+        selection = selection_record.selection
+        resolved = validate_resolved_tiling(
+            op_type,
+            tiling_spec,
+            resolve_selection(tiling_spec, problem, selection),
+            contract,
+        )
+        self._recheck_selection_resources(
+            op_type, tiling_spec, resolved, locator, problem, origin)
+        # Explicit pins remain assertions against every external source.
+        for name, fixed in sorted(user_tiling.all_fields().items()):
+            produced = {**dict(resolved.inner_block), **dict(resolved.tile_geometry)}
+            if name in produced and int(fixed) != int(produced[name]):
+                raise error_type(
+                    f"{name}={fixed} conflicts with the {origin} selection for "
+                    f"{locator}, which has {name}={produced[name]}. "
+                    "Drop one of the two."
+                )
+        return TilingDecision(
+            resolved, origin, f"selection supplied by {origin}",
+            {}, 1,
+            self._hardware.fingerprint if self._hardware is not None else origin,
+            hardware_source=getattr(self._hardware, "source", None))
+
+    def _select_candidate_decision(self, op_type, tiling_spec, contract, user_tiling,
+                                   resolve_tiling, options, op_configs, op_ignore,
+                                   path, problem, configs_from_caller=True):
+        """Generate, filter and rank candidates for one op.
+
+        Returns ``(decision, fallback_decision)``: the second is the dict-shaped
+        diagnostic the caller folds into a decision when no candidate survived but
+        the tiling spec default did.
+        """
+        decision = None
+        fallback_decision = None
+        if self._hardware is None:
+            self._acquire_hardware()
+        if self._hardware is None:
+            raise RuntimeError(
+                "candidate selection needs a HardwareProfile: the device query "
+                "and the model table both came up empty. Pass "
+                "HardwareProfile.pinned(<arch>) or drop prune= to use the "
+                "tiling spec's built-in selection."
+            )
+        self._require_hardware_for(getattr(tiling_spec, "engine", None), op_type)
+        # InnerBlock requests remain in the request so a fixed spec can
+        # validate them as assertions while it searches TileGeometry.
+        candidate_user_tiling = user_tiling
+        candidates = []
+        rejected = {}
+        # Resource legality is a property of InnerBlock. All Geometry
+        # candidates sharing an InnerBlock reuse the same check.
+        resource_checks = {}
+        # Count attempted candidates explicitly.
+        attempted = 0
+        dropped_fields: Tuple[str, ...] = ()
+        if op_configs is not None:
+            pairs, dropped_fields = normalize_configs(
+                op_configs, contract, ignore=op_ignore,
+                limit=options.max_candidates)
+            # An explicit tile_* still wins per dimension (design §2.1).
+            pairs = _apply_fixed_dims(pairs, candidate_user_tiling)
+            candidate_source = "user_config"
+            if dropped_fields:
+                _LOGGER.warning(
+                    "op_type=%r: ignoring %s from the given configs. The "
+                    "megakernel launches once with intended_block_dim and "
+                    "pipeline depth comes from the tiling spec's buffer_depths, "
+                    "so these have no per-op meaning on Ascend.",
+                    op_type, ", ".join(dropped_fields))
+        else:
+            pairs = [(t, None) for t in generate_candidates(
+                tiling_spec,
+                candidate_user_tiling,
+                options.max_candidates,
+                problem,
+            )]
+            candidate_source = "generator"
+        # Nothing left to choose: one caller-supplied candidate that already
+        # fixes every dimension this contract exposes.  Measuring it would
+        # only compare it against itself.
+        caller_pinned = _pins_every_dimension(candidate_user_tiling, contract) or (
+            configs_from_caller and candidate_source == "user_config"
+            and len(pairs) == 1 and _pins_every_dimension(pairs[0][0], contract))
+        for candidate_value, label in pairs:
+            attempted += 1
+            asserted_tiling = (
+                candidate_value
+                if isinstance(candidate_value, TilingRequest) else None
+            )
+            key = candidate_key(candidate_value)
+            # Diagnostics must name the config the caller actually wrote,
+            # not just the converted tile_* key.
+            prefix = f"{label} -> " if label else ""
+            try:
+                if isinstance(candidate_value, TilingSelection):
+                    selection = candidate_value
+                else:
+                    selection = tiling_spec.baseline(
+                        problem,
+                        candidate_value,
+                    )
+                candidate_resolved = resolve_selection(
+                    tiling_spec, problem, selection)
+                candidate_resolved = validate_resolved_tiling(
+                    op_type, tiling_spec, candidate_resolved, contract)
+                inner_key = tuple(sorted(candidate_resolved.inner_block.items()))
+                resource_check = resource_checks.get(inner_key)
+                if resource_check is None:
+                    estimate = estimate_resources(
+                        tiling_spec, problem, candidate_resolved.selection)
+                    resource_check = (estimate, *fits_hardware(self._hardware, estimate))
+                    resource_checks[inner_key] = resource_check
+                estimate, ok, reason = resource_check
+            except (NotImplementedError, TypeError, ValueError) as exc:
+                rejected[key] = f"{prefix}candidate validation failure: {exc}"
+                if candidate_user_tiling.pinned_names():
+                    raise ValueError(
+                        f"cannot validate user-fixed tiling for {op_type}: {exc}"
+                    ) from exc
+                continue
+            if ok:
+                try:
+                    if asserted_tiling is not None:
+                        validate_resolved_assertions(
+                            op_type, tiling_spec.key, asserted_tiling,
+                            candidate_resolved, contract)
+                except (TypeError, ValueError) as exc:
+                    rejected[key] = f"{prefix}{exc}"
+                    continue
+                score = candidate_score(
+                    tiling_spec,
+                    problem,
+                    candidate_resolved.selection,
+                    candidate_resolved.runtime,
+                    estimate,
+                )
+                candidates.append((score, candidate_resolved))
+            else:
+                rejected[key] = f"{prefix}{reason}"
+        if not candidates:
+            reason = "no feasible pruning candidates"
+            if candidate_source == "user_config":
+                # The caller named these configs, so the built-in default is
+                # not a substitute for them.  Capacity differences between
+                # CUDA/ROCm and Ascend are the usual cause, so say that.
+                raise ValueError(
+                    f"none of the {attempted} configs given for {op_type} fit "
+                    f"{self._hardware.name}: on-chip capacities differ from the "
+                    "GPU these configs were tuned on. Per-config reasons: "
+                    f"{rejected}"
+                )
+            # The built-in default is the last tier, so it must clear the same
+            # hard resource check. Catalog validation guarantees every plugin
+            # provides the estimator used here.
+            probe = validate_resolved_tiling(
+                op_type,
+                tiling_spec,
+                resolve_request(tiling_spec, problem, resolve_tiling),
+                contract,
+            )
+            ok, why = fits_hardware(
+                self._hardware,
+                estimate_resources(tiling_spec, problem, probe.selection),
+            )
+            if not ok:
+                raise ValueError(
+                    f"no safe tiling for {op_type}: every candidate and the "
+                    f"built-in default exceed hardware limits ({why}); this "
+                    "shape needs a new tiling spec. "
+                    f"candidates={rejected}"
+                )
+            if options.fallback == "error":
+                raise ValueError(
+                    f"no feasible tiling candidates for {op_type}: {reason}; {rejected}")
+            _LOGGER.warning("tiling prune fell back to builtin for %s: %s (%s)",
+                            op_type, reason, rejected)
+            # Reachable when the tiling spec's own default is feasible but was
+            # not among the generated candidates.  Keeping the rejection
+            # table matters: an ordinary builtin decision would make a prune
+            # miss indistinguishable from a build that never explored candidates.
+            fallback_decision = dict(
+                origin="provisional",
+                rationale="analytical pruning used the feasible builtin geometry",
+                rejected_reasons=rejected,
+                # Everything actually tried, so "all N were rejected" and
+                # "there was nothing to try" stay distinguishable.
+                candidate_count=attempted,
+                fallback_reason=reason)
+        else:
+            if path == "default_config":
+                # Caller order decides, exactly like config_space[0] in the
+                # repo's function-level tuner; filtering only removes the
+                # ones that cannot run at all.
+                _, resolved = candidates[0]
+                rationale = "first config that fits the hardware, caller order"
+            else:
+                _, resolved = min(candidates, key=lambda item: item[0])
+                rationale = "bucketed utilization, then tile volume, then padding"
+            origin = path
+            if caller_pinned:
+                # Nothing was selected: the caller left exactly one legal
+                # value, so the result is theirs regardless of autotune=.
+                origin = "pinned"
+                rationale = "every contract dimension fixed by the caller"
+            decision = TilingDecision(
+                resolved, origin, rationale,
+                rejected, attempted, self._hardware.fingerprint,
+                hardware_source=self._hardware.source,
+                fallback_reason=None,
+                ignored_config_fields=dropped_fields)
+        return decision, fallback_decision
+
+    def _effective_options(
+        self,
+        tiling_options: Optional[TilingOptions],
+        *,
+        configs: Optional[Sequence],
+    ) -> TilingOptions:
+        """Per-op overrides layered on the builder default.
+
+        ``configs=`` stays flat on make_*() because it is the one knob a caller
+        reaches for when migrating an existing config table; everything else
+        (prune/autotune and ignored keys) travels inside TilingOptions so
+        the make_* signatures do not grow a parameter per knob.
+        """
+        options = tiling_options or self._tiling_options
+        return (_dataclass_replace(options, configs=configs)
+                if configs is not None else options)
+
+    def set_configs(
+        self,
+        op_type: str,
+        configs: Sequence,
+        *,
+        ignore_config_keys: Sequence[str] = (),
+    ) -> None:
+        """Register a candidate space for ``op_type``, mirroring set_tiling_spec().
+
+        The table is normalised here so a config that does not fit this op's
+        contract fails at registration rather than at the first ``make_*()``.
+        """
+        spec = get_op_spec(op_type)
+        contract = get_tiling_spec(spec.tiling_spec_key).contract
+        configs = list(configs)
+        normalize_configs(configs, contract,
+                          ignore=ignore_config_keys, limit=max(len(configs), 1))
+        self._op_configs[op_type] = (configs, tuple(ignore_config_keys))
+
+    def set_tiling_spec(self, op_type: str, tiling_spec: OpTilingSpec) -> None:
+        """Override the default tiling plugin for ``op_type`` on this builder."""
+        spec = get_op_spec(op_type)
+        contract = get_tiling_spec(spec.tiling_spec_key).contract
+        validate_spec(
+            op_type, tiling_spec, contract,
+            expected_key=spec.tiling_spec_key)
+        self._tiling_spec_overrides[op_type] = tiling_spec
+
+    def tiling_table(self) -> Dict[int, ResolvedTiling]:
+        """Resolved tiling per op_id (Graph node index)."""
+        return dict(self._tiling)
+
+    def tiling_report(self) -> Dict[int, TilingDecision]:
+        """Return immutable per-op decisions for diagnostics and plan export."""
+        return dict(self._tiling_decisions)
 
     def _default_matmul_wire_name(self, op_name: Optional[str] = None) -> str:
         if op_name is not None:
@@ -205,47 +1014,92 @@ class ModelBuilder:
         return "Matmul"
 
     # ---------------------------------------------------------------- make_* API
+    #
+    # Every make_* takes the same tiling parameters, and every one of them is
+    # optional -- ``make_add(x, y, out)`` is a complete call.  What they mean:
+    #
+    #   BLOCK_*=             assert a compiled InnerBlock field
+    #   TILE_*=              select a runtime TileGeometry field
+    #   tiling=TilingRequest(...) the same constraints as an object, for sharing
+    #                        calls; setting a name both ways errors
+    #   configs=[...]        your own candidate table (triton.Config / dict /
+    #                        TilingRequest). Needs prune=True for model ranking
+    #                        whether they are searched or taken in order
+    #   tiling_options=      per-op TilingOptions, overriding the builder's
+    #
+    # Precedence, highest first: an explicit tile_* wins over a config entry,
+    # which wins over the built-in candidate table, which wins over the
+    # spec's default. A loaded tiling plan that disagrees with an explicit
+    # tile_* is an error rather than a silent winner in either direction.
+    def make_op(
+        self,
+        op_type: str,
+        inputs: Sequence[torch.Tensor],
+        outputs: Sequence[torch.Tensor],
+        *,
+        attrs: Optional[Dict[str, Any]] = None,
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register any catalog-backed op through the common build path."""
+        return self._register_op(
+            op_type,
+            [list(inputs), list(outputs)],
+            tiling=tiling,
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params=dict(attrs or {}),
+        )
+
     def make_add(
         self,
         lhs: torch.Tensor,
         rhs: torch.Tensor,
         output: torch.Tensor,
         layer_id: int = 0,
-        op_name: str = "add",
-        block_size: int = 1024,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        op_name: str = "add",  # OpGraph wire name for this node
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
     ) -> int:
         del layer_id
         assert lhs.shape == rhs.shape == output.shape
-        assert lhs.dtype == rhs.dtype == output.dtype == torch.bfloat16
-        # Match the TD make_add contract: flatten to 1D so the kernel's
-        # contiguous BLOCK_SIZE tiling is valid for any input shape.
-        lhs = lhs.reshape(-1)
-        rhs = rhs.reshape(-1)
-        output = output.reshape(-1)
-        from .tasks.elementwise import ElementwiseConfig, elementwise_tile_count
-        n_elements = lhs.numel()
         return self._register_op(
             "add",
             [[lhs, rhs], [output]],
             wire_op_name=op_name,
-            config_args={"BLOCK_SIZE": block_size},
-            external=True,
-            extra_params={
-                "opgraph_omit_attrs": False,
-                "tile_count": elementwise_tile_count(n_elements, ElementwiseConfig(BLOCK_SIZE=block_size)),
-            },
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
-    def _matmul_tiling(self, op_type: str, M: int, N: int,
-                       config_args: Optional[Dict[str, Any]] = None):
-        """Resolve the TILE grid for a matmul-family op.
-        """
-        from .tasks.linear import resolve_tile_sizes
-        config = registry.get_config_factory(op_type)(**(config_args or {}))
-        tile_m, tile_n = resolve_tile_sizes(config)
-        grid_m = (M + tile_m - 1) // tile_m
-        grid_n = (N + tile_n - 1) // tile_n
-        return [tile_m, tile_n], grid_m * grid_n
+    def make_add_1d(
+        self,
+        lhs: torch.Tensor,
+        rhs: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        TILE_N: Optional[int] = None,  # runtime outer column-tile width
+        op_name: str = "add",
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register the elementwise implementation tiled over the last dimension."""
+        del layer_id
+        assert lhs.shape == rhs.shape == output.shape
+        return self._register_op(
+            "add_1d",
+            [[lhs, rhs], [output]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_N": TILE_N},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
 
     def make_matmul(
         self,
@@ -254,24 +1108,31 @@ class ModelBuilder:
         output: torch.Tensor,
         layer_id: int = 0,
         op_name: Optional[str] = None,
-        config_args: Optional[Dict[str, Any]] = None,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,   # compiled inner row block assertion
+        BLOCK_SIZE_N: Optional[int] = None,   # compiled inner column block assertion
+        BLOCK_SIZE_K: Optional[int] = None,   # compiled reduction step assertion
+        TILE_M: Optional[int] = None,         # runtime outer row extent
+        TILE_N: Optional[int] = None,         # runtime outer column extent
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
     ) -> int:
         del layer_id
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
         assert output.shape[0] == a.shape[0] and output.shape[1] == b.shape[1]
-        M, K = a.shape
-        _, N = b.shape
-        tiling, tile_count = self._matmul_tiling("Matmul", M, N, config_args)
+        wire_op_name = self._default_matmul_wire_name(op_name)
         return self._register_op(
-            "Matmul",
+            "matmulA5" if wire_op_name == "matmulA5" else "Matmul",
             [[a, b], [output]],
-            wire_op_name=self._default_matmul_wire_name(op_name),
-            weight_input_indices={1},
-            external=True,
-            extra_params={"tile_count": tile_count},
-            config_args=config_args,
+            wire_op_name=wire_op_name,
             tiling=tiling,
+            tiling_fields={"BLOCK_SIZE_M": BLOCK_SIZE_M,
+                        "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                        "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                        "TILE_M": TILE_M, "TILE_N": TILE_N},
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
     def make_linear(
@@ -280,20 +1141,31 @@ class ModelBuilder:
         weight: torch.Tensor,
         output: torch.Tensor,
         layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,   # compiled inner row block assertion
+        BLOCK_SIZE_N: Optional[int] = None,   # compiled inner column block assertion
+        BLOCK_SIZE_K: Optional[int] = None,   # compiled reduction step assertion
+        TILE_M: Optional[int] = None,         # runtime outer row extent
+        TILE_N: Optional[int] = None,         # runtime outer column extent
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
     ) -> int:
         del layer_id
         assert input.ndim == 2 and weight.ndim == 2 and output.ndim == 2
         M, K = input.shape
         N, wK = weight.shape
         assert K == wK and output.shape == (M, N)
-        tiling, tile_count = self._matmul_tiling("linear", M, N)
         return self._register_op(
             "linear",
             [[input, weight], [output]],
             wire_op_name=self._default_matmul_wire_name(),
-            weight_input_indices={1},
-            extra_params={"tile_count": tile_count},
             tiling=tiling,
+            tiling_fields={"BLOCK_SIZE_M": BLOCK_SIZE_M,
+                        "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                        "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                        "TILE_M": TILE_M, "TILE_N": TILE_N},
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
     def _make_fc(
@@ -303,40 +1175,67 @@ class ModelBuilder:
         weight: torch.Tensor,
         output: torch.Tensor,
         layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,   # compiled inner row block assertion
+        BLOCK_SIZE_N: Optional[int] = None,   # compiled inner column block assertion
+        BLOCK_SIZE_K: Optional[int] = None,   # compiled reduction step assertion
+        TILE_M: Optional[int] = None,         # runtime outer row extent
+        TILE_N: Optional[int] = None,         # runtime outer column extent
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
     ) -> int:
         del layer_id
         assert input.ndim == 2 and weight.ndim == 2 and output.ndim == 2
         M, K = input.shape
         N, wK = weight.shape
         assert K == wK and output.shape == (M, N)
-        tiling, tile_count = self._matmul_tiling(op_type, M, N)
         return self._register_op(
             op_type,
             [[input, weight], [output]],
             wire_op_name=self._default_matmul_wire_name(),
-            weight_input_indices={1},
-            extra_params={"tile_count": tile_count},
             tiling=tiling,
+            tiling_fields={"BLOCK_SIZE_M": BLOCK_SIZE_M,
+                        "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                        "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                        "TILE_M": TILE_M, "TILE_N": TILE_N},
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
-    def make_fc1(self, input, weight, output, layer_id: int = 0) -> int:
-        return self._make_fc("mlp_fc1", input, weight, output, layer_id)
+    def make_fc1(self, input, weight, output, layer_id: int = 0, **tiling_kw) -> int:
+        return self._make_fc("mlp_fc1", input, weight, output, layer_id, **tiling_kw)
 
-    def make_fc2(self, input, weight, output, layer_id: int = 0) -> int:
-        return self._make_fc("mlp_fc2", input, weight, output, layer_id)
+    def make_fc2(self, input, weight, output, layer_id: int = 0, **tiling_kw) -> int:
+        return self._make_fc("mlp_fc2", input, weight, output, layer_id, **tiling_kw)
 
-    def make_qkv_proj(self, input, weight, output, layer_id: int = 0) -> int:
-        return self._make_fc("qkv_proj", input, weight, output, layer_id)
+    def make_qkv_proj(self, input, weight, output, layer_id: int = 0, **tiling_kw) -> int:
+        return self._make_fc("qkv_proj", input, weight, output, layer_id, **tiling_kw)
 
-    def make_o_proj(self, input, weight, output, layer_id: int = 0) -> int:
-        return self._make_fc("o_proj", input, weight, output, layer_id)
+    def make_o_proj(self, input, weight, output, layer_id: int = 0, **tiling_kw) -> int:
+        return self._make_fc("o_proj", input, weight, output, layer_id, **tiling_kw)
 
-    def make_silu_mul_up(self, fc1_out, act_out, layer_id: int = 0) -> int:
+    def make_silu_mul_up(
+        self,
+        fc1_out,
+        act_out,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
         del layer_id
         assert fc1_out.ndim == 2 and act_out.ndim == 2
         M, N = fc1_out.shape
         assert act_out.shape[0] == M and act_out.shape[1] * 2 == N
-        return self._register_op("silu_mul_up", [[fc1_out], [act_out]])
+        return self._register_op(
+            "silu_mul_up",
+            [[fc1_out], [act_out]],
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
 
     def make_add_rms_norm(
         self,
@@ -349,19 +1248,19 @@ class ModelBuilder:
         rms_eps: float = 1e-6,
         layer_id: int = 0,
         op_name: str = "add_rms_norm",
-        block_m: int = 32,
-        block_n: int = 256,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,  # fixed compiled column block assertion
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
     ) -> int:
-        """Fused add + rms_norm matching Ascend ``StaticOpResult<3>``.
+        """Fused add + rms_norm matching Ascend `StaticOpResult<3>`.
 
-        Outputs (must match Ascend ``ops::add_rms_norm`` port names/shapes):
-          [0] ``y``    — rms_norm(x1+x2), same shape as x1  ``[M, H]``
-          [1] ``x``    — add result x1+x2, same shape as x1 ``[M, H]``
-          [2] ``rstd`` — ``[M, 1]`` (not ``[M]``)
+        Outputs (must match Ascend `ops::add_rms_norm` port names/shapes):
+          [0] `y`    — rms_norm(x1+x2), same shape as x1  `[M, H]`
+          [1] `x`    — add result x1+x2, same shape as x1 `[M, H]`
+          [2] `rstd` — `[M, 1]` (not `[M]`)
         """
-        M, _ = x1.shape
-        num_core = min(M, NUM_CORES)
-        tile_count = (M + num_core - 1) // num_core
         del layer_id
         assert x1.shape == x2.shape == y.shape == x.shape
         assert gamma.ndim == 1 and gamma.shape[0] == x1.shape[-1]
@@ -370,13 +1269,11 @@ class ModelBuilder:
             "add_rms_norm",
             [[x1, x2, gamma], [y, x, rstd]],
             wire_op_name=op_name,
-            config_args={
-                "BLOCK_M": block_m,
-                "BLOCK_N": block_n,
-            },
-            weight_input_indices={2},
-            extra_params={"rms_eps": rms_eps, "tile_count": tile_count},
-            external=True,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS, "BLOCK_N": BLOCK_N},
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"rms_eps": rms_eps},
         )
 
     def make_matmul_lmhead(
@@ -386,6 +1283,13 @@ class ModelBuilder:
         output: torch.Tensor,
         layer_id: int = 0,
         op_name: str = "matmul_lmhead",
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,   # compiled inner row block assertion
+        BLOCK_SIZE_N: Optional[int] = None,   # compiled inner column block assertion
+        BLOCK_SIZE_K: Optional[int] = None,   # compiled reduction step assertion
+        TILE_N: Optional[int] = None,         # runtime outer column extent
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
     ) -> int:
         """LM head matmul: ``output = a @ b`` with ``b`` layout ``[H, V/ranks]``.
 
@@ -397,15 +1301,16 @@ class ModelBuilder:
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
         assert a.shape[1] == b.shape[0]
         assert output.shape == (M, N)
-        from .tasks.linear import default_tiling_strategy
-        tm, tn, tilesM, tilesN = default_tiling_strategy(M, N)
         return self._register_op(
             "matmul_lmhead",
             [[a, b], [output]],
-            wire_op_name = op_name,
-            extra_params = {"TM": tm, "TN": tn, "tilesN": tilesN},
-            weight_input_indices = {1},
-            external = True,
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"BLOCK_SIZE_M": BLOCK_SIZE_M,
+                        "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                        "BLOCK_SIZE_K": BLOCK_SIZE_K, "TILE_N": TILE_N},
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
     def build_lm_head(
@@ -472,27 +1377,6 @@ class ModelBuilder:
         )
 
     # ---------------------------------------------------------- compile / run
-    # int32 slots per op in the driver tiling area; keep in sync with
-    # MEGA_TILING_BYTES_PER_OP in driver.cpp (16 * 4 == 64).
-    _TILING_SLOTS = 16
-
-    def _pack_tiling_data(self) -> bytes:
-        """Pack per-op tiling rows (OpTask.tiling) into the flat bytes blob the
-        driver memcpy's into each OpCtx.tiling_offset slot. Ops without tiling
-        get a zeroed slot so every row has the same fixed width."""
-        import struct
-        rows = []
-        for op_id in range(len(self._op_table)):
-            t = list(self._op_table[op_id].tiling or [])
-            if len(t) > self._TILING_SLOTS:
-                raise ValueError(
-                    f"op {op_id} ({self._op_table[op_id].op_type}) tiling has "
-                    f"{len(t)} entries, max is {self._TILING_SLOTS}")
-            rows.append(t + [0] * (self._TILING_SLOTS - len(t)))
-        if not rows:
-            return b""
-        return b"".join(struct.pack(f"<{self._TILING_SLOTS}i", *row) for row in rows)
-
     def build_opgraph(self) -> bytes:
         from triton_dist.mega_triton_kernel.core.op_graph import (
             build_opgraph_from_graph,
@@ -500,41 +1384,316 @@ class ModelBuilder:
         )
         return serialize_opgraph(build_opgraph_from_graph(self._graph))
 
-    def save_opgraph(self, path: str) -> None:
+    def save_opgraph(self, path: str, *, svg: bool = True) -> None:
+        """Write the OpGraph blob, and next to it an SVG of the same thing.
+
+        The blob is what the runtime reads and the goldens compare; the SVG is
+        for the human looking at why it is wrong.  It is written by default
+        because a dump nobody can read gets dumped and then not looked at --
+        pass ``svg=False`` where only the bytes matter.
+        """
         from triton_dist.mega_triton_kernel.core.op_graph import (
             build_opgraph_from_graph,
             save_opgraph_to_file,
         )
-        save_opgraph_to_file(build_opgraph_from_graph(self._graph), path)
+        opgraph = build_opgraph_from_graph(self._graph)
+        save_opgraph_to_file(opgraph, path)
+        if svg:
+            from ..dev_tools.graph_svg import (
+                render_opgraph_svg, svg_path_for, write_svg)
+            write_svg(svg_path_for(path),
+                      render_opgraph_svg(opgraph, title=f"OpGraph  {path}"))
+
+    def _tilegraph(self):
+        """Tile-level view of this model: one TileNode per tile of every op.
+
+        The OpGraph says which ops exist; this says how each was split, which is
+        exactly what tiling decided.  Blade cannot reuse
+        ``build_tilegraph_from_tasks()`` -- that reads ``TaskBase``, and blade
+        has ``OpTask`` plus a ResolvedTiling -- so the nodes are expanded from
+        ``tilecnt`` here, in the same wire format (``TileGraph.h``).
+
+        Edges come from slice intersection: for each tensor an op reads that
+        another op wrote, a consumer tile depends on exactly the producer tiles
+        whose written slice its read slice overlaps.  Both slices are derived
+        from the strategies' own tileid decode, so the graph cannot disagree
+        with the tiling it describes.  Nothing executes on them yet -- the
+        megakernel's ``wait_deps`` wrapper is still commented out -- so this is
+        the representation only.
+        """
+        from triton_dist.mega_triton_kernel.core.tile_graph import TileGraph, TileNode
+
+        nodes = []
+        node_id: Dict[Tuple[int, int], int] = {}
+        for op_id in sorted(self._tiling):
+            for tile_id in range(self._tiling[op_id].tilecnt):
+                node_id[(op_id, tile_id)] = len(nodes)
+                nodes.append(TileNode(id=len(nodes), op_id=op_id, tile_id=tile_id,
+                                      output_index=0))
+        return TileGraph(nodes=nodes, edges=self._tile_edges(node_id))
+
+    # A producer/consumer pair costs one intersection per tile pair.  Past this
+    # the graph stops being something a reader or a wire format can hold -- two
+    # 1024-tile ops alone would be a million edges -- so the pair is skipped and
+    # the omission is reported rather than silently truncated mid-pair.
+    MAX_TILE_EDGE_PAIRS = 400_000
+
+    def _tile_footprint(self, op_id, tile_id, tensor, *, role, index):
+        """Which slice of ``tensor`` this op's tile touches, or None if unknown.
+
+        A tiling spec without ``tile_footprint`` has no tile-id decode
+        we can reason about; None means "assume it touches everything", which
+        keeps edges rather than dropping them.
+        """
+        tiling_spec = self._tiling_specs.get(op_id)
+        resolved = self._tiling.get(op_id)
+        fn = getattr(tiling_spec, "tile_footprint", None)
+        if fn is None or resolved is None:
+            return None
+        try:
+            return fn(resolved, tile_id, tensor, role=role, index=index)
+        except TypeError:
+            # The elementwise/reduce strategies split one axis the same way for
+            # every tensor, so they take no role/index.
+            return fn(resolved, tile_id, tensor)
+
+    def _tile_edges(self, node_id):
+        from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge
+
+        producer: Dict[int, Tuple[int, int]] = {}     # tensor key -> (op_id, out index)
+        edges = []
+        self._tile_edge_skipped = []
+        for op_id, node in enumerate(self._graph._nodes):
+            inputs, outputs = node.io_tensors
+            for in_idx, tensor in enumerate(inputs):
+                src = producer.get(_tensor_key(tensor))
+                if src is None:
+                    continue
+                src_op, out_idx = src
+                edges.extend(self._pair_edges(node_id, src_op, out_idx,
+                                              op_id, in_idx, tensor,
+                                              EdgeOrigin, TileEdge))
+            for out_idx, tensor in enumerate(outputs):
+                producer[_tensor_key(tensor)] = (op_id, out_idx)
+        return edges
+
+    def _pair_edges(self, node_id, src_op, out_idx, dst_op, in_idx, tensor,
+                    EdgeOrigin, TileEdge):
+        src_tiles = self._tiling[src_op].tilecnt if src_op in self._tiling else 0
+        dst_tiles = self._tiling[dst_op].tilecnt if dst_op in self._tiling else 0
+        if not src_tiles or not dst_tiles:
+            return []
+        if src_tiles * dst_tiles > self.MAX_TILE_EDGE_PAIRS:
+            self._tile_edge_skipped.append(
+                f"op {src_op} -> op {dst_op} ({src_tiles}x{dst_tiles} tile pairs)")
+            return []
+        shape = tuple(int(s) for s in tensor.shape)
+        writes = [self._tile_footprint(src_op, t, tensor, role="output", index=out_idx)
+                  for t in range(src_tiles)]
+        reads = [self._tile_footprint(dst_op, t, tensor, role="input", index=in_idx)
+                 for t in range(dst_tiles)]
+        if any(x is None for x in writes) or any(x is None for x in reads):
+            # One side has no tile-id decode for this tensor. A shape-mismatched split
+            # returns None rather than naming the wrong rows.  The honest edge
+            # set is then every pair, which is the same as saying nothing at
+            # all, so record the omission instead of emitting a fully connected
+            # blob that would read as knowledge.  tile_dependency_gap() surfaces
+            # what was recorded here.
+            self._tile_edge_skipped.append(
+                f"op {src_op} -> op {dst_op}: no tileid decode for the shared "
+                f"tensor, dependency not modelled")
+            return []
+        edges = []
+        for dst_tile, read in enumerate(reads):
+            for src_tile, write in enumerate(writes):
+                if read.overlaps(write, shape):
+                    edges.append(TileEdge(src=node_id[(src_op, src_tile)],
+                                          dst=node_id[(dst_op, dst_tile)],
+                                          origin=EdgeOrigin.Exact))
+        return edges
+
+    def _op_labels(self) -> Dict[int, str]:
+        """op_id -> "<op_type> BLOCK_X=n", the caption the tile view needs.
+
+        TileGraph carries only ids, so the tiling spec and tile sizes have to
+        come from the builder; without them a band of squares says how many
+        tiles there are but not why.
+        """
+        labels: Dict[int, str] = {}
+        for op_id, task in self._op_table.items():
+            resolved = self._tiling.get(op_id)
+            sizes = (" ".join(f"{k}={v}" for k, v in sorted(
+                              {**dict(resolved.inner_block),
+                               **dict(resolved.tile_geometry)}.items()))
+                     if resolved is not None else "")
+            labels[op_id] = f"{task.op_type} {sizes}".strip()
+        return labels
+
+    def build_tilegraph(self) -> bytes:
+        """Serialised tile graph, in the same TileGraph.h wire format."""
+        from triton_dist.mega_triton_kernel.core.tile_graph import serialize_tilegraph
+
+        return serialize_tilegraph(self._tilegraph())
+
+    def save_tilegraph(self, path: str, *, svg: bool = True) -> None:
+        """Write the tile graph blob, and next to it an SVG of the same thing.
+
+        The SVG groups tiles by op and captions each band with the op's resolved
+        selection fields, so it answers "was this split the way the tiling report
+        says" at a glance -- which is the reason to dump a tile graph at all.
+        """
+        from triton_dist.mega_triton_kernel.core.tile_graph import serialize_tilegraph
+
+        tilegraph = self._tilegraph()
+        with open(path, "wb") as handle:
+            handle.write(serialize_tilegraph(tilegraph))
+        if svg:
+            from ..dev_tools.graph_svg import (
+                render_tilegraph_svg, svg_path_for, write_svg)
+            write_svg(svg_path_for(path),
+                      render_tilegraph_svg(tilegraph, op_labels=self._op_labels(),
+                                           title=f"TileGraph  {path}",
+                                           unmodelled=self._tile_edge_skipped))
 
 
     def compile(self) -> str:
-        """Generate + compile the megakernel; returns the generated source."""
+        """Generate + compile ONE megakernel; returns the generated source.
+
+        Returning the source matches the scoreboard builder's call sites, which
+        do ``src = builder.compile()`` and assert on the dispatch table.
+        """
+        # Plan terminal checks come first: a mismatched or partly unused plan
+        # must not produce a binary (design section 7).
+        self._finalize_plan()
         # 1. Generate + compile ONE megakernel
+        # Each OpTask carries only the InnerBlock its codegen_<op> injects.
         self._dsl_src = self._code_generator.generate_code(self._op_table)
         with tempfile.NamedTemporaryFile(suffix='.py', delete=False) as tmp:
             tmp.write(self._dsl_src.encode('utf-8'))
             tmp_path = tmp.name
 
-        module_name = os.path.basename(tmp_path)[:-3]
-        spec = importlib.util.spec_from_file_location(module_name, tmp_path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        try:
+            module_name = os.path.basename(tmp_path)[:-3]
+            spec = importlib.util.spec_from_file_location(module_name, tmp_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
 
-        kernel = module.kernel
-        sig = {"ctxData": "i64"}
-        compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
-                                  target=mega_target(),
-                                  options={'inject_barrier_all': True})
+            # Computes already arrive via ``kernels import *``; bind them again
+            # from the registry so a compute registered outside that package
+            # still resolves.
+            for task in self._op_table.values():
+                compute = registry.get_compute(task.op_type)
+                setattr(module, compute.__name__, compute)
+
+            kernel = module.kernel
+            sig = {"ctxData": "i64"}
+            compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
+                                      target=mega_target(),
+                                      options={'inject_barrier_all': True})
+        finally:
+            # The generated DSL is already returned as a string and lives on in
+            # ``self._dsl_src``; the file existed only so importlib could load
+            # it.  Keeping it means every compile leaves a .py in the temp dir,
+            # including the failing ones.  BLADE_KEEP_GENERATED_SRC=1 keeps it
+            # when a traceback needs to point at real line numbers.
+            if os.environ.get("BLADE_KEEP_GENERATED_SRC") == "1":
+                print(f"[DEBUG] generated megakernel source: {tmp_path}")
+            else:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
         o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
         print(f"[DEBUG] megakernel .o: {o_path}")
         self._megakernel_o_path = o_path
-        self._mix_mode = compiled.metadata.mix_mode
+        # The frozen ``_mix_mode`` is the *hint* the caller gave before the first
+        # make_*(), which intended_block_dim was derived from; this is what the
+        # compiler actually produced.  They are different quantities and must not
+        # share a field -- assigning the frozen one here raises, since
+        # _register_op has long since set _tiling_frozen.
+        self._compiled_mix_mode = compiled.metadata.mix_mode
+        if self._mix_mode is not None and self._mix_mode != self._compiled_mix_mode:
+            _LOGGER.warning(
+                "mix_mode hint %r does not match the compiled kernel (%r); the "
+                "launch width was derived from the hint, so it may not match the "
+                "cores this kernel actually uses.",
+                self._mix_mode, self._compiled_mix_mode)
         self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
+        self._compiled_tiling = self._tiling_signature()
+        self._compiled_intended_block_dim = self._intended_block_dim
         return self._dsl_src
 
-    def run(self, callback_path=None, block_dim=24, aicpu_block_dim=1, device_id=0):
+    def _tiling_signature(self) -> Dict[int, tuple]:
+        """Compile signature: only values embedded in generated source."""
+        signature = {}
+        for op_id, r in self._tiling.items():
+            spec = self._tiling_specs[op_id]
+            signature[op_id] = (
+                spec.key,
+                tuple(sorted(r.inner_block.items())),
+            )
+        return signature
+
+    def _dispatch_signature(self) -> Dict[int, tuple]:
+        """Runtime dispatch identity, intentionally separate from compilation."""
+        return {
+            op_id: (
+                tuple(sorted(r.tile_geometry.items())),
+                tuple((name, int(r.runtime.args[name]))
+                      for name in r.contract.packed_layout.fields),
+                r.tilecnt,
+            )
+            for op_id, r in self._tiling.items()
+        }
+
+    def _check_compiled_tiling_is_current(self) -> None:
+        """Reject a binary whose baked-in InnerBlock no longer matches _tiling."""
+        if self._compiled_tiling is None:
+            raise RuntimeError("call compile() before run()")
+        current = self._tiling_signature()
+        if self._compiled_tiling != current:
+            stale = sorted(
+                op_id
+                for op_id in set(self._compiled_tiling) | set(current)
+                if self._compiled_tiling.get(op_id) != current.get(op_id)
+            )
+            raise RuntimeError(
+                f"InnerBlock changed after compile() for op_id(s) {stale}; it is "
+                "baked into the megakernel binary, call compile() again"
+            )
+
+    def _pack_tiling_data(self) -> bytes:
+        """Pack each resolved op payload into its fixed runtime slot."""
+        if not self._tiling:
+            raise RuntimeError("cannot launch without resolved tiling")
+        op_ids = sorted(self._tiling)
+        expected_ids = sorted(self._op_table)
+        if expected_ids != list(range(len(expected_ids))) or op_ids != expected_ids:
+            raise ValueError(
+                "runtime tiling requires exactly one slot for every dense graph "
+                f"op id; graph ids={expected_ids}, tiling ids={op_ids}")
+        slots = []
+        for op_id in op_ids:
+            payload = bytes(self._tiling[op_id].packed_args)
+            if len(payload) > TILING_BYTES_PER_OP:
+                raise ValueError(
+                    f"op_id={op_id} packed_args has {len(payload)} bytes; "
+                    f"slot capacity is {TILING_BYTES_PER_OP}")
+            slots.append(payload.ljust(TILING_BYTES_PER_OP, b"\0"))
+        return b"".join(slots)
+
+    def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0):
+        self._check_compiled_tiling_is_current()
+        intended = self._compiled_intended_block_dim
+        if intended is None:
+            raise RuntimeError("compiled launch metadata is missing intended_block_dim; call compile() again")
+        if block_dim is None:
+            block_dim = intended
+        elif int(block_dim) != intended:
+            raise ValueError(
+                f"block_dim={block_dim} differs from compiled intended_block_dim={intended}"
+            )
         mega_home = os.environ.get("MEGA_KERNEL_HOME", "")
         if callback_path is None:
             callback_path = os.path.join(mega_home, "libprint_callback.so") if mega_home \
@@ -542,17 +1701,41 @@ class ModelBuilder:
 
         megakernel_o_path = getattr(self, '_megakernel_o_path', None)
 
-        # Dump OpGraph bytes to a temp file (PR101 wire format).
-        fd, graph_path = tempfile.mkstemp(suffix="_opgraph.bin")
-        os.close(fd)
+        # Dump OpGraph bytes to a temp file (PR101 wire format), plus the tile
+        # view.  Both get an SVG sibling: this is the state the launch actually
+        # ran with, and it is the only chance to capture it.
+        # One directory per builder, rewritten on every run: mkstemp per call
+        # left four files behind each time, including on a launch that raised.
+        # A stable path is also easier to keep open while iterating.
+        if self._dump_dir is None:
+            self._dump_dir = tempfile.mkdtemp(prefix="blade_megakernel_")
+        graph_path = os.path.join(self._dump_dir, "model_opgraph.bin")
+        tile_path = os.path.join(self._dump_dir, "model_tilegraph.bin")
         self.save_opgraph(graph_path)
-        print(f"[DEBUG] opgraph .bin: {graph_path}")
+        self.save_tilegraph(tile_path)
+        from ..dev_tools.graph_svg import svg_path_for
+        print(f"[DEBUG] opgraph .bin: {graph_path} (svg: {svg_path_for(graph_path)})")
+        print(f"[DEBUG] tilegraph .bin: {tile_path} (svg: {svg_path_for(tile_path)})")
 
-        print(f"[INFO] megakernel mode: {self._mix_mode}")
+        # Missing tile edges look exactly like satisfied dependencies, so they
+        # cannot stay in the SVG only.  Nothing enforces tile ordering yet
+        # (code_generator.py keeps wait_deps/release_tile commented out), so a
+        # hard refusal today would block every model for a gap that changes
+        # nothing.  It becomes an error under the same flag that declares the
+        # runtime consumes the graph.
+        dep_gap = self.tile_dependency_gap()
+        if dep_gap:
+            if os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
+                raise RuntimeError(dep_gap)
+            _LOGGER.warning("%s", dep_gap)
+
+        print(f"[INFO] megakernel mode: {self._compiled_mix_mode}")
         print(f"[INFO] megakernel type: {self._blade_kernel_type}")
         print(f"[DEBUG] launching via MegaKernelDriver "
               f"megakernel_o={megakernel_o_path}, "
-              f"graph_path={graph_path}", flush=True)
+              f"graph_path={graph_path} tilegraph_path={tile_path}", flush=True)
+
+        tiling_data = self._pack_tiling_data()
 
         driver = MegaKernelDriver()
         launcher = driver.launcher_cls()
@@ -562,7 +1745,28 @@ class ModelBuilder:
             aicpu_block_dim=aicpu_block_dim,
             object_path=megakernel_o_path,
             graph_path=graph_path,
+            tilegraph_path=tile_path,
             callback_path=callback_path,
+            tiling_data=tiling_data,
             kernel_type=self._blade_kernel_type,
-            tiling_data=self._pack_tiling_data(),
         )
+
+    def finalize(self) -> None:
+        """Teardown: drop the graph dump directory ``run()`` created.
+
+        Blade holds no symmetric/nvshmem allocations of its own, so this used to
+        be a no-op.  What it does own is the temp directory holding the OpGraph
+        and TileGraph bytes plus their SVGs; the runtime has read them by the
+        time launchMegakernel returns, and leaving them behind means a long
+        running service or a repeated benchmark accumulates one directory per
+        builder.  ``BLADE_KEEP_GRAPH_DUMPS=1`` keeps them for inspection -- the
+        paths are printed by ``run()``.
+        """
+        if self._dump_dir is None:
+            return None
+        if os.environ.get("BLADE_KEEP_GRAPH_DUMPS") == "1":
+            print(f"[DEBUG] keeping graph dumps in {self._dump_dir}")
+            return None
+        shutil.rmtree(self._dump_dir, ignore_errors=True)
+        self._dump_dir = None
+        return None

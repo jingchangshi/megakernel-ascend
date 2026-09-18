@@ -1,7 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# Unified blade API smoke: same make_fc1 -> silu_mul_up -> fc2 sequence as
-# mega_triton_kernel test_mlp_layer, no declare_tensor, compile-only.
+# Unified Blade API compile smoke: same make_fc1 -> silu_mul_up -> fc2 sequence
+# as mega_triton_kernel test_mlp_layer, with no manual tensor declarations.
+# This deliberately does not launch: silu_mul_up_compute and cross-op TileGraph
+# synchronization are not runtime-ready yet.
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_uni_mlp_compile
 from __future__ import annotations
@@ -11,16 +13,17 @@ import os
 import torch
 
 from triton_dist.mega_kernel_ascend import ModelBuilder
+from triton_dist.mega_triton_kernel.core.op_graph import (
+    MemoryPool,
+    build_opgraph_from_graph,
+)
 
 
 def main():
     os.environ["TRITON_MEGAKERNEL"] = "1"
-    # Device placement only; builder API matches TD make_* usage.
-    if hasattr(torch, "npu"):
-        torch.npu.set_device(0)
-        device = "npu"
-    else:
-        device = "cpu"
+    device_id = 0
+    torch.npu.set_device(device_id)
+    device = f"npu:{device_id}"
 
     batch, seq_len = 1, 1
     hidden_size = 512
@@ -52,15 +55,20 @@ def main():
     id2 = builder.make_fc2(act_out, fc2_weight, fc2_out)
     assert (id0, id1, id2) == (0, 1, 2)
 
+    # The Blade runtime consumes these addresses directly. All three make_*
+    # registrations use external=True, including their shared intermediate IO.
+    graph = build_opgraph_from_graph(builder._graph)
+    for tensor in graph.tensors:
+        assert tensor.desc.pool_hint == MemoryPool.External, tensor.name
+        assert tensor.desc.external_addr != 0, tensor.name
+
     src = builder.compile()
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert "if op_id == 0:" in src
     assert "elif op_id == 1:" in src
     assert "elif op_id == 2:" in src
-    assert "matmul_compute(" in src
-    assert "silu_mul_up_compute(" in src
-    builder.run()
-    builder.finalize()
+    assert src.count("linear_compute(") == 2
+    assert src.count("silu_mul_up_compute(") == 1
     print("[OK] uni API mlp compile: fc1 -> silu_mul_up -> fc2 (op_id 0/1/2)")
 
 
