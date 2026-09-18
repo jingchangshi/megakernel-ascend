@@ -23,8 +23,18 @@ def _register_mega_backend():
 _register_mega_backend()
 
 from . import tasks  # noqa: F401  (registers every op with core.registry)
+from .tiling import (
+    HardwareProfile,
+    RuntimeTiling,
+    TilingDecision,
+    TilingOptions,
+    TilingRequest,
+    TilingSelection,
+)
 
 __all__ = [
     "MEGA_BACKEND", "MegaKernelBackend", "MegaKernelDriver",
     "ModelBuilder",
+    "HardwareProfile", "TilingOptions", "TilingDecision",
+    "TilingRequest", "TilingSelection", "RuntimeTiling",
 ]
