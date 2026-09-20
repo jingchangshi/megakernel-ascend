@@ -61,6 +61,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "add.1d",
     "add.rows",
     "add_rms_norm.rows",
+    "equal.1d",
     "matmul.mn.kn",
     "matmul.mn.nk",
     "matmul.mn.nk.fc1",
@@ -117,6 +118,10 @@ def _problem_for(spec):
         b = (_Tensor((k, n)) if spec.weight_layout == "kn"
              else _Tensor((n, k)))
         inputs, outputs = (a, b), (_Tensor((m, n)),)
+    elif spec.key == "equal.1d":
+        inputs = (_Tensor((769,), element_size=4, dtype="int32"),)
+        outputs = (_Tensor((769,), element_size=1, dtype="int8"),)
+        attrs = {"scalar_value": 3, "test_marker": 7}
     elif spec.key == "add_rms_norm.rows":
         inputs = (
             _Tensor((130, 769)),
