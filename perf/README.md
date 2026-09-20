@@ -59,6 +59,8 @@ window:
 
 Timings land on the wrapper's `.prof` attribute (`run_kernel.prof.times_ms`); the record is
 overwritten on every call, so shape-loop scripts can report per shape.
+MoE Dispatch/Combine additionally use `distributed_max_times()` and `timing_stats()` from
+`prof.py` to report the per-iteration slowest-rank latency and its mean/median/range.
 
 ## Timing Controls
 
@@ -82,6 +84,7 @@ torchrun --standalone --nproc_per_node=2 \
 | Script | Operator | Notes |
 | --- | --- | --- |
 | `01-ascend-allgather-gemm.py` | MTE AllGather + GEMM | |
+| `01-ascend-allgather-gemm-udma.py` | UDMA AllGather + GEMM | |
 | `02-ascend-gemm-reduce-scatter.py` | MTE GEMM + ReduceScatter | `prepare=C.zero_` (atomic accumulation) |
 | `02-ascend-gemm-reduce-scatter-udma.py` | UDMA GEMM + ReduceScatter | Normalized-error check |
 | `03-ascend-gemm-allreduce-oneshot.py` | MTE GEMM + one-shot AllReduce | `prepare=C.zero_` |
@@ -96,3 +99,5 @@ torchrun --standalone --nproc_per_node=2 \
 | `08-reverse-a2a-norm-matmul-2.py` | Dual-tensor fused variant | |
 | `10-ascend-alltoallv-gmm.py` | MTE AllToAllV-GMM | Reports `ALLTOALLV_GMM_FIRST_WARMUP` (Triton compile) |
 | `10-ascend-alltoallv-gmm-udma.py` | UDMA AllToAllV-GMM | Ascend 950; times the torch_npu reference before UDMA init and syncs through TCPStore `host_barrier` afterwards |
+| `11-ascend-moe-dispatch-udma.py` | UDMA MoE Dispatch | Full-recipe timing; max latency across ranks; supports `MOE_PROFILE_WARMUP` / `MOE_PROFILE_ITERS` |
+| `12-ascend-moe-combine-udma.py` | UDMA MoE Combine | Full-recipe timing; max latency across ranks; supports `MOE_PROFILE_WARMUP` / `MOE_PROFILE_ITERS` |
