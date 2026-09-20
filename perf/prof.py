@@ -65,6 +65,28 @@ class ProfRecord:
         return sum(self.times_ms) / len(self.times_ms)
 
 
+def distributed_max_times(times_ms):
+    """Return per-iteration times using the slowest rank for each round."""
+    values = torch.tensor(times_ms, dtype=torch.float32)
+    if not (dist.is_available() and dist.is_initialized()):
+        return values
+    local = values.npu()
+    gathered = [torch.empty_like(local) for _ in range(dist.get_world_size())]
+    dist.all_gather(gathered, local)
+    return torch.stack([row.cpu() for row in gathered], dim=0).max(dim=0).values
+
+
+def timing_stats(times_ms):
+    """Summarize a sequence or tensor of millisecond measurements."""
+    values = torch.as_tensor(times_ms, dtype=torch.float32)
+    return {
+        "mean": float(values.mean().item()),
+        "median": float(values.median().item()),
+        "min": float(values.min().item()),
+        "max": float(values.max().item()),
+    }
+
+
 def load_tutorial(name):
     """Import tutorials/ascend/<name>.py by path (filenames start with digits)."""
     path = _TUTORIAL_DIR / f"{name}.py"

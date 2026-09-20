@@ -54,6 +54,8 @@ invoke 两侧记录 NPU event，因此状态重置的开销不会进入计时窗
 
 计时结果保存在包装函数的 `.prof` 属性上（`run_kernel.prof.times_ms`）；每次调用都会覆写，
 因此 shape 循环脚本可以逐 shape 输出。
+MoE Dispatch/Combine 还复用 `prof.py` 的 `distributed_max_times()` 和 `timing_stats()`，
+按每轮最慢 rank 统计均值、中位数和范围。
 
 ## 计时参数
 
@@ -77,6 +79,7 @@ torchrun --standalone --nproc_per_node=2 \
 | 脚本 | 算子 | 备注 |
 | --- | --- | --- |
 | `01-ascend-allgather-gemm.py` | MTE AllGather + GEMM | |
+| `01-ascend-allgather-gemm-udma.py` | UDMA AllGather + GEMM | |
 | `02-ascend-gemm-reduce-scatter.py` | MTE GEMM + ReduceScatter | `prepare=C.zero_`（原子累加） |
 | `02-ascend-gemm-reduce-scatter-udma.py` | UDMA GEMM + ReduceScatter | 归一化误差校验 |
 | `03-ascend-gemm-allreduce-oneshot.py` | MTE GEMM + one-shot AllReduce | `prepare=C.zero_` |
@@ -91,3 +94,5 @@ torchrun --standalone --nproc_per_node=2 \
 | `08-reverse-a2a-norm-matmul-2.py` | 双 tensor 融合变体 | |
 | `10-ascend-alltoallv-gmm.py` | MTE AllToAllV-GMM | 输出 `ALLTOALLV_GMM_FIRST_WARMUP`（Triton 编译时间） |
 | `10-ascend-alltoallv-gmm-udma.py` | UDMA AllToAllV-GMM | Ascend 950；torch_npu 参考在 UDMA init 之前计时，之后经 TCPStore `host_barrier` 同步 |
+| `11-ascend-moe-dispatch-udma.py` | UDMA MoE Dispatch | 完整 recipe 计时；取跨 rank 最大耗时；支持 `MOE_PROFILE_WARMUP` / `MOE_PROFILE_ITERS` |
+| `12-ascend-moe-combine-udma.py` | UDMA MoE Combine | 完整 recipe 计时；取跨 rank 最大耗时；支持 `MOE_PROFILE_WARMUP` / `MOE_PROFILE_ITERS` |
