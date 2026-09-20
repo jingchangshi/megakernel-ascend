@@ -1280,6 +1280,62 @@ class ModelBuilder:
             extra_params={"rms_eps": rms_eps},
         )
 
+    def make_layer_norm_v4(
+        self,
+        x: torch.Tensor,
+        normalized_shape: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        y: torch.Tensor,
+        mean: torch.Tensor,
+        rstd: torch.Tensor,
+        *,
+        epsilon: float = 1e-5,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register contiguous 2D LayerNormV4 over x's last dimension.
+
+        Inputs are x[M, N], normalized_shape[1] containing N, gamma[N],
+        and beta[N]. Shape metadata is an immutable int32/int64 tensor on
+        x's device; validation reads it on the host. Outputs are y[M, N]
+        with x's dtype and FP32 mean/rstd[M, 1].
+
+        Supported activation/affine pairs are FP32/FP32, BF16/BF16, and BF16/FP32.
+        """
+        assert x.ndim == 2
+        M, N = x.shape
+        assert normalized_shape.shape == (1,)
+        assert normalized_shape.dtype in (torch.int32, torch.int64)
+        assert normalized_shape.item() == N
+        assert gamma.shape == beta.shape == (N,)
+        assert y.shape == x.shape
+        assert mean.shape == rstd.shape == (M, 1)
+        assert (x.dtype, gamma.dtype) in (
+            (torch.float32, torch.float32),
+            (torch.bfloat16, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+        )
+        assert y.dtype == x.dtype and beta.dtype == gamma.dtype
+        assert mean.dtype == rstd.dtype == torch.float32
+        return self._register_op(
+            "layer_norm_v4",
+            [[x, normalized_shape, gamma, beta], [y, mean, rstd]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"epsilon": float(epsilon)},
+        )
+
     def make_matmul_lmhead(
         self,
         a: torch.Tensor,
