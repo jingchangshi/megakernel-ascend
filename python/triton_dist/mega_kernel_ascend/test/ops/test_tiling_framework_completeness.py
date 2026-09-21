@@ -68,6 +68,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "matmul.mn.nk.fc1",
     "matmul.mn.nk.fc2",
     "matmul.n.kn",
+    "matmul_transpose.batched.mn",
     "rms_norm_rope_scatter.rows",
     "rms_norm_dynamic_mxfp8.rows",
     "silu_mul_up.rows",
@@ -115,7 +116,12 @@ def _assert_raises(error_type, function, *args, contains=None, **kwargs):
 def _problem_for(spec):
     """Create a non-aligned shape appropriate for one built-in plugin."""
     hardware = HardwareProfile.pinned("950")
-    if spec.key.startswith("matmul"):
+    if spec.key == "matmul_transpose.batched.mn":
+        # A is [M, BATCH, K] and C is [M, BATCH, N]: the batch axis sits
+        # between the row and column axes, while B stays [BATCH, K, N].
+        inputs = (_Tensor((130, 3, 192)), _Tensor((3, 192, 257)))
+        outputs = (_Tensor((130, 3, 257)),)
+    elif spec.key.startswith("matmul"):
         m, n, k = (32 if spec.key == "matmul.n.kn" else 130), 257, 192
         a = _Tensor((m, k))
         b = (_Tensor((k, n)) if spec.weight_layout == "kn"
@@ -399,6 +405,20 @@ def test_runtime_derivation_matches_each_contract_family():
                 "NUM_TILES_N": 2,
             }
             expected_tilecnt = 2
+        elif key == "matmul_transpose.batched.mn":
+            request = TilingRequest(
+                tile_geometry={"TILE_M": 128, "TILE_N": 256})
+            expected_args = {
+                "M": 130,
+                "N": 257,
+                "K": 192,
+                "BATCH": 3,
+                "TILE_M": 128,
+                "TILE_N": 256,
+                "NUM_TILES_M": 2,
+                "NUM_TILES_N": 2,
+            }
+            expected_tilecnt = 12  # 3 batches * 2 M tiles * 2 N tiles
         else:
             request = TilingRequest(
                 tile_geometry={"TILE_M": 128, "TILE_N": 256})
