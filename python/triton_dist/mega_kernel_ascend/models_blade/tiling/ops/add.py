@@ -25,7 +25,7 @@ ELEMENTWISE_1D_V1 = TilingContract(
         # The fields define args[0]=N and args[1]=TILE_N.
         fields=("N", "TILE_N"),
     ),
-    # BLOCK_N is compiled into add_compute_1D's inner column loop.
+    # BLOCK_N is compiled into add_1d_compute's inner column loop.
     inner_block_fields=frozenset({"BLOCK_N"}),
     # TILE_N is the runtime width covered by one dispatched tile.
     tile_geometry_fields=frozenset({"TILE_N"}),

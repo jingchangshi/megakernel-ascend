@@ -578,8 +578,8 @@ struct PlanData {
 // ════════════════════════════════════════════════════════════════════════════
 
 static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
-                            const triton_dist::OpGraph &graph,
-                            int kernel_type) {
+                            const triton_dist::OpGraph &graph, int kernel_type,
+                            const std::vector<int> &op_kernel_types = {}) {
     std::unordered_map<int, void*> tensorAddrs;
     for (const auto &t : graph.tensors)
         tensorAddrs[t.id] = t.desc.externalAddr;
@@ -591,10 +591,16 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
             throw std::runtime_error("op type name exceeds OpHandle::kNameCapacity: " + op.type);
         }
         std::snprintf(handle.kernelName, sizeof(handle.kernelName), "%s", op.type.c_str());
-        // The object path is registered once at launch level.
-        handle.kernel_type = static_cast<MK_KernelType>(kernel_type | TRITON_FLAG);
-        // Runtime tile payloads are copied into the per-op AicCtx table by
-        // setup_or_update_ctx; OpHandle itself owns no tiling buffer.
+        // Per-op override: op_kernel_types[op.id] >= 0 wins, else the global
+        // launch type.  The global value stays authoritative for the binary
+        // registration (ELF magic) and the AICPU-side kernel type.
+        int kt = kernel_type;
+        if (static_cast<size_t>(op.id) < op_kernel_types.size() &&
+            op_kernel_types[op.id] >= 0)
+            kt = op_kernel_types[op.id];
+        handle.kernel_type = static_cast<MK_KernelType>(kt | TRITON_FLAG);
+        printf("[bind] op%d %-16s kernel_type=0x%x\n",
+               op.id, op.type.c_str(), kt | TRITON_FLAG);
         size_t ioIdx = 0;
         for (int tid : op.inputs)
             if (ioIdx < triton_dist::OpHandle::kIoCapacity) handle.io[ioIdx++] = tensorAddrs[tid];
@@ -866,11 +872,12 @@ static Ctx makeCbCtxView(BuiltCbCtxData &storage) {
 template <class Ctx = triton_dist::CbCtxBase>
 static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
                                     const std::string &tilegraph_path,
-                                    int kernel_type = 2) {
+                                    int kernel_type = 2,
+                                    const std::vector<int> &op_kernel_types = {}) {
     PlanData plan;
 
     plan.opHandles.resize(graph.ops.size());
-    bind_op_handles(plan.opHandles, graph, kernel_type);
+    bind_op_handles(plan.opHandles, graph, kernel_type, op_kernel_types);
 
     // TileOpIoPlan per op, straight off the graph.
     plan.tileOpIoByOp.resize(graph.ops.size());
@@ -922,7 +929,8 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
                    std::string object_path, std::string graph_path,
                    std::string tilegraph_path,
                    std::string callback_path, int kernel_type,
-                   const py::bytes &tiling_data) {
+                   const py::bytes &tiling_data,
+                   std::vector<int> op_kernel_types) {
     int ret;
     if ((ret = aclrtSetDevice(device_id))) {
         printf("aclrtSetDevice failed: 0x%x\n", ret);
@@ -944,7 +952,7 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
 
     // 2. Build plan manually
     auto plan = buildLaunchPlanBase<triton_dist::callbacks::PrintCtx>(
-        graph, tilegraph_path, kernel_type);
+        graph, tilegraph_path, kernel_type, op_kernel_types);
 
     // 3. Get device
     int32_t devId;
@@ -1008,7 +1016,8 @@ PYBIND11_MODULE(megakernel_driver, m) {
           py::arg("object_path"), py::arg("graph_path"),
           py::arg("tilegraph_path") = std::string(),
           py::arg("callback_path"), py::arg("kernel_type") = 2,
-          py::arg("tiling_data") = py::bytes());
+          py::arg("tiling_data") = py::bytes(),
+          py::arg("op_kernel_types") = std::vector<int>{});
 
     // Host-only launch-plan validation entrypoint.
     m.def("build_plan_simulated", [](const std::string &graph_path,
