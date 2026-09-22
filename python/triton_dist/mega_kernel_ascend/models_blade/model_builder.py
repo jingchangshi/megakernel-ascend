@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import replace as _dataclass_replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import logging
+import math
 import os
 import shutil
 
@@ -104,6 +105,7 @@ _OP_KERNEL_TYPE = {
     "add_1d": _BLADE_KERNEL_TYPE["aiv"],
     "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
+    "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "matmul": _BLADE_KERNEL_TYPE["aic"],
     "linear": _BLADE_KERNEL_TYPE["aic"],
     "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
@@ -1278,6 +1280,77 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params={"rms_eps": rms_eps},
+        )
+
+    def make_swiglu_group_quant(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        y_scale: torch.Tensor,
+        y_origin: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
+        clamp_limit: float = 0.0,
+        quant_mode: int = 1,
+        write_origin: bool = True,
+        layer_id: int = 0,
+        op_name: str = "swiglu_group_quant",
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,  # InnerBlock assertion: spec fixes 256
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Fused SwiGLU + microscaling group quant matching Ascend
+        `ops::swiglu_group_quant` (quant_mode=1).
+
+        Inputs/outputs (must match the Ascend op ports):
+          ``x``       — ``[M, 2*N]`` bf16, each row split into ``[gate | up]``
+          ``y``       — ``[M, N]``, FP8-E4M3 bytes (any 1-byte dtype)
+          ``y_scale`` — uint8 FP8-E8M0 scale bits, so a byte ``b`` means the
+                        group scale ``2 ** (b - 127)``. Logical layout is
+                        ``[M, ceil(N/32)]`` row-major; the Ascend schema
+                        spells it ``[M, 4, 2]`` -- any shape with matching
+                        ``numel`` works because the kernel writes flat
+          ``y_origin``— ``[M, N]`` bf16, the pre-quant SwiGLU result
+                        (left untouched when ``write_origin=False``, matching
+                        the C++ kernel's ``outputOrigin=false`` instantiation)
+          ``weight``  — optional ``[M]`` fp32 per-row (topk) multiplier
+
+        Each 32-element group is scaled by the power of two
+        ``2 ** ceil(log2(amax / 448))`` (biased E8M0 byte) before the
+        saturating round-to-nearest-even E4M3 cast.
+        """
+        del layer_id
+        if quant_mode != 1:
+            raise NotImplementedError(
+                f"swiglu_group_quant blade compute implements quant_mode=1 only, "
+                f"got quant_mode={quant_mode}")
+        assert x.ndim == 2 and x.shape[1] % 2 == 0
+        m, half = int(x.shape[0]), int(x.shape[1]) // 2
+        assert x.dtype == torch.bfloat16 and y_origin.dtype == torch.bfloat16
+        assert y.shape == (m, half) and y_origin.shape == (m, half)
+        assert y_scale.numel() == m * ((half + 31) // 32)
+        assert weight is None or (
+            weight.shape == (m,) and weight.dtype == torch.float32)
+        if BLOCK_N is not None and BLOCK_N % 32 != 0:
+            raise ValueError(
+                f"BLOCK_N must be a multiple of the 32-element quant group, "
+                f"got BLOCK_N={BLOCK_N}")
+        if not math.isfinite(clamp_limit):
+            raise ValueError(
+                f"clamp_limit must be finite, got {clamp_limit!r}")
+        inputs = [x] if weight is None else [x, weight]
+        return self._register_op(
+            "swiglu_group_quant",
+            [inputs, [y, y_scale, y_origin]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS, "BLOCK_N": BLOCK_N},
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"clamp_limit": float(clamp_limit),
+                          "quant_mode": int(quant_mode),
+                          "write_origin": bool(write_origin)},
         )
 
     def make_layer_norm_v4(
