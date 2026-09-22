@@ -7,6 +7,7 @@ from .elementwise import abs_compute, add_compute, concat_d_compute, silu_mul_up
 from .select_v2 import select_v2_compute
 from .equal import equal_scalar_1d_compute
 from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
+from .gather_v2 import gather_v2_compute
 from .matmul import linear_compute, matmul_compute, matmul_lmhead_compute
 from .norm import add_rms_norm_compute
 from .layer_norm_v4 import layer_norm_v4_compute
@@ -38,7 +39,7 @@ __all__ = [
     # OP_SLOT: cumsum
     "dynamic_mx_quant_rows_compute",
     # OP_SLOT: dynamic_quant_v2
-    # OP_SLOT: gather_v2
+    "gather_v2_compute",
     # OP_SLOT: grouped_matmul_w4a8
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
     # OP_SLOT: index
