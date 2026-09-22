@@ -43,15 +43,15 @@ Rather than gathering all shards and then multiplying, the kernel overlaps the t
 
 The main execution flow of this example is as follows:
 
-1. `shmem.aclshmem_init` with an `InitAttr` carrying rank, world size, and a rendezvous address. This sets up the symmetric heap.
-2. `shmem.aclshmem_create_tensor` for the peer-visible staging buffer. Its size depends on the block sizes, the world size, and the number of pipeline buffers.
+1. Call `shmem.aclshmem_init` with an `InitAttr` carrying rank, world size, symmetric heap size, and a rendezvous address to set up the symmetric heap.
+2. `shmem.aclshmem_create_tensor` creates peer-visible staging buffers. Their size depends on the block sizes, world size, and number of pipeline buffers.
 3. The Triton kernel, using `triton_dist.language` primitives for the communication.
 4. `shmem.aclshmem_free_tensor` and `shmem.aclshmem_finalize` for teardown.
 
 Process group setup uses the `hccl` backend, and rank assignment reads `LOCAL_RANK` from the environment, which `torchrun` provides.
 
 ```{note}
-The example uses `tcp://127.0.0.1:8666` as its shmem rendezvous address. It is hardcoded, so two concurrent runs on the same host will collide on that port. Run one at a time, or edit `G_IP_PORT` in the example.
+The example uses `tcp://127.0.0.1:8666` as its shmem rendezvous address by default. Two concurrent runs on the same host will collide on that port. Run one instance at a time, or pass a different `ASH_MASTER_PORT` to each instance.
 ```
 
 ## Run the test suite

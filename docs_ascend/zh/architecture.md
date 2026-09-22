@@ -91,7 +91,7 @@ Pass 的 `runOnOperation()` 做两件事：
 
 | 属性 | 取值 | 说明 |
 | --- | --- | --- |
-| `PIPE` | `PIPE_S` | 见下方说明 |
+| `PIPE` | `PIPE_S` | 无条件设置 |
 | `VFMode` | `SIMD` | 无条件设置 |
 | `hivm.is_distributed` | UnitAttr | 下游标记，供内存作用域推导、块指针分析、mix kernel 拆分等多个后续阶段识别分布式操作 |
 | `symbol` | StrAttr | 裸符号名 |

@@ -405,8 +405,8 @@ Triton 会缓存编译后的 kernel。更改编译器标志或调试设置后，
 
 提交问题至：
 
-- **Triton-distributed-ascend:** `<https://gitcode.com/Ascend/Triton-distributed-ascend/issues>`_
-- **AscendNPU-IR:** `<https://gitcode.com/Ascend/AscendNPU-IR/issues>`_
+- **Triton-distributed-ascend：** https://gitcode.com/Ascend/Triton-distributed-ascend/issues
+- **AscendNPU-IR：** https://gitcode.com/Ascend/AscendNPU-IR/issues
 
 总结
 ----
@@ -444,8 +444,8 @@ Triton 会缓存编译后的 kernel。更改编译器标志或调试设置后，
 
 **关键要点：**
 
-- IR 文件：``kernel.ttir`` → ``kernel.ttadapter``（release/3.2.2）或 ``kernel.bcmlir``（master）→ ``kernel.o``
+- IR 文件先由 ``kernel.ttir`` 转换而来。在 release/3.2.2 版本中，中间文件为 ``kernel.ttadapter``；在 master 分支中，中间文件为 ``kernel.bcmlir``。两种中间文件最终都会编译为 ``kernel.o``。
 - 缓存位置：``~/.triton/cache/``
-- 转储位置：``~/.triton/dump/``（当 ``TRITON_DEBUG=1`` 时）
+- 转储位置：``~/.triton/dump/``\（当 ``TRITON_DEBUG=1`` 时）
 - 需要手动编译才能使用 ``bishengir-compile`` 调试标志
 - 使用 ``--enable-hivm-inject-barrier-all-sync=true`` 诊断同步错误

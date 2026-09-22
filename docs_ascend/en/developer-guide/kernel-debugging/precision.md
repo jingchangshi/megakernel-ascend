@@ -54,24 +54,35 @@ Golden is the source of truth determination, prioritized from high to low:
 
 ### Comparison Determination Entry
 
-> In distributed environments, fusion operators are no longer just "local computation" on a single card, but first move data across cards, then complete reordering/computation locally (communication and computation fusion). The following uses HCCL Reverse All-to-All fusion operator as an example: each rank holds a local shard, and moves all ranks' shards across cards through symmetric memory, reordering them into complete results. Example from `reverse-all2all.py`.
+> In distributed environments, fusion operators are no longer just "local computation" on a single card, but first move data across cards, then complete reordering/computation locally (communication + computation fusion). The following uses HCCL Reverse All-to-All fusion operator as an example: each rank holds a local shard, and moves all ranks' shards across cards through symmetric memory, reordering them into complete results. Example from `04-ascend-reverse-all2all.py`.
 
-Distributed Reverse All-to-All example (fused communication and computation). For the complete code, see tutorials/ascend/reverse-all2all.py.
+#### Distributed Reverse All-to-All Fused Communication-Computation Example
 
-> Note (example key points):
->
-> - Use `dist.init_process_group(backend="hccl")` to initialize process group, and complete cross-card data movement through ACL symmetric memory (`aclshmem_*`);
-> - Fusion kernel `kernel_hccl_reverse_a2a_pipelined` completes both cross-card movement and local reordering within a single `@triton.jit` kernel (Producer/Consumer phases);
-> - Golden constructed using PyTorch distributed official implementation `torch_reverse_a2a` (`dist.all_to_all_single`), then compared with fusion operator output using `assert_close`;
-> - Precision comparison collects pass flags from each rank via `dist.all_gather`, only passes when all pass.
+
+
+Corresponding run command (multi-card launch, `LOCAL_RANK` automatically injected by torchrun):
+
+```bash
+torchrun --nproc_per_node=2 --master_port=29500 04-ascend-reverse-all2all.py
+```
+### Precision Comparison Function (Unified Entry)
+
+> For the complete code, see tutorials/ascend/reverse-all2all.py.
+
+The example verifies precision as follows:
+
+- Initialize the process group with `dist.init_process_group(backend="hccl")`.
+- Initialize ACL symmetric memory with `ash.aclshmem_init(attributes)`, then allocate data and synchronization-signal buffers from the symmetric heap.
+- Generate the golden result with `torch_reverse_a2a`, which calls `dist.all_to_all_single`. It uses the same input as the fused kernel to verify the end-to-end communication, reordering, and computation semantics.
+- Launch the fused kernel `kernel_hccl_reverse_a2a_pipelined`, which completes cross-card data movement and local reordering in a single launch. Clear the signal buffers before launch.
+- After the kernel completes, compare the output with the golden result using `torch.testing.assert_close`, then aggregate the results from all ranks with `dist.all_gather`. The test passes only when every rank passes.
+- Release the allocated shmem symmetric heap, then call `ash.aclshmem_finalize()` and `dist.destroy_process_group()`.
 
 Corresponding run command (multi-card launch, `LOCAL_RANK` automatically injected by torchrun):
 
 ```bash
 torchrun --nproc_per_node=2 --master_port=29500 reverse-all2all.py
 ```
-
-### Precision Comparison Function (Unified Entry)
 
 ```python
 def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
@@ -140,7 +151,7 @@ Recommended tolerances by data type:
 
 - **NaN / Inf handling**: `equal_nan=True` treats NaN as equal. If strict detection of NaN differences is needed, should be set to `False`. Whether NaN propagates is operator semantics, testing should choose this switch according to semantics.
 - **Integer types**: `int` / `bool` do not allow any error, must be strictly consistent.
-- **Device alignment**: When comparing across devices, must move `cal` and `ref` to same device (e.g., CPU) before comparison to avoid misjudgment from underlying representation differences. Note `triton_cal.cpu()` should be placed before comparison.
+- **Device alignment**: When comparing across devices, first move `cal` and `ref` to the same device, such as CPU, before comparing them to avoid false results caused by underlying representation differences. Call `triton_cal.cpu()` before the comparison.
 - **dtype alignment**: Assert `cal.dtype == ref.dtype` before comparison, direct failure if dtype mismatch, error message must be clear.
 
 ## Communication Path Verification

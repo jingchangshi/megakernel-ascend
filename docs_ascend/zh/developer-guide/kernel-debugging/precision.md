@@ -56,14 +56,18 @@ Golden 是判定真值的来源，优先级由高到低：
 
 > 分布式环境下，融合算子不再只是单卡上的"本地计算"，而是跨卡先搬运数据、再在本地完成重排/计算（通信与计算融合）。以下以 HCCL Reverse All-to-All 融合算子为例：每个 rank 持有本地分片，跨卡通过对称内存把所有 rank 的分片搬运、重排成完整结果。示例来自 `reverse-all2all.py`。
 
-分布式 Reverse All-to-All 示例（融合通信与计算）：（完整代码请参考目录tutorials/ascend/reverse-all2all.py）
+#### 分布式 Reverse All-to-All 融合通信计算示例
 
-> 说明（示例要点）：
->
-> - 用 `dist.init_process_group(backend="hccl")` 初始化进程组，并通过 ACL 对称内存（`aclshmem_*`）完成跨卡数据搬运；
-> - 融合内核 `kernel_hccl_reverse_a2a_pipelined` 在单个 `@triton.jit` 内核内同时完成跨卡搬运与本地重排（Producer/Consumer 阶段）；
-> - Golden 用 PyTorch 分布式官方实现 `torch_reverse_a2a`（`dist.all_to_all_single`）构造，再与融合算子输出做 `assert_close` 比对；
-> - 精度对比通过 `dist.all_gather` 收集各 rank 的通过标志，全部通过才判通过。
+> 完整代码请参考目录tutorials/ascend/reverse-all2all.py
+
+该示例的精度校验流程如下：
+
+1. 使用 `dist.init_process_group(backend="hccl")` 初始化进程组。
+2. 调用 `ash.aclshmem_init(attributes)` 初始化 ACL 对称内存，并从对称堆分配数据缓冲区和同步信号缓冲区。
+3. 使用自建函数 `torch_reverse_a2a` 调用 `dist.all_to_all_single` 生成 Golden。该参考结果与融合内核使用相同输入，用于验证通信、重排和计算的整体语义。
+4. 启动自建融合内核 `kernel_hccl_reverse_a2a_pipelined`，在单次启动中完成跨卡数据搬运和本地重排。启动内核前将信号缓冲区清零。
+5. 内核完成后使用 `torch.testing.assert_close` 比较输出与 Golden，并通过 `dist.all_gather` 汇总各 rank 的判定结果。所有 rank 均通过时，才判定本次测试通过。
+6. 释放分配的 shmem 对称堆，执行 `ash.aclshmem_finalize()` 和 `dist.destroy_process_group()`
 
 对应运行命令（多卡启动，`LOCAL_RANK` 由 torchrun 自动注入）：
 
@@ -138,9 +142,9 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 
 ### 注意事项
 
-- **NaN / Inf 处理**：`equal_nan=True` 会把 NaN 视为相等。若需要严格检测 NaN 差异，应设为 `False`。是否传播 NaN 属于算子语义，测试要对应语义选择该开关。
+- **NaN / Inf 处理**：`equal_nan=True` 会把 NaN 视为相等。若需要严格检测 NaN 差异，应设为 `False`。是否传播 NaN 属于算子语义，测试应根据语义选择此开关。
 - **整数类型**：`int` / `bool` 不允许任何误差，必须严格一致。
-- **设备对齐**：在跨设备对比时，务必把 `cal` 与 `ref` 搬到**同一设备（如 CPU）**再比较，避免底层表示差异造成误判。注意 `triton_cal.cpu()` 应放在比较之前。
+- **设备对齐**：在跨设备对比时，务必先将 `cal` 与 `ref` 搬到同一设备，例如 CPU，再进行比较，避免底层表示差异造成误判。`triton_cal.cpu()` 应在比较之前执行。
 - **dtype 对齐**：比较前先断言 `cal.dtype == ref.dtype`，dtype 不一致直接失败，报错信息要明确。
 
 ## 通信路径校验
@@ -150,7 +154,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 ### 隔离方式
 
 - 构造一个"只通信、不计算"的测试内核：它做的事情就是从对端 rank 的对称内存 `load`/`store`、拼装 shard、或做纯 `identity` 的归约（不做 gemm / 逐元素变换）。
-- 若算子结构上难以单独导出通信内核，可用"单位算"替身：把计算部分替换成 `x = x`，保留通信与重排结构，从而单独暴露通信行为。
+- 若算子结构上难以单独导出通信内核，可用“恒等计算”替身：把计算部分替换成 `x = x`，保留通信与重排结构，从而单独暴露通信行为。
 
 ### 校验点
 

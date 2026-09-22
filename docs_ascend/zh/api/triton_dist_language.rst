@@ -18,26 +18,28 @@ triton_dist.language 接口
 
    等待屏障指针直到满足指定条件。
 
-   :param barrierPtrs: 指向内存中屏障位置的指针或指针张量
+   :param barrierPtrs: 指向内存中屏障位置的标量指针或块指针
    :param numBarriers: 需要等待的屏障数量
    :param scope: 内存作用域。当前 Ascend 仅支持作用域 ``"sys"``，scope 参数的其他取值会被自动提升为 ``"sys"``
-   :param semantic: 内存语义/顺序（例如 ``"acquire"``、``"relaxed"``）
+   :param semantic: 内存语义/顺序：``"acquire"``、``"release"``、``"acq_rel"`` 或 ``"relaxed"``
    :param waitValue: 在屏障位置等待的值（默认：1）
-   :returns: 表示完成状态的 int32 张量
+   :returns: int32 同步 token。可将其作为 ``consume_token`` 的第二个参数，以建立 wait 与后续数据访问之间的依赖关系
 
    示例：
 
    .. code-block:: python
 
       # 使用 acquire 语义等待屏障
-      status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
+      token = tdl.wait(barrier_ptr, numBarriers=1, scope="sys", semantic="acquire", waitValue=1)
+      data_ptr = tdl.consume_token(data_ptr, token)
+      data = tl.load(data_ptr)
 
 .. py:function:: consume_token(value, token) -> tensor or tensor_descriptor
 
    消费一个 token 并将其与值关联，建立顺序依赖关系。
 
    :param value: 要与 token 关联的张量或张量描述符
-   :param token: 整数 token 值（必须是整数类型）
+   :param token: ``wait`` 返回的整数同步 token
    :returns: 附加了 token 依赖的输入值（类型与输入相同）
 
    此操作用于在分布式流水线中建立顺序约束。返回值保持与输入相同的形状和类型。
@@ -46,7 +48,7 @@ triton_dist.language 接口
 
    获取当前处理单元的 rank（ID）。
 
-   :param axis: 查询 rank 的轴（默认：-1 表示全局 rank）
+   :param axis: 为 device mesh 支持预留，此参数会被忽略并返回全局 rank。
    :returns: 包含当前 rank 的 int32 张量
 
    示例：
@@ -54,13 +56,12 @@ triton_dist.language 接口
    .. code-block:: python
 
       my_rank = tdl.rank()  # 获取全局 rank
-      rank_on_axis0 = tdl.rank(axis=0)  # 获取特定轴上的 rank
 
 .. py:function:: num_ranks(axis: int = -1) -> tensor
 
    获取系统中的总 rank 数（处理单元数）。
 
-   :param axis: 查询 rank 数量的轴（默认：-1 表示全局）
+   :param axis: 为 device mesh 支持预留，此参数会被忽略并返回总 rank 数。
    :returns: 包含总 rank 数的 int32 张量
 
    示例：
@@ -68,13 +69,12 @@ triton_dist.language 接口
    .. code-block:: python
 
       total_ranks = tdl.num_ranks()  # 获取总 rank 数
-      ranks_on_axis0 = tdl.num_ranks(axis=0)  # 获取特定轴上的 rank 数
 
 .. py:function:: symm_at(ptr, rank) -> tensor
 
    获取指定远程 rank 上指针的对称地址。
 
-   :param ptr: 指向对称内存的标量指针（必须是标量指针，而非块）
+   :param ptr: 指向单个对称内存地址的标量指针（必须是标量指针，而非块指针）
    :param rank: 要获取其对称地址的目标 rank
    :returns: 包含指定 rank 上对称指针的张量（类型与输入指针相同）
 
@@ -100,13 +100,13 @@ triton_dist.language 接口
 
    **信号操作：**
 
-   - ``"set"`` —— 设置目标位置的值
-   - ``"add"`` —— 将值加到目标位置
+   - ``"set"`` -- 设置目标位置的值
+   - ``"add"`` -- 将值加到目标位置
 
    **通信作用域：**
 
-   - ``"intra_node"`` —— 单节点内
-   - ``"inter_node"`` —— 跨节点
+   - ``"intra_node"`` -- 单节点内
+   - ``"inter_node"`` -- 跨节点
 
    **平台特定要求（昇腾）：**
 

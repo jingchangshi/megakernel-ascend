@@ -24,15 +24,15 @@ gemm_swizzle2d(
 
 ### 参数
 
-| 参数 | 含义 |
-| --- | --- |
-| `iter_id` | 当前迭代序号。范围为 `[0, ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`。 |
-| `data_row_shape` | 输出矩阵的行数，通常为 `M`。 |
-| `data_col_shape` | 输出矩阵的列数，通常为 `N`。 |
-| `tile_row_shape` | tile 行数，通常为 `BLOCK_SIZE_M`。 |
-| `tile_col_shape` | tile 列数，通常为 `BLOCK_SIZE_N`。 |
-| `swizzle_offset` | 分组维度中每组最多包含的 tile 数量，默认为 `7`。 |
-| `swizzle_direction` | 分组维度：`0` 表示按行分组、遍历列；`1` 表示按列分组、遍历行。默认为 `1`，且必须是编译期常量。 |
+| 参数 | 数据类型 | 含义 |
+| --- | --- | --- |
+| `iter_id` | 整数类型 | 当前迭代序号。范围为 `[0, ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`。 |
+| `data_row_shape` | 整数类型 | 输出矩阵的行数，通常为 `M`。 |
+| `data_col_shape` | 整数类型 | 输出矩阵的列数，通常为 `N`。 |
+| `tile_row_shape` | 整数类型 | tile 行数，通常为 `BLOCK_SIZE_M`。 |
+| `tile_col_shape` | 整数类型 | tile 列数，通常为 `BLOCK_SIZE_N`。 |
+| `swizzle_offset` | 整数类型 | 分组维度中每组最多包含的 tile 数量。有效范围为 `[1, 7]`，默认为 `7`。 |
+| `swizzle_direction` | `tl.constexpr` | 分组维度：`0` 表示按行分组、遍历列；`1` 表示按列分组、遍历行。默认为 `1`，且必须是编译期常量。 |
 
 ### 返回值
 
@@ -52,7 +52,7 @@ gemm_swizzle2d(
 
 ### 注意事项
 
-- shape、tile 和 `swizzle_offset` 参数必须大于 `0`。
+- `iter_id` 和四个 `shape` 参数必须大于 `0`；`swizzle_offset` 必须在 `[1, 7]` 范围内。
 - `swizzle_direction` 必须为 `0` 或 `1`。
 - 接口只调整调度顺序，不改变数据布局。
 
@@ -78,6 +78,15 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
         # 使用 offs_m 和 offs_n 计算 A、B、C 的分块地址。
         offs_m = block_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        c_offsets = (
+            offs_m[:, None] * stride_cm
+            + offs_n[None, :] * stride_cn
+        )
+        c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+
+        # 省略 A、B 分块加载和 K 维累加过程。
+        accumulator = ...
+        tl.store(c_ptr + c_offsets, accumulator, mask=c_mask)
 ```
 
 ### 兼容接口
@@ -119,23 +128,23 @@ dist_swizzle2d(
 
 ### 参数
 
-| 参数 | 含义 |
-| --- | --- |
-| `iter_id` | 当前迭代序号。范围为 `[0, rank_size * ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`。 |
-| `rank_size` | 参与通信的 rank 数量。 |
-| `data_row_shape` | 数据行数。 |
-| `data_col_shape` | 数据列数。 |
-| `tile_row_shape` | 每个 tile 的最大行数。 |
-| `tile_col_shape` | 每个 tile 的最大列数。 |
-| `comm_npu_split` | 每组交错调度的 rank 数量，默认为 `1`。必须是 `rank_size` 的因数。 |
-| `comm_data_split` | `swizzle_direction=0` 时每个调度组最多包含的数据 tile 数量，默认为 `1`。 |
-| `swizzle_direction` | 分组维度：`0` 表示按展平后的数据 tile 分组、遍历 rank；`1` 表示按 rank 分组、遍历数据 tile。默认为 `1`，且必须是编译期常量。 |
+| 参数 | 数据类型 | 含义 |
+| --- | --- | --- |
+| `iter_id` | 整数类型 | 当前迭代序号。范围为 `[0, rank_size * ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`。 |
+| `rank_size` | 整数类型 | 参与通信的 rank 数量。 |
+| `data_row_shape` | 整数类型 | 数据行数。 |
+| `data_col_shape` | 整数类型 | 数据列数。 |
+| `tile_row_shape` | 整数类型 | 每个 tile 的最大行数。 |
+| `tile_col_shape` | 整数类型 | 每个 tile 的最大列数。 |
+| `comm_npu_split` | 整数类型 | 每组交错调度的 rank 数量，默认为 `1`。必须是 `rank_size` 的因数。 |
+| `comm_data_split` | 整数类型 | `swizzle_direction=0` 时每个调度组最多包含的数据 tile 数量，默认为 `1`。 |
+| `swizzle_direction` | `tl.constexpr` | 分组维度：`0` 表示按展平后的数据 tile 分组、遍历 rank；`1` 表示按 rank 分组、遍历数据 tile。默认为 `1`，且必须是编译期常量。 |
 
 ### 返回值
 
 返回 `(data_row_idx, data_col_idx, rank_idx, comm_row_size, comm_col_size)`：
 
-- `data_row_idx`、`data_col_idx`：tile 的行、列索引。
+- `data_row_idx`、`data_col_idx`：当前 tile 的行、列索引。
 - `rank_idx`：目标 rank。
 - `comm_row_size`、`comm_col_size`：当前 tile 的实际行数和列数。
 

@@ -453,7 +453,7 @@ Summary
 
 **Key Points:**
 
-- IR files: ``kernel.ttir`` → ``kernel.ttadapter`` (release/3.2.2) or ``kernel.bcmlir`` (master) → ``kernel.o``
+- IR files originate from ``kernel.ttir``. In release/3.2.2, the intermediate file is ``kernel.ttadapter``; in the master branch, it is ``kernel.bcmlir``. Both intermediate files are ultimately compiled into ``kernel.o``.
 - Cache location: ``~/.triton/cache/``
 - Dump location: ``~/.triton/dump/`` (when ``TRITON_DEBUG=1``)
 - Manual compilation needed for ``bishengir-compile`` debug flags

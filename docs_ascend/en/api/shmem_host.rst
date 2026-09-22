@@ -17,7 +17,7 @@ All host APIs are available through:
 
    import shmem
 
-For comprehensive ACLSHMEM documentation, refer to the `ACLSHMEM docs <../../../3rdparty/shmem/docs/index.rst>`_.
+For comprehensive ACLSHMEM documentation, refer to the `ACLSHMEM docs <https://gitcode.com/cann/shmem/blob/master/docs/index.rst>`_.
 
 Initialization and Finalization
 --------------------------------

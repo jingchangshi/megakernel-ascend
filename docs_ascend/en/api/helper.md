@@ -24,15 +24,15 @@ gemm_swizzle2d(
 
 ### Parameters
 
-| Parameter | Description |
-| --- | --- |
-| `iter_id` | Current iteration index. Range: `[0, ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`. |
-| `data_row_shape` | Number of rows in the output matrix, typically `M`. |
-| `data_col_shape` | Number of columns in the output matrix, typically `N`. |
-| `tile_row_shape` | Number of rows per tile, typically `BLOCK_SIZE_M`. |
-| `tile_col_shape` | Number of columns per tile, typically `BLOCK_SIZE_N`. |
-| `swizzle_offset` | Maximum number of tiles in the grouped dimension, defaults to `7`. |
-| `swizzle_direction` | Grouped dimension: `0` groups rows and traverses columns; `1` groups columns and traverses rows. Defaults to `1` and must be compile-time constant. |
+| Parameter | Data type | Description |
+| --- | --- | --- |
+| `iter_id` | Integer | Current iteration index. Range: `[0, ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`. |
+| `data_row_shape` | Integer | Number of rows in the output matrix, typically `M`. |
+| `data_col_shape` | Integer | Number of columns in the output matrix, typically `N`. |
+| `tile_row_shape` | Integer | Number of rows per tile, typically `BLOCK_SIZE_M`. |
+| `tile_col_shape` | Integer | Number of columns per tile, typically `BLOCK_SIZE_N`. |
+| `swizzle_offset` | Integer | Maximum number of tiles in the grouped dimension. Valid range: `[1, 7]`; defaults to `7`. |
+| `swizzle_direction` | `tl.constexpr` | Grouped dimension: `0` groups rows and traverses columns; `1` groups columns and traverses rows. Defaults to `1` and must be compile-time constant. |
 
 ### Return Value
 
@@ -52,7 +52,7 @@ Used in the GEMM phase of distributed fused kernels.
 
 ### Notes
 
-- The shape, tile, and `swizzle_offset` parameters must be greater than `0`.
+- `iter_id` and all four `shape` parameters must be greater than `0`; `swizzle_offset` must be in `[1, 7]`. A value of `0` is invalid because it makes the group size zero.
 - `swizzle_direction` must be `0` or `1`.
 - This function only adjusts the scheduling order and does not change the data layout.
 
@@ -75,9 +75,18 @@ def gemm_tile_kernel(c_ptr, M, N, stride_cm, stride_cn,
         block_m, block_n = gemm_swizzle2d(
             iter_id, M, N, BLOCK_M, BLOCK_N,
         )
-        # Use offs_m and offs_n to compute block addresses for A, B, and C.
+        # Use offs_m and offs_n to compute the block addresses for A, B, and C.
         offs_m = block_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        c_offsets = (
+            offs_m[:, None] * stride_cm
+            + offs_n[None, :] * stride_cn
+        )
+        c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+
+        # Omit the A and B tile loads and the accumulation over the K dimension.
+        accumulator = ...
+        tl.store(c_ptr + c_offsets, accumulator, mask=c_mask)
 ```
 
 ### Compatibility API
@@ -119,23 +128,23 @@ dist_swizzle2d(
 
 ### Parameters
 
-| Parameter | Description |
-| --- | --- |
-| `iter_id` | Current iteration index. Range: `[0, rank_size * ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`. |
-| `rank_size` | Number of ranks participating in communication. |
-| `data_row_shape` | Number of data rows. |
-| `data_col_shape` | Number of data columns. |
-| `tile_row_shape` | Maximum number of rows per tile. |
-| `tile_col_shape` | Maximum number of columns per tile. |
-| `comm_npu_split` | Number of ranks per interleaved scheduling group, defaults to `1`. Must be a divisor of `rank_size`. |
-| `comm_data_split` | Maximum number of data tiles per scheduling group when `swizzle_direction=0`, defaults to `1`. |
-| `swizzle_direction` | Grouped dimension: `0` groups flattened data tiles and traverses ranks; `1` groups ranks and traverses data tiles. Defaults to `1` and must be compile-time constant. |
+| Parameter | Data type | Description |
+| --- | --- | --- |
+| `iter_id` | Integer | Current iteration index. Range: `[0, rank_size * ceil(data_row_shape / tile_row_shape) * ceil(data_col_shape / tile_col_shape))`. |
+| `rank_size` | Integer | Number of ranks participating in communication. |
+| `data_row_shape` | Integer | Number of data rows. |
+| `data_col_shape` | Integer | Number of data columns. |
+| `tile_row_shape` | Integer | Maximum number of rows per tile. |
+| `tile_col_shape` | Integer | Maximum number of columns per tile. |
+| `comm_npu_split` | Integer | Number of ranks per interleaved scheduling group, defaults to `1`. Must be a divisor of `rank_size`. |
+| `comm_data_split` | Integer | Maximum number of data tiles per scheduling group when `swizzle_direction=0`, defaults to `1`. |
+| `swizzle_direction` | `tl.constexpr` | Grouped dimension: `0` groups flattened data tiles and traverses ranks; `1` groups ranks and traverses data tiles. Defaults to `1` and must be compile-time constant. |
 
 ### Return Value
 
 Returns `(data_row_idx, data_col_idx, rank_idx, comm_row_size, comm_col_size)`:
 
-- `data_row_idx`, `data_col_idx`: Row and column indices of the tile.
+- `data_row_idx`, `data_col_idx`: Row and column indices of the current tile.
 - `rank_idx`: Target rank.
 - `comm_row_size`, `comm_col_size`: Actual number of rows and columns in the current tile.
 
