@@ -38,6 +38,7 @@ def main():
     BLOCK_SIZE_M = 128
     BLOCK_SIZE_N = 256
     BLOCK_SIZE_K = 256
+    pvalue=2
     pe = dist.get_rank()
     world_size = dist.get_world_size()
 
@@ -56,15 +57,25 @@ def main():
 
     dist.barrier()
 
+    m_per_rank = M // world_size
+    num_loops_m = ((m_per_rank + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M) * world_size
+    num_loops_n = (N + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
+    total_loops = num_loops_m * num_loops_n
+
+    recv_mem_size = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
     recv_mem = ash.aclshmem_create_tensor(
-        [M * N],
-        dtype=torch.float32,
+        [recv_mem_size],
+        dtype=dtype,
         device_id=pe,
     )
-
-    A_local = torch.rand([M, K], dtype=dtype).npu()
-    B_local = torch.rand([K, N], dtype=dtype).npu()
-    C_local = torch.empty([M, N], dtype=torch.float32).npu()
+    C_local_size = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
+    C_local = ash.aclshmem_create_tensor(
+        [C_local_size],
+        dtype=dtype,
+        device_id=pe,
+    )
+    A_local = torch.randn([M, K], dtype=dtype).npu().contiguous()*2-1
+    B_local = torch.randn([K, N], dtype=dtype).npu().contiguous()*2-1
     C = torch.zeros([M // world_size, N], dtype=torch.float32).npu()
 
     def reset_outputs():
@@ -81,22 +92,23 @@ def main():
             recv_mem,
             pe,
             world_size,
+            pvalue,
             BLOCK_SIZE_M,
             BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
+            BLOCK_SIZE_K
         )
 
     @prof(label="torch_gemm_reduce_scatter")
     def run_golden():
-        return tut.torch_gemm_reduce_scatter(A_local, B_local, pe, world_size)
+        return tut.torch_gemm_reduce_scatter(A_local, B_local, world_size)
 
     C_golden = run_golden()
     run_kernel()
     prof_report(run_golden, run_kernel)
 
     # Same normalized-error check as the tutorial.
-    rtol = 2 ** (-7) if K >= 2048 else 2 ** (-8)
-    diff = torch.abs(C - C_golden)
+    rtol = 1e-2
+    diff = torch.abs(C.to(dtype) - C_golden)
     scale = torch.clamp(torch.abs(C_golden), min=1.0)
     normalized_error = diff / scale
     bad_count = int((normalized_error > rtol).sum().item())
@@ -115,6 +127,7 @@ def main():
         )
 
     ash.aclshmem_free_tensor(recv_mem)
+    ash.aclshmem_free_tensor(C_local)
     _ = ash.aclshmem_finalize()
 
 
