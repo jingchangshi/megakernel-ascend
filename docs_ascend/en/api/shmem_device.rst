@@ -9,9 +9,9 @@ All device APIs are available through:
 
 .. code-block:: python
 
-   from triton_dist.language.extra.ascend import libaclshmem_device as shmem
+   from triton_dist.language.extra import libshmem_device
 
-For more information about the underlying ACLSHMEM library, refer to the `ACLSHMEM documentation <../../../3rdparty/shmem/docs/index.rst>`_.
+For more information about the underlying ACLSHMEM library, refer to the `ACLSHMEM documentation <https://gitcode.com/cann/shmem/blob/master/docs/index.rst>`_.
 
 Topology and Team Information
 ------------------------------
@@ -26,7 +26,7 @@ Topology and Team Information
 
    .. code-block:: python
 
-      pe_id = shmem.my_pe()
+      pe_id = libshmem_device.my_pe()
 
 .. py:function:: n_pes() -> int32
 
@@ -38,7 +38,7 @@ Topology and Team Information
 
    .. code-block:: python
 
-      total_pes = shmem.n_pes()
+      total_pes = libshmem_device.n_pes()
 
 .. py:function:: team_my_pe(team: int32) -> int32
 
@@ -56,12 +56,24 @@ Topology and Team Information
 
 .. py:function:: team_translate_pe(src_team: int32, pe_in_src_team: int32, dest_team: int32) -> int32
 
-   Translate a PE number from one team's context to another team's context.
+   Translate a PE number from one team's local numbering to another team's local numbering. The
+   function identifies the global PE represented by ``pe_in_src_team`` in ``src_team``, then returns
+   that PE's local number in ``dest_team``.
 
    :param src_team: Source team handle
    :param pe_in_src_team: PE number in the source team
    :param dest_team: Destination team handle
    :returns: int32 — Corresponding PE number in the destination team
+
+   Example:
+
+   .. code-block:: python
+
+      world_team = libshmem_device.ACLSHMEM_TEAM_WORLD
+      team_pe = libshmem_device.team_my_pe(world_team)
+      team_size = libshmem_device.team_n_pes(world_team)
+      world_pe = libshmem_device.team_translate_pe(
+          world_team, team_pe, libshmem_device.ACLSHMEM_TEAM_WORLD)
 
 Remote Memory Access (RMA)
 ---------------------------
@@ -80,7 +92,7 @@ Remote Memory Access (RMA)
 
    Put a single int32 value to a remote PE (blocking operation).
 
-   :param dest: Pointer to destination on remote PE (must be int32\*)
+   :param dest: Pointer to destination on remote PE (must be ``int32*``)
    :param value: int32 value to write
    :param pe: Target PE number
 
@@ -88,7 +100,7 @@ Remote Memory Access (RMA)
 
    .. code-block:: python
 
-      shmem.int_p(remote_flag, tl.int32(1), target_pe)
+      libshmem_device.int_p(remote_flag, 1, target_pe)
 
 .. py:function:: getmem(dest, source, bytes: uint32, pe: int32) -> void
 
@@ -147,26 +159,24 @@ Signaling Operations
    :param dest: Pointer to destination on remote PE
    :param source: Pointer to local source buffer
    :param nbytes: Number of bytes to transfer
-   :param sig_addr: Pointer to signal location on remote PE (must be int32\*)
+   :param sig_addr: Pointer to signal location on remote PE (must be ``int32*``)
    :param signal: Signal value to apply
-   :param sig_op: Signal operation (see ACLSHMEMSignalOp enum)
+   :param sig_op: Signal operation (see :ref:`Constants <shmem-device-constants>`)
    :param pe: Target PE number
 
    **Signal Operations:**
 
-   Use constants from ``triton_dist.language.extra.ascend.aclshmem_constants.ACLSHMEMSignalOp``:
+   Use constants from ``libshmem_device``:
 
-   - ``SET`` — Atomically set signal location to signal value
-   - ``ADD`` — Atomically add signal value to existing value
+   - ``ACLSHMEM_SIGNAL_SET`` — Atomically set signal location to signal value
+   - ``ACLSHMEM_SIGNAL_ADD`` — Atomically add signal value to existing value
 
    Example:
 
    .. code-block:: python
 
-      from triton_dist.language.extra.ascend.aclshmem_constants import ACLSHMEMSignalOp
-
-      shmem.putmem_signal(remote_buf, local_buf, nbytes, signal_addr,
-                          tl.int32(1), ACLSHMEMSignalOp.SET, target_pe)
+      libshmem_device.putmem_signal(remote_buf, local_buf, nbytes, signal_addr,
+                          1, libshmem_device.ACLSHMEM_SIGNAL_SET, target_pe)
 
 .. py:function:: putmem_signal_nbi(dest, source, nbytes: uint32, sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
@@ -175,9 +185,9 @@ Signaling Operations
    :param dest: Pointer to destination on remote PE
    :param source: Pointer to local source buffer
    :param nbytes: Number of bytes to transfer
-   :param sig_addr: Pointer to signal location on remote PE (must be int32\*)
+   :param sig_addr: Pointer to signal location on remote PE (must be ``int32*``)
    :param signal: Signal value to apply
-   :param sig_op: Signal operation (SET or ADD)
+   :param sig_op: Signal operation (see :ref:`Constants <shmem-device-constants>`)
    :param pe: Target PE number
 
    The signal operation occurs when the data transfer completes. Use ``quiet()`` to ensure all
@@ -187,39 +197,38 @@ Signaling Operations
 
    Perform an atomic signal operation on a remote PE without data transfer.
 
-   :param sig_addr: Pointer to signal location on remote PE (must be int32\*)
+   :param sig_addr: Pointer to signal location on remote PE (must be ``int32*``)
    :param signal: Signal value to apply
-   :param sig_op: Signal operation (SET or ADD)
+   :param sig_op: Signal operation (see :ref:`Constants <shmem-device-constants>`)
    :param pe: Target PE number
 
 .. py:function:: signal_wait_until(sig_addr, cmp_: int32, cmp_val: int32) -> int32
 
-   Wait until a signal location satisfies a comparison condition.
+   Wait until the value at a signal location satisfies a comparison condition.
 
-   :param sig_addr: Pointer to local signal location (must be int32\*)
-   :param cmp_: Comparison operation (see ACLSHMEMCmpOp enum)
+   :param sig_addr: Pointer to local signal location (must be ``int32*``)
+   :param cmp\_: Comparison operation (see :ref:`Constants <shmem-device-constants>`)
    :param cmp_val: Value to compare against
    :returns: int32 — The observed value that satisfied the condition
 
    **Comparison Operations:**
 
-   Use constants from ``triton_dist.language.extra.ascend.aclshmem_constants.ACLSHMEMCmpOp``:
+   Use constants from ``libshmem_device``:
 
-   - ``EQ`` — Equal to
-   - ``NE`` — Not equal to
-   - ``GT`` — Greater than
-   - ``GE`` — Greater than or equal to
-   - ``LT`` — Less than
-   - ``LE`` — Less than or equal to
+   - ``ACLSHMEM_CMP_EQ`` — Equal to
+   - ``ACLSHMEM_CMP_NE`` — Not equal to
+   - ``ACLSHMEM_CMP_GT`` — Greater than
+   - ``ACLSHMEM_CMP_GE`` — Greater than or equal to
+   - ``ACLSHMEM_CMP_LT`` — Less than
+   - ``ACLSHMEM_CMP_LE`` — Less than or equal to
 
    Example:
 
    .. code-block:: python
 
-      from triton_dist.language.extra.ascend.aclshmem_constants import ACLSHMEMCmpOp
-
       # Wait until signal >= 1
-      value = shmem.signal_wait_until(signal_ptr, ACLSHMEMCmpOp.GE, tl.int32(1))
+      value = libshmem_device.signal_wait_until(
+          signal_ptr, libshmem_device.ACLSHMEM_CMP_GE, 1)
 
 Synchronization
 ---------------
@@ -241,7 +250,7 @@ Synchronization
 
    Team-specific barrier synchronization.
 
-   :param team: Team handle
+   :param team: Valid team handle, such as ``libshmem_device.ACLSHMEM_TEAM_WORLD`` or a subteam created by the host API
 
    All PEs in the team must call this operation. Execution blocks until all team members reach
    the barrier.
@@ -250,7 +259,7 @@ Synchronization
 
    Vectorized team barrier (optimized implementation).
 
-   :param team: Team handle
+   :param team: Valid team handle, such as ``libshmem_device.ACLSHMEM_TEAM_WORLD`` or a subteam created by the host API
 
 .. py:function:: quiet() -> void
 
@@ -300,111 +309,128 @@ The RMA operations support the following data types:
    * - ``uint64``
      - ``uint64``
 
+.. _shmem-device-constants:
+
 Constants
 ---------
 
-Signal operation types for signaling operations:
+.. note::
 
-.. py:class:: ACLSHMEMSignalOp
+   The constants in libshmem_device should be used within kernels;
+   using them on the host side may introduce risks.
 
-   .. py:attribute:: SET
-      :value: 0
+Signal operation types:
 
-      Set signal to specified value
+.. py:data:: libshmem_device.ACLSHMEM_SIGNAL_SET
+   :value: 0
 
-   .. py:attribute:: ADD
-      :value: 1
+   Set signal to specified value.
 
-      Add to signal value
+.. py:data:: libshmem_device.ACLSHMEM_SIGNAL_ADD
+   :value: 1
+
+   Add to signal value.
 
 Comparison operations for ``signal_wait_until``:
 
-.. py:class:: ACLSHMEMCmpOp
+.. py:data:: libshmem_device.ACLSHMEM_CMP_EQ
+   :value: 0
 
-   .. py:attribute:: EQ
-      :value: 0
+   Equal to.
 
-      Equal to
+.. py:data:: libshmem_device.ACLSHMEM_CMP_NE
+   :value: 1
 
-   .. py:attribute:: NE
-      :value: 1
+   Not equal to.
 
-      Not equal to
+.. py:data:: libshmem_device.ACLSHMEM_CMP_GT
+   :value: 2
 
-   .. py:attribute:: GT
-      :value: 2
+   Greater than.
 
-      Greater than
+.. py:data:: libshmem_device.ACLSHMEM_CMP_GE
+   :value: 3
 
-   .. py:attribute:: GE
-      :value: 3
+   Greater than or equal to.
 
-      Greater than or equal to
+.. py:data:: libshmem_device.ACLSHMEM_CMP_LT
+   :value: 4
 
-   .. py:attribute:: LT
-      :value: 4
+   Less than.
 
-      Less than
+.. py:data:: libshmem_device.ACLSHMEM_CMP_LE
+   :value: 5
 
-   .. py:attribute:: LE
-      :value: 5
-
-      Less than or equal to
+   Less than or equal to.
 
 Team identifiers:
 
-.. py:class:: ACLSHMEMTeam
+.. py:data:: libshmem_device.ACLSHMEM_TEAM_INVALID
+   :value: -1
 
-   .. py:attribute:: INVALID
-      :value: -1
+   Invalid team.
 
-      Invalid team
+.. py:data:: libshmem_device.ACLSHMEM_TEAM_WORLD
+   :value: 0
 
-   .. py:attribute:: WORLD
-      :value: 0
-
-      World team (all PEs)
+   World team (all PEs).
 
 Usage Example
 -------------
+
+The following kernel sends one ``float32`` block from every nonzero PE to its
+corresponding slot in PE 0's symmetric result buffer. Each sender sets a
+dedicated signal after its transfer, and PE 0 waits for all sender signals.
 
 .. code-block:: python
 
    import triton
    import triton.language as tl
-   from triton_dist.language.extra.ascend import libaclshmem_device as shmem
-   from triton_dist.language.extra.ascend.aclshmem_constants import ACLSHMEMSignalOp, ACLSHMEMCmpOp
+   from triton.language.extra.cann.extension import sub_vec_id
+   from triton_dist.language.extra import libshmem_device
+
 
    @triton.jit
-   def distributed_kernel(data_ptr, signal_ptr, result_ptr, BLOCK_SIZE: tl.constexpr):
-       pe = shmem.my_pe()
-       n_pe = shmem.n_pes()
+   def distributed_kernel(
+       data_ptr,
+       signal_ptr,
+       result_ptr,
+       BLOCK_SIZE: tl.constexpr,
+       my_rank: tl.constexpr,
+   ):
+      pe = libshmem_device.my_pe()
+      n_pe = libshmem_device.n_pes()
+      subblock_idx = sub_vec_id()
 
-       # Synchronize all PEs at start
-       shmem.barrier_all()
+      # Synchronize all PEs at start
+      libshmem_device.barrier_all_vec()
 
-       # Each PE processes local data
-       local_data = tl.load(data_ptr + pe * BLOCK_SIZE)
-       processed = local_data * 2
+      # Run the transfer or wait logic once per vector core group
+      if subblock_idx == 0:
+         if my_rank > 0:
+            source_ptr = data_ptr + pe * BLOCK_SIZE
 
-       # Send result to PE 0
-       if pe > 0:
-           remote_ptr = shmem.remote_ptr(result_ptr, tl.int32(0))
-           shmem.putmem_signal(
-               remote_ptr + pe * BLOCK_SIZE,
-               tl.pointer(processed),
+            # Send this PE's local data block to its slot in PE 0's symmetric buffer
+            libshmem_device.putmem_signal(
+               result_ptr + pe * BLOCK_SIZE,
+               source_ptr,
                BLOCK_SIZE * 4,  # 4 bytes per float32
-               signal_ptr,
-               tl.int32(1),
-               ACLSHMEMSignalOp.ADD,
-               tl.int32(0)
-           )
-       else:
-           # PE 0 waits for all others
-           shmem.signal_wait_until(signal_ptr, ACLSHMEMCmpOp.EQ, tl.int32(n_pe - 1))
+               signal_ptr + pe,
+               1,
+               libshmem_device.ACLSHMEM_SIGNAL_SET,
+               0,
+            )
+         else:
+            # PE 0 waits for all others
+            for sender in range(1, n_pe):
+               libshmem_device.signal_wait_until(
+                   signal_ptr + sender,
+                   libshmem_device.ACLSHMEM_CMP_EQ,
+                   1,
+               )
 
-       # Final barrier
-       shmem.barrier_all()
+      # Final barrier
+      libshmem_device.barrier_all_vec()
 
 Notes
 -----

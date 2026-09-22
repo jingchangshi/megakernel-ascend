@@ -18,26 +18,28 @@ Distributed Operations
 
    Wait on barrier pointers until the specified condition is met.
 
-   :param barrierPtrs: Pointer or tensor of pointers to barrier locations in memory
+   :param barrierPtrs: Scalar pointer or block pointer to barrier locations in memory
    :param numBarriers: Number of barriers to wait on
    :param scope: Memory scope. Ascend currently only supports scope ``"sys"``; other parameter values are auto-promoted to ``"sys"``.
-   :param semantic: Memory semantic/ordering (e.g., ``"acquire"``, ``"relaxed"``)
+   :param semantic: Memory semantic/ordering: ``"acquire"``, ``"release"``, ``"acq_rel"``, or ``"relaxed"``
    :param waitValue: Value to wait for at the barrier location (default: 1)
-   :returns: int32 tensor indicating completion status
+   :returns: int32 synchronization token. It can be passed as the second argument to ``consume_token`` to establish a dependency between the wait and subsequent data accesses
 
    Example:
 
    .. code-block:: python
 
       # Wait on a barrier with acquire semantics
-      status = tdl.wait(barrier_ptr, num_barriers=1, scope="sys", semantic="acquire", waitValue=1)
+      token = tdl.wait(barrier_ptr, numBarriers=1, scope="sys", semantic="acquire", waitValue=1)
+      data_ptr = tdl.consume_token(data_ptr, token)
+      data = tl.load(data_ptr)
 
 .. py:function:: consume_token(value, token) -> tensor or tensor_descriptor
 
    Consume a token and associate it with a value, establishing an ordering dependency.
 
    :param value: The tensor or tensor descriptor to associate with the token
-   :param token: Integer token value (must be of integer type)
+   :param token: Integer synchronization token returned by ``wait``
    :returns: The input value with the token dependency attached (same type as input)
 
    This operation is used to establish ordering constraints in distributed pipelines.
@@ -47,7 +49,7 @@ Distributed Operations
 
    Get the rank (ID) of the current processing element.
 
-   :param axis: The axis along which to query the rank (default: -1 for global rank)
+   :param axis: Reserved for device mesh support. This parameter is ignored and the global rank is returned.
    :returns: int32 tensor containing the current rank
 
    Example:
@@ -55,13 +57,12 @@ Distributed Operations
    .. code-block:: python
 
       my_rank = tdl.rank()  # Get global rank
-      rank_on_axis0 = tdl.rank(axis=0)  # Get rank along specific axis
 
 .. py:function:: num_ranks(axis: int = -1) -> tensor
 
    Get the total number of ranks (processing elements) in the system.
 
-   :param axis: The axis along which to query the number of ranks (default: -1 for global)
+   :param axis: Reserved for device mesh support. This parameter is ignored and the total number of ranks is returned.
    :returns: int32 tensor containing the total number of ranks
 
    Example:
@@ -69,13 +70,12 @@ Distributed Operations
    .. code-block:: python
 
       total_ranks = tdl.num_ranks()  # Get total number of ranks
-      ranks_on_axis0 = tdl.num_ranks(axis=0)  # Get number of ranks along specific axis
 
 .. py:function:: symm_at(ptr, rank) -> tensor
 
    Get the symmetric address of a pointer at the specified remote rank.
 
-   :param ptr: Scalar pointer to symmetric memory (must be a scalar pointer, not a block)
+   :param ptr: Scalar pointer to single symmetric memory address (must be a scalar pointer, not a block pointer)
    :param rank: Target rank whose symmetric address to retrieve
    :returns: Tensor containing the symmetric pointer at the specified rank (same type as input pointer)
 

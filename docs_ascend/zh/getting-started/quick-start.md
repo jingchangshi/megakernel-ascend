@@ -43,15 +43,15 @@ torchrun --nproc-per-node=2 tutorials/ascend/allgather-gemm.py
 
 该示例的主要执行流程如下：
 
-1. `shmem.aclshmem_init`，传入包含 rank、world size 和会合地址的 `InitAttr`。此步骤设置对称堆。
-2. `shmem.aclshmem_create_tensor` 创建对 peer 可见的暂存缓冲区。其大小取决于块大小、 world size 以及流水线缓冲区数量。
+1. 调用 `shmem.aclshmem_init`，并传入包含 rank、world size、对称堆大小和建链 IP 的 `InitAttr`，以设置对称堆。
+2. `shmem.aclshmem_create_tensor` 创建对 peer 可见的暂存缓冲区，其大小取决于块大小、world size 和流水线缓冲区数量。
 3. Triton kernel，使用 `triton_dist.language` 原语进行通信。
 4. `shmem.aclshmem_free_tensor` 和 `shmem.aclshmem_finalize` 用于清理。
 
 进程组设置使用 `hccl` 后端，rank 分配从环境变量 `LOCAL_RANK` 读取，由 `torchrun` 提供。
 
 ```{note}
-示例使用 `tcp://127.0.0.1:8666` 作为 shmem 会合地址。该地址硬编码在代码中，因此同一台主机上的两次并发运行会在该端口冲突。一次只运行一个实例，或编辑示例中的 `G_IP_PORT`。
+示例默认使用 `tcp://127.0.0.1:8666` 作为 shmem 的建链 IP。同一台主机上并发运行两个实例会在该端口发生冲突。请一次只运行一个实例，或为每个实例传入不同的 `ASH_MASTER_PORT`。
 ```
 
 ## 运行测试套件

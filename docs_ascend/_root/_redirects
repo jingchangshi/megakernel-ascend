@@ -5,19 +5,23 @@
 # EN section redirects
 /en/api /en/api/triton_dist_semantics.html 302
 /en/api/ /en/api/triton_dist_semantics.html 302
-/en/developer-guide /en/developer-guide/kernel_debugging.html 302
-/en/developer-guide/ /en/developer-guide/kernel_debugging.html 302
+/en/developer-guide /en/developer-guide/kernel-development/td_kernel_dev.html 302
+/en/developer-guide/ /en/developer-guide/kernel-development/td_kernel_dev.html 302
 /en/getting-started /en/getting-started/installation.html 302
 /en/getting-started/ /en/getting-started/installation.html 302
+/en/reference /en/reference/FAQ.html 302
+/en/reference/ /en/reference/FAQ.html 302
 /en/tutorial /en/tutorial/allgather_gemm.html 302
 /en/tutorial/ /en/tutorial/allgather_gemm.html 302
 
 # ZH section redirects
 /zh/api /zh/api/triton_dist_semantics.html 302
 /zh/api/ /zh/api/triton_dist_semantics.html 302
-/zh/developer-guide /zh/developer-guide/kernel_debugging.html 302
-/zh/developer-guide/ /zh/developer-guide/kernel_debugging.html 302
+/zh/developer-guide /zh/developer-guide/kernel-development/td_kernel_dev.html 302
+/zh/developer-guide/ /zh/developer-guide/kernel-development/td_kernel_dev.html 302
 /zh/getting-started /zh/getting-started/installation.html 302
 /zh/getting-started/ /zh/getting-started/installation.html 302
+/zh/reference /zh/reference/FAQ.html 302
+/zh/reference/ /zh/reference/FAQ.html 302
 /zh/tutorial /zh/tutorial/allgather_gemm.html 302
 /zh/tutorial/ /zh/tutorial/allgather_gemm.html 302

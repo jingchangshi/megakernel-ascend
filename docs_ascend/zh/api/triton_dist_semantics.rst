@@ -294,7 +294,7 @@ UDMA 的设备端发送流程是真正的 doorbell 机制：
 
    - 尽可能优先使用非阻塞操作（``*_nbi``）
    - 明智地使用 ``quiet()`` 或 ``fence()`` 来强制执行顺序
-   - 考虑使用基于团队的操作进行子集通信
+   - 考虑使用基于 team 的操作进行子集通信
 
 8. **首先使用屏障同步进行测试**：调试时，使用 ``--enable-hivm-inject-barrier-all-sync=true`` 来排除细粒度同步错误（参见 :doc:`../developer-guide/kernel_debugging`）
 

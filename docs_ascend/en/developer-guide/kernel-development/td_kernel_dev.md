@@ -170,7 +170,10 @@ Why only use half the Vector Cores for communication: One AI Core has two Vector
 
 ## Symmetric Heap Runtime
 
-Symmetric Heap: A segment of device memory with consistent size and relative layout across all ranks, where heap offsets are mirror-aligned across ranks. Symmetric Tensor: An ordinary torch tensor allocated from the symmetric heap, which can directly participate in computations and be passed as parameters. The value of both is that—any rank can calculate the address of that tensor on other ranks using "local offset + target PE heap base address" (see [Remote Address Resolution of symm_at](#remote-address-resolution-of-symm_at-core-mechanism)), enabling cross-device read/write without runtime address exchange.
+- Symmetric heap: a segment of device memory whose size and relative layout are consistent across all ranks. Heap offsets are mirror-aligned across ranks.
+- Symmetric tensor: an ordinary torch tensor allocated from the symmetric heap that can directly participate in computation and be passed as a parameter.
+
+Any rank can calculate that tensor's address on another rank from its local offset and the target PE's heap base address. This enables cross-device reads and writes without runtime address exchange. For the address calculation, see [Core Mechanism of symm_at Remote Address Resolution](#core-mechanism-of-symm_at-remote-address-resolution).
 
 ### Host-side Initialization
 
@@ -201,9 +204,9 @@ The internal flow is `calc_nbytes` → `aclshmem_malloc` → `construct_tensor_f
 
 > Constraint: `aclshmem_malloc` / `aclshmem_free` must be synchronously called by all processes, allocating or freeing the same size of memory.
 
-### Remote Address Resolution of symm_at (Core Mechanism)
+### Core Mechanism of symm_at Remote Address Resolution
 
-Answer: A hybrid scheme of a lookup table and offset arithmetic, both are indispensable.
+A hybrid scheme of a lookup table and offset arithmetic, both are indispensable.
 
 ```cpp
 ACLSHMEM_DEVICE __gm__ void *aclshmem_ptr(__gm__ void *ptr, int pe)

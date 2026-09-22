@@ -8,7 +8,7 @@ For definitions of professional terms and abbreviations used in this document, s
 
 ### Layered Design
 
-![Overall Architecture Diagram](../images/architecture.png)
+![Overall Architecture Diagram](../images/architecture_en.png)
 
 **Core Design Philosophy**: Distributed Dialect is a platform-agnostic intermediate representation. Each platform maps it to its own communication library through different Conversion Passes, and business-side `dl.*` code does not need to be rewritten for different platforms.
 
@@ -91,7 +91,7 @@ The marking of `aclshmem_barrier_all` as CUBE_AND_VECTOR is important: it means 
 
 | Attribute | Value | Description |
 | --- | --- | --- |
-| `PIPE` | `PIPE_S` | See explanation below |
+| `PIPE` | `PIPE_S` | Set unconditionally |
 | `VFMode` | `SIMD` | Set unconditionally |
 | `hivm.is_distributed` | UnitAttr | Downstream marker for identifying distributed operations in multiple subsequent stages such as memory scope inference, block pointer analysis, and mix kernel splitting |
 | `symbol` | StrAttr | Bare symbol name |
