@@ -1,0 +1,180 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Blade Triton implementation of the Ascend-C matmul_rope operator."""
+
+import triton
+import triton.language as tl
+import triton.language.extra.cann.extension as al
+
+# TODO：C/V紧耦合数据拷贝，不走GM
+@triton.jit
+def matmul_rope_compute(
+    ios,
+    args,
+    tileid,
+    tilecnt,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_ROPE: tl.constexpr,
+):
+    with al.scope(core_mode="cube"):
+        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        M = tl.load(arg_ptr + 0)
+        NUM_HEADS = tl.load(arg_ptr + 1)
+        MATMUL_N = tl.load(arg_ptr + 2)
+        MATMUL_K = tl.load(arg_ptr + 3)
+        ROPE_K = tl.load(arg_ptr + 4)
+        TILE_M = tl.load(arg_ptr + 5)
+        TILE_HEADS = tl.load(arg_ptr + 6)
+        NUM_TILES_HEADS = tl.load(arg_ptr + 7)
+
+        io_ptr = ios.to(tl.uint64)
+        x_ptr = tl.load(io_ptr.to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        weight_ptr = tl.load((io_ptr + 8).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        output_ptr = tl.load((io_ptr + 32).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+
+        token_tile = tileid // NUM_TILES_HEADS
+        head_tile = tileid % NUM_TILES_HEADS
+        token_start = token_tile * TILE_M
+        head_start = head_tile * TILE_HEADS
+        input_head_stride = MATMUL_K + ROPE_K
+        output_head_stride = MATMUL_N + ROPE_K
+
+        for head_inner in tl.range(0, TILE_HEADS):
+            head = head_start + head_inner
+            head_mask = (tileid < tilecnt) & (head < NUM_HEADS)
+            for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+                rows = token_start + m_inner + tl.arange(0, BLOCK_SIZE_M)
+                row_mask = (rows < M) & (rows < token_start + TILE_M)
+                active_rows = row_mask & head_mask
+
+                for n_inner in tl.range(0, MATMUL_N, BLOCK_SIZE_N):
+                    cols_n = n_inner + tl.arange(0, BLOCK_SIZE_N)
+                    n_mask = cols_n < MATMUL_N
+                    accumulator = tl.zeros(
+                        (BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                    for k_inner in tl.range(0, MATMUL_K, BLOCK_SIZE_K):
+                        cols_k = k_inner + tl.arange(0, BLOCK_SIZE_K)
+                        k_mask = cols_k < MATMUL_K
+                        x_offsets = (
+                            rows[:, None] * NUM_HEADS * input_head_stride
+                            + head * input_head_stride
+                            + cols_k[None, :]
+                        )
+                        weight_offsets = (
+                            head * MATMUL_K * MATMUL_N
+                            + cols_k[:, None] * MATMUL_N
+                            + cols_n[None, :]
+                        )
+                        x = tl.load(
+                            x_ptr + x_offsets,
+                            mask=active_rows[:, None] & k_mask[None, :],
+                            other=0.0,
+                        )
+                        weight = tl.load(
+                            weight_ptr + weight_offsets,
+                            mask=head_mask & k_mask[:, None] & n_mask[None, :],
+                            other=0.0,
+                        )
+                        accumulator += tl.dot(x, weight)
+                    tl.extra.cann.extension.compile_hint(
+                        accumulator, "matmul_at_least_once")
+                    output_offsets = (
+                        rows[:, None] * NUM_HEADS * output_head_stride
+                        + head * output_head_stride
+                        + cols_n[None, :]
+                    )
+                    tl.store(
+                        output_ptr + output_offsets,
+                        accumulator.to(tl.bfloat16),
+                        mask=active_rows[:, None] & n_mask[None, :],
+                    )
+
+
+    with al.scope(core_mode="vector"):
+        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        M = tl.load(arg_ptr + 0)
+        NUM_HEADS = tl.load(arg_ptr + 1)
+        MATMUL_N = tl.load(arg_ptr + 2)
+        MATMUL_K = tl.load(arg_ptr + 3)
+        ROPE_K = tl.load(arg_ptr + 4)
+        TILE_M = tl.load(arg_ptr + 5)
+        TILE_HEADS = tl.load(arg_ptr + 6)
+        NUM_TILES_HEADS = tl.load(arg_ptr + 7)
+
+        io_ptr = ios.to(tl.uint64)
+        x_ptr = tl.load(io_ptr.to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        sin_ptr = tl.load((io_ptr + 16).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        cos_ptr = tl.load((io_ptr + 24).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        output_ptr = tl.load((io_ptr + 32).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+
+        token_tile = tileid // NUM_TILES_HEADS
+        head_tile = tileid % NUM_TILES_HEADS
+        token_start = token_tile * TILE_M
+        head_start = head_tile * TILE_HEADS
+        input_head_stride = MATMUL_K + ROPE_K
+        output_head_stride = MATMUL_N + ROPE_K
+
+        for head_inner in tl.range(0, TILE_HEADS):
+            head = head_start + head_inner
+            head_mask = (tileid < tilecnt) & (head < NUM_HEADS)
+            for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+                rows = token_start + m_inner + tl.arange(0, BLOCK_SIZE_M)
+                row_mask = (rows < M) & (rows < token_start + TILE_M)
+                active_rows = row_mask & head_mask
+                half_rope = ROPE_K // 2
+
+                for rope_inner in tl.range(0, half_rope, BLOCK_ROPE // 2):
+                    pair = rope_inner + tl.arange(0, BLOCK_ROPE // 2)
+                    pair_mask = pair < half_rope
+                    input_base = (
+                        rows[:, None] * NUM_HEADS * input_head_stride
+                        + head * input_head_stride + MATMUL_K
+                    )
+                    even = tl.load(
+                        x_ptr + input_base + 2 * pair[None, :],
+                        mask=active_rows[:, None] & pair_mask[None, :],
+                        other=0.0)
+                    odd = tl.load(
+                        x_ptr + input_base + 2 * pair[None, :] + 1,
+                        mask=active_rows[:, None] & pair_mask[None, :],
+                        other=0.0)
+                    coeff_base = rows[:, None] * ROPE_K
+                    cos_first = tl.load(
+                        cos_ptr + coeff_base + pair[None, :],
+                        mask=active_rows[:, None] & pair_mask[None, :],
+                        other=0.0).to(tl.float32)
+                    sin_first = tl.load(
+                        sin_ptr + coeff_base + pair[None, :],
+                        mask=active_rows[:, None] & pair_mask[None, :],
+                        other=0.0).to(tl.float32)
+                    cos_second = tl.load(
+                        cos_ptr + coeff_base + half_rope + pair[None, :],
+                        mask=active_rows[:, None] & pair_mask[None, :],
+                        other=0.0).to(tl.float32)
+                    sin_second = tl.load(
+                        sin_ptr + coeff_base + half_rope + pair[None, :],
+                        mask=active_rows[:, None] & pair_mask[None, :],
+                        other=0.0).to(tl.float32)
+
+                    out_base = (
+                        rows[:, None] * NUM_HEADS * output_head_stride
+                        + head * output_head_stride + MATMUL_N
+                    )
+                    first = even * cos_first - odd * sin_first
+                    second = odd * cos_second + even * sin_second
+                    tl.store(
+                        output_ptr + out_base + pair[None, :],
+                        first.to(tl.bfloat16),
+                        mask=active_rows[:, None] & pair_mask[None, :])
+                    tl.store(
+                        output_ptr + out_base + half_rope + pair[None, :],
+                        second.to(tl.bfloat16),
+                        mask=active_rows[:, None] & pair_mask[None, :])
