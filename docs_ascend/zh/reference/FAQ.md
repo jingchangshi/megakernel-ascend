@@ -178,7 +178,7 @@ Failed to enable listening for the NPU network adapter socket. Reason: The IP ad
 [rank0]: triton.compiler.errors.MLIRcompilationError:
 [ERROR][Triton][BEG]--
 [BytecodeToLinalgIRByBishengiropt] encounters error:
-<SOURCE_ROOT>/tutorials/ascend/01-ascend-allgather-gemm.py:<LINE>:<COLUMN>: error: 'hivm.hir.custom' op operand count (2) does not match with the total size (0) specified in attribute 'operandSegmentSizes'
+<SOURCE_ROOT>/tutorials/ascend/allgather-gemm.py:<LINE>:<COLUMN>: error: 'hivm.hir.custom' op operand count (2) does not match with the total size (0) specified in attribute 'operandSegmentSizes'
 ```
 
 **解决方案**：
@@ -473,7 +473,7 @@ torchrun --master_port=<FREE_PORT_IN_20000_29999> ...
 
 1. CANN 未正确安装
 2. 未执行 `source set_env.sh` 配置环境。
-3. CANN 版本与硬件不匹配，例如在 Ascend 950PR/Ascend 950DT 设备上安装了 Atlas A3/Atlas A2 系列产品对应的 CANN 安装包。
+3. CANN 版本与硬件不匹配，例如在 Ascend 950PR&950DT系列产品上安装了 Atlas A3系列产品、Atlas A2系列产品对应的 CANN 安装包。
 
 **解决方案**：
 

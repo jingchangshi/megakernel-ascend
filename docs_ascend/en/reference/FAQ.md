@@ -178,7 +178,7 @@ The error message is as follows:
 [rank0]: triton.compiler.errors.MLIRcompilationError:
 [ERROR][Triton][BEG]--
 [BytecodeToLinalgIRByBishengiropt] encounters error:
-<SOURCE_ROOT>/tutorials/ascend/01-ascend-allgather-gemm.py:<LINE>:<COLUMN>: error: 'hivm.hir.custom' op operand count (2) does not match with the total size (0) specified in attribute 'operandSegmentSizes'
+<SOURCE_ROOT>/tutorials/ascend/allgather-gemm.py:<LINE>:<COLUMN>: error: 'hivm.hir.custom' op operand count (2) does not match with the total size (0) specified in attribute 'operandSegmentSizes'
 ```
 
 **Solution**:
@@ -471,7 +471,7 @@ The error message is as follows:
 
 1. CANN is not correctly installed
 2. `source set_env.sh` was not executed to configure the environment.
-3. The CANN version does not match the hardware. For example, a CANN installation package for Atlas A3/Atlas A2 series products was installed on an Ascend 950PR/Ascend 950DT device.
+3. The CANN version does not match the hardware. For example, a CANN installation package for Atlas A3 products and Atlas A2 products was installed on Ascend 950PR&950DT products.
 
 **Solution**:
 

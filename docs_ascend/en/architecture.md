@@ -39,8 +39,8 @@ Side effects are not declared in TableGen, but implemented in C++ via `MemoryEff
 | `WaitOp` | Only `Read` |
 | `ConsumeTokenOp` | Empty—purely an IR dependency anchor |
 | `SymmAtOp` | Only `Read` |
-| `NotifyOp` | `Read` + `Write` |
-| `ExternCallOp` | No side effects when `pure=true`, otherwise `Write` + `Read` |
+| `NotifyOp` | `Read` and `Write` |
+| `ExternCallOp` | No side effects when `pure=true`, otherwise `Write` and `Read` |
 
 ## ConvertTritonDistributedToHIVM Pass
 
@@ -193,7 +193,7 @@ Backend determination is entirely based on `shutil.which(<vendor smi tool>)`:
 | --- | --- |
 | `libshmem_device.py` | Adds `ascend.libaclshmem_device` to the proxy list |
 | `language_extra.py` | Adds `ascend.language_extra` to the proxy list (currently empty module) |
-| `distributed_ops.py` | `dl.notify` dtype validation: Ascend allows int32 (set + add), int64/uint64 set only; other platforms only allow int64/uint64 |
+| `distributed_ops.py` | `dl.notify` dtype validation: Ascend allows int32 (set and add), int64/uint64 set only; other platforms only allow int64/uint64 |
 | `utils.py` | Ascend branch empty during import, does not import any vendor SDK |
 | Compiler | Inserts HIVM Pass in the `ttadapter` stage |
 | pybind layer | Mounts `ascend_passes` submodule when building Ascend version |

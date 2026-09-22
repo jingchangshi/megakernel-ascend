@@ -1,6 +1,6 @@
 # 多卡通算融合算子精度校验
 
-> 面向多卡（NPU）环境下"通信 + 计算"融合算子的精度可信度验证。
+> 面向多卡（NPU）环境下"通信与计算"融合算子的精度可信度验证。
 > 核心思路：把融合算子拆成通信与计算两部分分别独立校验，再与 PyTorch 分布式官方实现做整体基准对比，从而把"整体跑通"细化成"每一环都对"。
 
 ## 背景与问题
@@ -37,7 +37,7 @@
 
 - **Golden 生成**：用 PyTorch 分布式官方 API 作为真值来源（`dist.all_gather` / `all_reduce` / `reduce_scatter` / `all_to_all_single` 等）。
 - **固定 seed**：所有随机输入用固定 seed，保证可复现。
-- **宽松 + 严格双阈值**：数值对比用 `allclose`（默认相对/绝对容差），另外单独做**逐位或极严格**检查的前提是输入恰好可用二进制精确表示的情形。
+- **宽松与严格两种阈值**：数值对比用 `allclose`（默认相对/绝对容差），另外单独做**逐位或极严格**检查的前提是输入恰好可用二进制精确表示的情形。
 
 ## 精度对比与误差分析
 
@@ -54,10 +54,9 @@ Golden 是判定真值的来源，优先级由高到低：
 
 ### 对比判断入口
 
-> 分布式环境下，融合算子不再只是单卡上的"本地计算"，而是跨卡先搬运数据、再在本地完成重排/计算（通信 + 计算融合）。以下以 HCCL Reverse All-to-All 融合算子为例：每个 rank 持有本地分片，跨卡通过对称内存把所有 rank 的分片搬运、重排成完整结果。示例来自 `04-ascend-reverse-all2all.py`。
+> 分布式环境下，融合算子不再只是单卡上的"本地计算"，而是跨卡先搬运数据、再在本地完成重排/计算（通信与计算融合）。以下以 HCCL Reverse All-to-All 融合算子为例：每个 rank 持有本地分片，跨卡通过对称内存把所有 rank 的分片搬运、重排成完整结果。示例来自 `reverse-all2all.py`。
 
-分布式 Reverse All-to-All 示例（融合通信 + 计算）：
-<https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py>
+分布式 Reverse All-to-All 示例（融合通信与计算）：（完整代码请参考目录tutorials/ascend/reverse-all2all.py）
 
 > 说明（示例要点）：
 >
@@ -69,7 +68,7 @@ Golden 是判定真值的来源，优先级由高到低：
 对应运行命令（多卡启动，`LOCAL_RANK` 由 torchrun 自动注入）：
 
 ```bash
-torchrun --nproc_per_node=2 --master_port=29500 04-ascend-reverse-all2all.py
+torchrun --nproc_per_node=2 --master_port=29500 reverse-all2all.py
 ```
 
 ### 精度对比函数（统一入口）
@@ -201,7 +200,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 
 ### 基准配置要点
 
-- **基准实现**：用 PyTorch 分布式官方 API（`dist.init_process_group(backend="hccl")` + 对应 collective）搭出与算子输入输出完全一致的参照实现。
+- **基准实现**：用 PyTorch 分布式官方 API（`dist.init_process_group(backend="hccl")` 和对应的 collective）搭出与算子输入输出完全一致的参照实现。
 - **world_size / rank 对齐**：基准与融合算子必须使用相同的进程组规模与分组；任何不一致都会让对比失真。
 - **输入完全一致**：对比时给基准与融合算子同一份输入张量（或按 rank 复制到独立内存但内容逐位相同），消除输入差异。
 - **布局与 dtype 一致**：输入/输出内存布局（连续/非连续、NCHW/NHWC）、dtype 都必须一致。

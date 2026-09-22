@@ -52,7 +52,7 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 
 ### 硬件要求
 
-- 昇腾 AI 处理器（如 A2/A3, Ascend 950）
+- 支持的产品：Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品
 
 ### 软件要求
 
@@ -85,8 +85,7 @@ pip install -r requirements.txt
 
 ### 3. LLVM构建（可选）
 
-仅当安装时提示缺少兼容的预编译 LLVM，或需要自定义 LLVM 时，才需要按以下步骤构建，并在安装时设置
-`LLVM_SYSPATH`。
+仅当安装时提示缺少兼容的预编译 LLVM，或需要自定义 LLVM 时，才需要按以下步骤构建，并在安装时设置`LLVM_SYSPATH`。
 
 #### 代码准备: `git checkout` 检出指定版本的LLVM
 
@@ -100,8 +99,7 @@ pip install -r requirements.txt
 
 #### clang构建安装LLVM
 
-- 步骤1：使用clang安装LLVM，环境上请安装clang、lld，并指定版本（推荐版本clang>=15，lld>=15），
-  如未安装，请按下面指令安装clang、lld、ccache：
+- 步骤1：使用clang安装LLVM，环境上请安装clang、lld，并指定版本（推荐版本clang>=15，lld>=15），如未安装，请按下面指令安装clang、lld、ccache：
 
   ```bash
   apt-get install -y clang-15 lld-15 ccache
@@ -193,7 +191,7 @@ mkdir build
 # 配置 CANN 环境变量（默认安装路径）
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 cd Triton-distributed-ascend/3rdparty/shmem/
-# shmem构建命令. 如果需要编译 A5，请额外添加 `-soc_type Ascend950`
+# shmem 构建命令。为 Ascend 950PR&950DT系列产品编译时，请额外添加 `-soc_type Ascend950`
 bash scripts/build.sh -python_extension
 pip install dist/shmem-xxx.whl
 ```
@@ -206,7 +204,7 @@ pip install dist/shmem-xxx.whl
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
 # 运行tutorials示例：
-torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
+torchrun --nproc-per-node=2 tutorials/ascend/allgather-gemm.py
 ```
 
 ## 🤝 贡献指南

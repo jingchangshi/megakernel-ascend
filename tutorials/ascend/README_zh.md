@@ -1,9 +1,7 @@
 # Ascend Triton 算子用例
 
-本目录包含 Triton Distributed Ascend 的独立算子示例。每个 `.py` 文件都可以直接作为一个
-运行/校验入口：脚本会执行一次 Torch Golden 参考实现和一次 Triton kernel，然后校验结果。
-Event 计时和 speedup 测试放在平级的 [`perf/`](../../perf/README.md) 目录；除特别注明的
-autotune 用例外，不需要额外的 analysis 或 pytest 驱动。
+本目录包含 Triton Distributed Ascend 的独立算子示例。每个 `.py` 文件都可以直接作为一个运行/校验入口：脚本会执行一次 Torch Golden 参考实现和一次 Triton kernel，然后校验结果。
+Event 计时和 speedup 测试放在[`python/triton_dist/test/ascend/`](../../python/triton_dist/test/ascend/README.md) 目录；除特别注明的autotune 用例外，不需要额外的 analysis 或 pytest 驱动。
 
 ## 运行前提
 
@@ -50,42 +48,42 @@ shape 遍历参数（选择要跑的 case，教程和 perf 脚本通用）：
 | `A2A_BENCH_S` | 脚本默认 shape 集合 | transpose UDMA 的序列长度，逗号分隔 |
 | `A2A_BENCH_H` | 脚本默认 shape 集合 | transpose UDMA 每 rank 的 head 数，逗号分隔 |
 
-需要 Event 计时和 speedup 数据时，请运行 `perf/` 下的对应脚本；`@prof` 装饰器和
-`ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` 的说明见
-[perf/README.md](../../perf/README.md)。
+需要 Event 计时和 speedup 数据时，请运行 `perf/` 下的对应脚本；`@prof` 装饰器和 `ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` 的说明见 [perf/README.md](../../perf/README.md)。
 
 ## 用例总览与运行指引
 
-### 01–03：分布式 GEMM
+下列表格中的 `<torchrun_args>` 表示 `torchrun` 启动参数。以单机双卡为例，请将其替换为 `--standalone --nproc_per_node=2`；其他设备数量请相应调整 `--nproc_per_node`。
+占位符及尖括号不应原样输入。
 
-这些示例是固定矩阵尺寸（代码默认 `M=N=K=4096`、FP16）的两卡/多卡 HCCL + ACLSHMEM
-用例。每个脚本都会执行 Torch Golden 与 Triton kernel，并校验结果。
+### 分布式 GEMM
+
+这些示例是使用 HCCL 和 ACLSHMEM 的两卡或多卡用例，矩阵尺寸固定（代码默认 `M=N=K=4096`、FP16）。每个脚本都会执行 Torch Golden 与 Triton kernel，并校验结果。
 
 | 文件 | 算子 | 启动命令 |
 | --- | --- | --- |
-| `01-ascend-allgather-gemm.py` | MTE AllGather + GEMM | `torchrun ... tutorials/ascend/01-ascend-allgather-gemm.py` |
-| `02-ascend-gemm-reduce-scatter.py` | MTE GEMM + ReduceScatter | `torchrun ... tutorials/ascend/02-ascend-gemm-reduce-scatter.py` |
-| `02-ascend-gemm-reduce-scatter-udma.py` | UDMA GEMM + ReduceScatter | `torchrun ... tutorials/ascend/02-ascend-gemm-reduce-scatter-udma.py` |
-| `03-ascend-gemm-allreduce-oneshot.py` | MTE GEMM + one-shot AllReduce | `torchrun ... tutorials/ascend/03-ascend-gemm-allreduce-oneshot.py` |
-| `03-ascend-gemm-allreduce-oneshot-notify.py` | MTE notify/wait GEMM + AllReduce | `torchrun ... tutorials/ascend/03-ascend-gemm-allreduce-oneshot-notify.py` |
+| `allgather-gemm.py` | 基于 MTE 的 AllGather 与 GEMM 融合算子 | `torchrun <torchrun_args> tutorials/ascend/allgather-gemm.py` |
+| `gemm-reduce-scatter.py` | 基于 MTE 的 GEMM 与 ReduceScatter 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-reduce-scatter.py` |
+| `gemm-reduce-scatter-udma.py` | 基于 UDMA 的 GEMM 与 ReduceScatter 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-reduce-scatter-udma.py` |
+| `gemm-allreduce-oneshot.py` | 基于 MTE 的 GEMM 与 one-shot AllReduce 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-oneshot.py` |
+| `gemm-allreduce-oneshot-notify.py` | 采用 MTE 和 notify/wait 同步机制的 GEMM 与 AllReduce 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-oneshot-notify.py` |
 
-完整示例（以 02 为例）：
+下面以 GEMM 与 ReduceScatter 融合算子为例，给出完整的启动命令：
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/02-ascend-gemm-reduce-scatter.py
+  tutorials/ascend/gemm-reduce-scatter.py
 ```
 
-01/02/03 的输入由各 rank 在设备上生成，不需要额外的输入文件。
+这些 GEMM 示例的输入由各 rank 在设备上生成，不需要额外的输入文件。
 
-### 04：Reverse All-to-All
+### Reverse All-to-All
 
 | 文件 | 版本/用途 | 启动命令 |
 | --- | --- | --- |
-| `04-ascend-reverse-all2all.py` | MTE，wait/notify 流水线 | `torchrun ... tutorials/ascend/04-ascend-reverse-all2all.py` |
-| `04-ascend-reverse-all2all-udma.py` | UDMA 版本 | `torchrun ... tutorials/ascend/04-ascend-reverse-all2all-udma.py` |
-| `04-ascend-reverse-all2all-udma-autotune.py` | UDMA autotune 实验入口 | 见下方专节 |
+| `reverse-all2all.py` | MTE版本，wait/notify 流水线 | `torchrun <torchrun_args> tutorials/ascend/reverse-all2all.py` |
+| `reverse-all2all-udma.py` | UDMA 版本 | `torchrun <torchrun_args> tutorials/ascend/reverse-all2all-udma.py` |
+| `reverse-all2all-udma-autotune.py` | UDMA autotune 实验入口 | 见 [UDMA 自动调优](#udma-autotune) |
 
 运行 MTE/UDMA 版本：
 
@@ -93,12 +91,12 @@ torchrun --standalone --nproc_per_node=2 \
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=9570 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/04-ascend-reverse-all2all-udma.py
+  tutorials/ascend/reverse-all2all-udma.py
 ```
 
 `04` 默认会遍历脚本内定义的 shape 集合并校验每个 case。
 
-#### 04 UDMA Autotune
+#### UDMA Autotune
 
 该用例实现 reverse-all-to-all 算子的自动调优功能：
 
@@ -106,15 +104,15 @@ torchrun --standalone --nproc_per_node=2 \
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=9579 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/04-ascend-reverse-all2all-udma-autotune.py
+  tutorials/ascend/reverse-all2all-udma-autotune.py
 ```
 
-### 05：QKV All-to-All
+### QKV All-to-All
 
 | 文件 | 版本 | 设备要求 |
 | --- | --- | --- |
-| `05-ascend-qkv-all2all.py` | MTE | 支持该 Triton/ACLSHMEM MTE kernel 的 Ascend 环境 |
-| `05-ascend-qkv-all2all-udma.py` | UDMA | 支持 UDMA 的 Ascend 环境 |
+| `qkv-all2all.py` | MTE | 支持该 Triton/ACLSHMEM MTE kernel 的 Ascend 环境 |
+| `qkv-all2all-udma.py` | UDMA | 支持 UDMA 的 Ascend 环境 |
 
 两个文件都默认遍历多个序列长度和每 rank head 数。为了快速验证，可限制 case：
 
@@ -123,18 +121,17 @@ QKV_BENCH_S=2048,4096 QKV_BENCH_H=1,2 \
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=8666 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/05-ascend-qkv-all2all.py
+  tutorials/ascend/qkv-all2all.py
 ```
 
-将文件名替换为 `05-ascend-qkv-all2all-udma.py` 即可测试 UDMA 版本。每个 case 会先运行
-Torch Golden，再运行 Triton 版本，最后做精度校验。
+将文件名替换为 `qkv-all2all-udma.py` 即可测试 UDMA 版本。每个 case 会先运行 Torch Golden，再运行 Triton 版本，最后做精度校验。
 
-### 06：Transpose All-to-All
+### Transpose All-to-All
 
 | 文件 | 版本 | 启动方式 |
 | --- | --- | --- |
-| `06-ascend-transpose-all2all.py` | MTE | 通用启动方式 |
-| `06-ascend-transpose-all2all-udma.py` | UDMA | 通用启动方式 |
+| `transpose-all2all.py` | MTE | 通用启动方式 |
+| `transpose-all2all-udma.py` | UDMA | 通用启动方式 |
 
 MTE 示例：
 
@@ -142,7 +139,7 @@ MTE 示例：
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=8899 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/06-ascend-transpose-all2all.py
+  tutorials/ascend/transpose-all2all.py
 ```
 
 UDMA 示例（只跑少量 case）：
@@ -152,17 +149,17 @@ A2A_BENCH_S=2048,4096 A2A_BENCH_H=1,2 \
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=8899 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/06-ascend-transpose-all2all-udma.py
+  tutorials/ascend/transpose-all2all-udma.py
 ```
 
 UDMA 版本可能在单个 case 分配失败时输出 `SKIP (OOM)` 并继续后续 case；这是预期的保护行为。
 
-### 07–08：融合 Reverse A2A + RMSNorm + MatMul
+### Reverse A2A、RMSNorm 与 MatMul 的融合实现
 
 | 文件 | 算子 | 形状 |
 | --- | --- | --- |
-| `07-reverse-a2a-norm-matmul.py` | 单输入 reverse A2A，后接 RMSNorm + MatMul | `tensor [S_total, H, D]`、`norm_weight [D]`、`linear_weight [N, D]` |
-| `08-reverse-a2a-norm-matmul-2.py` | 双输入 reverse A2A，后接两次 RMSNorm + 一次 MatMul | `tensor_1`/`tensor_2 [S_total, H, D]`、`norm_weight [D]`、`linear_weight [N, 2*D]` |
+| `reverse-a2a-norm-matmul.py` | 对单个输入执行 Reverse A2A，再依次执行 RMSNorm 和 MatMul | `tensor [S_total, H, D]`、`norm_weight [D]`、`linear_weight [N, D]` |
+| `reverse-a2a-norm-matmul-2.py` | 对两个输入执行 Reverse A2A，随后执行两次 RMSNorm 和一次 MatMul | `tensor_1`/`tensor_2 [S_total, H, D]`、`norm_weight [D]`、`linear_weight [N, 2*D]` |
 
 运行单个默认 case（S=128、H=4、D=128、N=128）：
 
@@ -170,7 +167,7 @@ UDMA 版本可能在单个 case 分配失败时输出 `SKIP (OOM)` 并继续后�
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 G_IP_PORT=tcp://127.0.0.1:9571 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/07-reverse-a2a-norm-matmul.py
+  tutorials/ascend/reverse-a2a-norm-matmul.py
 ```
 
 | 环境变量 | 默认值 | 作用 |
@@ -179,17 +176,17 @@ torchrun --standalone --nproc_per_node=2 \
 | `FUSED_S` | `128` | 单 case 的每 rank 序列长度 |
 | `FUSED_H` | `4` | 单 case 的每 rank hidden groups 数 |
 | `FUSED_D` | `128` | 单 case 的特征维度 |
-| `FUSED_N` | `128` | 输出维度（仅 07；08 固定 `N = D`） |
+| `FUSED_N` | `128` | 输出维度（仅单输入版本；双输入版本固定 `N = D`） |
 | `FUSED_EPS` | `1e-6` | RMSNorm 的 epsilon |
 | `FUSED_ASH_SIZE_MB` | `1024` | 每 rank 的 shmem 堆大小，单位 MiB（须为 2 的倍数） |
 | `FUSED_COMM_BLOCK_S` | `1024` | S 维度的通信分块大小 |
 
-### 10：AllToAllV-GMM
+### AllToAllV-GMM
 
 | 文件 | 版本 | 设备要求 |
 | --- | --- | --- |
-| `10-ascend-alltoallv-gmm.py` | MTE | Ascend 910B3 及兼容环境 |
-| `10-ascend-alltoallv-gmm-udma.py` | UDMA | Ascend 950 |
+| `alltoallv-gmm.py` | MTE | Atlas A2系列产品及兼容环境 |
+| `alltoallv-gmm-udma.py` | UDMA | Ascend 950PR&950DT系列产品 |
 
 MTE 双卡固定用例：
 
@@ -197,15 +194,15 @@ MTE 双卡固定用例：
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 HCCL_NPU_SOCKET_PORT_RANGE=auto ASH_MASTER_PORT=28980 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/10-ascend-alltoallv-gmm.py
+  tutorials/ascend/alltoallv-gmm.py
 ```
 
-UDMA 双卡固定用例（Ascend 950）：
+UDMA 双卡固定用例（Ascend 950PR&950DT系列产品）：
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 HCCL_NPU_SOCKET_PORT_RANGE=auto \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=28980 \
 torchrun --standalone --nproc_per_node=2 \
-  tutorials/ascend/10-ascend-alltoallv-gmm-udma.py
+  tutorials/ascend/alltoallv-gmm-udma.py
 ```

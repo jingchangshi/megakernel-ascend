@@ -52,7 +52,7 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 
 ### Hardware Requirements
 
-- Ascend AI processors (such as A2/A3, Ascend 950)
+- Supported products: Atlas A2 products, Atlas A3 products, and Ascend 950PR&950DT products
 
 ### Software Requirements
 
@@ -194,7 +194,7 @@ mkdir build
 # Set the CANN environment variables (using the default installation path as an example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 cd Triton-distributed-ascend/3rdparty/shmem/
-# Build shmem. To build for A5, additionally pass `-soc_type Ascend950`.
+# Build shmem. To build for Ascend 950PR&950DT products, additionally pass `-soc_type Ascend950`.
 bash scripts/build.sh -python_extension
 pip install dist/shmem-xxx.whl
 ```
@@ -207,7 +207,7 @@ pip install dist/shmem-xxx.whl
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export PATH={PATH_TO}/AscendNPU-IR/build/bin:$PATH
 # Run a tutorial:
-torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
+torchrun --nproc-per-node=2 tutorials/ascend/allgather-gemm.py
 ```
 
 ## 🤝 Contributing

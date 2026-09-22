@@ -1,8 +1,8 @@
-# All‑Gather + GEMM 融合分布式内核实现
+# All‑Gather 与 GEMM 融合分布式内核实现
 
 在本节中，我们将使用 Triton distributed 编写一个全聚合-通用矩阵乘法算子融合的程序。
 
-AllGather+GEMM 融合 kernel 将 AllGather 通信原语与 GEMM 计算合并为 Ascend NPU 上的单次 kernel launch，消除了通信阶段与计算阶段之间的中间 DDR 写。在标准的拆分式（decomposed）做法中，AllGather 先将所有 rank 的分片输入矩阵收集到 DDR 中组成完整矩阵，然后由一个独立的 GEMM kernel 从 DDR 读取完整矩阵。而融合做法把 gather 来的数据保留在片上对称内存（symmetric memory）中，直接送入 Cube Engine pipeline，实现 allgather 与 cube 计算的流水线重叠。
+AllGather 与 GEMM 融合 kernel 将 AllGather 通信原语与 GEMM 计算合并为 Ascend NPU 上的单次 kernel launch，消除了通信阶段与计算阶段之间的中间 DDR 写。在标准的拆分式（decomposed）做法中，AllGather 先将所有 rank 的分片输入矩阵收集到 DDR 中组成完整矩阵，然后由一个独立的 GEMM kernel 从 DDR 读取完整矩阵。而融合做法把 gather 来的数据保留在片上对称内存（symmetric memory）中，直接送入 Cube Engine pipeline，实现 allgather 与 cube 计算的流水线重叠。
 
 ## Two-Phase Pipeline（两阶段流水线）
 

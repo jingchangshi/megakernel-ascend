@@ -75,7 +75,7 @@ Developer Guide
 Tutorials & Examples
 --------
 
-- :doc:`tutorial/allgather_gemm` — AllGather+GEMM fusion optimization tutorial.
+- :doc:`tutorial/allgather_gemm` — AllGather and GEMM fusion optimization tutorial.
 - :doc:`tutorial/autotune_optimization_example` — Autotune example and optimization
   practices.
 - :doc:`tutorial/reverse_all2all` — Reverse All2All for EP MoE distributed kernels.

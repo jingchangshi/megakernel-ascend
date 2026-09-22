@@ -34,7 +34,7 @@
 | 缩写 | 英文全称 | 中文说明 |
 | --- | --- | --- |
 | SHMEM | Symmetric Hierarchical Memory / Shared Memory | 对称内存通信库，本文指 `shmem`/`aclshmem` 对称堆通信库 |
-| ACLSHMEM | ACL（AscendCL）+ SHMEM | 本文对称堆通信接口/符号的前缀命名 |
+| ACLSHMEM | ACL（AscendCL）与 SHMEM 的组合 | 本文对称堆通信接口/符号的前缀命名 |
 | MTE | Memory Transfer Engine | 内存传输引擎，昇腾 AICore 侧数据搬运引擎 |
 | SDMA | System Direct Memory Access | 系统直接内存访问 |
 | UDMA | UB Direct Memory Access | 统一直接内存访问 |

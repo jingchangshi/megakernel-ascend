@@ -53,7 +53,7 @@ API 文档涵盖六个主要部分：
 教程与样例
 ----
 
-- :doc:`tutorial/allgather_gemm` —— AllGather+GEMM 融合优化教程。
+- :doc:`tutorial/allgather_gemm` —— AllGather 与 GEMM 融合优化教程。
 - :doc:`tutorial/autotune_optimization_example` —— Autotune 示例与优化实践。
 - :doc:`tutorial/reverse_all2all` —— 用于 MoE 分布式 kernel 的反向 All2All。
 
