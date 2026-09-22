@@ -82,7 +82,7 @@ Triton-distributed-ascend 使用对称内存（ACLSHMEM）进行跨 rank 通信�
 内核设计模式
 ----------------------
 
-AllGather + GEMM 重叠
+AllGather 与 GEMM 重叠
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: text
@@ -103,7 +103,7 @@ AllGather + GEMM 重叠
 3. 消费者等待每个块，然后立即开始 GEMM 计算
 4. 计算和通信重叠，隐藏通信延迟
 
-GEMM + ReduceScatter 重叠
+GEMM 与 ReduceScatter 重叠
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: text
@@ -121,7 +121,7 @@ GEMM + ReduceScatter 重叠
 
 1. 生产者（GEMM）计算输出块
 2. 每个块计算完成后，生产者向消费者发送信号
-3. 消费者（ReduceScatter）等待块并执行归约 + 分散
+3. 消费者（ReduceScatter）等待块并执行归约和分散
 4. 当计算产生结果时进行通信，最大化重叠
 
 线程块交织
@@ -171,7 +171,7 @@ GEMM + ReduceScatter 重叠
 昇腾 NPU 具有针对 AI 工作负载优化的独特内存层次结构：
 
 - **全局内存（GM/HBM）**：主设备内存，具有高带宽
-- **L1（统一缓冲区/UB）**：本地暂存内存，用于逐元素、归约和向量操作。大小：Atlas 800T A2 训练服务器/Atlas 800I A2 推理服务器 为 192 KB
+- **L1（统一缓冲区/UB）**：本地暂存内存，用于逐元素、归约和向量操作。大小：Atlas 800T A2 训练服务器和 Atlas 800I A2 推理服务器为 192 KB
 - **对称内存**：通过 ACLSHMEM 从全局内存分配，可跨 PE 访问以进行分布式通信
 
 **架构概述：**
@@ -189,7 +189,7 @@ GEMM + ReduceScatter 重叠
 
 **内存约束：**
 
-- UB 大小有限（Atlas A2 训练系列产品/Atlas A2 推理系列产品为 192 KB，启用双缓冲时进一步减少）
+- UB 大小有限（Atlas 800T A2 训练服务器和 Atlas 800I A2 推理服务器为 192 KB，启用双缓冲时进一步减少）
 - 使用分块以适应 UB 约束内的数据
 
 同步实现
@@ -216,15 +216,15 @@ GEMM + ReduceScatter 重叠
    * - 操作
      - 底层机制
    * - signal SET（P2P / MTE）
-     - 远端 GM 普通标量写 + cacheline 回写指令，非硬件原子、非 doorbell
+     - 通过普通标量写指令写入远端 GM，并执行 cacheline 回写指令，非硬件原子、非 doorbell
    * - signal ADD（P2P）
-     - 硬件原子加 + UB→GM DataCopy，在写端做 read-modify-write
+     - 结合硬件原子加与 UB→GM DataCopy，在写端做 read-modify-write
    * - signal（跨节点 ROCE）
-     - RDMA write + quiet，或 RDMA atomic
+     - 执行 RDMA write 后调用 quiet，或使用 RDMA atomic
    * - wait / wait_until
      - 本地自旋忙等，每轮先失效 cacheline 再读
    * - barrier
-     - 软件算法（集中式 pull），由 signal_set + spin 组合而成
+     - 软件算法（集中式 pull），由 signal_set 和 spin 组合而成
    * - UDMA
      - 真 doorbell：填 WQE/SGE 到 SQ ring → 写 doorbell 寄存器
 
@@ -238,7 +238,7 @@ SET 路径的实现是两步：
 
 ADD 路径则要走一遍 UB：置值到 UB → 设置/等待 MTE3 标志 → 开启硬件原子加模式 → ``copy_ub2gm`` → 关闭原子模式。
 
-``aclshmem_<T>_p``（点写）的机制与 signal SET 同构：``aclshmem_ptr`` 求地址 + 标量存储 + cacheline 回写。
+``aclshmem_<T>_p``（点写）的机制与 signal SET 同构：先通过 ``aclshmem_ptr`` 获取地址，再执行标量存储和 cacheline 回写。
 
 wait 的轮询机制
 ~~~~~~~~~~~~~~~

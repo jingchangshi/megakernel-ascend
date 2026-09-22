@@ -39,8 +39,8 @@ Distributed Dialect 详见 [DistributedOps.md](DistributedOps.md)。
 | `WaitOp` | 只有 `Read` |
 | `ConsumeTokenOp` | 空——纯粹的 IR 依赖锚点 |
 | `SymmAtOp` | 只有 `Read` |
-| `NotifyOp` | `Read` + `Write` |
-| `ExternCallOp` | `pure=true` 时无副作用，否则 `Write` + `Read` |
+| `NotifyOp` | `Read`、`Write` |
+| `ExternCallOp` | `pure=true` 时无副作用，否则 `Write`、`Read` |
 
 ## ConvertTritonDistributedToHIVM Pass
 
@@ -193,7 +193,7 @@ libshmem_device.<f>  → ModuleProxy 动态分发
 | --- | --- |
 | `libshmem_device.py` | 把 `ascend.libaclshmem_device` 加入 proxy 列表 |
 | `language_extra.py` | 把 `ascend.language_extra` 加入 proxy 列表（当前为空模块） |
-| `distributed_ops.py` | `dl.notify` dtype 校验：Ascend 允许 int32（set + add），int64/uint64 仅 set；其他平台只允许 int64/uint64 |
+| `distributed_ops.py` | `dl.notify` dtype 校验：Ascend 允许 int32（set 和 add），int64/uint64 仅 set；其他平台只允许 int64/uint64 |
 | `utils.py` | 导入期 Ascend 分支为空，不导入任何厂商 SDK |
 | 编译器 | 在 `ttadapter` 阶段插入 HIVM Pass |
 | pybind 层 | 构建 Ascend 版本时挂载 `ascend_passes` 子模块 |

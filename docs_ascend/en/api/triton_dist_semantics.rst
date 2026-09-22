@@ -81,8 +81,8 @@ Note: On Ascend NPUs, symmetric memory is provided by ACLSHMEM (see :doc:`shmem_
 Kernel Design Patterns
 ----------------------
 
-AllGather + GEMM Overlapping
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+AllGather and GEMM Overlapping
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: text
 
@@ -102,8 +102,8 @@ AllGather + GEMM Overlapping
 3. Consumer waits for each tile, then immediately starts GEMM computation
 4. Computation and communication overlap, hiding communication latency
 
-GEMM + ReduceScatter Overlapping
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GEMM and ReduceScatter Overlapping
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: text
 
@@ -120,7 +120,7 @@ GEMM + ReduceScatter Overlapping
 
 1. Producer (GEMM) computes output tiles
 2. After each tile is computed, producer signals the consumer
-3. Consumer (ReduceScatter) waits for tiles and performs reduction + scatter
+3. Consumer (ReduceScatter) waits for tiles and performs reduction and scatter
 4. Communication happens as computation produces results, maximizing overlap
 
 Threadblock Swizzling
@@ -170,7 +170,7 @@ Memory Hierarchy
 Ascend NPUs have a distinct memory hierarchy optimized for AI workloads:
 
 - **Global Memory (GM/HBM)**: Main device memory with high bandwidth
-- **L1 (Unified Buffer/UB)**: Local scratchpad memory for element-wise, reduction, and vector operations. Size: 192 KB on Atlas 800T A2/Atlas 800I A2.
+- **L1 (Unified Buffer/UB)**: Local scratchpad memory for element-wise, reduction, and vector operations. Size: 192 KB on Atlas 800T A2 training servers and Atlas 800I A2 inference servers.
 - **Symmetric Memory**: Allocated via ACLSHMEM from Global Memory, accessible across PEs for distributed communication
 
 **Architecture Overview:**
@@ -188,7 +188,7 @@ When using symmetric memory for distributed operations:
 
 **Memory Constraints:**
 
-- UB size is limited (192 KB on Atlas A2 Training Series Products / Atlas A2 Inference Series Products, further reduced with doublebuffer enabled)
+- UB size is limited (192 KB on Atlas 800T A2 training servers and Atlas 800I A2 inference servers, further reduced with doublebuffer enabled)
 - Use tiling to fit data within UB constraints
 
 Synchronization Implementation
@@ -215,15 +215,15 @@ Mechanism Summary
    * - Operation
      - Underlying mechanism
    * - signal SET (P2P / MTE)
-     - Remote GM ordinary scalar write + cacheline writeback instruction, not hardware atomic and not a doorbell
+     - Ordinary scalar write to remote GM followed by a cacheline writeback instruction, not hardware atomic and not a doorbell
    * - signal ADD (P2P)
-     - Hardware atomic add + UB→GM DataCopy, performing read-modify-write at the write end
+     - Hardware atomic add combined with UB→GM DataCopy, performing read-modify-write at the write end
    * - signal (cross-node RoCE)
-     - RDMA write + quiet, or RDMA atomic
+     - RDMA write followed by quiet, or RDMA atomic
    * - wait / wait_until
      - Local spin busy-wait, invalidating the cacheline before each read
    * - barrier
-     - Software algorithm (centralized pull), composed of signal_set + spin
+     - Software algorithm (centralized pull), composed of signal_set and spin
    * - UDMA
      - True doorbell: fill WQE/SGE into the SQ ring → write the doorbell register
 

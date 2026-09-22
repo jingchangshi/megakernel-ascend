@@ -4,8 +4,8 @@ The Reverse All2All kernel implements the backward direction of the All2All comm
 
 This document covers two implementation versions:
 
-- **MTE Version** (general purpose, see "MTE Implementation" section): The kernel uses a Producer-Consumer pipeline pattern on Vector Cores, with even Vector Cores acting as Producers (remote cross-card stores via `tl.store` + `dl.symm_at` symmetric address mapping), and odd Vector Cores acting as Consumers (local reads and output writes).
-- **UDMA Optimized Version** (Ascend 950PR/Ascend 950DT, see "UDMA Optimized Implementation" section): Leverages the new UDMA link on Ascend 950PR/Ascend 950DT for higher cross-card bandwidth, splitting "cross-card data exchange" and "local data reordering" into two separate phases for respective processing.
+- **MTE Version** (general purpose, see "MTE Implementation" section): The kernel uses a Producer-Consumer pipeline pattern on Vector Cores, with even Vector Cores acting as Producers (remote cross-card stores via `tl.store` with symmetric address mapping provided by `dl.symm_at`), and odd Vector Cores acting as Consumers (local reads and output writes).
+- **UDMA Optimized Version** (Ascend 950PR&950DT products, see "UDMA Optimized Implementation" section): Leverages the new UDMA link on Ascend 950PR&950DT products for higher cross-card bandwidth, splitting "cross-card data exchange" and "local data reordering" into two separate phases for respective processing.
 
 ## Reverse All2All Operator Semantics
 
@@ -322,9 +322,9 @@ This block-level layout supports pipelined double buffering: Each buffer slot ho
 - **Dynamic masking**: The kernel uses boundary masks `(offs_s < S)[:, None] & (offs_d < D)[None, :]` to correctly handle non-aligned S and D dimensions, avoiding out-of-bounds reads/writes.
 - **Double buffering**: The Producer-Consumer pattern with `buffer_num=2` allows the Producer to write data for iteration `i+1` while the Consumer reads data from iteration `i`, overlapping the two stages.
 
-## UDMA Optimized Implementation (Ascend 950PR/Ascend 950DT)
+## UDMA Optimized Implementation (Ascend 950PR&950DT products)
 
-Ascend 950PR/Ascend 950DT introduces UDMA links, which provide higher cross-card bandwidth compared to the original MTE links (`tl.load`/`tl.store` + `dl.symm_at` symmetric address mapping), but UDMA can only be accessed through RMA primitives like `libshmem_device.putmem`/`getmem`. This section covers the UDMA-optimized version of Reverse All2All (EP MoE combine phase) on Ascend 950PR/Ascend 950DT.
+Ascend 950PR&950DT products introduce UDMA links, which provide higher cross-card bandwidth compared to the original MTE links (`tl.load`/`tl.store` with symmetric address mapping provided by `dl.symm_at`), but UDMA can only be accessed through RMA primitives like `libshmem_device.putmem`/`getmem`. This section covers the UDMA-optimized version of Reverse All2All (EP MoE combine phase) on Ascend 950PR&950DT products.
 
 Core idea: Split "cross-card data exchange" and "local data reordering" into two phases with different characteristics, handling each with the most suitable link — cross-card bulk transfers are handled by UDMA (one-shot, large blocks, one core per pe), while local data movement (including the special case of "sending to self" which UDMA cannot express) is handled by MTE's fine-grained double-buffered pipeline.
 
@@ -343,7 +343,7 @@ Phase 2 — Local MTE self-loop movement (fine-grained, double-buffered, handles
 Single barrier_all() synchronization:
   Wait for both Phase 1 cross-card UDMA writes and Phase 2 local MTE writes to complete.
 
-Consumer phase (fine-grained, MTE read + output write):
+Consumer phase (fine-grained, MTE reads followed by output writes):
   For r != rank: Read directly from symmetric memory where Phase 1 bulk data has arrived (no need to wait for double buffering, as bulk data has arrived all at once).
   For r == rank: Read from the double-buffered slot written by Phase 2 (corresponding to Phase 2's double buffering rhythm).
 ```
@@ -356,7 +356,7 @@ The kernel continues to use the Vector Core-level sub-block programming model (`
 
 ```text
 role A (even sub-blocks, implemented by range(pid, rank_size, ncore) striping): UDMA sender
-  When ncore >= rank_size (common case, e.g., on Ascend 950PR/Ascend 950DT ncore is much larger than rank_size),
+  When ncore >= rank_size (common case, e.g., on Ascend 950PR&950DT products ncore is much larger than rank_size),
   this loop is equivalent to cores with pid < rank_size each getting a unique target_rank == pid;
   When ncore < rank_size, the same core may handle multiple target_ranks, but each target_rank
   is still handled by only one core (Constraint 2's one-core-one-pe semantics is guaranteed by stride ncore).
@@ -443,7 +443,7 @@ def kernel_reverse_a2a_udma(
                 )
                 tl.store(peer_mem_ptr + peer_offs, a_data, mask=mask)
 
-        # ---- Sync: wait for both UDMA bulk write + local MTE write to complete for current S-block ----
+        # ---- Sync: wait for both UDMA bulk write and local MTE write to complete for current S-block ----
         libshmem_device.barrier_all()
 
         # ---- Consumer (role C): read symmetric memory and write output ----
@@ -540,7 +540,7 @@ This layout separates "bulk one-shot arrival, no buffering needed" (remote UDMA 
 
 ### Wait/Notify Optimization
 
-The above UDMA + MTE dual-link implementation uses a single `barrier_all()` to synchronize Phase 1 (UDMA cross-card writes), Phase 2 (local MTE self-loop writes), and Consumer reads, which means Consumer must wait for all Producer tasks (including all ranks' UDMA sends + local MTE self-loop) to complete before starting reads, creating a global synchronization bottleneck.
+The above dual-link implementation combining UDMA and MTE uses a single `barrier_all()` to synchronize Phase 1 (UDMA cross-card writes), Phase 2 (local MTE self-loop writes), and Consumer reads, which means Consumer must wait for all Producer tasks (including all ranks' UDMA sends and local MTE self-loop) to complete before starting reads, creating a global synchronization bottleneck.
 
 #### Optimization Goal
 
@@ -657,7 +657,7 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
 
 ##### Consumer Stage
 
-Wait for signal separately by data source + credit return
+Wait for signals separately by data source and return credits
 
 ```python
 # Consumer (odd cores)

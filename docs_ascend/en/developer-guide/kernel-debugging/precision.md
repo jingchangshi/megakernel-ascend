@@ -1,6 +1,6 @@
 # Multi-Card Communication-Computation Fusion Operator Precision Verification
 
-> Precision verification for "communication + computation" fusion operators in multi-card (NPU) environments.
+> Precision verification for "communication and computation" fusion operators in multi-card (NPU) environments.
 > Core approach: Decompose fusion operators into communication and computation parts for independent verification, then compare against PyTorch distributed official implementation as the overall baseline, refining "end-to-end success" into "every link is correct".
 
 ## Background and Problem
@@ -37,7 +37,7 @@ The following tools are recommended to be fixed in the project to reduce manual 
 
 - **Golden generation**: Use PyTorch distributed official APIs as truth source (`dist.all_gather` / `all_reduce` / `reduce_scatter` / `all_to_all_single` etc.).
 - **Fixed seed**: All random inputs use fixed seed to ensure reproducibility.
-- **Relaxed + strict dual threshold**: Numerical comparison uses `allclose` (default relative/absolute tolerance), and separately performs bit-wise or extremely strict checks when input happens to be binary-exactly representable.
+- **Relaxed and strict thresholds**: Numerical comparison uses `allclose` (default relative/absolute tolerance), and separately performs bit-wise or extremely strict checks when input happens to be binary-exactly representable.
 
 ## Precision Comparison and Error Analysis
 
@@ -54,10 +54,9 @@ Golden is the source of truth determination, prioritized from high to low:
 
 ### Comparison Determination Entry
 
-> In distributed environments, fusion operators are no longer just "local computation" on a single card, but first move data across cards, then complete reordering/computation locally (communication + computation fusion). The following uses HCCL Reverse All-to-All fusion operator as an example: each rank holds a local shard, and moves all ranks' shards across cards through symmetric memory, reordering them into complete results. Example from `04-ascend-reverse-all2all.py`.
+> In distributed environments, fusion operators are no longer just "local computation" on a single card, but first move data across cards, then complete reordering/computation locally (communication and computation fusion). The following uses HCCL Reverse All-to-All fusion operator as an example: each rank holds a local shard, and moves all ranks' shards across cards through symmetric memory, reordering them into complete results. Example from `reverse-all2all.py`.
 
-Distributed Reverse All-to-All example (fused communication + computation):
-<https://gitcode.com/Ascend/Triton-distributed-ascend/blob/master/tutorials/ascend/04-ascend-reverse-all2all/04-ascend-reverse-all2all.py>
+Distributed Reverse All-to-All example (fused communication and computation). For the complete code, see tutorials/ascend/reverse-all2all.py.
 
 > Note (example key points):
 >
@@ -69,7 +68,7 @@ Distributed Reverse All-to-All example (fused communication + computation):
 Corresponding run command (multi-card launch, `LOCAL_RANK` automatically injected by torchrun):
 
 ```bash
-torchrun --nproc_per_node=2 --master_port=29500 04-ascend-reverse-all2all.py
+torchrun --nproc_per_node=2 --master_port=29500 reverse-all2all.py
 ```
 
 ### Precision Comparison Function (Unified Entry)
@@ -201,7 +200,7 @@ Execute fusion operator in real multi-card environment, perform full comparison 
 
 ### Baseline Configuration Key Points
 
-- **Baseline implementation**: Use PyTorch distributed official API (`dist.init_process_group(backend="hccl")` + corresponding collective) to build reference implementation completely consistent with operator input/output.
+- **Baseline implementation**: Use PyTorch distributed official API (`dist.init_process_group(backend="hccl")` and the corresponding collective) to build reference implementation completely consistent with operator input/output.
 - **world_size / rank alignment**: Baseline and fusion operator must use same process group size and grouping; any inconsistency will invalidate comparison.
 - **Input completely consistent**: For comparison, give baseline and fusion operator same input tensor (or copy to independent memory by rank but content bit-wise identical), eliminate input differences.
 - **Layout and dtype consistent**: Input/output memory layout (contiguous/non-contiguous, NCHW/NHWC), dtype must all be consistent.

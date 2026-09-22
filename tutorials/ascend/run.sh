@@ -24,7 +24,7 @@
 #
 # Each run gets a fresh port via ASH_MASTER_PORT / G_IP_PORT so
 # back-to-back shmem launches do not trip over TCP TIME_WAIT sockets.  The
-# examples read different variables (most ASH_MASTER_PORT, 07/08 G_IP_PORT),
+# examples read different variables (most ASH_MASTER_PORT, reverse-a2a-norm-matmul variants G_IP_PORT),
 # so both are set.  HCCL_NPU_SOCKET_PORT_RANGE is NOT injected: the examples
 # that need it set it themselves with os.environ.setdefault.
 
@@ -59,7 +59,7 @@ is_ascend_950() {
 }
 
 # A case is UDMA iff its code selects the UDMA engine.  Matching the code
-# (not the filename) catches cases such as 07/08 whose names carry no -udma
+# (not the filename) catches cases such as reverse-a2a-norm-matmul variants whose names carry no -udma
 # suffix but which do use OpEngineType.UDMA.
 is_udma_case() {
     grep -q "OpEngineType.UDMA" "$1"
@@ -111,8 +111,7 @@ echo " ranks=${NPROC_PER_NODE}  devices=${ASCEND_RT_VISIBLE_DEVICES}"
 echo " UDMA: $([ "${UDMA_OK}" = "1" ] && echo "enabled (Ascend 950)" || echo "skipped")"
 echo "==================================================================="
 
-# Filename order is the tutorial-number order (01..10).  UDMA variants sort
-# right after their MTE twins, so a UDMA failure is easy to attribute.
+# Run cases in alphabetical filename order, grouping operator variants together.
 for file in "${SCRIPT_DIR}"/*.py; do
     name="$(basename "${file}" .py)"
     case "${name}" in

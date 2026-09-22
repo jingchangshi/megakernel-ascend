@@ -34,7 +34,7 @@ This document collects the professional terms and abbreviations used in the Trit
 | Abbreviation | Full Name | Description |
 | --- | --- | --- |
 | SHMEM | Symmetric Hierarchical Memory / Shared Memory | Symmetric memory communication library, referring to `shmem`/`aclshmem` symmetric heap communication library in this document |
-| ACLSHMEM | ACL (AscendCL) + SHMEM | Prefix naming for symmetric heap communication interfaces/symbols in this document |
+| ACLSHMEM | Combination of ACL (AscendCL) and SHMEM | Prefix naming for symmetric heap communication interfaces/symbols in this document |
 | MTE | Memory Transfer Engine | Memory transfer engine, data movement engine on Ascend AICore side |
 | SDMA | System Direct Memory Access | System direct memory access |
 | UDMA | UB Direct Memory Access | Unified direct memory access |

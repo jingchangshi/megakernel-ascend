@@ -6,7 +6,7 @@
 
 **使用场景**
 
-所有具备"通信阶段 + 计算阶段"两段结构的融合算子。`buffer_num` 典型取 2。
+所有包含通信阶段和计算阶段的两阶段融合算子。`buffer_num` 典型取 2。
 
 **优化原理**
 
@@ -15,7 +15,7 @@
 
 **实现要点**
 
-- **AllGather + GEMM 算子**：`barrier_all()` 放在两阶段之间，确保 buffer 在被计算读取前已写完。
+- **AllGather 与 GEMM 融合算子**：`barrier_all()` 放在两阶段之间，确保 buffer 在被计算读取前已写完。
 - **与细粒度信号协同**：为每个 buffer 分配独立的信号槽组。相比 `barrier_all_vec` 要求"buffer 0 的全部 Producer 完成后，buffer 0 的 Consumer 才能开始"，细粒度信号允许 Consumer 在第一个 Producer 信号到达时就开始读，流水更紧密。
 - **环形复用的判定**：当 `buffer_num < num_blocks_s` 时 buffer 会被循环复用，此时必须实现 credit 回传（Consumer 读完后把信号复位），否则第二轮复用时 Producer 会永久阻塞。这是最常见的死锁原因之一，详见[从 barrier_all 迁移到 wait/notify 后死锁或信号越界](#从-barrier_all-迁移到-waitnotify-后死锁或信号越界)。
 
@@ -188,7 +188,7 @@ row, col, rank_idx, comm_row_size, comm_col_size = dist_swizzle2d(
 
 ### UDMA 编程
 
-> **适用范围**：目标硬件为 Ascend 950PR/Ascend 950DT，且 `aclshmem` 以 `data_op_engine_type = ash.OpEngineType.UDMA` 初始化。
+> **适用范围**：目标硬件为 Ascend 950PR&950DT系列产品，且 `aclshmem` 以 `data_op_engine_type = ash.OpEngineType.UDMA` 初始化。
 
 **使用场景**
 
@@ -268,17 +268,17 @@ assert dbg.item() == NPUUtils().get_aivector_core_num(), \
 
 ## 各融合算子调优案例
 
-### AllGather + GEMM
+### AllGather 与 GEMM
 
-[AllGather + GEMM算子实践](../../tutorial/allgather_gemm.md)
+[AllGather 与 GEMM 融合算子实践](../../tutorial/allgather_gemm.md)
 
-### GEMM + ReduceScatter
+### GEMM 与 ReduceScatter
 
-[GEMM + ReduceScatter算子实践](../../tutorial/gemm_reduce_scatter.md)
+[GEMM 与 ReduceScatter 融合算子实践](../../tutorial/gemm_reduce_scatter.md)
 
-### GEMM + AllReduce（One-Shot）
+### GEMM 与 AllReduce（One-Shot）
 
-[GEMM + AllReduce one-shot算子实践](../../tutorial/gemm_ar_oneshot.md)
+[GEMM 与 AllReduce one-shot 融合算子实践](../../tutorial/gemm_ar_oneshot.md)
 
 ### Reverse All2All
 

@@ -219,9 +219,9 @@ triton: shmem
 all: triton
 
 run-example:
-	source $(CANN_ENV_SCRIPT) && torchrun --nproc-per-node=2 tutorials/ascend/01-ascend-allgather-gemm.py
-	source $(CANN_ENV_SCRIPT) && torchrun --nproc-per-node=2 tutorials/ascend/02-ascend-gemm-reduce-scatter.py
-	source $(CANN_ENV_SCRIPT) && torchrun --nproc-per-node=2 tutorials/ascend/03-ascend-gemm-allreduce-oneshot.py
+	source $(CANN_ENV_SCRIPT) && torchrun --nproc-per-node=2 tutorials/ascend/allgather-gemm.py
+	source $(CANN_ENV_SCRIPT) && torchrun --nproc-per-node=2 tutorials/ascend/gemm-reduce-scatter.py
+	source $(CANN_ENV_SCRIPT) && torchrun --nproc-per-node=2 tutorials/ascend/gemm-allreduce-oneshot.py
 run-ut:
 	@[ -e ascend ] || ln -s python/triton_dist/test/ascend/ ascend
 	source $(CANN_ENV_SCRIPT) && pytest ascend -m ci

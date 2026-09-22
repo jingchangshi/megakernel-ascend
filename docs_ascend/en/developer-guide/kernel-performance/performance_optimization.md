@@ -6,7 +6,7 @@
 
 **Use Case**
 
-All fusion operators with "communication phase + computation phase" two-stage structure. `buffer_num` typically takes 2.
+All fusion operators with a two-stage structure consisting of a communication phase and a computation phase. `buffer_num` typically takes 2.
 
 **Optimization Principle**
 
@@ -15,7 +15,7 @@ Use `buffer_id = global_id % buffer_num` to rotate among multiple physical buffe
 
 **Implementation Key Points**
 
-- **AllGather + GEMM operator**: `barrier_all()` placed between two phases, ensures buffer is written before being read by computation.
+- **AllGather and GEMM fused operator**: `barrier_all()` placed between two phases, ensures buffer is written before being read by computation.
 - **Coordinating with fine-grained signals**: Allocate independent signal slot groups for each buffer. Compared to `barrier_all_vec` requiring "all Producers of buffer 0 complete before Consumer of buffer 0 can start", fine-grained signals allow Consumer to start reading when first Producer signal arrives, tighter pipeline.
 - **Ring reuse determination**: When `buffer_num < num_blocks_s`, buffers are cyclically reused, at this time must implement credit return (Consumer resets signal after reading), otherwise second round reuse causes Producer to block permanently. This is one of the most common deadlock causes, see [Deadlock or Signal Out-of-Bounds After Migration from barrier_all to wait/notify](#deadlock-or-signal-out-of-bounds-after-migration-from-barrier_all-to-waitnotify).
 
@@ -190,7 +190,7 @@ Effect: When `rank_size = 8`, `comm_npu_split = 1`, inner 8 iterations simultane
 
 ### UDMA Programming
 
-> **Applicable scope**: Target hardware is Ascend 950PR/Ascend 950DT, and `aclshmem` initialized with `data_op_engine_type = ash.OpEngineType.UDMA`.
+> **Applicable scope**: Applies to Ascend 950PR&950DT products with `aclshmem` initialized using `data_op_engine_type = ash.OpEngineType.UDMA`.
 
 **Use Case**
 
@@ -270,17 +270,17 @@ assert dbg.item() == NPUUtils().get_aivector_core_num(), \
 
 ## Tuning Case Studies for Various Fusion Operators
 
-### AllGather + GEMM
+### AllGather and GEMM
 
-[AllGather + GEMM Operator Practice](../../tutorial/allgather_gemm.md)
+[AllGather and GEMM Fused Operator Practice](../../tutorial/allgather_gemm.md)
 
-### GEMM + ReduceScatter
+### GEMM and ReduceScatter
 
-[GEMM + ReduceScatter Operator Practice](../../tutorial/gemm_reduce_scatter.md)
+[GEMM and ReduceScatter Fused Operator Practice](../../tutorial/gemm_reduce_scatter.md)
 
-### GEMM + AllReduce (One-Shot)
+### GEMM and AllReduce (One-Shot)
 
-[GEMM + AllReduce one-shot Operator Practice](../../tutorial/gemm_ar_oneshot.md)
+[GEMM and AllReduce one-shot Fused Operator Practice](../../tutorial/gemm_ar_oneshot.md)
 
 ### Reverse All2All
 

@@ -4,8 +4,8 @@ Reverse All2All kernel 实现 EP（Expert Parallel）MoE 模型中反向方向�
 
 本文档包含两个实现版本：
 
-- **MTE 版本**（通用，见「MTE 实现」一节）：kernel 在 Vector Core 上采用 Producer-Consumer 流水线模式，偶数 Vector Core 充当 Producer（跨卡远程 store，通过 `tl.store` + `dl.symm_at` 对称地址映射），奇数 Vector Core 充当 Consumer（本地读取与输出写入）。
-- **UDMA 优化版本**（Ascend 950PR/Ascend 950DT，见「UDMA 优化实现」一节）：利用 Ascend 950PR/Ascend 950DT 上新增的 UDMA 链路提供更高跨卡带宽，把"跨卡数据交换"与"本地数据重排"拆成两个阶段分别处理。
+- **MTE 版本**（通用，见「MTE 实现」一节）：kernel 在 Vector Core 上采用 Producer-Consumer 流水线模式，偶数 Vector Core 充当 Producer（跨卡远程 store，通过 `tl.store` 写入数据，并使用 `dl.symm_at` 进行对称地址映射），奇数 Vector Core 充当 Consumer（本地读取与输出写入）。
+- **UDMA 优化版本**（Ascend 950PR&950DT系列产品，见「UDMA 优化实现」一节）：利用 Ascend 950PR&950DT系列产品上新增的 UDMA 链路提供更高跨卡带宽，把"跨卡数据交换"与"本地数据重排"拆成两个阶段分别处理。
 
 ## Reverse All2All 算子语义
 
@@ -322,9 +322,9 @@ Producer 写入远端 rank 对称内存时，H 维 offset 为 `rank * H + h_id`�
 - **动态 mask**：kernel 用边界 mask `(offs_s < S)[:, None] & (offs_d < D)[None, :]` 正确处理非对齐 S 与 D 维，避免越界读/写。
 - **双缓冲**：`buffer_num=2` 的 Producer-Consumer 模式允许 Producer 为迭代 `i+1` 写数据的同时 Consumer 读迭代 `i` 的数据，重叠两阶段。
 
-## UDMA 优化实现（Ascend 950PR/Ascend 950DT）
+## UDMA 优化实现（Ascend 950PR&950DT系列产品）
 
-Ascend 950PR/Ascend 950DT 引入了 UDMA 链路，相比原有 MTE 链路（`tl.load`/`tl.store` + `dl.symm_at` 对称地址映射）能提供更高的跨卡带宽，但 UDMA 只能通过 `libshmem_device.putmem`/`getmem` 这类 RMA 原语访问。本节是 Reverse All2All（EP MoE combine 阶段）在 Ascend 950PR/Ascend 950DT 上的 UDMA 优化版本。
+Ascend 950PR&950DT系列产品引入了 UDMA 链路，相比原有 MTE 链路（使用 `tl.load`/`tl.store` 读写数据，并通过 `dl.symm_at` 进行对称地址映射）能提供更高的跨卡带宽，但 UDMA 只能通过 `libshmem_device.putmem`/`getmem` 这类 RMA 原语访问。本节是 Reverse All2All（EP MoE combine 阶段）在 Ascend 950PR&950DT系列产品上的 UDMA 优化版本。
 
 核心思路：把"跨卡数据交换"和"本地数据重排"拆成两个性质不同的阶段，分别用最适合的链路处理——跨卡整块传输交给 UDMA（一次性、大块、一核一 pe），本地数据搬运（包括无法用 UDMA 表达的"发给自己"这一特例）留给 MTE 的细粒度双缓冲流水线。
 
@@ -343,7 +343,7 @@ Phase 2 — 本地 MTE 自环搬运（细粒度、双缓冲，仅处理"发给�
 单次 barrier_all() 同步：
   等待 Phase 1 的跨卡 UDMA 写入与 Phase 2 的本地 MTE 写入全部完成。
 
-Consumer 阶段（细粒度，MTE 读 + 输出写）：
+Consumer 阶段（细粒度，通过 MTE 读取数据并写入输出）：
   对 r != rank：直接从 Phase 1 已整块到达的对称内存读取（无需再等双缓冲，因为整块数据已一次到位）。
   对 r == rank：从 Phase 2 写入的双缓冲 slot 读取（与 Phase 2 的双缓冲节奏对应）。
 ```
@@ -356,7 +356,7 @@ Kernel 沿用 Vector Core 级 sub-block 编程模型（`sub_vec_id()`/`sub_vec_n
 
 ```text
 role A（偶数子块，由 range(pid, rank_size, ncore) 条带化实现）：UDMA 发送者
-  当 ncore >= rank_size（常见情况，如 Ascend 950PR/Ascend 950DT 上 ncore 远大于 rank_size）时，
+  当 ncore >= rank_size（常见情况，如 Ascend 950PR&950DT系列产品上 ncore 远大于 rank_size）时，
   该循环等价于 pid < rank_size 的核各分到唯一一个 target_rank == pid；
   ncore < rank_size 时同一核可能处理多个 target_rank，但每个 target_rank
   仍只被唯一一个核处理（Constraint 2 的一核一 pe 语义由步长 ncore 保证）。
@@ -443,7 +443,7 @@ def kernel_reverse_a2a_udma(
                 )
                 tl.store(peer_mem_ptr + peer_offs, a_data, mask=mask)
 
-        # ---- Sync: 等待本轮 S-block 的 UDMA 整块写入 + 本地 MTE 写入均完成 ----
+        # ---- Sync: 等待本轮 S-block 的 UDMA 整块写入和本地 MTE 写入均完成 ----
         libshmem_device.barrier_all()
 
         # ---- Consumer (role C): 读取对称内存并写输出 ----
@@ -542,7 +542,7 @@ per-rank slot: [S, H, D]，slot 起始偏移 = r * S * H * D
 
 ### Wait/Notify 优化
 
-上述 UDMA + MTE 双链路实现使用单次 `barrier_all()` 同步 Phase 1（UDMA 跨卡写入）、Phase 2（本地 MTE 自环写入）与 Consumer 读取，这意味着 Consumer 必须等待所有 Producer task（包括所有 rank 的 UDMA 发送 + 本地 MTE 自环）全部完成才能开始读取，存在全局同步瓶颈。
+上述结合 UDMA 与 MTE 的双链路实现使用单次 `barrier_all()` 同步 Phase 1（UDMA 跨卡写入）、Phase 2（本地 MTE 自环写入）与 Consumer 读取，这意味着 Consumer 必须等待所有 Producer task（包括所有 rank 的 UDMA 发送和本地 MTE 自环）全部完成才能开始读取，存在全局同步瓶颈。
 
 #### 优化目标
 
@@ -653,7 +653,7 @@ if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
 - MTE 需要 `fence()` 确保写入可见，且 `fence()` 必须在 `notify()` 之前
 - 双向握手：Producer 先 `wait(waitValue=0)` 确保 Consumer 已读完上一轮，再写入，再 `notify(1)`
 
-##### Consumer Stage（按数据来源分别等待信号 + Credit 回传）
+##### Consumer Stage（按数据来源分别等待信号并回传 Credit）
 
 ```python
 # Consumer（奇数核）

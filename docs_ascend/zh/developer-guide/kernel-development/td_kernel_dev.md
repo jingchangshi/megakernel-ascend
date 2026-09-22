@@ -69,8 +69,8 @@ c = accumulator.to(dtype)
 
 | 融合模式 | `a_ptrs` 基址 | 说明 |
 | --- | --- | --- |
-| AllGather + GEMM | `peer_mem_ptr` | 数据已被所有 peer 推到本地对称内存 |
-| GEMM + ReduceScatter | `a_ptr` | 就是本地输入张量 |
+| AllGather 与 GEMM 融合算子 | `peer_mem_ptr` | 数据已被所有 peer 推到本地对称内存 |
+| GEMM 与 ReduceScatter 融合算子 | `a_ptr` | 就是本地输入张量 |
 
 累加器一律用 fp32，最后 `.to(dtype)` 转回。这与单卡 GEMM 的惯例相同——Cube Engine 的 MMA 累加类型就是 FP32。
 
@@ -205,7 +205,7 @@ ash.aclshmem_free_tensor(peer_mem)
 
 ### symm_at 的远端地址解析（核心机制）
 
-答案：查表 + 偏移算术的混合方案，两者缺一不可。
+答案：结合查表与偏移算术的方案，两者缺一不可。
 
 ```cpp
 ACLSHMEM_DEVICE __gm__ void *aclshmem_ptr(__gm__ void *ptr, int pe)

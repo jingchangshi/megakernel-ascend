@@ -69,8 +69,8 @@ The only distributed difference is what the base address of `a_ptrs` is:
 
 | Fusion Mode | `a_ptrs` Base Address | Description |
 | --- | --- | --- |
-| AllGather + GEMM | `peer_mem_ptr` | Data already pushed by all peers to local symmetric memory |
-| GEMM + ReduceScatter | `a_ptr` | Just the local input tensor |
+| AllGather fused with GEMM | `peer_mem_ptr` | Data already pushed by all peers to local symmetric memory |
+| GEMM fused with ReduceScatter | `a_ptr` | Just the local input tensor |
 
 Accumulator uniformly uses fp32, finally `.to(dtype)` to convert back. This is the same convention as single-card GEMM—Cube Engine's MMA accumulation type is FP32.
 
@@ -203,7 +203,7 @@ The internal flow is `calc_nbytes` → `aclshmem_malloc` → `construct_tensor_f
 
 ### Remote Address Resolution of symm_at (Core Mechanism)
 
-Answer: A hybrid scheme of lookup table + offset arithmetic, both are indispensable.
+Answer: A hybrid scheme of a lookup table and offset arithmetic, both are indispensable.
 
 ```cpp
 ACLSHMEM_DEVICE __gm__ void *aclshmem_ptr(__gm__ void *ptr, int pe)
