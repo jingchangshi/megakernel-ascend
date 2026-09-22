@@ -104,6 +104,7 @@ _OP_KERNEL_TYPE = {
     "add": _BLADE_KERNEL_TYPE["aiv"],
     "add_1d": _BLADE_KERNEL_TYPE["aiv"],
     "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
+    "layer_norm_v4": _BLADE_KERNEL_TYPE["aiv"],
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
