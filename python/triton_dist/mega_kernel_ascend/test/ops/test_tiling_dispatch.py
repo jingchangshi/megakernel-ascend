@@ -71,7 +71,7 @@ def test_launcher_forwards_tilegraph_and_packed_args():
     launcher(0, 24, 1, "kernel.o", "op.bin", "callback.so",
              kernel_type=2, tilegraph_path="tile.bin", tiling_data=payload)
     assert captured == [(
-        0, 24, 1, "kernel.o", "op.bin", "tile.bin", "callback.so", 2, payload,
+        0, 24, 1, "kernel.o", "op.bin", "tile.bin", "callback.so", 2, payload, []
     )]
 
 
