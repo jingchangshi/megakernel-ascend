@@ -110,6 +110,7 @@ _OP_KERNEL_TYPE = {
     "matmul": _BLADE_KERNEL_TYPE["aic"],
     "linear": _BLADE_KERNEL_TYPE["aic"],
     "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
+    "select_v2": _BLADE_KERNEL_TYPE["aiv"],
 }
 
 
@@ -1079,6 +1080,37 @@ class ModelBuilder:
             wire_op_name=op_name,
             tiling=tiling,
             tiling_fields={"TILE_ROWS": TILE_ROWS},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_select_v2(
+        self,
+        cond: torch.Tensor,
+        true_val: torch.Tensor,
+        false_val: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Select whole rows: output[i, j] = cond[i] ? true_val[i, j] : false_val[i, j].
+
+        Cond[M] is BOOL/UINT8; values and output[M, N] are BF16/INT32.
+        """
+        return self._register_op(
+            "select_v2",
+            [[cond, true_val, false_val], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
             tiling_options=tiling_options,
             configs=configs,
         )
