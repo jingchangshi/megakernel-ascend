@@ -45,7 +45,7 @@ def reference_split(n: int, max_core: int) -> tuple[int, int]:
 def check_codegen(builder: ModelBuilder, src: str, scalar: int, n: int,
                   tiles: int, block: int) -> None:
     resolved = builder.tiling_table()[0]
-    assert (f"equal_scalar_1D_compute(ios, args, tileid, tilecnt, "
+    assert (f"equal_scalar_1d_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_N={BLOCK_N})") in src
     assert resolved.inner_block == {"BLOCK_N": BLOCK_N}
     assert resolved.tile_geometry == {"BLOCK_SIZE": block}
