@@ -61,6 +61,68 @@ def add_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.c
                 tl.store(out_ptr + offsets, x + y, mask=mask)
 
 @triton.jit
+def abs_compute(ios, args, tileid, tilecnt,
+                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                DTYPE: tl.constexpr):
+    """Compute abs over one runtime row window."""
+    with al.scope(core_mode="vector"):
+        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        M = tl.load(arg_ptr + 0)
+        N = tl.load(arg_ptr + 1)
+        TILE_ROWS = tl.load(arg_ptr + 2)
+        input_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(DTYPE))
+        output_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(DTYPE))
+
+        row_start = tileid * TILE_ROWS
+        for row in tl.range(0, TILE_ROWS, BLOCK_M):
+            rows = row_start + row + tl.arange(0, BLOCK_M)
+            row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
+            for col in tl.range(0, N, BLOCK_N):
+                cols = col + tl.arange(0, BLOCK_N)
+                mask = row_mask[:, None] & (cols[None, :] < N)
+                offsets = rows[:, None] * N + cols[None, :]
+                values = tl.load(input_ptr + offsets, mask=mask)
+                absolute = tl.abs(values)
+                tl.store(output_ptr + offsets, absolute, mask=mask)
+
+
+@triton.jit
+def concat_d_compute(ios, args, tileid, tilecnt,
+                     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Concatenate two BF16 matrices along columns over one row window."""
+    with al.scope(core_mode="vector"):
+        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        M = tl.load(arg_ptr + 0)
+        N1 = tl.load(arg_ptr + 1)
+        N2 = tl.load(arg_ptr + 2)
+        TILE_ROWS = tl.load(arg_ptr + 3)
+        x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        output_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+
+        output_width = N1 + N2
+        row_start = tileid * TILE_ROWS
+        for row in tl.range(0, TILE_ROWS, BLOCK_M):
+            rows = row_start + row + tl.arange(0, BLOCK_M)
+            row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
+            for col in tl.range(0, N1, BLOCK_N):
+                cols = col + tl.arange(0, BLOCK_N)
+                mask = row_mask[:, None] & (cols[None, :] < N1)
+                values = tl.load(x1_ptr + rows[:, None] * N1 + cols[None, :], mask=mask)
+                tl.store(output_ptr + rows[:, None] * output_width + cols[None, :], values, mask=mask)
+            for col in tl.range(0, N2, BLOCK_N):
+                cols = col + tl.arange(0, BLOCK_N)
+                mask = row_mask[:, None] & (cols[None, :] < N2)
+                values = tl.load(x2_ptr + rows[:, None] * N2 + cols[None, :], mask=mask)
+                tl.store(output_ptr + rows[:, None] * output_width + N1 + cols[None, :], values, mask=mask)
+
+
+@triton.jit
 def silu_mul_up_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     """Compute ``silu(gate) * up`` over one runtime row window."""
     with al.scope(core_mode="vector"):

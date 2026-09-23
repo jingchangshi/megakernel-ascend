@@ -113,14 +113,14 @@ _OP_KERNEL_TYPE = {
     "select_v2": _BLADE_KERNEL_TYPE["aiv"],
     # Planned operator slots: replace only the matching comment after the
     # implementation determines its actual op_type and dispatch engine.
-    # OP_SLOT: abs
+    "abs": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: all_gather
     # OP_SLOT: allreduce
-    # OP_SLOT: argmax_v2
+    "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: batchmatmul
     # OP_SLOT: compact_active_experts
-    # OP_SLOT: concat_D
-    # OP_SLOT: cumsum
+    "concat_d": _BLADE_KERNEL_TYPE["aiv"],
+    "cumsum": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: dynamic_mx_quant
     # OP_SLOT: dynamic_quant_v2
     # OP_SLOT: gather_v2
@@ -1223,6 +1223,115 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params={"scalar_value": int(scalar_value)},
+        )
+
+    def make_abs(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+    ) -> int:
+        """Register row-tiled abs for contiguous INT32 or FLOAT32 tensors."""
+        del layer_id
+        assert input.shape == output.shape
+        assert input.dtype == output.dtype
+        assert input.dtype in (torch.int32, torch.float32)
+        assert input.ndim in (1, 2)
+        assert input.is_contiguous() and output.is_contiguous()
+        if input.ndim == 1:
+            input = input.reshape(1, -1)
+            output = output.reshape(1, -1)
+        return self._register_op(
+            "abs",
+            [[input], [output]],
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
+        )
+
+    def make_arg_max_v2(
+        self,
+        logits: torch.Tensor,
+        workspace: torch.Tensor,
+        token_ids: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_N: Optional[int] = None,
+        TILE_ROWS: Optional[int] = None,
+    ) -> int:
+        """Register GLM-style logits argmax over the last dimension.
+
+        ``workspace`` is retained for ABI compatibility with the Ascend C
+        ArgMaxV2 kernel. The Blade implementation assigns one complete batch
+        row to each tile and therefore does not consume workspace contents.
+        """
+        del layer_id
+        assert logits.ndim == 2
+        if logits.shape[1] == 0:
+            raise ValueError("arg_max_v2 requires a non-empty vocabulary dimension")
+        assert logits.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        assert workspace.is_contiguous()
+        assert token_ids.shape == (logits.shape[0],)
+        assert token_ids.dtype == torch.int32
+        assert logits.is_contiguous() and token_ids.is_contiguous()
+        token_ids_view = token_ids.reshape(-1, 1)
+        return self._register_op(
+            "arg_max_v2",
+            [[logits, workspace], [token_ids_view]],
+            wire_op_name="ArgMaxV2",
+            tiling=tiling,
+            tiling_fields={"BLOCK_N": BLOCK_N, "TILE_ROWS": TILE_ROWS},
+        )
+
+    def make_cumsum(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_N: Optional[int] = None,
+        TILE_ROWS: Optional[int] = None,
+        dim: int = -1,
+    ) -> int:
+        """Register inclusive cumsum along the contiguous last dimension."""
+        del layer_id
+        assert input.shape == output.shape
+        assert input.dtype == output.dtype
+        assert input.dtype in (torch.int32, torch.int64)
+        assert input.ndim >= 1
+        assert dim in (-1, input.ndim - 1), "Blade cumsum supports only dim=-1"
+        assert input.is_contiguous() and output.is_contiguous()
+        return self._register_op(
+            "cumsum",
+            [[input], [output]],
+            wire_op_name="Cumsum",
+            tiling=tiling,
+            tiling_fields={"BLOCK_N": BLOCK_N, "TILE_ROWS": TILE_ROWS},
+        )
+
+    def make_concat_d(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+    ) -> int:
+        """Register BF16 concatenation along the last dimension."""
+        del layer_id
+        assert x1.ndim == x2.ndim == output.ndim == 2
+        assert x1.dtype == x2.dtype == output.dtype == torch.bfloat16
+        assert x1.shape[0] == x2.shape[0]
+        assert output.shape == (x1.shape[0], x1.shape[1] + x2.shape[1])
+        assert x1.is_contiguous() and x2.is_contiguous() and output.is_contiguous()
+        return self._register_op(
+            "concat_d",
+            [[x1, x2], [output]],
+            wire_op_name="ConcatD",
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
         )
 
     def make_matmul(

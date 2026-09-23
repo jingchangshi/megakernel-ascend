@@ -3,13 +3,14 @@
 # Blade compute kernels re-exported for megakernel template
 # ``from triton_dist.mega_kernel_ascend.kernels import *``.
 
-from .elementwise import add_compute, silu_mul_up_compute
+from .elementwise import abs_compute, add_compute, concat_d_compute, silu_mul_up_compute
 from .equal import equal_scalar_1D_compute
 from .select_v2 import select_v2_compute
 from .matmul import linear_compute, matmul_compute, matmul_lmhead_compute
 from .norm import add_rms_norm_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
+from .reduction import arg_max_v2_compute, cumsum_compute
 
 __all__ = [
     "add_compute",
@@ -23,14 +24,14 @@ __all__ = [
     "silu_mul_up_compute",
     "swiglu_group_quant_compute",
     # Replace only the matching slot with the exported compute symbol.
-    # OP_SLOT: abs
+    "abs_compute",
     # OP_SLOT: all_gather
     # OP_SLOT: allreduce
-    # OP_SLOT: argmax_v2
+    "arg_max_v2_compute",
     # OP_SLOT: batchmatmul
     # OP_SLOT: compact_active_experts
-    # OP_SLOT: concat_D
-    # OP_SLOT: cumsum
+    "concat_d_compute",
+    "cumsum_compute",
     # OP_SLOT: dynamic_mx_quant
     # OP_SLOT: dynamic_quant_v2
     # OP_SLOT: gather_v2
