@@ -320,6 +320,7 @@ row 类算子中，`TILE_ROWS` 是一个 tile 覆盖的外层行数，`BLOCK_M/B
 |---|---|---|
 | `add` | `add.rows` | 二维 row elementwise |
 | `add_1d` | `add.1d` | 最后一维切分的 1D elementwise |
+| `equal_scalar_1d` | `equal.1d` | 最后一维切分的 1D equal |
 | `silu_mul_up` | `silu_mul_up.rows` | row elementwise，输入最后一维由 gate/up 两半组成 |
 | `add_rms_norm` | `add_rms_norm.rows` | row reduction |
 | `Matmul`, `matmulA5` | `matmul.mn.kn` | B 为 `[K, N]`，MN tile-id 分解 |

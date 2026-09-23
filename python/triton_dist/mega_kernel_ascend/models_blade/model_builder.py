@@ -106,6 +106,7 @@ _OP_KERNEL_TYPE = {
     "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
+    "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
     "matmul": _BLADE_KERNEL_TYPE["aic"],
     "linear": _BLADE_KERNEL_TYPE["aic"],
     "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
@@ -1105,6 +1106,53 @@ class ModelBuilder:
             tiling_fields={"TILE_N": TILE_N},
             tiling_options=tiling_options,
             configs=configs,
+        )
+
+    def make_equal_scalar_1d(
+        self,
+        lhs: torch.Tensor,
+        output: torch.Tensor,
+        scalar_value: int,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE: Optional[int] = None,  # runtime per-tile contiguous span
+        op_name: str = "equal_scalar",
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register scalar equality (aclnnGeScalar "==" branch). ``lhs`` must
+        be INT32; ``output`` must be torch.int8 holding a 0/1 mask (one byte
+        per element). ``scalar_value`` rides the runtime args data path --
+        packed by the equal.1d spec (scalarValue, numElement, blockSize,
+        numCore) from extra_params -- instead of being inlined by codegen.
+
+        Multi-core split dispatches one tile per contiguous
+        blockSize-element block: numCore = min(N, maxCore) with a
+        hardware-derived core budget, blockSize = ceil(N / numCore)
+        (ragged tails included)."""
+        del layer_id
+        assert lhs.shape == output.shape
+        assert lhs.dtype == torch.int32
+        assert output.dtype == torch.int8
+        assert lhs.is_contiguous() and output.is_contiguous()
+        assert lhs.device == output.device, (
+            f"lhs and output must be on the same device, "
+            f"got {lhs.device} and {output.device}")
+        # scalar_value rides the int32 runtime-args data path; reject
+        # out-of-range values here instead of at struct.pack time.
+        if not -2**31 <= int(scalar_value) <= 2**31 - 1:
+            raise ValueError(
+                f"scalar_value {scalar_value} does not fit the int32 runtime "
+                "args; expected [-2**31, 2**31 - 1]")
+        return self._register_op(
+            "equal_scalar_1d",
+            [[lhs], [output]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"BLOCK_SIZE": BLOCK_SIZE},
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"scalar_value": int(scalar_value)},
         )
 
     def make_matmul(
