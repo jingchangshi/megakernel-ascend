@@ -306,6 +306,8 @@ contract 不负责“选哪个值”。插件负责生成/接受 selection，并
 | row argmax | `BLOCK_N` | `TILE_ROWS` | `BATCH, VOCAB_SIZE, TILE_ROWS` | `ceil(BATCH / TILE_ROWS)` |
 | row cumsum | `BLOCK_N` | `TILE_ROWS` | `ROWS, N, TILE_ROWS` | `ceil(ROWS / TILE_ROWS)` |
 | row concat | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N1, N2, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
+| dynamic MX quant | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
+| dynamic MX quant 3D | `BLOCK_M, BLOCK_N` | `TILE_EXPERTS` | `M, N, TILE_ROWS`（拍平行 ABI：M=`E*M`、N=K、TILE_ROWS=`TILE_EXPERTS*M`） | `ceil(E / TILE_EXPERTS)` |
 | MN matmul | `BLOCK_SIZE_M/N/K` | `TILE_M, TILE_N` | `M, N, K, TILE_M, TILE_N, NUM_TILES_N` | `ceil(M/TILE_M) × ceil(N/TILE_N)` |
 | N-only matmul | `BLOCK_SIZE_M/N/K` | `TILE_N` | 与 MN matmul 相同；`TILE_M=M` 由 shape 推导 | `ceil(N / TILE_N)` |
 
@@ -330,6 +332,8 @@ row 类算子中，`TILE_ROWS` 是一个 tile 覆盖的外层行数，`BLOCK_M/B
 | `add_rms_norm` | `add_rms_norm.rows` | row reduction |
 | `arg_max_v2` | `arg_max_v2.rows` | 按 batch row 切分，词表宽度通过 runtime args 传入 |
 | `cumsum` | `cumsum.rows` | 合并前导维度为 rows，沿最后一维逐行 scan |
+| `dynamic_mx_quant` | `dynamic_mx_quant.rows` | row 量化：bf16 入 / fp8 出，E8M0 scale 按对（pair-packed `[M, S, 2]`，S=ceil(N/64)），沿最后一维每 32 元素一块 |
+| `dynamic_mx_quant_3d` | `dynamic_mx_quant_3d.experts` | 3D `[E, M, K]` 量化，coarse tile 覆盖整数个 expert，scale 布局 `[E, M, S, 2]` |
 | `Matmul`, `matmulA5` | `matmul.mn.kn` | B 为 `[K, N]`，MN tile-id 分解 |
 | `linear`, `qkv_proj`, `o_proj` | `matmul.mn.nk` | weight 为 `[N, K]`，MN tile-id 分解 |
 | `mlp_fc1` | `matmul.mn.nk.fc1` | FC1 专用 compiled block，weight 为 `[N, K]` |

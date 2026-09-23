@@ -4,8 +4,9 @@
 # ``from triton_dist.mega_kernel_ascend.kernels import *``.
 
 from .elementwise import abs_compute, add_compute, concat_d_compute, silu_mul_up_compute
-from .equal import equal_scalar_1D_compute
 from .select_v2 import select_v2_compute
+from .equal import equal_scalar_1d_compute
+from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
 from .matmul import linear_compute, matmul_compute, matmul_lmhead_compute
 from .norm import add_rms_norm_compute
 from .layer_norm_v4 import layer_norm_v4_compute
@@ -17,7 +18,7 @@ __all__ = [
     "select_v2_compute",
     "add_rms_norm_compute",
     "layer_norm_v4_compute",
-    "equal_scalar_1D_compute",
+    "equal_scalar_1d_compute",
     "linear_compute",
     "matmul_compute",
     "matmul_lmhead_compute",
@@ -33,6 +34,9 @@ __all__ = [
     "concat_d_compute",
     "cumsum_compute",
     # OP_SLOT: dynamic_mx_quant
+    # OP_SLOT: concat_D
+    # OP_SLOT: cumsum
+    "dynamic_mx_quant_rows_compute",
     # OP_SLOT: dynamic_quant_v2
     # OP_SLOT: gather_v2
     # OP_SLOT: grouped_matmul_w4a8
