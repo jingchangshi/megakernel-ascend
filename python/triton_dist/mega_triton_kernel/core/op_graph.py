@@ -143,6 +143,7 @@ def _dtype_to_enum(t) -> DType:
         torch.int64: DType.I64,
         torch.int8: DType.I8,
         torch.uint8: DType.U8,
+        torch.bool: DType.U8,
     }
     name = str(t)
     if "float8_e4m3" in name:
