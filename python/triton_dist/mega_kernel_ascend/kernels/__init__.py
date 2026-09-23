@@ -11,7 +11,6 @@ from .norm import add_rms_norm_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
 
-
 __all__ = [
     "add_compute",
     "select_v2_compute",
@@ -24,7 +23,6 @@ __all__ = [
     "silu_mul_up_compute",
     "swiglu_group_quant_compute",
     # Replace only the matching slot with the exported compute symbol.
-    #
     # OP_SLOT: abs
     # OP_SLOT: all_gather
     # OP_SLOT: allreduce
