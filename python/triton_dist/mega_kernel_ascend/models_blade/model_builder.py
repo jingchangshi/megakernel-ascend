@@ -121,7 +121,8 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: compact_active_experts
     "concat_d": _BLADE_KERNEL_TYPE["aiv"],
     "cumsum": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: dynamic_mx_quant
+    "dynamic_mx_quant": _BLADE_KERNEL_TYPE["aiv"],
+    "dynamic_mx_quant_3d": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: dynamic_quant_v2
     # OP_SLOT: gather_v2
     # OP_SLOT: grouped_matmul_w4a8
@@ -1634,6 +1635,101 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params={"epsilon": float(epsilon)},
+        )
+
+    def make_dynamic_mx_quant(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        scale: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register contiguous 2D dynamic MX quant over x's last dimension.
+
+        Inputs are x[M, N] bf16. Outputs are y[M, N] fp8 e4m3 and the E8M0
+        scale[M, S, 2] uint8 with S = ceil(N / 64) (one byte per 32-element
+        block, pair-packed to an even-aligned row of 2*S bytes).
+        """
+        assert x.ndim == 2
+        M, N = x.shape
+        assert x.dtype == torch.bfloat16
+        # Any N (matching the AscendC tiling, any colNum): S = ceil(N/64),
+        # an odd 32-block count leaves one 0 pad byte in the 2*S-byte
+        # pair-packed scale row, written by the kernel.
+        s_dim = (N + 63) // 64
+        assert y.shape == x.shape and y.dtype == torch.float8_e4m3fn
+        assert scale.dtype == torch.uint8 and scale.shape == (M, s_dim, 2)
+        # The kernel addresses x/y with rows * N + cols and scale with
+        # rows * 2*S + blk, so all three tensors must be contiguous.
+        assert x.is_contiguous() and y.is_contiguous() and scale.is_contiguous(), (
+            "dynamic_mx_quant requires contiguous x, y and scale")
+        assert x.device == y.device == scale.device, (
+            f"x, y and scale must be on the same device, "
+            f"got {x.device}, {y.device} and {scale.device}")
+        return self._register_op(
+            "dynamic_mx_quant",
+            [[x], [y, scale]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_dynamic_mx_quant_3d(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        scale: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        TILE_EXPERTS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register 3D dynamic MX quant over x[E, M, K]'s last dimension.
+
+        Outputs are y[E, M, K] fp8 e4m3 and scale[E, M, S, 2] uint8 E8M0 with
+        S = ceil(K / 64); block b of each row writes byte b of the 2*S-byte
+        scale row. Default tiling covers one whole expert per tile.
+        """
+        assert x.ndim == 3
+        e, m, k = x.shape
+        assert x.dtype == torch.bfloat16
+        # Same as the 2D op: any K, S = ceil(K/64); an odd 32-block count
+        # leaves one 0 pad byte in the [E, M, S, 2] scale row.
+        s = (k + 63) // 64
+        assert y.shape == x.shape and y.dtype == torch.float8_e4m3fn
+        assert scale.dtype == torch.uint8 and scale.shape == (e, m, s, 2)
+        # The kernel addresses x/y with rows * K + cols and scale with
+        # rows * 2*S + blk, so all three tensors must be contiguous.
+        assert x.is_contiguous() and y.is_contiguous() and scale.is_contiguous(), (
+            "dynamic_mx_quant_3d requires contiguous x, y and scale")
+        assert x.device == y.device == scale.device, (
+            f"x, y and scale must be on the same device, "
+            f"got {x.device}, {y.device} and {scale.device}")
+        return self._register_op(
+            "dynamic_mx_quant_3d",
+            [[x], [y, scale]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_EXPERTS": TILE_EXPERTS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
     def make_matmul_lmhead(

@@ -38,7 +38,7 @@ def make_builder() -> ModelBuilder:
 
 def check_codegen(builder: ModelBuilder, src: str) -> None:
     """Validate codegen and per-op auto decisions against resolved values."""
-    assert "equal_scalar_1D_compute(ios, args, tileid, tilecnt" in src
+    assert "equal_scalar_1d_compute(ios, args, tileid, tilecnt" in src
     assert "BLOCK_N=256" in src
     assert "SCALAR=" not in src  # scalar rides the args data path
     resolved = builder.tiling_table()[0]

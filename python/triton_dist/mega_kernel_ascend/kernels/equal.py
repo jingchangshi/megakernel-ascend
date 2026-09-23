@@ -12,7 +12,7 @@ import triton.language.extra.cann.extension as al
 
 
 @triton.jit
-def equal_scalar_1D_compute(ios, args, tileid, tilecnt,
+def equal_scalar_1d_compute(ios, args, tileid, tilecnt,
                             BLOCK_N: tl.constexpr):
     """Scalar equality (aclnnGeScalar "==" branch) over one contiguous
     BLOCK_SIZE-element block: tile i owns
