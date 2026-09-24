@@ -34,6 +34,8 @@ from .scatter_update import scatter_update_compute
 from .scatter_update_scalar import scatter_update_scalar_compute
 from .allreduce import allreduce_compute
 from .moe_sort_expertidx_and_token_count import moe_sort_expertidx_and_token_count_compute
+from .quant_lightning_indexer import quant_lightning_indexer_compute
+from .batchmatmul import batchmatmul_compute
 
 __all__ = [
     "ascendc",
@@ -55,7 +57,7 @@ __all__ = [
     "abs_compute",
     "all_gather_compute",
     "arg_max_v2_compute",
-    # OP_SLOT: batchmatmul
+    "batchmatmul_compute",
     # OP_SLOT: compact_active_experts
     "concat_d_compute",
     "cumsum_compute",
@@ -80,7 +82,7 @@ __all__ = [
     # OP_SLOT: moe_gating_topk
     # OP_SLOT: moe_init_routing
     "moe_sort_expertidx_and_token_count_compute",
-    # OP_SLOT: quant_lightning_indexer
+    "quant_lightning_indexer_compute",
     # OP_SLOT: rms_norm
     "rms_norm_dynamic_mxfp8_compute",
     "rms_norm_rope_scatter_compute",

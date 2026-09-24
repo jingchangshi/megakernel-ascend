@@ -124,7 +124,7 @@ _OP_KERNEL_TYPE = {
     "all_gather": _BLADE_KERNEL_TYPE["aiv"],
     "allreduce": _BLADE_KERNEL_TYPE["aiv"],
     "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: batchmatmul
+    "batchmatmul": _BLADE_KERNEL_TYPE["mix"],
     # OP_SLOT: compact_active_experts
     "concat_d": _BLADE_KERNEL_TYPE["aiv"],
     "cumsum": _BLADE_KERNEL_TYPE["aiv"],
@@ -147,7 +147,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: moe_gating_topk
     # OP_SLOT: moe_init_routing
     "moe_sort_expertidx_and_token_count": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: quant_lightning_indexer
+    "quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
     # OP_SLOT: rms_norm
     "rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
     "rms_norm_rope_scatter": _BLADE_KERNEL_TYPE["aiv"],
@@ -1700,6 +1700,117 @@ class ModelBuilder:
             tiling=tiling,
             tiling_options=tiling_options, configs=configs,
         )
+
+    def make_quant_lightning_indexer(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        weights: torch.Tensor,
+        query_dequant_scale: torch.Tensor,
+        key_dequant_scale: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
+        block_table: torch.Tensor,
+        sparse_indices: torch.Tensor,
+        workspace: torch.Tensor,
+        *,
+        sparse_count: int = 2048,
+        sparse_mode: int = 3,
+        key_layout: str = "BSND",
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register fixed-S1 MIX Quant Lightning Indexer.
+
+        Cube computes per-head QK products; Vector applies scales and TopK.
+
+        ``workspace`` stores one FP32 score for every logical ``(B,S1,S2)``
+        position. ``key_layout`` accepts contiguous ``BSND`` or paged
+        ``PA_BSND``. A private per-row GM QK buffer is appended to IOS and kept
+        alive by the registered task. TopK reads a separate padded FP32 score
+        buffer. Generic make_op callers supply these as the third and fourth
+        outputs; their shapes come from the tiling spec.
+        """
+        from .tiling.ops.quant_lightning_indexer import QUANT_LIGHTNING_INDEXER
+
+        _assert_same_npu("quant_lightning_indexer", (
+            query, key, weights, query_dequant_scale, key_dequant_scale,
+            actual_seq_lengths_query, actual_seq_lengths_key, block_table,
+            sparse_indices, workspace,
+        ))
+        qk_workspace = torch.empty(
+            QUANT_LIGHTNING_INDEXER.qk_workspace_shape(query),
+            dtype=torch.int32 if query.dtype == torch.int8 else torch.float32,
+            device=query.device,
+        )
+        score_workspace = torch.empty(
+            QUANT_LIGHTNING_INDEXER.score_workspace_shape(workspace),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        # The spec validates both this wrapper and the generic make_op path.
+        return self._register_op(
+            "quant_lightning_indexer",
+            [[
+                query, key, weights, query_dequant_scale, key_dequant_scale,
+                actual_seq_lengths_query, actual_seq_lengths_key, block_table,
+            ], [sparse_indices, workspace, qk_workspace, score_workspace]],
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={
+                "sparse_count": sparse_count,
+                "sparse_mode": sparse_mode,
+                "key_layout": key_layout,
+            },
+        )
+
+    def make_batchmatmul(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        mx_scale_a: torch.Tensor,
+        mx_scale_b: torch.Tensor,
+        output: torch.Tensor,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,
+        BLOCK_SIZE_N: Optional[int] = None,
+        BLOCK_SIZE_K: Optional[int] = None,
+        TILE_M: Optional[int] = None,
+        TILE_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register an A8W4 MX batched matmul.
+
+        ``a`` is contiguous E4M3 ``[B,M,K]``. ``b`` is the flattened
+        CATLASS Weight4BitnZ byte storage for logical ``[B,K,N]``.  MX scales
+        are raw E8M0 bytes (or torch's E8M0 dtype), stored as
+        ``[B,M,ceil(K/64)*2]`` and ``[B,N,ceil(K/64)*2]``.
+
+        Vector cores unpack weights and prepare E8M0 scales in shared L1.
+        Cube cores perform MX matmul with FP32 accumulation and BF16 output.
+        """
+        _assert_same_npu(
+            "batchmatmul", (a, b, mx_scale_a, mx_scale_b, output))
+        op_id = self._register_op(
+            "batchmatmul",
+            [[a, b, mx_scale_a, mx_scale_b], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "BLOCK_SIZE_M": BLOCK_SIZE_M,
+                "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                "TILE_M": TILE_M,
+                "TILE_N": TILE_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+        return op_id
 
     def make_ascendc_add(
         self,
