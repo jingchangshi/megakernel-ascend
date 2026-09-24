@@ -112,6 +112,7 @@ _OP_KERNEL_TYPE = {
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
+    "moe_finalize_routing_v2": _BLADE_KERNEL_TYPE["aiv"],
     "matmul": _BLADE_KERNEL_TYPE["aic"],
     "matmul_colmajor": _BLADE_KERNEL_TYPE["aic"],
     "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
@@ -143,7 +144,6 @@ _OP_KERNEL_TYPE = {
     "matmul_mxfp8_colmajor": _BLADE_KERNEL_TYPE["aic"],
     # OP_SLOT: matmul_rope
     # OP_SLOT: matmul_transpose
-    # OP_SLOT: moe_finalize_routing_v2
     # OP_SLOT: moe_gating_topk
     # OP_SLOT: moe_init_routing
     # OP_SLOT: moe_sort_expertidx_and_token_count
@@ -2229,6 +2229,176 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": TILE_ROWS},
             tiling_options=tiling_options,
             configs=configs,
+        )
+
+    def make_moe_finalize_routing_v2(
+        self,
+        expanded_x: torch.Tensor,
+        expanded_src_to_dst_row: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        skip1: Optional[torch.Tensor] = None,
+        skip2: Optional[torch.Tensor] = None,
+        bias: Optional[torch.Tensor] = None,
+        scales: Optional[torch.Tensor] = None,
+        expert_for_source_row: Optional[torch.Tensor] = None,
+        drop_pad_mode: int = 0,
+        round_routed_before_skip: bool = False,
+        moe_scale: float = 2.5,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_H: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register MoE finalize routing matching Ascend `moe_finalize_routing_v2`.
+
+        Inputs (must match Ascend op port order):
+          [0] `expanded_x`            — FN expanded outputs `[expandedLen, H]`
+          [1] `expanded_src_to_dst_row` — int32 source-row map `[expandedLen]`;
+              `drop_pad_mode=0` reads it column-major `[K, tokens]`
+              (entry `k * tokens + n`), `drop_pad_mode=2` row-major
+              `[tokens, K]` (the flattened routing Permutation output).
+        Optional inputs (`None` keeps the slot and marks it null):
+          [2] `skip1`, [3] `skip2`    — `[numTokens, H]` residuals
+          [4] `bias`                  — `[numExperts, H]`, needs [6]
+          [5] `scales`                — `[numTokens, K]` routing weights
+          [6] `expert_for_source_row` — int32 `[numTokens, K]` (with bias)
+        Output:
+          [0] `out` — `[numTokens, H]`, same dtype as `expanded_x`.
+
+        Supported dtypes are BF16/FP32 activations (skips and bias must
+        match, `out` included) with BF16/FP32 `scales`; the row maps are
+        int32.  A `src_to_dst` entry of -1 marks a dropped (token, expert)
+        slot whose whole routed term is skipped (the AscendC drop_pad_mode
+        1/3 kernels add `scale * bias` there and are not supported).
+        GLM decode uses BF16 activations with FP32 `scales` and optionally
+        `round_routed_before_skip` (no-bias only, as in the AscendC
+        registration); the routed accumulation is rounded to the output
+        dtype, scaled by `moe_scale`, rounded again and only then added to
+        the skips, exactly as the Ascend kernel does.
+        """
+        assert expanded_x.ndim == 2 and expanded_src_to_dst_row.ndim == 1
+        assert out.ndim == 2
+        assert expanded_x.dtype in (torch.bfloat16, torch.float32), (
+            "moe_finalize_routing_v2 supports BF16/FP32 activations, got "
+            f"{expanded_x.dtype}")
+        assert out.dtype == expanded_x.dtype
+        assert expanded_src_to_dst_row.dtype == torch.int32
+        assert drop_pad_mode in (0, 2), (
+            f"drop_pad_mode must be 0 or 2, got {drop_pad_mode}")
+        num_tokens, hidden = out.shape
+        assert expanded_x.shape[1] == hidden
+        assert expanded_src_to_dst_row.numel() == expanded_x.shape[0]
+        if skip1 is not None:
+            assert skip1.shape == (num_tokens, hidden)
+            assert skip1.dtype == expanded_x.dtype
+        if skip2 is not None:
+            assert skip2.shape == (num_tokens, hidden)
+            assert skip2.dtype == expanded_x.dtype
+        if bias is not None:
+            assert bias.ndim == 2 and bias.shape[1] == hidden
+            assert bias.dtype == expanded_x.dtype
+        if scales is not None:
+            assert scales.ndim == 2 and scales.shape[0] == num_tokens
+            assert scales.dtype in (torch.bfloat16, torch.float32)
+        if expert_for_source_row is not None:
+            assert expert_for_source_row.ndim == 2
+            assert expert_for_source_row.shape[0] == num_tokens
+            assert expert_for_source_row.dtype == torch.int32
+            assert bias is not None, "expert_for_source_row needs bias"
+            if scales is not None:
+                assert scales.shape[1] == expert_for_source_row.shape[1], (
+                    "scales and expert_for_source_row must agree on K")
+        if bias is not None:
+            assert expert_for_source_row is not None, "bias needs expert_for_source_row"
+            assert bias.shape[0] > 0
+            assert bias.shape[0] >= expert_for_source_row.shape[1]
+        if round_routed_before_skip:
+            assert bias is None, (
+                "round_routed_before_skip follows the AscendC no-bias CutH "
+                "path; bias must be None")
+            if scales is not None:
+                num_k = scales.shape[1]
+            elif expert_for_source_row is not None:
+                num_k = expert_for_source_row.shape[1]
+            else:
+                raise AssertionError(
+                    "round_routed_before_skip needs scales or "
+                    "expert_for_source_row to derive K")
+            assert num_k * num_tokens == expanded_x.shape[0]
+
+        # The kernel derives every address from the row stride (``row * H + h``
+        # and ``k * M`` / ``rows * K``), so an operand that is a non-contiguous
+        # view (transpose, slice, expand) would silently read or write the
+        # wrong elements.  Optional slots left as None are never dereferenced
+        # (the kernel skips them through the ``*_NULL`` flags), so only the
+        # tensors actually handed to the kernel are checked.
+        operands = {
+            "expanded_x": expanded_x,
+            "expanded_src_to_dst_row": expanded_src_to_dst_row,
+            "out": out,
+        }
+        for name, tensor in (
+            ("skip1", skip1),
+            ("skip2", skip2),
+            ("bias", bias),
+            ("scales", scales),
+            ("expert_for_source_row", expert_for_source_row),
+        ):
+            if tensor is not None:
+                operands[name] = tensor
+        noncontiguous = [
+            name for name, tensor in operands.items() if not tensor.is_contiguous()
+        ]
+        assert not noncontiguous, (
+            "moe_finalize_routing_v2 addresses every operand assuming a "
+            "contiguous layout; call .contiguous() first for: "
+            f"{', '.join(noncontiguous)}")
+        anchor = operands["expanded_x"]
+        for name, tensor in operands.items():
+            assert tensor.device == anchor.device, (
+                f"moe_finalize_routing_v2 operands must all live on the same "
+                f"device, got {name} on {tensor.device} and expanded_x on "
+                f"{anchor.device}")
+
+        device = expanded_x.device
+        dtype = expanded_x.dtype
+        skip1_t = skip1 if skip1 is not None else torch.empty(1, hidden, dtype=dtype, device=device)
+        skip2_t = skip2 if skip2 is not None else torch.empty(1, hidden, dtype=dtype, device=device)
+        bias_t = bias if bias is not None else torch.empty(1, hidden, dtype=dtype, device=device)
+        scales_t = (
+            scales
+            if scales is not None
+            else torch.empty(num_tokens, 1, dtype=torch.float32, device=device)
+        )
+        expert_t = (
+            expert_for_source_row
+            if expert_for_source_row is not None
+            else torch.empty(num_tokens, 1, dtype=torch.int32, device=device)
+        )
+        return self._register_op(
+            "moe_finalize_routing_v2",
+            [[expanded_x, expanded_src_to_dst_row, skip1_t, skip2_t,
+              bias_t, scales_t, expert_t], [out]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_H": BLOCK_H,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={
+                "skip1_null": int(skip1 is None),
+                "skip2_null": int(skip2 is None),
+                "bias_null": int(bias is None),
+                "scales_null": int(scales is None),
+                "drop_pad_mode": int(drop_pad_mode),
+                "round_routed_before_skip": int(round_routed_before_skip),
+                "moe_scale": float(moe_scale),
+            },
         )
 
     def make_matmul_lmhead(
