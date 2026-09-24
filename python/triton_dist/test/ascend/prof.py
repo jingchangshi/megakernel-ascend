@@ -57,6 +57,7 @@ RED = "\033[91m"
 RESET = "\033[0m"
 
 _TUTORIAL_DIR = Path(__file__).resolve().parents[4] / "tutorials" / "ascend"
+_KERNEL_DIR = Path(__file__).resolve().parents[2] / "kernels" / "ascend"
 MODE = "both"
 CASE = "full"
 
@@ -136,6 +137,24 @@ def load_tutorial(name):
     """Import tutorials/ascend/<name>.py by path (filenames contain hyphens)."""
     path = _TUTORIAL_DIR / f"{name}.py"
     mod_name = f"tutorials_ascend_{name}"
+
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+
+    return module
+
+
+def load_kernel(name):
+    """Import kernels/ascend/<name>.py from this source tree by file path."""
+    path = _KERNEL_DIR / f"{name}.py"
+    mod_name = f"kernels_ascend_{name}"
 
     spec = importlib.util.spec_from_file_location(mod_name, path)
     module = importlib.util.module_from_spec(spec)
