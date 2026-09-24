@@ -728,7 +728,7 @@ def launch_udma_dispatch(
     if use_no_drop_contiguous:
         # Do not launch a partially valid BLOCK_N program.  Its invalid lanes
         # load scatter_index with ``other=0`` and therefore compute row 0 as
-        # their destination.  Although the store is masked in Triton, an A5
+        # their destination.  Although the store is masked in Triton, an Ascend950
         # tail case (N=4097, BLOCK_N=16) intermittently corrupted exactly the
         # complete output row 0.  Keep the aligned fast body and issue the
         # remaining tokens through BLOCK_N=1 so every scatter lane is valid.

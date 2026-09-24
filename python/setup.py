@@ -1282,6 +1282,7 @@ def get_packages():
             "triton_dist/benchmark",
             "triton_dist/kernels",
             "triton_dist/kernels/nvidia",
+            "triton_dist/kernels/ascend",
             "triton_dist/kernels/amd",
             "triton_dist/kernels/metax",
             "triton_dist/language",
