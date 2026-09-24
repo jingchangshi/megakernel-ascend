@@ -68,6 +68,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "matmul.mn.nk.fc1",
     "matmul.mn.nk.fc2",
     "matmul.n.kn",
+    "rms_norm_rope_scatter.rows",
     "rms_norm_dynamic_mxfp8.rows",
     "silu_mul_up.rows",
 })
@@ -162,6 +163,18 @@ def _problem_for(spec):
             _Tensor((130, 769)),
             _Tensor((130, 1), element_size=4, dtype="float32"),
         )
+    elif spec.key == "rms_norm_rope_scatter.rows":
+        # An fp32 [kv | rope] activation, a bf16 gamma, per-row bf16 sin and
+        # cos, and a byte-addressed cache whose row holds kv, rope, and scales.
+        inputs = (
+            _Tensor((130, 576), element_size=4, dtype="float32"),
+            _Tensor((512,)),
+            _Tensor((130, 64)),
+            _Tensor((130, 64)),
+            _Tensor((96, 656), element_size=1, dtype="uint8"),
+            _Tensor((130,), element_size=8, dtype="int64"),
+        )
+        outputs = (_Tensor((96, 656), element_size=1, dtype="uint8"),)
     elif spec.key == "rms_norm_dynamic_mxfp8.rows":
         inputs = (
             _Tensor((130, 769), element_size=4, dtype="float32"),
@@ -326,6 +339,17 @@ def test_runtime_derivation_matches_each_contract_family():
             request = TilingRequest(tile_geometry={"TILE_N": 512})
             expected_args = {"N": 769, "TILE_N": 512}
             expected_tilecnt = 260  # 130 rows * cdiv(769, 512)
+        elif key == "rms_norm_rope_scatter.rows":
+            request = TilingRequest(tile_geometry={"TILE_ROWS": 8})
+            expected_args = {
+                "ROW": 130,
+                "RMS_HEAD": 512,
+                "ROPE_HEAD": 64,
+                "TILE_ROWS": 8,
+                "D_TILE": 656,
+            }
+            # Each row window dispatches a norm tile and a rope tile.
+            expected_tilecnt = 34
         elif key in {
             "add.rows",
             "add_rms_norm.rows",

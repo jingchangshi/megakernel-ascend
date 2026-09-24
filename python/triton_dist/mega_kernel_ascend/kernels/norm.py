@@ -107,6 +107,183 @@ def add_rms_norm_compute(
 
 
 @triton.jit
+def rms_norm_rope_scatter_compute(
+    ios,
+    args,
+    tileid,
+    tilecnt,
+    BLOCK_N: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    EPSILON: tl.constexpr,
+):
+    """Fused MLA rms_norm + rope scattered into a paged kv cache.
+
+    One activation row holds ``[kv | kr]``: the leading ``RMS_HEAD`` fp32
+    columns are normalized and quantized to E4M3, the trailing ``ROPE_HEAD``
+    fp32 columns are rotated and written as bf16. Both land in the cache row
+    that ``CacheIndex`` names for that source row, whose byte layout is::
+
+        [0, RMS_HEAD)                     E4M3 kv
+        [RMS_HEAD, SCALE_OFF)             bf16 kr
+        [SCALE_OFF, SCALE_OFF + 4*tiles)  fp32 quant scale, one per BLOCK_N
+
+    Ascend C splits that work across two consecutive core ids, so a Blade
+    dispatch pairs two tiles per row window: ``tileid // 2`` picks the window
+    and ``tileid % 2`` picks the half. The halves touch disjoint columns of
+    the activation and disjoint bytes of the cache row.
+
+    Rows are walked one at a time rather than in a compiled row block. Each
+    row lands in whichever cache slot ``CacheIndex`` names for it, so a row
+    block would have to build a vector of unrelated base addresses and store
+    through it. Reading the slot as a scalar keeps every cache write a
+    contiguous run at a computed base, which is what the Ascend C kernel
+    does as well: it loops over rows and copies each one out on its own.
+
+    Args:
+        ios: pointer to [x, gamma, sin, cos, kv_cache, cache_index,
+            kv_cache_update]. ``kv_cache`` is the in-place alias of the
+            output and is never read.
+        args: ROW, RMS_HEAD, ROPE_HEAD, TILE_ROWS, D_TILE.
+        tileid: paired tile index; ``tileid % 2`` selects norm or rope.
+        tilecnt: total paired tiles, always ``2 * cdiv(ROW, TILE_ROWS)``.
+        BLOCK_N: compiled column block of the norm half. It doubles as the
+            quant tile width, so one column block reduces to one scale and
+            the cache row holds ``cdiv(RMS_HEAD, BLOCK_N)`` scales.
+        BLOCK_R: compiled block over the whole rope width; its halves
+            index the de-interleaved pairs.
+        BLOCK_T: compiled bound on the quant tiles one cache row holds, so
+            a row's scales leave as one contiguous run.
+        EPSILON: rms epsilon, added after the mean like Ascend C does.
+    """
+    with al.scope(core_mode="vector"):
+        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        ROW = tl.load(arg_ptr + 0)
+        RMS_HEAD = tl.load(arg_ptr + 1)
+        ROPE_HEAD = tl.load(arg_ptr + 2)
+        TILE_ROWS = tl.load(arg_ptr + 3)
+        D_TILE = tl.load(arg_ptr + 4)
+
+        width = RMS_HEAD + ROPE_HEAD
+        scale_off = RMS_HEAD + ROPE_HEAD * 2
+
+        base = ios.to(tl.uint64)
+        x_ptr = tl.load(base.to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.float32))
+        gamma_ptr = tl.load((base + 8).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        sin_ptr = tl.load((base + 16).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        cos_ptr = tl.load((base + 24).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.bfloat16))
+        # ios + 32 is the cache input; it aliases the output and is never read.
+        index_ptr = tl.load((base + 40).to(tl.pointer_type(tl.int64))).to(
+            tl.pointer_type(tl.int64))
+        cache = tl.load((base + 48).to(tl.pointer_type(tl.int64))).to(tl.uint64)
+
+        # Three views of one cache row, each based at its own byte offset so
+        # a slot index scales by the pitch measured in that view's elements.
+        kv_ptr = cache.to(tl.pointer_type(tl.float8e4nv))
+        kr_ptr = (cache + RMS_HEAD.to(tl.uint64)).to(
+            tl.pointer_type(tl.bfloat16))
+        scale_ptr = (cache + scale_off.to(tl.uint64)).to(
+            tl.pointer_type(tl.float32))
+        kr_pitch = D_TILE // 2
+        scale_pitch = D_TILE // 4
+
+        row_block = tileid // 2
+        is_rope = tileid % 2
+        row_start = row_block * TILE_ROWS
+        row_end = tl.minimum(row_start + TILE_ROWS, ROW)
+
+        if is_rope == 0:
+            avg_factor = 1.0 / RMS_HEAD.to(tl.float32)
+            tile_offs = tl.arange(0, BLOCK_T)
+            num_tiles = (RMS_HEAD + BLOCK_N - 1) // BLOCK_N
+            tile_mask = tile_offs < num_tiles
+            for row in tl.range(row_start, row_end):
+                # A scalar slot, so every write below is a contiguous run at
+                # a computed base rather than a vector of base addresses.
+                slot = tl.load(index_ptr + row).to(tl.int32)
+                x_row = x_ptr + row * width
+
+                sum_sq = tl.zeros([BLOCK_N], dtype=tl.float32)
+                for col in tl.range(0, RMS_HEAD, BLOCK_N):
+                    cols = col + tl.arange(0, BLOCK_N)
+                    mask = cols < RMS_HEAD
+                    x = tl.load(x_row + cols, mask=mask, other=0.0)
+                    sum_sq += x * x
+
+                # Ascend C takes sqrt then divides; mirror that rather than
+                # multiplying by a reciprocal, which rounds differently.
+                denom = tl.sqrt(tl.sum(sum_sq) * avg_factor + EPSILON)
+
+                # A row's scales are collected here and stored once below,
+                # because they sit contiguously in the cache row.
+                scales = tl.zeros([BLOCK_T], dtype=tl.float32)
+                kv_row = kv_ptr + slot * D_TILE
+                for col in tl.range(0, RMS_HEAD, BLOCK_N):
+                    cols = col + tl.arange(0, BLOCK_N)
+                    mask = cols < RMS_HEAD
+                    x = tl.load(x_row + cols, mask=mask, other=0.0)
+                    gamma = tl.load(gamma_ptr + cols, mask=mask,
+                                    other=0.0).to(tl.float32)
+                    y = (x / denom) * gamma
+
+                    # One scale per column block, clamped exactly like the
+                    # per-tile quantizer so an all-zero tile stays finite.
+                    amax = tl.maximum(tl.max(tl.abs(y)), 1e-4)
+                    scale = amax / 448.0
+                    tl.store(kv_row + cols,
+                             (y / scale).to(tl.float8e4nv), mask=mask)
+                    scales = tl.where(tile_offs == col // BLOCK_N,
+                                      scale, scales)
+
+                tl.store(scale_ptr + slot * scale_pitch + tile_offs,
+                         scales, mask=tile_mask)
+        else:
+            half = ROPE_HEAD // 2
+            # BLOCK_R spans the whole rope width; its halves index the
+            # de-interleaved pairs and the cache row's two output halves.
+            HALF_R: tl.constexpr = BLOCK_R // 2
+            offs = tl.arange(0, BLOCK_R)
+            half_offs = tl.arange(0, HALF_R)
+            span_mask = offs < ROPE_HEAD
+            mask = half_offs < half
+            for row in tl.range(row_start, row_end):
+                slot = tl.load(index_ptr + row).to(tl.int32)
+
+                # Read the interleaved rope span contiguously and split the
+                # pairs apart, rather than gathering every other element: a
+                # strided lane index spans twice the block it is sized for.
+                span = tl.load(x_ptr + row * width + RMS_HEAD + offs,
+                               mask=span_mask, other=0.0)
+                even, odd = tl.split(tl.reshape(span, (HALF_R, 2)))
+
+                # Half-width lanes from here on, so no load reaches past the
+                # end of a cos or sin row.
+                c_row = row * ROPE_HEAD
+                cos_lo = tl.load(cos_ptr + c_row + half_offs,
+                                 mask=mask, other=0.0).to(tl.float32)
+                cos_hi = tl.load(cos_ptr + c_row + half + half_offs,
+                                 mask=mask, other=0.0).to(tl.float32)
+                sin_lo = tl.load(sin_ptr + c_row + half_offs,
+                                 mask=mask, other=0.0).to(tl.float32)
+                sin_hi = tl.load(sin_ptr + c_row + half + half_offs,
+                                 mask=mask, other=0.0).to(tl.float32)
+
+                # Ascend C folds the minus sign into the low half of sin and
+                # adds; subtracting from the unmodified sin is the same value.
+                out_lo = (even * cos_lo - odd * sin_lo).to(tl.bfloat16)
+                out_hi = (odd * cos_hi + even * sin_hi).to(tl.bfloat16)
+
+                # The rotated halves land de-interleaved in the cache row.
+                kr_row = kr_ptr + slot * kr_pitch
+                tl.store(kr_row + half_offs, out_lo, mask=mask)
+                tl.store(kr_row + half + half_offs, out_hi, mask=mask)
+
+
+@triton.jit
 def indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
     """IO: position, Q, K, compact cache, Qout, Kout; tile = token window.
 
