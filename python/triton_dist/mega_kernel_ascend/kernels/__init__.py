@@ -19,6 +19,7 @@ from .matmul_mxfp8 import (
 )
 from .matmul_rope import matmul_rope_compute
 from .matmul_f32_bf16 import matmul_f32_bf16_compute
+from .moe_finalize_routing_v2 import moe_finalize_routing_v2_compute
 from .norm import add_rms_norm_compute, indexer_rope_compute
 from .rms_norm_dynamic_mxfp8 import rms_norm_dynamic_mxfp8_compute
 from .layer_norm_v4 import layer_norm_v4_compute
@@ -39,6 +40,7 @@ __all__ = [
     "matmul_compute",
     "matmul_lmhead_compute",
     "matmul_rope_compute",
+    "moe_finalize_routing_v2_compute",
     "silu_mul_up_compute",
     "swiglu_group_quant_compute",
     # Replace only the matching slot with the exported compute symbol.
@@ -68,7 +70,6 @@ __all__ = [
     "matmul_mxfp8_colmajor_compute",
     # OP_SLOT: matmul_rope
     # OP_SLOT: matmul_transpose
-    # OP_SLOT: moe_finalize_routing_v2
     # OP_SLOT: moe_gating_topk
     # OP_SLOT: moe_init_routing
     # OP_SLOT: moe_sort_expertidx_and_token_count
