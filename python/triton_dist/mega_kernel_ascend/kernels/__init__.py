@@ -6,6 +6,7 @@
 from .elementwise import abs_compute, add_compute, concat_d_compute, silu_mul_up_compute
 from .select_v2 import select_v2_compute
 from .index_3d import index_3d_compute
+from .shared_for_add import shared_for_add_compute
 from .equal import equal_scalar_1d_compute
 from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
 from .gather_v2 import gather_v2_compute
@@ -67,7 +68,7 @@ __all__ = [
     # OP_SLOT: rms_norm_rope_scatter
     "scatter_update_compute",
     "scatter_update_scalar_compute",
-    # OP_SLOT: shared_for_add
+    "shared_for_add_compute",
     # OP_SLOT: swiglu
     # OP_SLOT: zeros_like
 ]
