@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace as _dataclass_replace
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import logging
 import math
 import os
@@ -12,25 +12,16 @@ import shutil
 
 import torch
 import triton
-import triton.language as tl
-import triton_dist
-import triton_dist.language as dl
 import tempfile
 import importlib.util
-from types import SimpleNamespace
 from triton.compiler import ASTSource
 
 from .driver import MegaKernelDriver
 
-from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
-    Context, Scoreboard,
-    STAGE_START, STAGE_AICPU_HS, STAGE_READY, STAGE_START_LOOP,
-    STAGE_QUIT, STAGE_QUIT_ACK,
-    QUIT_OPCODE, TASK_RING_SIZE,
-)
 from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator
 from triton_dist.mega_kernel_ascend.models_blade.op_registry import (
-    OP_REGISTRY, OpSpec, get_op_spec,
+    OpSpec,
+    get_op_spec,
 )
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     OpTilingSpec,
@@ -130,7 +121,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: grouped_matmul_w4a8
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
     # OP_SLOT: index
-    # OP_SLOT: index_3d
+    "index_3d": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: indexer_rope
     # OP_SLOT: kv_quant_sparse_flash_attention
     # OP_SLOT: matmul_colmajor
@@ -488,7 +479,6 @@ class ModelBuilder:
         ops = []
         for op_id in sorted(self._tiling):
             op_type = self._op_types[op_id]
-            resolved = self._tiling[op_id]
             tiling_spec = self._tiling_specs[op_id]
             ops.append((
                 op_type,
@@ -1177,6 +1167,39 @@ class ModelBuilder:
         return self._register_op(
             "gather_v2",
             [[weight, indices], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_index_3d(
+        self,
+        x: torch.Tensor,
+        idx0: torch.Tensor,
+        idx1: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Gather x[D0, D1, N] rows into output[M, N] using idx0[M] and idx1[M].
+
+        ``output[m, :] = x[idx0[m], idx1[m], :]``. x/output support BF16, FP16,
+        and FP32; indices support int32 and int64. The caller must supply
+        idx0 in [0, D0) and idx1 in [0, D1); values are not bounds-checked.
+        """
+        return self._register_op(
+            "index_3d",
+            [[x, idx0, idx1], [output]],
             tiling=tiling,
             tiling_fields={
                 "TILE_ROWS": TILE_ROWS,
