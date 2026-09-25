@@ -125,7 +125,7 @@ _OP_KERNEL_TYPE = {
     "allreduce": _BLADE_KERNEL_TYPE["aiv"],
     "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
     "batchmatmul": _BLADE_KERNEL_TYPE["mix"],
-    # OP_SLOT: compact_active_experts
+    "compact_active_experts": _BLADE_KERNEL_TYPE["aiv"],
     "concat_d": _BLADE_KERNEL_TYPE["aiv"],
     "cumsum": _BLADE_KERNEL_TYPE["aiv"],
     "dynamic_mx_quant": _BLADE_KERNEL_TYPE["aiv"],
@@ -1634,6 +1634,48 @@ class ModelBuilder:
             wire_op_name="ArgMaxV2",
             tiling=tiling,
             tiling_fields={"BLOCK_N": BLOCK_N, "TILE_ROWS": TILE_ROWS},
+        )
+
+    def make_compact_active_experts(
+        self,
+        counts: torch.Tensor,
+        active_experts: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register stable compaction as [count, ascending active expert IDs].
+
+        Counts must be contiguous INT32/INT64 with shape (num_experts,).
+        The separate INT32 output has shape (num_experts + 1,); its unused
+        suffix is preserved. One tile runs even for an empty input.
+        Both tensors must be on the same NPU device.
+        BLOCK_N asserts the tiling spec's fixed compiled scan width (128).
+        """
+        del layer_id
+        if counts.ndim != 1 or active_experts.shape != (counts.numel() + 1,):
+            raise ValueError("expected counts[N] and active_experts[N + 1]")
+        if counts.dtype not in (torch.int32, torch.int64) or active_experts.dtype != torch.int32:
+            raise ValueError("counts must be INT32/INT64 and active_experts must be INT32")
+        if not counts.is_contiguous() or not active_experts.is_contiguous():
+            raise ValueError("counts and active_experts must be contiguous")
+        if counts.device.type != "npu" or counts.device != active_experts.device:
+            raise ValueError("counts and active_experts must be on the same NPU device")
+        input_start = counts.data_ptr()
+        input_end = input_start + counts.numel() * counts.element_size()
+        output_start = active_experts.data_ptr()
+        output_end = output_start + active_experts.numel() * active_experts.element_size()
+        if counts.numel() and input_start < output_end and output_start < input_end:
+            raise ValueError("counts and active_experts must not overlap")
+        return self._register_op(
+            "compact_active_experts",
+            [[counts], [active_experts]],
+            tiling=tiling,
+            tiling_fields={"BLOCK_N": BLOCK_N},
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
     def make_cumsum(
