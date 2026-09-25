@@ -7,6 +7,7 @@ from . import ascendc
 from .ascendc import ascendc_add_compute
 from .elementwise import (abs_compute, add_compute, concat_d_compute, silu_mul_up_compute,
                           zeros_like_compute)
+from .compact_active_experts import compact_active_experts_compute
 from .select_v2 import select_v2_compute
 from .index import index_compute
 from .all_gather import all_gather_compute
@@ -61,7 +62,7 @@ __all__ = [
     "all_gather_compute",
     "arg_max_v2_compute",
     "batchmatmul_compute",
-    # OP_SLOT: compact_active_experts
+    "compact_active_experts_compute",
     "concat_d_compute",
     "cumsum_compute",
     # OP_SLOT: dynamic_mx_quant
