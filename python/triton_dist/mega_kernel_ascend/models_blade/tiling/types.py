@@ -11,8 +11,6 @@ from typing import Any, Dict, FrozenSet, Iterable, Literal, Mapping, Optional, P
 
 import torch
 
-TILING_BYTES_PER_OP = 64
-
 
 def _readonly_mapping(values: Optional[Mapping]) -> Mapping:
     """Copy a mapping into a read-only view owned by the tiling object."""
@@ -257,37 +255,81 @@ class RuntimeTiling:
 
 @dataclass(frozen=True)
 class PackedLayout:
-    """Little-endian int32 runtime ABI owned by a contract.
+    """Little-endian runtime ABI owned by a contract.
 
     ``fields`` is the ABI: its order defines which value the device reads at
-    each int32 offset.  Plans persist this tuple instead of a parallel name.
+    each byte offset.  Plans persist this tuple instead of a parallel name.
+
+    Entry syntax: ``"name"`` (int32, the default), ``"name:i64"`` (int64,
+    for vendor structs with 64-bit members), ``"name:u16"`` (uint16),
+    ``"name:u8"`` (uint8, e.g. bool members) and ``":padN"`` (N bytes of
+    zero padding, not an argument).  Float struct members stay int32
+    entries whose value is the IEEE-754 bit pattern.
     """
+
+    # kind name -> (struct code, byte size)
+    _KINDS = {"i32": ("i", 4), "i64": ("q", 8), "u16": ("H", 2),
+              "u8": ("B", 1)}
 
     fields: Tuple[str, ...]
 
     def __post_init__(self) -> None:
-        """Normalize and validate the ordered ABI field names."""
+        """Parse, validate, and cache the ordered ABI entries."""
         fields = tuple(self.fields)
         if not fields or any(not isinstance(name, str) or not name for name in fields):
             raise ValueError("packed ABI fields must be non-empty strings")
-        if len(set(fields)) != len(fields):
+        entries = tuple(self._parse(name) for name in fields)
+        names = [name for name, _code, _size in entries if name is not None]
+        if len(set(names)) != len(names):
             raise ValueError("packed ABI fields must be unique")
         object.__setattr__(self, "fields", fields)
+        object.__setattr__(self, "_entries", entries)
+
+    @classmethod
+    def _parse(cls, spec: str) -> Tuple[Optional[str], str, int]:
+        """Split one field entry into (name, struct code, byte size)."""
+        if spec.startswith(":"):
+            if not spec[1:].startswith("pad") or not spec[4:].isdigit() or int(spec[4:]) <= 0:
+                raise ValueError(f"invalid padding entry {spec!r} (expected ':padN')")
+            return None, "x", int(spec[4:])
+        name, sep, kind = spec.partition(":")
+        if not name:
+            raise ValueError(f"invalid packed ABI entry {spec!r}")
+        if not sep:
+            kind = "i32"
+        if kind not in cls._KINDS:
+            raise ValueError(
+                f"packed ABI entry {spec!r} has unknown kind {kind!r}; "
+                f"known kinds: {sorted(cls._KINDS)}")
+        return name, *cls._KINDS[kind]
+
+    @property
+    def names(self) -> Tuple[str, ...]:
+        """Return the argument-carrying field names, padding excluded."""
+        return tuple(name for name, _code, _size in self._entries
+                     if name is not None)
 
     @property
     def size(self) -> int:
         """Return the packed ABI size in bytes."""
-        return struct.calcsize("<" + "i" * len(self.fields))
+        return sum(size for _name, _code, size in self._entries)
 
     def pack(self, args: Mapping[str, int]) -> bytes:
         """Validate and encode runtime arguments in declared field order."""
-        missing = [name for name in self.fields if name not in args]
-        unexpected = sorted(set(args) - set(self.fields))
+        wanted = set(self.names)
+        missing = [name for name in self.names if name not in args]
+        unexpected = sorted(set(args) - wanted)
         if missing or unexpected:
             raise ValueError(
                 "runtime args do not match the packed ABI "
                 f"(missing={missing}, unexpected={unexpected})")
-        return pack_i32(*(int(args[name]) for name in self.fields))
+        chunks = []
+        for name, code, size in self._entries:
+            if name is None:
+                chunks.append(b"\x00" * size)
+            else:
+                chunks.append(struct.pack("<" + code, int(args[name])))
+        return b"".join(chunks)
 
 
 @dataclass(frozen=True)
