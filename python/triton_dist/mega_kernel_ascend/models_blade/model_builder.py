@@ -26,7 +26,6 @@ from triton_dist.mega_kernel_ascend.models_blade.op_registry import (
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     OpTilingSpec,
     ResolvedTiling,
-    TILING_BYTES_PER_OP,
     TilingProblem,
     TilingRequest,
     TilingSelection,
@@ -2867,8 +2866,13 @@ class ModelBuilder:
                 "baked into the megakernel binary, call compile() again"
             )
 
-    def _pack_tiling_data(self) -> bytes:
-        """Pack each resolved op payload into its fixed runtime slot."""
+    def _pack_tiling_data(self) -> list:
+        """Collect per-op payloads for the variable-size tiling table.
+
+        The driver lays each payload out at its own 8-aligned offset in
+        the AIC context (no fixed stride), so vendor structs of any size
+        are supported.
+        """
         if not self._tiling:
             raise RuntimeError("cannot launch without resolved tiling")
         op_ids = sorted(self._tiling)
@@ -2877,15 +2881,7 @@ class ModelBuilder:
             raise ValueError(
                 "runtime tiling requires exactly one slot for every dense graph "
                 f"op id; graph ids={expected_ids}, tiling ids={op_ids}")
-        slots = []
-        for op_id in op_ids:
-            payload = bytes(self._tiling[op_id].packed_args)
-            if len(payload) > TILING_BYTES_PER_OP:
-                raise ValueError(
-                    f"op_id={op_id} packed_args has {len(payload)} bytes; "
-                    f"slot capacity is {TILING_BYTES_PER_OP}")
-            slots.append(payload.ljust(TILING_BYTES_PER_OP, b"\0"))
-        return b"".join(slots)
+        return [bytes(self._tiling[op_id].packed_args) for op_id in op_ids]
 
     def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0):
         self._check_compiled_tiling_is_current()
