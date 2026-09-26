@@ -124,7 +124,7 @@ class MegaKernelLauncher:
 
     def __call__(self, device_id, block_dim, aicpu_block_dim,
                  object_path, graph_path, callback_path, kernel_type=2,
-                 tilegraph_path="", tiling_data=b"", op_kernel_types=()):
+                 tilegraph_path="", tiling_data=(), op_kernel_types=()):
         self.launch(device_id, block_dim, aicpu_block_dim,
                     object_path, graph_path, tilegraph_path,
                     callback_path, kernel_type, tiling_data,

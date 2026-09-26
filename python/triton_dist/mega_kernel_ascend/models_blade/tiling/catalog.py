@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import Dict, Mapping, Optional
 
 from .ops import discover_modules
-from .types import OpTilingSpec, TILING_BYTES_PER_OP, TilingContract
+from .types import OpTilingSpec, TilingContract
 
 _REQUIRED_METHODS = (
     "baseline",
@@ -40,10 +40,9 @@ def _validate_spec(module_name: str, spec) -> None:
         raise ValueError(
             f"tiling spec {key!r} assigns fields to both InnerBlock and "
             f"TileGeometry: {sorted(overlap)}")
-    if contract.packed_size > TILING_BYTES_PER_OP:
+    if contract.packed_size <= 0:
         raise ValueError(
-            f"tiling spec {key!r} packs {contract.packed_size} bytes, exceeding "
-            f"the per-op slot of {TILING_BYTES_PER_OP}")
+            f"tiling spec {key!r} packs {contract.packed_size} bytes")
     if getattr(spec, "engine", None) not in ("aic", "aiv"):
         raise ValueError(
             f"tiling spec {key!r} engine must be 'aic' or 'aiv'")
