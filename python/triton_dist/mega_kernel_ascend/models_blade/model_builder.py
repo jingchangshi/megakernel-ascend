@@ -147,7 +147,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: rms_norm_dynamic_mxfp8
     # OP_SLOT: rms_norm_rope_scatter
     # OP_SLOT: scatter_update
-    # OP_SLOT: scatter_update_scalar
+    "scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: shared_for_add
     # OP_SLOT: swiglu
     # OP_SLOT: zeros_like
@@ -1540,6 +1540,61 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params={"rms_eps": rms_eps},
+        )
+
+    def make_scatter_update_scalar(
+        self,
+        data: torch.Tensor,
+        updates: torch.Tensor,
+        y: torch.Tensor,
+        index: int,
+        layer_id: int = 0,
+        op_name: str = "scatter_update_scalar",
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register a row replacement selected by one scalar index."""
+        del layer_id
+        assert data.ndim == updates.ndim == y.ndim == 2
+        assert data.shape == y.shape
+        assert updates.shape == (1, data.shape[1])
+        assert data.shape[0] > 0 and data.shape[1] > 0
+        assert data.dtype == updates.dtype == y.dtype
+        assert (
+            data.dtype in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.int8,
+                torch.uint8,
+                torch.int32,
+                torch.int64,
+            )
+            or "float8_e4m3" in str(data.dtype)
+            or "float8_e8m0" in str(data.dtype)
+        ), f"unsupported scatter_update_scalar dtype: {data.dtype}"
+        assert data.device == updates.device == y.device
+        assert data.is_contiguous() and updates.is_contiguous() and y.is_contiguous()
+
+        index = int(index)
+        rows = int(data.shape[0])
+        if not -rows <= index < rows:
+            raise ValueError(
+                f"scatter_update_scalar index {index} is out of range for "
+                f"{rows} rows; expected [-{rows}, {rows - 1}]"
+            )
+        return self._register_op(
+            "scatter_update_scalar",
+            [[data, updates], [y]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS, "BLOCK_N": BLOCK_N},
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"index": index},
         )
 
     def make_swiglu_group_quant(
