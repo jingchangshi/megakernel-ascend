@@ -146,7 +146,7 @@ _OP_KERNEL_TYPE = {
     "matmul_transpose": _BLADE_KERNEL_TYPE["aic"],
     # OP_SLOT: moe_gating_topk
     # OP_SLOT: moe_init_routing
-    # OP_SLOT: moe_sort_expertidx_and_token_count
+    "moe_sort_expertidx_and_token_count": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: quant_lightning_indexer
     # OP_SLOT: rms_norm
     "rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
@@ -2723,6 +2723,83 @@ class ModelBuilder:
                 "round_routed_before_skip": int(round_routed_before_skip),
                 "moe_scale": float(moe_scale),
             },
+        )
+
+    def make_moe_sort_expertidx_and_token_count(
+        self,
+        expert_idx: torch.Tensor,
+        sort_expert_and_token_count: torch.Tensor,
+        source_row_to_dst: torch.Tensor,
+        expert_tokens_count: torch.Tensor,
+        active_experts: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register MoE routing sort + token-count metadata (one tile).
+
+        ``expert_idx`` is int32[tokens, top_k] (token-major; the runtime
+        args are N = tokens*top_k, TOP_K = top_k and the v1 full-space
+        expert shard expertStart=0 / expertEnd=256 -- the AscendC ``n``
+        / ``k`` / ``expertStart`` / ``expertEnd`` tiling fields -- plus
+        the reserved single-core VBS work split). The
+        five-slot ABI mirrors AscendC
+        moe_init_routing_v2: ``sort_expert_and_token_count``
+        (int32[>= Align(N,4)*2 + Align(actualExpertNum,4) + 1]) is both
+        the sorted-ids output (segment [0, N)) and the workspace --
+        token-major dst->src row map at [Align(N,4), 2*Align(N,4)),
+        expert_total_count = N at Align(N,4)*2 +
+        Align(actualExpertNum,4). ``source_row_to_dst`` (int32[N]) is the
+        K-major map: the sorted slot of element (token, k) at k*tokens +
+        token (AscendC sourceRowGm). The expert space is the fixed
+        tiling constant expertStart=0 / expertEnd=256 (actualExpertNum =
+        expertNum = 256): ``expert_tokens_count``/``active_experts``
+        shapes must match the 256-wide space, never define it.
+        Downstream consumers of the sorted ids can pass
+        ``sort_expert_and_token_count[:N]`` (a contiguous prefix view).
+        """
+        n = expert_idx.numel()
+        e = expert_tokens_count.numel()
+        assert expert_idx.ndim == 2, (
+            "moe_sort_expertidx_and_token_count requires expert_idx as "
+            "int32[tokens, top_k]")
+        assert expert_idx.dtype == torch.int32
+        assert sort_expert_and_token_count.dtype == torch.int32
+        assert source_row_to_dst.dtype == torch.int32
+        assert expert_tokens_count.dtype == torch.int64
+        assert active_experts.dtype == torch.int32
+        assert source_row_to_dst.numel() == n
+        # The expert space is the fixed tiling constant expertStart=0 /
+        # expertEnd=256 (the AscendC tiling fields), not a shape choice.
+        assert e == 256, (
+            "moe_sort_expertidx_and_token_count fixes the expert space at "
+            f"256 (expertEnd - expertStart), got {e}")
+        assert active_experts.numel() == e + 1
+        ws_min = ((n + 3) // 4 * 4) * 2 + ((e + 3) // 4 * 4) + 1
+        assert sort_expert_and_token_count.numel() >= ws_min, (
+            f"moe_sort_expertidx_and_token_count needs >= {ws_min} int32 "
+            f"elements (Align(N,4)*2 + Align(actualExpertNum,4) + 1), got "
+            f"{sort_expert_and_token_count.numel()}")
+        # The sort is a whole-array op: contiguous layout on one NPU.
+        assert expert_idx.is_contiguous() \
+            and sort_expert_and_token_count.is_contiguous() \
+            and source_row_to_dst.is_contiguous() \
+            and expert_tokens_count.is_contiguous() \
+            and active_experts.is_contiguous(), (
+            "moe_sort_expertidx_and_token_count requires contiguous tensors")
+        _assert_same_npu(
+            "moe_sort_expertidx_and_token_count",
+            (expert_idx, sort_expert_and_token_count, source_row_to_dst,
+             expert_tokens_count, active_experts))
+        return self._register_op(
+            "moe_sort_expertidx_and_token_count",
+            [[expert_idx],
+             [sort_expert_and_token_count, source_row_to_dst,
+              expert_tokens_count, active_experts]],
+            tiling=tiling,
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
     def make_matmul_lmhead(
