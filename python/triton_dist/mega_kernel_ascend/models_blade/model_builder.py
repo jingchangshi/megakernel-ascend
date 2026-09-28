@@ -111,6 +111,7 @@ _OP_KERNEL_TYPE = {
     "matmul": _BLADE_KERNEL_TYPE["aic"],
     "matmul_colmajor": _BLADE_KERNEL_TYPE["aic"],
     "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
+    "matmul_rope": _BLADE_KERNEL_TYPE["mix"],
     "select_v2": _BLADE_KERNEL_TYPE["aiv"],
     # Planned operator slots: replace only the matching comment after the
     # implementation determines its actual op_type and dispatch engine.
@@ -1861,6 +1862,50 @@ class ModelBuilder:
             configs=configs,
         )
 
+    def make_matmul_rope(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        sin: torch.Tensor,
+        cos: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,
+        BLOCK_SIZE_N: Optional[int] = None,
+        BLOCK_SIZE_K: Optional[int] = None,
+        BLOCK_ROPE: Optional[int] = None,
+        TILE_M: Optional[int] = None,
+        TILE_HEADS: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register ``Y = matmul_qc(X_qc, W) || rope(X_qr)``.
+
+        Shapes follow the Ascend-C operator exactly: X is BF16
+        ``[M, H*(K+R)]``, W is ``[H, K, N]``, Sin/Cos are ``[M, R]``,
+        and Y is ``[M, H, N+R]``.  X is converted to BF16 by the producer;
+        the Cube matmul consumes it directly.
+        The operator tiling spec owns semantic validation so this wrapper and
+        the generic :meth:`make_op` entry accept and reject the same tensors.
+        """
+        return self._register_op(
+            "matmul_rope",
+            [[x, weight, sin, cos], [output]],
+            wire_op_name="matmul_rope",
+            tiling=tiling,
+            tiling_fields={
+                "BLOCK_SIZE_M": BLOCK_SIZE_M,
+                "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                "BLOCK_ROPE": BLOCK_ROPE,
+                "TILE_M": TILE_M,
+                "TILE_HEADS": TILE_HEADS,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
     def build_lm_head(
         self,
         mlp_output: torch.Tensor,
@@ -2137,7 +2182,8 @@ class ModelBuilder:
             sig = {"ctxData": "i64"}
             compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
                                       target=mega_target(),
-                                      options={'disable_auto_inject_block_sync': True, 'debug': True})
+                                      options={'disable_auto_inject_block_sync': True,
+                                               'debug': True})
         finally:
             # The generated DSL is already returned as a string and lives on in
             # ``self._dsl_src``; the file existed only so importlib could load

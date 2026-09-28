@@ -9,6 +9,7 @@ from .equal import equal_scalar_1d_compute
 from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
 from .gather_v2 import gather_v2_compute
 from .matmul import matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute
+from .matmul_rope import matmul_rope_compute
 from .norm import add_rms_norm_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
@@ -24,6 +25,7 @@ __all__ = [
     "matmul_colmajor_compute",
     "matmul_compute",
     "matmul_lmhead_compute",
+    "matmul_rope_compute",
     "silu_mul_up_compute",
     "swiglu_group_quant_compute",
     # Replace only the matching slot with the exported compute symbol.
