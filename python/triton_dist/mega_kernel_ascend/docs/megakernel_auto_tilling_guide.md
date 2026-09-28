@@ -335,7 +335,7 @@ row 类算子中，`TILE_ROWS` 是一个 tile 覆盖的外层行数，`BLOCK_M/B
 | `dynamic_mx_quant` | `dynamic_mx_quant.rows` | row 量化：bf16 入 / fp8 出，E8M0 scale 按对（pair-packed `[M, S, 2]`，S=ceil(N/64)），沿最后一维每 32 元素一块 |
 | `dynamic_mx_quant_3d` | `dynamic_mx_quant_3d.experts` | 3D `[E, M, K]` 量化，coarse tile 覆盖整数个 expert，scale 布局 `[E, M, S, 2]` |
 | `Matmul`, `matmulA5` | `matmul.mn.kn` | B 为 `[K, N]`，MN tile-id 分解 |
-| `linear`, `qkv_proj`, `o_proj` | `matmul.mn.nk` | weight 为 `[N, K]`，MN tile-id 分解 |
+| `matmul_colmajor`, `qkv_proj`, `o_proj` | `matmul.mn.nk` | weight 为 `[N, K]`，MN tile-id 分解 |
 | `mlp_fc1` | `matmul.mn.nk.fc1` | FC1 专用 compiled block，weight 为 `[N, K]` |
 | `mlp_fc2` | `matmul.mn.nk.fc2` | FC2 专用 compiled block，weight 为 `[N, K]` |
 | `matmul_lmhead` | `matmul.n.kn` | B 为 `[K, N]`，只沿 N 切分 |

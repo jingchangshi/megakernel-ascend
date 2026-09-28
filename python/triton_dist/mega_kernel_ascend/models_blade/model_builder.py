@@ -109,7 +109,7 @@ _OP_KERNEL_TYPE = {
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
     "matmul": _BLADE_KERNEL_TYPE["aic"],
-    "linear": _BLADE_KERNEL_TYPE["aic"],
+    "matmul_colmajor": _BLADE_KERNEL_TYPE["aic"],
     "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
     "select_v2": _BLADE_KERNEL_TYPE["aiv"],
     # Planned operator slots: replace only the matching comment after the
@@ -1401,7 +1401,7 @@ class ModelBuilder:
             configs=configs,
         )
 
-    def make_linear(
+    def make_matmul_colmajor(
         self,
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -1422,7 +1422,7 @@ class ModelBuilder:
         N, wK = weight.shape
         assert K == wK and output.shape == (M, N)
         return self._register_op(
-            "linear",
+            "matmul_colmajor",
             [[input, weight], [output]],
             wire_op_name=self._default_matmul_wire_name(),
             tiling=tiling,
@@ -1433,6 +1433,11 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
         )
+
+    # Keep the old Python convenience method as a source-compatible alias;
+    # the registered/operator name and generated compute are matmul_colmajor.
+    def make_linear(self, *args, **kwargs) -> int:
+        return self.make_matmul_colmajor(*args, **kwargs)
 
     def _make_fc(
         self,

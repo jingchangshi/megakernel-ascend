@@ -67,7 +67,7 @@ def main():
     assert "if op_id == 0:" in src
     assert "elif op_id == 1:" in src
     assert "elif op_id == 2:" in src
-    assert src.count("linear_compute(") == 2
+    assert src.count("matmul_colmajor_compute(") == 2
     assert src.count("silu_mul_up_compute(") == 1
     print("[OK] uni API mlp compile: fc1 -> silu_mul_up -> fc2 (op_id 0/1/2)")
 
