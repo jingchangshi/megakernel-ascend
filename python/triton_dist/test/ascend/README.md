@@ -136,7 +136,7 @@ torchrun --standalone --nproc_per_node=2 \
 
 ## Script Overview
 
-The table lists the current 18 operator entry points. `prof.py` is a shared helper and notan operator entry point.
+The table lists the current 19 operator entry points. `prof.py` is a shared helper and not an operator entry point.
 
 | Script | Operator | Notes |
 | --- | --- | --- |
@@ -146,6 +146,7 @@ The table lists the current 18 operator entry points. `prof.py` is a shared help
 | `alltoallv-gmm.py` | MTE AllToAllV-GMM | One shape from `TRITON_M/K/N`; separate first-warmup timing |
 | `gemm-allreduce-oneshot-notify.py` | GEMM fused with AllReduce using MTE and notify/wait synchronization | Single fixed shape; resets `C` and `signal_mem` |
 | `gemm-allreduce-oneshot.py` | GEMM fused with one-shot AllReduce using MTE | Single fixed shape; `prepare=C.zero_` |
+| `gemm-allreduce-udma.py` | GEMM fused with AllReduce using UDMA | BF16; reads M/K/N from `allgather-gemm-case.csv` and tuned overrides from `gemm-allreduce-udma-config.csv`; selects one-shot or Owner-RSAG by shape |
 | `gemm-reduce-scatter-udma.py` | GEMM fused with ReduceScatter using UDMA | Single fixed shape; normalized-error verification |
 | `gemm-reduce-scatter.py` | GEMM fused with ReduceScatter using MTE | Single fixed shape; `prepare=C.zero_` |
 | `moe-combine-udma.py` | UDMA MoE Combine | Full-recipe timing; per-iteration maximum across ranks; MoE parameter sweep |

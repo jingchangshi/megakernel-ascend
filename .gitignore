@@ -84,6 +84,7 @@ tmp*
 .cursor
 *.csv
 !python/triton_dist/test/ascend/allgather-gemm-case.csv
+!python/triton_dist/test/ascend/gemm-allreduce-udma-config.csv
 
 # Sphinx build output for the Ascend docs
 docs_ascend/_build/
