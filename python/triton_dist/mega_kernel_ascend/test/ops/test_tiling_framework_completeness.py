@@ -156,7 +156,7 @@ def _problem_for(spec):
         outputs=outputs,
         hardware=hardware,
         intended_block_dim=28,
-        semantic_attrs={"test_marker": 7},
+        semantic_attrs=attrs if spec.key == "equal.1d" else {"test_marker": 7},
     )
 
 
@@ -299,6 +299,15 @@ def test_runtime_derivation_matches_each_contract_family():
             # TILE_ROWS = TILE_EXPERTS * M = 32.
             expected_args = {"M": 64, "N": 6144, "TILE_ROWS": 32}
             expected_tilecnt = 2
+        elif key == "equal.1d":
+            request = TilingRequest(tile_geometry={"BLOCK_SIZE": 32})
+            expected_args = {
+                "SCALAR_VALUE": 3,
+                "NUM_ELEMENT": 769,
+                "BLOCK_SIZE": 32,
+                "NUM_CORE": 25,
+            }
+            expected_tilecnt = 25
         elif key == "matmul.n.kn":
             request = TilingRequest(tile_geometry={"TILE_N": 256})
             expected_args = {

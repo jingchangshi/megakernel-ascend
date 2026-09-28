@@ -7,7 +7,9 @@
 # they are the same kernel family.
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.matmul import linear_compute, matmul_compute, matmul_lmhead_compute
+from ...kernels.matmul import (
+    matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute,
+)
 
 def _codegen_matmul(task: OpTask, compute_name: str) -> str:
     """Emit a matmul call; shape and outer geometry arrive in ``args``."""
@@ -19,8 +21,8 @@ def _codegen_matmul(task: OpTask, compute_name: str) -> str:
 """
 
 
-def codegen_linear(task: OpTask) -> str:
-    return _codegen_matmul(task, "linear_compute")
+def codegen_matmul_colmajor(task: OpTask) -> str:
+    return _codegen_matmul(task, "matmul_colmajor_compute")
 
 
 def codegen_matmul(task: OpTask) -> str:
@@ -28,50 +30,50 @@ def codegen_matmul(task: OpTask) -> str:
 
 
 def codegen_mlp_fc1(task: OpTask) -> str:
-    return codegen_linear(task)
+    return codegen_matmul_colmajor(task)
 
 
 def codegen_mlp_fc2(task: OpTask) -> str:
-    return codegen_linear(task)
+    return codegen_matmul_colmajor(task)
 
 
 def codegen_qkv_proj(task: OpTask) -> str:
-    return codegen_linear(task)
+    return codegen_matmul_colmajor(task)
 
 
 def codegen_o_proj(task: OpTask) -> str:
-    return codegen_linear(task)
+    return codegen_matmul_colmajor(task)
 
 
 def codegen_matmul_lmhead(task: OpTask) -> str:
     return _codegen_matmul(task, "matmul_lmhead_compute")
 
 
-registry.register_op(op_type="linear", compute=linear_compute,
-                     codegen_func=codegen_linear, wire_op_name="Matmul",
+registry.register_op(op_type="matmul_colmajor", compute=matmul_colmajor_compute,
+                     codegen_func=codegen_matmul_colmajor, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk",
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="mlp_fc1", compute=linear_compute,
+registry.register_op(op_type="mlp_fc1", compute=matmul_colmajor_compute,
                      codegen_func=codegen_mlp_fc1, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk.fc1",
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="mlp_fc2", compute=linear_compute,
+registry.register_op(op_type="mlp_fc2", compute=matmul_colmajor_compute,
                      codegen_func=codegen_mlp_fc2, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk.fc2",
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="qkv_proj", compute=linear_compute,
+registry.register_op(op_type="qkv_proj", compute=matmul_colmajor_compute,
                      codegen_func=codegen_qkv_proj, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk",
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({1})))
 
-registry.register_op(op_type="o_proj", compute=linear_compute,
+registry.register_op(op_type="o_proj", compute=matmul_colmajor_compute,
                      codegen_func=codegen_o_proj, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk",
                      io_policy=OpIOPolicy(

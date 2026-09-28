@@ -83,7 +83,7 @@ python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul --enable_runti
 
 ### 用例在做什么
 
-1. `declare_tensor` + 两次 `make_matmul`（执行走 `linear`，导出 OpGraph 为 `Matmul`）。
+1. `declare_tensor` + 两次 `make_matmul`（执行走 `matmul_compute`，导出 OpGraph 为 `Matmul`）。
 2. `build_opgraph()` 与 `two_matmul_opgraph.expected.bin` **字节一致**。
 3. `compile()` → `run()` × 30，与 `torch.matmul` 链式结果对比（`atol=0, rtol=0`）。
 
