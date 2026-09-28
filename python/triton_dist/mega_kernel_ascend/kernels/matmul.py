@@ -56,7 +56,7 @@ def matmul_compute(
 
 
 @triton.jit
-def linear_compute(
+def matmul_colmajor_compute(
     ios,
     args,
     tileid,
@@ -65,7 +65,7 @@ def linear_compute(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    """One tile of A[M,K] @ W[N,K].T, matching the TD linear kernel."""
+    """One tile of A[M,K] @ W[N,K].T with column-major weights."""
     with al.scope(core_mode="cube"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
