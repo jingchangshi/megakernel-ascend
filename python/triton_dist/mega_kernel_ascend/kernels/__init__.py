@@ -14,6 +14,7 @@ from .norm import add_rms_norm_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
 from .reduction import arg_max_v2_compute, cumsum_compute
+from .scatter_update import scatter_update_compute
 from .scatter_update_scalar import scatter_update_scalar_compute
 
 __all__ = [
@@ -63,7 +64,7 @@ __all__ = [
     # OP_SLOT: rms_norm
     # OP_SLOT: rms_norm_dynamic_mxfp8
     # OP_SLOT: rms_norm_rope_scatter
-    # OP_SLOT: scatter_update
+    "scatter_update_compute",
     "scatter_update_scalar_compute",
     # OP_SLOT: shared_for_add
     # OP_SLOT: swiglu
