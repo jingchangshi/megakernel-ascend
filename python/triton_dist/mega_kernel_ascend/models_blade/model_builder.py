@@ -146,7 +146,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: rms_norm
     # OP_SLOT: rms_norm_dynamic_mxfp8
     # OP_SLOT: rms_norm_rope_scatter
-    # OP_SLOT: scatter_update
+    "scatter_update": _BLADE_KERNEL_TYPE["aiv"],
     "scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: shared_for_add
     # OP_SLOT: swiglu
@@ -1815,6 +1815,37 @@ class ModelBuilder:
                 "BLOCK_M": BLOCK_M,
                 "BLOCK_N": BLOCK_N,
             },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_scatter_update(
+        self,
+        data: torch.Tensor,
+        indices: torch.Tensor,
+        updates: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Update unique rows of ``data`` in place from ``updates``."""
+        del layer_id
+        assert data.ndim == 2 and updates.ndim == 2
+        assert indices.ndim == 2 and indices.shape == (updates.shape[0], 1)
+        assert updates.shape[1] == data.shape[1]
+        assert indices.dtype == torch.int32
+        assert data.dtype == updates.dtype == torch.bfloat16
+        assert data.is_contiguous() and indices.is_contiguous() and updates.is_contiguous()
+        assert data.device == indices.device == updates.device, (
+            f"data, indices and updates must be on the same device, "
+            f"got {data.device}, {indices.device} and {updates.device}")
+        return self._register_op(
+            "scatter_update",
+            [[data, indices, updates], [data]],
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
             tiling_options=tiling_options,
             configs=configs,
         )
