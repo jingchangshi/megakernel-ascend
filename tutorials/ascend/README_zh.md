@@ -66,6 +66,7 @@ shape 遍历参数（选择要跑的 case，教程和 perf 脚本通用）：
 | `gemm-reduce-scatter-udma.py` | 基于 UDMA 的 GEMM 与 ReduceScatter 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-reduce-scatter-udma.py` |
 | `gemm-allreduce-oneshot.py` | 基于 MTE 的 GEMM 与 one-shot AllReduce 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-oneshot.py` |
 | `gemm-allreduce-oneshot-notify.py` | 采用 MTE 和 notify/wait 同步机制的 GEMM 与 AllReduce 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-oneshot-notify.py` |
+| `gemm-allreduce-udma.py` | 基于 UDMA 的 GEMM 与 AllReduce 融合算子 | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-udma.py` |
 
 下面以 GEMM 与 ReduceScatter 融合算子为例，给出完整的启动命令：
 

@@ -138,7 +138,7 @@ torchrun --standalone --nproc_per_node=2 \
 
 ## 脚本总览
 
-下表列出当前 18 个算子入口。`prof.py` 是公共辅助模块.
+下表列出当前 19 个算子入口。`prof.py` 是公共辅助模块。
 
 | 脚本 | 算子 | 备注 |
 | --- | --- | --- |
@@ -148,6 +148,7 @@ torchrun --standalone --nproc_per_node=2 \
 | `alltoallv-gmm.py` | MTE AllToAllV-GMM | 通过 `TRITON_M/K/N` 配置单个 shape；单独报告首次预热耗时 |
 | `gemm-allreduce-oneshot-notify.py` | 采用 MTE 和 notify/wait 同步机制的 GEMM 与 AllReduce 融合算子 | 单个固定 shape；重置 `C` 和 `signal_mem` |
 | `gemm-allreduce-oneshot.py` | 基于 MTE 的 GEMM 与 one-shot AllReduce 融合算子 | 单个固定 shape；`prepare=C.zero_` |
+| `gemm-allreduce-udma.py` | 基于 UDMA 的 GEMM 与 AllReduce 融合算子 | BF16；从 `allgather-gemm-case.csv` 读取 M/K/N，从 `gemm-allreduce-udma-config.csv` 读取调优配置；根据 shape 选择 one-shot 或 Owner-RSAG |
 | `gemm-reduce-scatter-udma.py` | 基于 UDMA 的 GEMM 与 ReduceScatter 融合算子 | 单个固定 shape；归一化误差校验 |
 | `gemm-reduce-scatter.py` | 基于 MTE 的 GEMM 与 ReduceScatter 融合算子 | 单个固定 shape；`prepare=C.zero_` |
 | `moe-combine-udma.py` | UDMA MoE Combine | 完整计算流程计时；每轮取各 rank 最大耗时；MoE 参数扫描 |

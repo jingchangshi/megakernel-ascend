@@ -66,6 +66,7 @@ These examples use fixed matrix sizes (the code defaults to `M=N=K=4096`, FP16) 
 | `gemm-reduce-scatter-udma.py` | GEMM fused with ReduceScatter using UDMA | `torchrun <torchrun_args> tutorials/ascend/gemm-reduce-scatter-udma.py` |
 | `gemm-allreduce-oneshot.py` | GEMM fused with one-shot AllReduce using MTE | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-oneshot.py` |
 | `gemm-allreduce-oneshot-notify.py` | GEMM fused with AllReduce using MTE and notify/wait synchronization | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-oneshot-notify.py` |
+| `gemm-allreduce-udma.py` | GEMM fused with AllReduce using UDMA | `torchrun <torchrun_args> tutorials/ascend/gemm-allreduce-udma.py` |
 
 The following is a complete launch command for the GEMM and ReduceScatter fused operator:
 
