@@ -104,6 +104,7 @@ _OP_KERNEL_TYPE = {
     "add": _BLADE_KERNEL_TYPE["aiv"],
     "add_1d": _BLADE_KERNEL_TYPE["aiv"],
     "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
+    "layer_norm_v4": _BLADE_KERNEL_TYPE["aiv"],
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
@@ -124,7 +125,7 @@ _OP_KERNEL_TYPE = {
     "dynamic_mx_quant": _BLADE_KERNEL_TYPE["aiv"],
     "dynamic_mx_quant_3d": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: dynamic_quant_v2
-    # OP_SLOT: gather_v2
+    "gather_v2": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: grouped_matmul_w4a8
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
     # OP_SLOT: index
@@ -1144,6 +1145,37 @@ class ModelBuilder:
         return self._register_op(
             "select_v2",
             [[cond, true_val, false_val], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_gather_v2(
+        self,
+        weight: torch.Tensor,
+        indices: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Gather weight[V, N] rows into output[M, N] using indices[M].
+
+        Weight/output support BF16, FP16, and FP32; indices support int32 and int64.
+        The caller must supply indices in [0, V); values are not bounds-checked.
+        """
+        return self._register_op(
+            "gather_v2",
+            [[weight, indices], [output]],
             tiling=tiling,
             tiling_fields={
                 "TILE_ROWS": TILE_ROWS,
