@@ -140,6 +140,7 @@ The table lists the current 19 operator entry points. `prof.py` is a shared help
 
 | Script | Operator | Notes |
 | --- | --- | --- |
+| `all-to-all-single-2d.py` | UDMA All-to-All-Single 2D | 288 matrix cases cover (M, N, dtype, split_pattern) combinations |
 | `allgather-gemm.py` | AllGather fused with GEMM using MTE | Single fixed shape |
 | `allgather-gemm-udma.py` | AllGather fused with GEMM using UDMA | Reads and iterates over M/K/N combinations from  `allgather-gemm-case.csv`. |
 | `alltoallv-gmm-udma.py` | UDMA AllToAllV-GMM | One shape from `TRITON_M/K/N`; HCCL reference before UDMA, TCPStore synchronization afterwards |

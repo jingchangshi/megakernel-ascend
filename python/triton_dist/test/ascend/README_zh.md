@@ -142,6 +142,7 @@ torchrun --standalone --nproc_per_node=2 \
 
 | 脚本 | 算子 | 备注 |
 | --- | --- | --- |
+| `all-to-all-single-2d.py` | UDMA All-to-All-Single 2D | 288 矩阵 case 覆盖 (M, N, dtype, split_pattern) 组合 |
 | `allgather-gemm.py` | 基于 MTE 的 AllGather 与 GEMM 融合算子 | 单个固定 shape |
 | `allgather-gemm-udma.py` | 基于 UDMA 的 AllGather 与 GEMM 融合算子 | 从同目录 `allgather-gemm-udma.csv`读取并遍历M/K/N组合 |
 | `alltoallv-gmm-udma.py` | UDMA AllToAllV-GMM | 通过 `TRITON_M/K/N` 配置单个 shape；UDMA 初始化前执行 HCCL 参考计算，之后通过 TCPStore 同步 |
