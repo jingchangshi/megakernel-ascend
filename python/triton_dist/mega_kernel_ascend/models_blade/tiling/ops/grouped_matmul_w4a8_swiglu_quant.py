@@ -1,0 +1,233 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""MX W4A8 SwiGLU quant ABI and workers over grouped output blocks."""
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass
+from types import MappingProxyType
+
+import torch
+
+from ..types import (
+    PackedLayout,
+    ResourceEstimate,
+    RuntimeTiling,
+    TileFootprint,
+    TilingContract,
+    WorkEstimate,
+    cdiv,
+)
+from ._base import FixedInnerBlockSpec
+
+
+_OP = "grouped_matmul_w4a8_swiglu_quant"
+
+
+@dataclass(frozen=True)
+class _GroupedArgsLayout(PackedLayout):
+    """Match PR302's four uint64 grouped-matmul arguments."""
+
+    @property
+    def size(self):
+        return struct.calcsize("<4Q")
+
+    def pack(self, args):
+        if set(args) != set(self.fields):
+            raise ValueError(f"{_OP} runtime args must be exactly {self.fields}")
+        return struct.pack("<4Q", *(int(args[name]) for name in self.fields))
+
+
+@dataclass(frozen=True)
+class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
+    """Schedule repeated workers without reading device-resident row counts.
+
+    Every worker may visit any expert. Group counts define the actual row
+    ranges at runtime, so dependency footprints conservatively cover complete
+    tensors. ``BLOCK_SIZE_N`` covers each gate/up half of the projection.
+    """
+
+    key = "grouped_matmul_w4a8_swiglu_quant.workers"
+    policy_version = "v1"
+    engine = "aic"
+    contract = TilingContract(
+        packed_layout=_GroupedArgsLayout(("M", "N", "K", "numGroups")),
+        inner_block_fields=frozenset({
+            "BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K",
+        }),
+        tile_geometry_fields=frozenset(),
+    )
+    fixed_inner_block = MappingProxyType({
+        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128,
+    })
+    default_configs = ()
+    buffer_depths = MappingProxyType({
+        "l1": 2, "l0a": 2, "l0b": 2, "l0c": 2, "ub": 1,
+    })
+
+    def _shape(self, problem):
+        if len(problem.inputs) != 5 or len(problem.outputs) != 2:
+            raise ValueError(
+                f"{_OP} expects X, weight, group_counts, scale_a, scale_b "
+                "and outputs Y, Y_scale")
+        if problem.semantic_attrs:
+            raise ValueError(f"{_OP} has no semantic attributes")
+        x, weight, counts, scale_a, scale_b = problem.inputs
+        y, y_scale = problem.outputs
+        if (
+            x.ndim not in (2, 3) or weight.ndim != 5
+            or counts.ndim != 1 or y.ndim != 2
+        ):
+            raise ValueError(
+                f"{_OP} expects 2D/3D X, 5D Weight4BitnZ bytes, "
+                "1D group_counts and 2D Y")
+
+        tensors = (
+            ("X", x), ("weight", weight), ("group_counts", counts),
+            ("scale_a", scale_a), ("scale_b", scale_b),
+            ("Y", y), ("Y_scale", y_scale),
+        )
+        for name, tensor in tensors:
+            if not tensor.is_contiguous():
+                raise ValueError(
+                    f"{_OP} {name} must be contiguous; the kernel uses "
+                    "linear offsets")
+        if any(tensor.device != x.device for _, tensor in tensors):
+            raise ValueError(
+                f"{_OP} all inputs and outputs must share the same device")
+
+        raw_bytes = (torch.uint8, torch.int8)
+        fp8_dtypes = (torch.float8_e4m3fn, *raw_bytes)
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        scale_dtypes = raw_bytes + ((e8m0,) if e8m0 is not None else ())
+        dtype_contracts = (
+            ("X", x, fp8_dtypes, "E4M3/raw bytes"),
+            ("weight", weight, raw_bytes, "raw bytes"),
+            ("group_counts", counts, (torch.int64,), "INT64"),
+            ("scale_a", scale_a, scale_dtypes, "E8M0/raw bytes"),
+            ("scale_b", scale_b, scale_dtypes, "E8M0/raw bytes"),
+            ("Y", y, fp8_dtypes, "E4M3/raw bytes"),
+            ("Y_scale", y_scale, scale_dtypes, "E8M0/raw bytes"),
+        )
+        for name, tensor, allowed, expected in dtype_contracts:
+            if tensor.dtype not in allowed:
+                raise ValueError(
+                    f"{_OP} {name} must have dtype {expected}, got {tensor.dtype}")
+
+        m = math.prod(int(dim) for dim in x.shape[:-1])
+        k = int(x.shape[-1])
+        groups, k_blocks, n_blocks, inner_n, packed_k = map(int, weight.shape)
+        n = n_blocks * 16
+        if any(dim <= 0 or dim > 2**32 - 1 for dim in (m, n, k, groups)):
+            raise ValueError(f"{_OP} requires positive uint32 dimensions")
+        if groups > 65535:
+            raise ValueError(f"{_OP} supports at most 65535 groups")
+        if k % 32 or (k_blocks, inner_n, packed_k) != (k // 32, 16, 16):
+            raise ValueError(
+                f"{_OP} Weight4BitnZ bytes must have shape "
+                "[G,K/32,N/16,16,16] with K divisible by 32")
+        if n % 32:
+            raise ValueError(f"{_OP} full matmul N must be divisible by 32")
+        if tuple(counts.shape) != (groups,):
+            raise ValueError(f"{_OP} group_counts must have shape [G]")
+        half_n = n // 2
+        if tuple(y.shape) != (m, half_n):
+            raise ValueError(f"{_OP} Y must have shape [flattened_X_rows,N/2]")
+
+        # E8M0 storage pads the number of MX32 groups to an even count.
+        k_pairs = cdiv(k, 64)
+        if tuple(scale_a.shape) not in ((m, k_pairs, 2), (m, k_pairs * 2)):
+            raise ValueError(
+                f"{_OP} scale_a must have shape [M,ceil(K/64),2] "
+                "or flattened pairs")
+        if tuple(scale_b.shape) not in (
+            (groups, n, k_pairs, 2), (groups, n, k_pairs * 2),
+        ):
+            raise ValueError(
+                f"{_OP} scale_b must have shape [G,N,ceil(K/64),2] "
+                "or flattened pairs")
+        n_pairs = cdiv(half_n, 64)
+        if tuple(y_scale.shape) not in ((m, n_pairs, 2), (m, n_pairs * 2)):
+            raise ValueError(
+                f"{_OP} Y_scale must have shape [M,ceil((N/2)/64),2] "
+                "or flattened pairs")
+
+        # Contiguous tensors occupy one byte interval; data_ptr() includes
+        # the view's storage offset. Sharing storage is allowed when the
+        # intervals are disjoint. Meta tensors have no physical addresses.
+        if x.device.type != "meta":
+            ranges = []
+            for name, tensor in tensors:
+                start = tensor.data_ptr()
+                end = start + tensor.numel() * tensor.element_size()
+                ranges.append((name, start, end))
+            for index in range(len(problem.inputs), len(ranges)):
+                name, start, end = ranges[index]
+                for other_name, other_start, other_end in ranges[:index]:
+                    if start < other_end and other_start < end:
+                        raise ValueError(
+                            f"{_OP} {name} must not overlap {other_name}")
+
+        # Nonnegative counts with sum <= M are a runtime input contract. Do
+        # not copy counts to the host or synchronize the device for tiling.
+        return m, n, k, groups
+
+    def _default_geometry(self, problem):
+        self._shape(problem)
+        return {}
+
+    def _geometry_candidates(self, problem, inner_block):
+        del inner_block
+        self._shape(problem)
+        return ({},)
+
+    def resolve(self, problem, selection):
+        del selection
+        m, n, k, groups = self._shape(problem)
+        return RuntimeTiling(
+            args={"M": m, "N": n, "K": k, "numGroups": groups},
+            tilecnt=groups,
+        )
+
+    def estimate_resources(self, problem, inner_block):
+        bm, bn, bk = (
+            int(inner_block[f"BLOCK_SIZE_{axis}"]) for axis in ("M", "N", "K")
+        )
+        return ResourceEstimate(
+            engine=self.engine,
+            l1_bytes=2 * (bm * bk + 2 * bn * bk + (bm + 2 * bn) * (bk // 32)),
+            l0a_bytes=2 * bm * bk,
+            l0b_bytes=2 * bn * bk,
+            l0c_bytes=2 * bm * bn * 4,
+            ub_bytes=bn * bk * 8 + bm * bn * 15 + bm * (bn // 32) * 12,
+            aic_parallelism_limit=(
+                problem.hardware.aic_count if problem.hardware else None),
+        )
+
+    def estimate_work(self, problem, selection, runtime):
+        m, n, k, groups = self._shape(problem)
+        bm, bn, bk = (
+            int(selection.inner_block[f"BLOCK_SIZE_{axis}"])
+            for axis in ("M", "N", "K")
+        )
+        # This capacity-based bound does not inspect the device counts. Each
+        # nonempty group can add at most BM-1 padded rows.
+        padded_m = m + min(m, groups) * (bm - 1)
+        padded_half = cdiv(n // 2, bn) * bn
+        padded_k = cdiv(k, bk) * bk
+        logical = m * (n * k + n // 2)
+        executed = padded_m * padded_half * (2 * padded_k + 1)
+        return WorkEstimate(
+            logical_work=logical,
+            executed_work=executed,
+            padding=executed - logical,
+            tile_volume=cdiv(executed, runtime.tilecnt),
+        )
+
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        del resolved, tile_id, role, index
+        return TileFootprint.whole(tensor)
+
+
+GROUPED_MATMUL_W4A8_SWIGLU_QUANT = GroupedMatmulW4A8SwigluQuantSpec()
+TILING_SPECS = (GROUPED_MATMUL_W4A8_SWIGLU_QUANT,)
