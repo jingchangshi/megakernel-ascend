@@ -140,7 +140,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: rms_norm_rope_scatter
     "scatter_update": _BLADE_KERNEL_TYPE["aiv"],
     "scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: shared_for_add
+    "shared_for_add": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: swiglu
     # OP_SLOT: zeros_like
 }
@@ -1111,6 +1111,50 @@ class ModelBuilder:
             wire_op_name=op_name,
             tiling=tiling,
             tiling_fields={"TILE_ROWS": TILE_ROWS},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_shared_for_add(
+        self,
+        lhs: torch.Tensor,
+        shared: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Add a shared/persistent operand: output = lhs + shared.
+
+        Same BF16 row-tiled math as ``make_add``. ``shared`` is marked Persistent
+        and has a whole-tensor tile footprint so every tile depends on the full
+        shared buffer (shared-expert or residual).
+        """
+        del layer_id
+        assert lhs.shape == shared.shape == output.shape
+        assert lhs.dtype == shared.dtype == output.dtype == torch.bfloat16
+        # Kernel addresses lhs/shared/output as rows * N + cols, so all three
+        # must be contiguous and on the same device.
+        assert (
+            lhs.is_contiguous() and shared.is_contiguous() and output.is_contiguous()
+        ), "shared_for_add requires contiguous lhs, shared and output"
+        assert lhs.device == shared.device == output.device, (
+            f"lhs, shared and output must be on the same device, "
+            f"got {lhs.device}, {shared.device} and {output.device}"
+        )
+        return self._register_op(
+            "shared_for_add",
+            [[lhs, shared], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
             tiling_options=tiling_options,
             configs=configs,
         )
