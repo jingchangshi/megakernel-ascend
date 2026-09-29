@@ -268,6 +268,62 @@ class MatmulNSpec(MatmulMNSpec):
             (0, int(tile_id) * tile_n), (shape[0], tile_n))
 
 
+@dataclass(frozen=True)
+class MatmulF32Bf16Spec(MatmulMNSpec):
+    """MN matmul with FP32 inputs and BF16 output."""
+
+    def _validate_problem(self, problem):
+        """Validate the dtype contract before deriving runtime values."""
+        if len(problem.inputs) != 2:
+            raise ValueError(
+                f"{self.key} expects exactly two inputs (A and B), "
+                f"got {len(problem.inputs)}")
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        if m <= 0 or n <= 0 or k <= 0:
+            raise ValueError(
+                f"{self.key} requires positive M, N, and K, "
+                f"got M={m}, N={n}, K={k}")
+        if len(problem.outputs) != 1:
+            raise ValueError(f"{self.key} expects one output tensor")
+        output = problem.outputs[0]
+        if tuple(int(x) for x in output.shape) != (m, n):
+            raise ValueError(
+                f"{self.key} expects output {(m, n)}, got {tuple(output.shape)}")
+        expected = (("A", problem.inputs[0], "float32"),
+                    ("B", problem.inputs[1], "float32"),
+                    ("output", output, "bfloat16"))
+        for name, tensor, dtype in expected:
+            actual = str(getattr(tensor, "dtype", "")).lower()
+            if dtype not in actual:
+                raise TypeError(
+                    f"{self.key} expects {name} dtype {dtype}, got {actual}")
+            contiguous = getattr(tensor, "is_contiguous", None)
+            if callable(contiguous) and not contiguous():
+                raise ValueError(f"{self.key} requires contiguous {name}")
+
+    def resolve(self, problem, selection):
+        """Validate dtype/layout semantics, then use the shared MN ABI."""
+        self._validate_problem(problem)
+        return super().resolve(problem, selection)
+
+    def estimate_resources(self, problem, inner_block):
+        """Account for FP32 A/B buffers and BF16 output accumulation."""
+        bm = int(inner_block["BLOCK_SIZE_M"])
+        bn = int(inner_block["BLOCK_SIZE_N"])
+        bk = int(inner_block["BLOCK_SIZE_K"])
+        a_bytes = bm * bk * 4
+        b_bytes = bk * bn * 4
+        return ResourceEstimate(
+            engine=self.engine,
+            l1_bytes=(a_bytes + b_bytes) * self.buffer_depths["l1"],
+            l0a_bytes=a_bytes * self.buffer_depths["l0a"],
+            l0b_bytes=b_bytes * self.buffer_depths["l0b"],
+            l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
+            aic_parallelism_limit=(
+                problem.hardware.aic_count if problem.hardware else None),
+        )
+
+
 MATMUL_MN = MatmulMNSpec(
     key="matmul.mn.kn",
     contract=MATMUL_MN_KN_V1,
@@ -276,6 +332,16 @@ MATMUL_MN = MatmulMNSpec(
         "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64,
     },
     default_configs=({"TILE_M": 64, "TILE_N": 128},),
+)
+MATMUL_F32_BF16 = MatmulF32Bf16Spec(
+    key="matmul.f32_bf16.kn",
+    contract=matmul_contract(),
+    weight_layout="kn",
+    fixed_inner_block={
+        "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64,
+    },
+    default_configs=({"TILE_M": 64, "TILE_N": 128},),
+    policy_version="f32_bf16.v2",
 )
 MATMUL_MN_NK = MatmulMNSpec(
     key="matmul.mn.nk",
@@ -316,6 +382,7 @@ MATMUL_N = MatmulNSpec(
 
 TILING_SPECS = (
     MATMUL_MN,
+    MATMUL_F32_BF16,
     MATMUL_MN_NK,
     MATMUL_MN_NK_FC1,
     MATMUL_MN_NK_FC2,

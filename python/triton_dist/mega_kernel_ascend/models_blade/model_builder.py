@@ -60,6 +60,17 @@ from .tiling.selector import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _assert_same_npu(op_name: str, tensors: Sequence[torch.Tensor]) -> None:
+    """Reject host pointers and cross-device tensor registration."""
+    devices = tuple(tensor.device for tensor in tensors)
+    expected = devices[0]
+    assert expected.type == "npu", (
+        f"{op_name} requires all tensors on one NPU, got {devices}")
+    assert all(device == expected for device in devices[1:]), (
+        f"{op_name} requires all tensors on the same NPU, got {devices}")
+
+
 def _pins_every_dimension(user_tiling: TilingRequest, contract) -> bool:
     """Whether every runtime geometry dimension is pinned."""
     return (bool(contract.tile_geometry_fields) and
@@ -125,9 +136,9 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: indexer_rope
     # OP_SLOT: kv_quant_sparse_flash_attention
     # OP_SLOT: matmul_colmajor
-    # OP_SLOT: matmul_f32_bf16
-    # OP_SLOT: matmul_mxfp8
-    # OP_SLOT: matmul_mxfp8_colmajor
+    "matmul_f32_bf16": _BLADE_KERNEL_TYPE["aic"],
+    "matmul_mxfp8": _BLADE_KERNEL_TYPE["aic"],
+    "matmul_mxfp8_colmajor": _BLADE_KERNEL_TYPE["aic"],
     # OP_SLOT: matmul_rope
     # OP_SLOT: matmul_transpose
     # OP_SLOT: moe_finalize_routing_v2
@@ -1465,6 +1476,121 @@ class ModelBuilder:
                         "BLOCK_SIZE_N": BLOCK_SIZE_N,
                         "BLOCK_SIZE_K": BLOCK_SIZE_K,
                         "TILE_M": TILE_M, "TILE_N": TILE_N},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_matmul_f32_bf16(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,
+        BLOCK_SIZE_N: Optional[int] = None,
+        BLOCK_SIZE_K: Optional[int] = None,
+        TILE_M: Optional[int] = None,
+        TILE_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register FP32 A[M,K] @ FP32 B[K,N] -> BF16 C[M,N]."""
+        del layer_id
+        assert a.ndim == b.ndim == output.ndim == 2
+        assert a.dtype == torch.float32
+        assert b.dtype == torch.float32
+        assert output.dtype == torch.bfloat16
+        assert a.shape[1] == b.shape[0]
+        assert output.shape == (a.shape[0], b.shape[1])
+        assert a.is_contiguous() and b.is_contiguous() and output.is_contiguous()
+        _assert_same_npu("matmul_f32_bf16", (a, b, output))
+        return self._register_op(
+            "matmul_f32_bf16",
+            [[a, b], [output]],
+            wire_op_name="matmul_f32_bf16",
+            tiling=tiling,
+            tiling_fields={
+                "BLOCK_SIZE_M": BLOCK_SIZE_M,
+                "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                "TILE_M": TILE_M,
+                "TILE_N": TILE_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_matmul_mxfp8(
+        self,
+        a: torch.Tensor,
+        weight: torch.Tensor,
+        a_scale: torch.Tensor,
+        weight_scale: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,
+        BLOCK_SIZE_N: Optional[int] = None,
+        BLOCK_SIZE_K: Optional[int] = None,
+        TILE_M: Optional[int] = None,
+        TILE_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register A[M,K] times a contiguous logical weight [K,N]."""
+        del layer_id
+        _assert_same_npu(
+            "matmul_mxfp8", (a, weight, a_scale, weight_scale, output))
+        return self._register_op(
+            "matmul_mxfp8",
+            [[a, weight, a_scale, weight_scale], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "BLOCK_SIZE_M": BLOCK_SIZE_M,
+                "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                "TILE_M": TILE_M,
+                "TILE_N": TILE_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_matmul_mxfp8_colmajor(
+        self,
+        a: torch.Tensor,
+        weight: torch.Tensor,
+        a_scale: torch.Tensor,
+        weight_scale: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,
+        BLOCK_SIZE_N: Optional[int] = None,
+        BLOCK_SIZE_K: Optional[int] = None,
+        TILE_M: Optional[int] = None,
+        TILE_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register A[M,K] times model-side contiguous weight [N,K].T."""
+        del layer_id
+        _assert_same_npu(
+            "matmul_mxfp8_colmajor",
+            (a, weight, a_scale, weight_scale, output),
+        )
+        return self._register_op(
+            "matmul_mxfp8_colmajor",
+            [[a, weight, a_scale, weight_scale], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "BLOCK_SIZE_M": BLOCK_SIZE_M,
+                "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                "TILE_M": TILE_M,
+                "TILE_N": TILE_N,
+            },
             tiling_options=tiling_options,
             configs=configs,
         )
