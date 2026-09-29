@@ -56,7 +56,7 @@ __all__ = [
     "dynamic_mx_quant_rows_compute",
     # OP_SLOT: dynamic_quant_v2
     "gather_v2_compute",
-    # OP_SLOT: grouped_matmul_w4a8
+    "grouped_matmul_w4a8_compute",
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
     # OP_SLOT: index
     "index_3d_compute",
