@@ -19,7 +19,7 @@ from .matmul_mxfp8 import (
 )
 from .matmul_rope import matmul_rope_compute
 from .matmul_f32_bf16 import matmul_f32_bf16_compute
-from .norm import add_rms_norm_compute
+from .norm import add_rms_norm_compute, indexer_rope_compute
 from .rms_norm_dynamic_mxfp8 import rms_norm_dynamic_mxfp8_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
@@ -60,7 +60,7 @@ __all__ = [
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
     # OP_SLOT: index
     "index_3d_compute",
-    # OP_SLOT: indexer_rope
+    "indexer_rope_compute",
     # OP_SLOT: kv_quant_sparse_flash_attention
     # OP_SLOT: matmul_colmajor
     "matmul_f32_bf16_compute",

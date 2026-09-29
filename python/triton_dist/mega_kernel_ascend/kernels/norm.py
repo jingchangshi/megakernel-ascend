@@ -104,3 +104,66 @@ def add_rms_norm_compute(
                 y_fp32 = norm_fp32 * gamma[None, :]
 
                 tl.store(y_ptr + offs, y_fp32.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
+    """IO: position, Q, K, compact cache, Qout, Kout; tile = token window.
+
+    Heads are BF16[128], with interleaved RoPE on [0:64] and NoPE on [64:128].
+    Runtime int32 ABI: M,QH,KH,QS,KS,CS,QOS,KOS,P,TILE_ROWS (element strides).
+    """
+    with al.scope(core_mode="vector"):
+        ap = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        M = tl.load(ap + 0)
+        QH = tl.load(ap + 1)
+        KH = tl.load(ap + 2)
+        QS = tl.load(ap + 3).to(tl.int64)
+        KS = tl.load(ap + 4).to(tl.int64)
+        CS = tl.load(ap + 5).to(tl.int64)
+        QOS = tl.load(ap + 6).to(tl.int64)
+        KOS = tl.load(ap + 7).to(tl.int64)
+        P = tl.load(ap + 8)
+        TILE_ROWS = tl.load(ap + 9)
+        ip = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
+        pos_ptr = tl.load(ip + 0).to(tl.pointer_type(tl.int64))
+        q_ptr = tl.load(ip + 1).to(tl.pointer_type(tl.bfloat16))
+        k_ptr = tl.load(ip + 2).to(tl.pointer_type(tl.bfloat16))
+        cache_ptr = tl.load(ip + 3).to(tl.pointer_type(tl.bfloat16))
+        qo_ptr = tl.load(ip + 4).to(tl.pointer_type(tl.bfloat16))
+        ko_ptr = tl.load(ip + 5).to(tl.pointer_type(tl.bfloat16))
+        cols = tl.arange(0, BLOCK_N)
+        rotary = cols < 64
+        row_start = tileid.to(tl.int64) * TILE_ROWS
+        row_end = tl.minimum(row_start + TILE_ROWS, M)
+        for row in tl.range(row_start, row_end):
+            position = tl.load(pos_ptr + row)
+            valid = (position >= 0) & (position < P)
+            cos = tl.load(cache_ptr + position * CS + cols // 2,
+                          mask=rotary & valid, other=0).to(tl.float32)
+            sin = tl.load(cache_ptr + position * CS + 32 + cols // 2,
+                          mask=rotary & valid, other=0).to(tl.float32)
+            signed_sin = tl.where(cols % 2 == 0, -sin, sin)
+            # Separate Q/K loops avoid scalar pointer selects in TritonToUnstructure.
+            for head in tl.range(0, QH):
+                h = head.to(tl.int64)
+                offset = row * QS + h * 128
+                raw = tl.load(q_ptr + offset + cols, mask=valid, other=0)
+                partner = tl.load(q_ptr + offset + (cols ^ 1),
+                                  mask=rotary & valid, other=0).to(tl.float32)
+                x = raw.to(tl.float32)
+                rotated = x * cos + partner * signed_sin
+                result = tl.where(rotary, rotated.to(tl.bfloat16), raw)
+                tl.store(qo_ptr + row * QOS + h * 128 + cols,
+                         result, mask=valid)
+            for head in tl.range(0, KH):
+                h = head.to(tl.int64)
+                offset = row * KS + h * 128
+                raw = tl.load(k_ptr + offset + cols, mask=valid, other=0)
+                partner = tl.load(k_ptr + offset + (cols ^ 1),
+                                  mask=rotary & valid, other=0).to(tl.float32)
+                x = raw.to(tl.float32)
+                rotated = x * cos + partner * signed_sin
+                result = tl.where(rotary, rotated.to(tl.bfloat16), raw)
+                tl.store(ko_ptr + row * KOS + h * 128 + cols,
+                         result, mask=valid)

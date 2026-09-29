@@ -108,3 +108,49 @@ python -m triton_dist.mega_kernel_ascend.test.ops.test_mlp_layer
 ```
 
 该脚本 stub 掉 `compile`，比对 `two_matmul_opgraph.expected.bin`（422 bytes）。**不能**替代 NPU 上的数值 / JIT 验证。
+
+
+## Indexer RoPE (GLM-5.2 DSA)
+
+`make_indexer_rope(position, query, key, cos_sin_cache, query_out, key_out)`
+accepts INT64 `position[T]`, BF16 `query[T,Hq,128]`, `key[T,Hk,128]`, and
+BF16 `cos_sin_cache[P,64]` with compact `[cos(32), sin(32)]` rows. Outputs
+match their respective Q/K shapes. All tensors must be on one device; heads
+and cache rows are contiguous, while token row strides may include padding.
+Output row strides may differ from input row strides. Outputs must use
+separate storage from each other and from every input. Empty dimensions and
+runtime dimensions/strides outside positive int32 range are rejected.
+
+Each adjacent pair in the first 64 lanes is rotated in FP32 and converted
+back to BF16. The last 64 lanes are copied without arithmetic. Callers must
+provide positions in `[0,P)`; the defensive device mask leaves an invalid
+position's output token untouched instead of accessing the cache out of bounds.
+
+The Blade ABI is ten int32 values:
+`M,QH,KH,QS,KS,CS,QOS,KOS,P,TILE_ROWS` (strides in elements). This is a new
+Blade contract, not the C++ uint64 struct layout. `BLOCK_N=128` is fixed;
+`TILE_ROWS` is runtime geometry, defaulting to the framework baseline or
+selected with `TilingOptions(prune=True)`. `TILE_ROWS=1` reproduces the C++
+one-token-per-task scheduling. Grouped token windows still execute one head
+at a time and do not allocate buffers proportional to `TILE_ROWS`.
+
+```python
+op_id = builder.make_indexer_rope(
+    position, query, key, cos_sin_cache, query_out, key_out, TILE_ROWS=8)
+```
+
+In the configured Ascend environment, run:
+
+```bash
+python -m triton_dist.mega_kernel_ascend.test.ops.test_indexer_rope_blade_auto -v
+python -m triton_dist.mega_kernel_ascend.test.ops.test_indexer_rope_blade
+python -m triton_dist.mega_kernel_ascend.test.ops.test_indexer_rope_blade --auto
+```
+
+The host suite checks ABI, padded strides, candidate/resource/work models,
+exact token coverage, invalid contracts, the pure code generator, and the
+`prune=True` ModelBuilder path. Device cases cover one token, partial token
+tiles, unequal Q/K head counts, padded rows, repeated positions, identity and
+quarter rotations, untouched inputs, and output guard regions. The reference
+is computed independently in PyTorch. NoPE and special rotations require
+bitwise equality; general RoPE uses BF16 tolerance for FP32 contraction.

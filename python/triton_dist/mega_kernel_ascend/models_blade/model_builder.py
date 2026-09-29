@@ -135,7 +135,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
     # OP_SLOT: index
     "index_3d": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: indexer_rope
+    "indexer_rope": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: kv_quant_sparse_flash_attention
     # OP_SLOT: matmul_colmajor
     "matmul_f32_bf16": _BLADE_KERNEL_TYPE["aic"],
@@ -1241,6 +1241,43 @@ class ModelBuilder:
             },
             tiling_options=tiling_options,
             configs=configs,
+        )
+
+    def make_indexer_rope(
+        self, position: torch.Tensor, query: torch.Tensor, key: torch.Tensor,
+        cos_sin_cache: torch.Tensor, query_out: torch.Tensor, key_out: torch.Tensor,
+        *, tiling: Optional[TilingRequest] = None, TILE_ROWS: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Interleaved RoPE on the first 64 lanes of BF16 Q/K[T,H,128].
+
+        INT64 position[T] must lie in [0, P); cache[P,64] is [cos(32),sin(32)].
+        Heads are contiguous, token rows may be padded. Outputs have matching
+        shapes but may have independent row strides. Separate output storage
+        is required; in-place/shared-storage outputs are not supported.
+        The final 64 NoPE lanes are copied unchanged.
+        """
+        tensors = (position, query, key, cos_sin_cache, query_out, key_out)
+        if position.dtype != torch.int64:
+            raise ValueError("indexer_rope position must be int64")
+        if any(t.dtype != torch.bfloat16 for t in tensors[1:]):
+            raise ValueError("indexer_rope Q/K/cache/outputs must be bfloat16")
+        if any(t.device != query.device for t in tensors):
+            raise ValueError("indexer_rope tensors must share one device")
+        if query.device.type != "npu":
+            raise ValueError("indexer_rope tensors must be on NPU")
+        # Conservative storage-level rejection also catches offset aliases.
+        inputs = {t.untyped_storage().data_ptr() for t in tensors[:4]}
+        qstore = query_out.untyped_storage().data_ptr()
+        kstore = key_out.untyped_storage().data_ptr()
+        if qstore in inputs or kstore in inputs or qstore == kstore:
+            raise ValueError("indexer_rope requires separate output storage")
+        return self._register_op(
+            "indexer_rope", [[position, query, key, cos_sin_cache], [query_out, key_out]],
+            tiling=tiling, tiling_fields={"TILE_ROWS": TILE_ROWS, "BLOCK_N": BLOCK_N},
+            tiling_options=tiling_options, configs=configs,
         )
 
     def make_index_3d(
