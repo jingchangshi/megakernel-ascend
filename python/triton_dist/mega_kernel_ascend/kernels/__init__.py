@@ -7,6 +7,7 @@ from . import ascendc
 from .ascendc import ascendc_add_compute
 from .elementwise import abs_compute, add_compute, concat_d_compute, silu_mul_up_compute
 from .select_v2 import select_v2_compute
+from .index import index_compute
 from .index_3d import index_3d_compute
 from .shared_for_add import shared_for_add_compute
 from .equal import equal_scalar_1d_compute
@@ -61,7 +62,7 @@ __all__ = [
     "gather_v2_compute",
     "grouped_matmul_w4a8_compute",
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
-    # OP_SLOT: index
+    "index_compute",
     "index_3d_compute",
     "indexer_rope_compute",
     # OP_SLOT: kv_quant_sparse_flash_attention
