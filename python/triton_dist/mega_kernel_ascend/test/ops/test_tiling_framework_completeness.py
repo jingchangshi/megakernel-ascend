@@ -301,12 +301,22 @@ def test_catalog_contracts_are_complete_and_versioned():
         assert spec.engine in ("aic", "aiv")
         assert isinstance(spec.default_configs, tuple)
         assert spec.contract.fields
+        # AscendC entries use precompiled bitcode and runtime tiling, so
+        # their contracts legitimately declare no compiled InnerBlock fields.
+        assert isinstance(spec.contract.inner_block_fields, frozenset), key
+        # Fixed worker schedules need no caller-selectable outer geometry.
+        assert isinstance(spec.contract.tile_geometry_fields, frozenset)
         assert not (
             spec.contract.inner_block_fields
             & spec.contract.tile_geometry_fields
         )
         assert 0 < spec.contract.packed_size
-        assert spec.contract.packed_layout.names
+        # Layout plugins own their scalar widths (e.g. grouped ops use
+        # uint64); validate the actual packed ABI instead of assuming int32.
+        layout = spec.contract.packed_layout
+        assert layout.names and len(set(layout.names)) == len(layout.names)
+        assert len(layout.pack({name: 1 for name in layout.names})) == (
+            spec.contract.packed_size)
         for method in required_methods:
             assert callable(getattr(spec, method, None)), f"{key}: missing {method}"
 
