@@ -136,6 +136,13 @@ using AttrValue = std::variant<int64_t, double, std::string, std::vector<int64_t
 
 struct OpAttributes {
     std::unordered_map<std::string, AttrValue> items;
+
+    // Required by pristine register sources: ctx.attrs.get<T>(key, def).
+    template <typename T>
+    T get(const std::string &key, T defaultValue) const {
+        auto it = items.find(key);
+        return it == items.end() ? defaultValue : std::get<T>(it->second);
+    }
 };
 
 struct OpEdge {

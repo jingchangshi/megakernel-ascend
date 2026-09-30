@@ -1,18 +1,112 @@
-compile_cpp_to_bc("aic" "Ascend910B")
-compile_cpp_to_bc("aiv" "Ascend910B")
-compile_cpp_to_bc("mix_aiv" "Ascend910B")
-compile_cpp_to_bc("mix_aic" "Ascend910B")
-compile_cpp_to_bc("aic" "Ascend910D")
-compile_cpp_to_bc("aiv" "Ascend910D")
-compile_cpp_to_bc("mix_aiv" "Ascend910D")
-compile_cpp_to_bc("mix_aic" "Ascend910D")
+# Repo-local device sources (Megakernel.cpp, MegakernelExtra.cpp, ...) are
+# globbed. Structural AscendC op sources live in 3rdparty/ascendc-ops/
+# (_ascendc_op_cpps below, the shmem pattern: drop the op directory in and
+# re-configure -- no variables, no CMake edits). There is no way to link a
+# prebuilt .o -- the pipeline is bitcode-only, and flags must match exactly
+# (--cce-auto-sync=off, --cce-generic-addrspace=off, mix, arch,
+# -disable-llvm-optzns), which is why sources are recompiled here instead
+# of reusing external build products. Quoted includes resolve relative to
+# each source file, so "../op_host/..." style includes work as in the
+# original tree; EXTRA_INCLUDE_PATH adds extra search dirs if needed.
+# Ported sources need no modification: the cube variants compile vector
+# intrinsics as unreferenced dead code. (Fallback if a cube-arch compile
+# ever rejects vector intrinsics: guard the source with #ifdef __DAV_VEC__.)
+
+# Prebuilt-bitcode route: link external .bc at the merge stage (llvm-link).
+# llvm-link is an IR linker -- it reads bitcode only; a prebuilt .o (machine
+# code) cannot be linked anywhere in this pipeline. The external build must
+# produce .bc with the SAME ccec and compatible flags (arch, mix setting,
+# --cce-generic-addrspace=off, ideally --cce-auto-sync=off) -- copy the
+# flag set from compile_single_cpp_to_bc in ../CMakeLists.txt.
+#
+# Drop the files into EXTRA_DEVICE_BITCODE_DIR following the standard naming
+# <stem>.<variant>.<arch>.bc (e.g. add.mix.aiv.c310.bc); each file is merged
+# into the matching variant group. Only the variants that exist are merged
+# (e.g. a vector-side op only needs .mix.aiv.c310).
+set(EXTRA_DEVICE_BITCODE_DIR "" CACHE PATH "Directory of prebuilt per-variant .bc merged into megakernel_op (naming: <stem>.<variant>.<arch>.bc)")
+if(NOT EXTRA_DEVICE_BITCODE_DIR AND DEFINED ENV{EXTRA_DEVICE_BITCODE_DIR})
+    set(EXTRA_DEVICE_BITCODE_DIR "$ENV{EXTRA_DEVICE_BITCODE_DIR}"
+        CACHE PATH "Directory of prebuilt per-variant .bc merged into megakernel_op (naming: <stem>.<variant>.<arch>.bc)" FORCE)
+endif()
+
+file(GLOB _megakernel_local_cpps "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+if(NOT TRITON_ENABLE_ASCENDC_OPS)
+    # The wrappers reference the bundles' *_impl symbols; without the op
+    # sources in the merge set the final -static link would fail on them.
+    list(REMOVE_ITEM _megakernel_local_cpps
+         "${CMAKE_CURRENT_SOURCE_DIR}/MegakernelExtra.cpp")
+endif()
+
+# AscendC op library under 3rdparty/ascendc-ops/ -- the shmem pattern:
+# third-party device code compiled into the Template bitcode. One directory
+# per op, following the AscendC op development layout:
+#
+#   3rdparty/ascendc-ops/<op>/register/op_kernel/<op>.cpp (+ headers)
+#       the device TU -- the ONLY thing compiled into bitcode
+#   3rdparty/ascendc-ops/<op>/register/op_host/*.h
+#       tiling structs -- host/device shared ABI, needed by the device
+#       include chain ("../op_host/..." from op_kernel/), but never compiled
+#       as a TU by this build
+#   3rdparty/ascendc-ops/<op>/register/register_<op>.cpp and any op_host
+#   host-side .cpp
+#       host-side registration/tiling logic -- NOT part of the bitcode
+#
+# Opt-in manifest: only the ops listed in _ascendc_ops are compiled in;
+# directories not listed are ignored. A listed op without any
+# register/op_kernel/*.cpp fails loudly (typo / wrong layout).
+set(_ascendc_ops
+    add
+    add_rms_norm
+)
+# TRITON_ENABLE_ASCENDC_OPS=OFF disables the whole op-bundle surface
+# (host ext + device bitcode): the manifest empties out here and the root
+# skips the ext's add_subdirectory.
+if(NOT TRITON_ENABLE_ASCENDC_OPS)
+    set(_ascendc_ops "")
+endif()
+set(_ascendc_op_cpps)
+foreach(_op ${_ascendc_ops})
+    file(GLOB _op_cpps "${PROJECT_SOURCE_DIR}/3rdparty/ascendc-ops/${_op}/register/op_kernel/*.cpp")
+    if(NOT _op_cpps)
+        message(FATAL_ERROR "ascendc op '${_op}' is listed in _ascendc_ops but has no register/op_kernel/*.cpp")
+    endif()
+    list(APPEND _ascendc_op_cpps ${_op_cpps})
+endforeach()
+message(STATUS "ascendc ops compiled into megakernel_op bitcode: ${_ascendc_ops}")
+
+set(_all_device_cpps ${_megakernel_local_cpps} ${_ascendc_op_cpps})
+
+# Compile matrix: Ascend910D (c310) only -- the target device; the backend
+# links megakernel_op.{mix.aic,mix.aiv,aiv}.c310.bc. Ascend910B (c220) is
+# deliberately NOT compiled: its asc impl generation (dav_c220, raw vadd
+# intrinsics) rejects standard AscendC code's generic-to-__ubuf__ pointer
+# flow (LocalTensor<T>::GetPhyAddr returns generic PrimType*) regardless of
+# flags, with "the 1st parameter maybe need a type __ubuf__ <T> *"; the
+# c310 impls (dav_m310/dav_l311 register-compute style) accept it. Revisit
+# via the standard bisheng --asc-aicore-lang flow if 910B is ever needed.
+compile_cpp_to_bc("aic" "Ascend910D" ${_all_device_cpps})
+compile_cpp_to_bc("aiv" "Ascend910D" ${_all_device_cpps})
+compile_cpp_to_bc("mix_aiv" "Ascend910D" ${_all_device_cpps})
+compile_cpp_to_bc("mix_aic" "Ascend910D" ${_all_device_cpps})
+
+# Merge every cpp's bitcode (Megakernel.cpp + MegakernelExtra.cpp + any cpp
+# added here later) into megakernel_op.*.bc per variant, mirroring bishengir's
+# own Template lib build. Raw per-cpp bitcode is removed after merging
+# (upstream behavior). Prebuilt external .bc (EXTRA_DEVICE_BITCODE_DIR) is
+# copied in first so the merge globs pick it up with the same naming scheme.
+if (EXTRA_DEVICE_BITCODE_DIR)
+    file(GLOB _extra_prebuilt_bcs "${EXTRA_DEVICE_BITCODE_DIR}/*.bc")
+    if (_extra_prebuilt_bcs)
+        message("-- merging prebuilt bitcode: ${_extra_prebuilt_bcs}")
+        file(COPY ${_extra_prebuilt_bcs} DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+endif()
+link_all_to_meta_op()
 
 set(_td_lib_dir "${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/ascend/backend/lib")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.aic.c220.bc" DESTINATION "${_td_lib_dir}")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.aiv.c220.bc" DESTINATION "${_td_lib_dir}")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.mix.aic.c220.bc" DESTINATION "${_td_lib_dir}")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.mix.aiv.c220.bc" DESTINATION "${_td_lib_dir}")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.aic.c310.bc" DESTINATION "${_td_lib_dir}")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.aiv.c310.bc" DESTINATION "${_td_lib_dir}")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.mix.aic.c310.bc" DESTINATION "${_td_lib_dir}")
-file(COPY "${CMAKE_CURRENT_BINARY_DIR}/Megakernel.mix.aiv.c310.bc" DESTINATION "${_td_lib_dir}")
+# Ship the c310 matrix (see compile matrix note above); compiler.py links the
+# mix halves plus plain aiv.
+file(COPY "${CMAKE_BINARY_DIR}/lib/megakernel_op.aic.c310.bc" DESTINATION "${_td_lib_dir}")
+file(COPY "${CMAKE_BINARY_DIR}/lib/megakernel_op.aiv.c310.bc" DESTINATION "${_td_lib_dir}")
+file(COPY "${CMAKE_BINARY_DIR}/lib/megakernel_op.mix.aic.c310.bc" DESTINATION "${_td_lib_dir}")
+file(COPY "${CMAKE_BINARY_DIR}/lib/megakernel_op.mix.aiv.c310.bc" DESTINATION "${_td_lib_dir}")
