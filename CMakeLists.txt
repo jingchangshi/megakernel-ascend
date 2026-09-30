@@ -17,6 +17,13 @@ include(CTest)
 
 # Options
 option(TRITON_USE_ASCEND "Build the Triton Ascend" OFF)
+
+option(TRITON_ENABLE_ASCENDC_OPS
+    "Compile the AscendC op bundles (host tiling ext + device bitcode)" OFF)
+if(DEFINED ENV{TRITON_ENABLE_ASCENDC_OPS})
+    set(TRITON_ENABLE_ASCENDC_OPS "$ENV{TRITON_ENABLE_ASCENDC_OPS}" CACHE BOOL
+        "Compile the AscendC op bundles (host tiling ext + device bitcode)" FORCE)
+endif()
 option(TRITON_BUILD_PYTHON_MODULE "Build Python Triton bindings" OFF)
 option(TRITON_BUILD_PROTON "Build the Triton Proton profiler" OFF)
 option(TRITON_BUILD_DISTRIBUTED "Build the Triton Distributed" ON)
@@ -263,6 +270,11 @@ if(TRITON_BUILD_PYTHON_MODULE)
     target_link_libraries(TritonDistributed PRIVATE DistributedIR DTileIR Python3::Module pybind11::headers)
   else()
     target_link_libraries(TritonDistributed PRIVATE DistributedIR SIMTIR ProtonIR Python3::Module pybind11::headers)
+  endif()
+  if(TRITON_USE_ASCEND AND TRITON_ENABLE_ASCENDC_OPS)
+    # Prebuilt AscendC host tiling exts
+    # Not linked into libtriton -- standalone modules.
+    add_subdirectory(python/triton_dist/mega_kernel_ascend/models_blade/tiling/ops/ascendc)
   endif()
 endif()
 
