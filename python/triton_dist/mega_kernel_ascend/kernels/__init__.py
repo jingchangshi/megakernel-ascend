@@ -11,7 +11,12 @@ from .equal import equal_scalar_1d_compute
 from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
 from .gather_v2 import gather_v2_compute
 from .matmul import matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute
+from .matmul_mxfp8 import (
+    matmul_mxfp8_compute,
+    matmul_mxfp8_compute as matmul_mxfp8_colmajor_compute,
+)
 from .matmul_rope import matmul_rope_compute
+from .matmul_f32_bf16 import matmul_f32_bf16_compute
 from .norm import add_rms_norm_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
@@ -53,9 +58,9 @@ __all__ = [
     # OP_SLOT: indexer_rope
     # OP_SLOT: kv_quant_sparse_flash_attention
     # OP_SLOT: matmul_colmajor
-    # OP_SLOT: matmul_f32_bf16
-    # OP_SLOT: matmul_mxfp8
-    # OP_SLOT: matmul_mxfp8_colmajor
+    "matmul_f32_bf16_compute",
+    "matmul_mxfp8_compute",
+    "matmul_mxfp8_colmajor_compute",
     # OP_SLOT: matmul_rope
     # OP_SLOT: matmul_transpose
     # OP_SLOT: moe_finalize_routing_v2
