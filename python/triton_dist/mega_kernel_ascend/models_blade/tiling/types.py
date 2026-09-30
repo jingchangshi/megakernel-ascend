@@ -303,9 +303,9 @@ class TilingContract:
 
     packed_layout: PackedLayout
     # Compile-time values injected by codegen as tl.constexpr arguments.
-    inner_block_fields: FrozenSet[str]
+    inner_block_fields: FrozenSet[str] = frozenset()
     # Runtime outer-tile choices selected by callers, plans or pruning.
-    tile_geometry_fields: FrozenSet[str]
+    tile_geometry_fields: FrozenSet[str] = frozenset()
     # External config spelling -> canonical field name; not a global alias map.
     config_aliases: Optional[Mapping[str, str]] = None
 

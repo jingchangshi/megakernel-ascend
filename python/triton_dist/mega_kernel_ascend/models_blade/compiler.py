@@ -75,7 +75,12 @@ class MegaKernelBackend(AscendBackend):
     def parse_options(self, opts) -> Any:
         options = super().parse_options(opts)
         lib_dir = get_tritondist(options.arch)
-        megakernel_bitcodes = ["Megakernel.mix.aic.c310.bc", "Megakernel.mix.aiv.c310.bc", "Megakernel.aiv.c310.bc"]
+
+        megakernel_bitcodes = [
+            "megakernel_op.mix.aic.c310.bc",
+            "megakernel_op.mix.aiv.c310.bc",
+            "megakernel_op.aiv.c310.bc",
+        ]
         object.__setattr__(options, "bisheng_options",
                            options.bisheng_options
                            + " ".join([f" -cce-link-aicore-ll-module {lib_dir}/{bc}" for bc in megakernel_bitcodes])
