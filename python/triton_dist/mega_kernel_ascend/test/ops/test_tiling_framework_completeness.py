@@ -69,6 +69,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "matmul.mn.nk.fc1",
     "matmul.mn.nk.fc2",
     "matmul.n.kn",
+    "rms_norm_dynamic_mxfp8.rows",
     "silu_mul_up.rows",
 })
 
@@ -146,6 +147,15 @@ def _problem_for(spec):
             _Tensor((130, 769)),
             _Tensor((130, 769)),
             _Tensor((130, 1), element_size=4, dtype="float32"),
+        )
+    elif spec.key == "rms_norm_dynamic_mxfp8.rows":
+        inputs = (
+            _Tensor((130, 769), element_size=4, dtype="float32"),
+            _Tensor((769,), element_size=2, dtype="bfloat16"),
+        )
+        outputs = (
+            _Tensor((130, 769), element_size=1, dtype="float8_e4m3"),
+            _Tensor((130, 25), element_size=1, dtype="uint8"),
         )
     else:
         inputs = (_Tensor((130, 769)), _Tensor((130, 769)))
@@ -285,7 +295,12 @@ def test_runtime_derivation_matches_each_contract_family():
             request = TilingRequest(tile_geometry={"TILE_N": 512})
             expected_args = {"N": 769, "TILE_N": 512}
             expected_tilecnt = 260  # 130 rows * cdiv(769, 512)
-        elif key in {"add.rows", "add_rms_norm.rows", "silu_mul_up.rows"}:
+        elif key in {
+            "add.rows",
+            "add_rms_norm.rows",
+            "rms_norm_dynamic_mxfp8.rows",
+            "silu_mul_up.rows",
+        }:
             request = TilingRequest(tile_geometry={"TILE_ROWS": 8})
             expected_args = {"M": 130, "N": 769, "TILE_ROWS": 8}
             expected_tilecnt = 17

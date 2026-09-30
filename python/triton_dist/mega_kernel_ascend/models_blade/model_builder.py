@@ -147,7 +147,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: moe_sort_expertidx_and_token_count
     # OP_SLOT: quant_lightning_indexer
     # OP_SLOT: rms_norm
-    # OP_SLOT: rms_norm_dynamic_mxfp8
+    "rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: rms_norm_rope_scatter
     "scatter_update": _BLADE_KERNEL_TYPE["aiv"],
     "scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
@@ -1794,6 +1794,66 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params={"index": index},
+        )
+
+    def make_rms_norm_dynamic_mxfp8(
+        self,
+        x: torch.Tensor,
+        gamma: torch.Tensor,
+        y: torch.Tensor,
+        y_scale: torch.Tensor,
+        *,
+        epsilon: float = 1e-5,
+        layer_id: int = 0,
+        op_name: str = "rms_norm_dynamic_mxfp8",
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register FP32 RMSNorm followed by per-block MXFP8 quantization.
+
+        ``x`` is ``[M, N]`` FP32 and ``gamma`` is ``[N]`` BF16. ``y`` is
+        ``[M, N]`` FP8 E4M3, while ``y_scale`` stores flat E8M0 bytes as
+        uint8 with shape ``[M, ceil(N / 32)]``.
+        """
+        del layer_id
+        assert x.ndim == 2
+        m, n = (int(extent) for extent in x.shape)
+        assert m > 0 and n > 0
+        assert x.dtype == torch.float32
+        assert gamma.shape == (n,) and gamma.dtype == torch.bfloat16
+        assert y.shape == x.shape and y.dtype == torch.float8_e4m3fn
+        assert y_scale.shape == (m, (n + 31) // 32)
+        assert y_scale.dtype == torch.uint8
+        assert x.device == gamma.device == y.device == y_scale.device
+        assert all(
+            tensor.is_contiguous() for tensor in (x, gamma, y, y_scale)
+        ), "rms_norm_dynamic_mxfp8 requires contiguous tensors"
+        if not math.isfinite(epsilon) or epsilon < 0.0:
+            raise ValueError(
+                f"epsilon must be finite and non-negative, got {epsilon!r}"
+            )
+        if BLOCK_N is not None and BLOCK_N % 32 != 0:
+            raise ValueError(
+                "BLOCK_N must be a multiple of the 32-element MX block, "
+                f"got BLOCK_N={BLOCK_N}"
+            )
+        return self._register_op(
+            "rms_norm_dynamic_mxfp8",
+            [[x, gamma], [y, y_scale]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"epsilon": float(epsilon)},
         )
 
     def make_swiglu_group_quant(
