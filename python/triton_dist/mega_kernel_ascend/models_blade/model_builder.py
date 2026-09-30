@@ -104,6 +104,8 @@ _BLADE_KERNEL_TYPE = {"aiv": 1, "mix": 2, "aic": 0}
 # compiled megakernel type.
 _OP_KERNEL_TYPE = {
     "add": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_add": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
     "add_1d": _BLADE_KERNEL_TYPE["aiv"],
     "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
     "layer_norm_v4": _BLADE_KERNEL_TYPE["aiv"],
@@ -1116,6 +1118,15 @@ class ModelBuilder:
     ) -> int:
         del layer_id
         assert lhs.shape == rhs.shape == output.shape
+        if TILE_ROWS is None:
+            # C++ tiling decides the row window; its blockRows pins TILE_ROWS.
+            # A caller-provided TILE_ROWS still wins as an explicit override.
+            from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc import (
+                load_op_tiling_ext, make_ctx)
+            ext = load_op_tiling_ext("add")
+            ctx = make_ctx("add", [lhs, rhs], [output])
+            tiling_data, _ = ext.add_tiling(ctx)
+            TILE_ROWS = int(tiling_data.blockRows)
         return self._register_op(
             "add",
             [[lhs, rhs], [output]],
@@ -1444,6 +1455,80 @@ class ModelBuilder:
             wire_op_name="ConcatD",
             tiling=tiling,
             tiling_fields={"TILE_ROWS": TILE_ROWS},
+        )
+
+    def make_ascendc_add(
+        self,
+        lhs: torch.Tensor,
+        rhs: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        op_name: str = "ascendc_add",
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register the AscendC-route add: dispatches to the add_impl entry
+        assembled in the megakernel bitcode (megakernel_op.*.bc).
+        """
+        del layer_id
+        assert lhs.shape == output.shape
+        # Missing prebuilt ext raises loudly (see _ext_loader).
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc import (
+            load_op_tiling_ext, make_ctx)
+        ext = load_op_tiling_ext("add")
+        ctx = make_ctx("add", [lhs, rhs], [output])
+        tiling_data, _ = ext.add_tiling(ctx)
+        tile_rows = int(tiling_data.blockRows)  # vendor geometry
+        return self._register_op(
+            "ascendc_add",
+            [[lhs, rhs], [output]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": tile_rows},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_ascendc_add_rms_norm(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        gamma: torch.Tensor,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        rstd: torch.Tensor,
+        rms_eps: float = 1e-5,
+        layer_id: int = 0,
+        op_name: str = "ascendc_add_rms_norm",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route fused add + RMSNorm, matching the native route's
+        ports: y = rms_norm(x1+x2)*gamma, x = x1+x2, rstd = [M, 1].
+        """
+        del layer_id
+        assert x1.shape == x2.shape == y.shape == x.shape
+        assert gamma.ndim == 1 and gamma.shape[0] == x1.shape[-1]
+        assert rstd.ndim == 2 and rstd.shape[0] == x1.shape[0] and rstd.shape[1] == 1
+        # Missing prebuilt ext raises loudly (see _ext_loader).
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc import (
+            load_op_tiling_ext, make_ctx)
+        ext = load_op_tiling_ext("add_rms_norm")
+        ctx = make_ctx("add_rms_norm", [x1, x2, gamma], [y, x, rstd],
+                       attrs={"epsilon": rms_eps})
+        tiling_data, _ = ext.add_rms_norm_tiling(ctx)
+        tile_rows = int(tiling_data.blockFactor)  # vendor geometry
+        return self._register_op(
+            "ascendc_add_rms_norm",
+            [[x1, x2, gamma], [y, x, rstd]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": tile_rows},
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"epsilon": rms_eps},
         )
 
     def make_matmul(

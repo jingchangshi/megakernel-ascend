@@ -3,6 +3,8 @@
 # Blade compute kernels re-exported for megakernel template
 # ``from triton_dist.mega_kernel_ascend.kernels import *``.
 
+from . import ascendc
+from .ascendc import ascendc_add_compute
 from .elementwise import abs_compute, add_compute, concat_d_compute, silu_mul_up_compute
 from .select_v2 import select_v2_compute
 from .index_3d import index_3d_compute
@@ -26,6 +28,8 @@ from .scatter_update import scatter_update_compute
 from .scatter_update_scalar import scatter_update_scalar_compute
 
 __all__ = [
+    "ascendc",
+    "ascendc_add_compute",
     "add_compute",
     "select_v2_compute",
     "add_rms_norm_compute",
