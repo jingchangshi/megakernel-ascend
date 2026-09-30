@@ -18,6 +18,7 @@ from .matmul_mxfp8 import (
 from .matmul_rope import matmul_rope_compute
 from .matmul_f32_bf16 import matmul_f32_bf16_compute
 from .norm import add_rms_norm_compute
+from .rms_norm_dynamic_mxfp8 import rms_norm_dynamic_mxfp8_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
 from .reduction import arg_max_v2_compute, cumsum_compute
@@ -69,7 +70,7 @@ __all__ = [
     # OP_SLOT: moe_sort_expertidx_and_token_count
     # OP_SLOT: quant_lightning_indexer
     # OP_SLOT: rms_norm
-    # OP_SLOT: rms_norm_dynamic_mxfp8
+    "rms_norm_dynamic_mxfp8_compute",
     # OP_SLOT: rms_norm_rope_scatter
     "scatter_update_compute",
     "scatter_update_scalar_compute",
