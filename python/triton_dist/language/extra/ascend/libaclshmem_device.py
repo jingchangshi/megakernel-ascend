@@ -76,9 +76,20 @@ def patch_hash_method_for_pointer_type():
 patch_hash_method_for_pointer_type()
 
 
+def _set_attr(call, attrs: dict[str, str], _semantic=None):
+    for key, value in attrs.items():
+        handle_attr = _semantic.builder.get_string_attr(value)
+        call.handle.set_attr(key, handle_attr)
+    return call
+
+
+def _mark_core_type(call, core_type: str, _semantic=None):
+    return _set_attr(call, {"distributed.core_type": core_type}, _semantic)
+
+
 @core.extern
 def my_pe(_semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [],
@@ -88,11 +99,12 @@ def my_pe(_semantic=None):
         is_pure=True,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def n_pes(_semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [],
@@ -102,11 +114,12 @@ def n_pes(_semantic=None):
         is_pure=True,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def team_my_pe(team, _semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [tl.cast(team, tl.int32, _semantic=_semantic)],
@@ -116,11 +129,12 @@ def team_my_pe(team, _semantic=None):
         is_pure=True,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def team_n_pes(team, _semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [tl.cast(team, tl.int32, _semantic=_semantic)],
@@ -130,11 +144,12 @@ def team_n_pes(team, _semantic=None):
         is_pure=True,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def team_translate_pe(src_team, pe_in_src_team, dest_team, _semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [
@@ -151,12 +166,13 @@ def team_translate_pe(src_team, pe_in_src_team, dest_team, _semantic=None):
         is_pure=True,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def int_p(dest, value, pe, _semantic=None):
     # force have a return value, even not used.
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [dest, value, pe],
@@ -173,11 +189,12 @@ def int_p(dest, value, pe, _semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def remote_ptr(local_ptr, pe, _semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [local_ptr, pe],
@@ -195,11 +212,12 @@ def remote_ptr(local_ptr, pe, _semantic=None):
         is_pure=True,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def barrier_all(_semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [],
@@ -209,11 +227,12 @@ def barrier_all(_semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_and_vector", _semantic)
 
 
 @core.extern
 def barrier_all_vec(_semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [],
@@ -223,11 +242,12 @@ def barrier_all_vec(_semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "vector", _semantic)
 
 
 @core.extern
 def barrier(team, _semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [tl.cast(team, tl.int32, _semantic=_semantic)],
@@ -237,11 +257,12 @@ def barrier(team, _semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_and_vector", _semantic)
 
 
 @core.extern
 def barrier_vec(team, _semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [tl.cast(team, tl.int32, _semantic=_semantic)],
@@ -251,11 +272,12 @@ def barrier_vec(team, _semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "vector", _semantic)
 
 
 @core.extern
 def _rma_mem_impl(dest, source, elem_size, pe, op: core.constexpr, _semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [
@@ -279,6 +301,7 @@ def _rma_mem_impl(dest, source, elem_size, pe, op: core.constexpr, _semantic=Non
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "vector", _semantic)
 
 
 @core.extern
@@ -304,7 +327,7 @@ def putmem_nbi(dest, source, bytes, pe, qp_id=0, _semantic=None):
 @core.extern
 def udma_put_nbi(dest, source, num_elements, pe, _semantic=None):
     """Submit an element-counted PIPE_S UDMA put without a UB buffer."""
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [
@@ -328,6 +351,7 @@ def udma_put_nbi(dest, source, num_elements, pe, _semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "vector", _semantic)
 
 
 @core.extern
@@ -341,7 +365,7 @@ def udma_put_signal_nbi(
     _semantic=None,
 ):
     """Submit a PIPE_S UDMA request with a uint64 signal address and value."""
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [
@@ -369,12 +393,13 @@ def udma_put_signal_nbi(
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "vector", _semantic)
 
 
 @core.extern
 def _putmem_signal_impl(dest, source, nbytes, sig_addr, signal, sig_op, pe, op: core.constexpr, _semantic=None):
     _check_enum_value(sig_op, ACLSHMEMSignalOp, "sig_op", op.value)
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [
@@ -404,6 +429,7 @@ def _putmem_signal_impl(dest, source, nbytes, sig_addr, signal, sig_op, pe, op: 
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "vector", _semantic)
 
 
 @core.extern
@@ -439,7 +465,7 @@ def putmem_signal_nbi(dest, source, nbytes, sig_addr, signal, sig_op, pe, _seman
 @core.extern
 def signal_op(sig_addr, signal, sig_op, pe, _semantic=None):
     _check_enum_value(sig_op, ACLSHMEMSignalOp, "sig_op", "signal_op")
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [
@@ -457,12 +483,13 @@ def signal_op(sig_addr, signal, sig_op, pe, _semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def signal_wait_until(sig_addr, cmp_, cmp_val, _semantic=None):
     _check_enum_value(cmp_, ACLSHMEMCmpOp, "cmp_", "signal_wait_until")
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [
@@ -479,11 +506,12 @@ def signal_wait_until(sig_addr, cmp_, cmp_val, _semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def quiet(_semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [],
@@ -493,12 +521,13 @@ def quiet(_semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
 @core.extern
 def udma_quiet(pe, _semantic=None):
     """Wait for UDMA work previously submitted to one destination PE."""
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [tl.cast(pe, tl.int32, _semantic=_semantic)],
@@ -508,11 +537,12 @@ def udma_quiet(pe, _semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "vector", _semantic)
 
 
 @core.extern
 def fence(_semantic=None):
-    return extern_call(
+    call = extern_call(
         "libshmem_device",
         "",
         [],
@@ -522,3 +552,4 @@ def fence(_semantic=None):
         is_pure=False,
         _semantic=_semantic,
     )
+    return _mark_core_type(call, "cube_or_vector", _semantic)

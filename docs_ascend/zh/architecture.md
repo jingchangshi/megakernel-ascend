@@ -76,16 +76,31 @@ Pass 的 `runOnOperation()` 做两件事：
 
 **TCoreType**（决定这条操作在哪类核上执行）：
 
-推导顺序是：先查前缀映射表，未命中则按 `existDot` 决定。
+Triton-distributed 的 Python 前端会给每一个 externalCallOp  打上 `distributed.core_type` 字符串属性，按照该标注推导出下游直接可用的`hivm::TCoreType`属性。
 
-| 符号前缀 | Core Type |
+| `distributed.core_type` | `hivm::TCoreType` |
 | --- | --- |
-| `aclshmem_barrier_all` | CUBE_AND_VECTOR |
-| `aclshmemx_barrier_all_vec` | VECTOR |
-| `aclshmem_putmem` / `getmem` / `putmem_nbi` / `getmem_nbi` / `putmem_signal` / `putmem_signal_nbi` | VECTOR |
-| `remote_ptr` / `wait` / `consume_token` / `my_pe` / `n_pes` / `team_translate_pe` | `existDot ? CUBE_AND_VECTOR : VECTOR` |
+| `cube` | CUBE |
+| `vector` | VECTOR |
+| `cube_and_vector` | CUBE_AND_VECTOR |
+| `cube_or_vector` | 目前暂时通过 `existDot` 推导 |
+
+对于externalCallOp，无 `distributed.core_type` 属性或者无法识别的取值，都会在pass中直接报错，这保证了当pass更新时，python前端也必须同步更新，否则可能推导出错误的 `TCoreType`。
+
+该标注当前由 `libaclshmem_device` 原语发出。从其他途径产生的 `distributed.extern_call` 也需要显式指定 `distributed.core_type`，否则无法通过pass。
+
+各原语对应的core_type见下表：
+
+| Python 原语 | `distributed.core_type` |
+| --- | --- |
+| `aclshmem_barrier_all` / `aclshmem_barrier` | `cube_and_vector` |
+| `aclshmemx_barrier_all_vec` / `aclshmemx_barrier_vec` | `vector` |
+| rma & udma apis | `vector` |
+| 其他 | `cube_or_vector` |
 
 `aclshmem_barrier_all` 被标为 CUBE_AND_VECTOR 这一点很重要：它意味着 barrier 在 kernel 被拆分为 cube func 与 vector func 之后同时存在于两个 func 中，这正是计算-通信重叠得以成立的机制。
+
+`distributed.core_type` 只是前端标注：op 降为 `hivm.custom` 之后，pass 会把它移除，只留下推导出的 `hivm.tcore_type`。
 
 **其余属性**：
 
