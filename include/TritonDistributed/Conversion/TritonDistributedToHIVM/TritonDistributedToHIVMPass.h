@@ -38,20 +38,6 @@ namespace ASCEND {
 inline constexpr llvm::StringLiteral subBlockBindingExceptions[] = {
     "aclshmem_barrier_all", "aclshmemx_barrier_all_vec", "aclshmem_barrier",
     "aclshmemx_barrier_vec"};
-static const llvm::DenseMap<llvm::StringRef, hivm::TCoreType> coreTypeMap = {
-    {"aclshmem_barrier_all", hivm::TCoreType::CUBE_AND_VECTOR},
-    {"aclshmem_barrier", hivm::TCoreType::CUBE_AND_VECTOR},
-    {"aclshmemx_barrier_all_vec", hivm::TCoreType::VECTOR},
-    {"aclshmemx_barrier_vec", hivm::TCoreType::VECTOR},
-    {"aclshmem_putmem", hivm::TCoreType::VECTOR},
-    {"aclshmem_getmem", hivm::TCoreType::VECTOR},
-    {"aclshmem_putmem_nbi", hivm::TCoreType::VECTOR},
-    {"aclshmem_getmem_nbi", hivm::TCoreType::VECTOR},
-    {"aclshmem_putmem_signal", hivm::TCoreType::VECTOR},
-    {"aclshmem_putmem_signal_nbi", hivm::TCoreType::VECTOR},
-    {"aclshmemi_udma_put_nbi", hivm::TCoreType::VECTOR},
-    {"aclshmemx_udma_put_signal_nbi", hivm::TCoreType::VECTOR},
-    {"aclshmemx_udma_quiet", hivm::TCoreType::VECTOR}};
 static const llvm::DenseMap<llvm::StringRef, hivm::PIPE> pipeMap;
 static const int distributedDialectPrefixLen = 12;
 void populateDistributedOpToHIVMPatterns(RewritePatternSet &patterns,

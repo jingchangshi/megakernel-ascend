@@ -63,30 +63,43 @@ public:
       : OpRewritePattern<DistOp>(context, benefit), existDotFlag(existDot),
         customPrefix(customPrefix) {}
 
-  std::optional<hivm::TCoreType>
-  getPreDefCoreType(distributed::ExternCallOp op) const {
-    for (auto pair : ASCEND::coreTypeMap) {
-      if (op.getSymbol().starts_with(pair.getFirst())) {
-        return pair.getSecond();
-      }
-    }
-    return std::nullopt;
-  }
-
-  void inferCoreType(DistOp op) const {
+  LogicalResult inferCoreType(DistOp op) const {
     if constexpr (std::is_same_v<DistOp, distributed::ExternCallOp>) {
-      auto externCallOp = llvm::cast<distributed::ExternCallOp>(op);
-      if (auto coreType = getPreDefCoreType(op)) {
-        op->setAttr(
-            hivm::TCoreTypeAttr::name,
-            hivm::TCoreTypeAttr::get(op->getContext(), coreType.value()));
-        return;
+      if (auto attr =
+              op->template getAttrOfType<StringAttr>("distributed.core_type")) {
+        std::optional<hivm::TCoreType> coreType;
+        if (attr.getValue() == "cube") {
+          coreType = hivm::TCoreType::CUBE;
+        } else if (attr.getValue() == "vector") {
+          coreType = hivm::TCoreType::VECTOR;
+        } else if (attr.getValue() == "cube_and_vector") {
+          coreType = hivm::TCoreType::CUBE_AND_VECTOR;
+        } else if (attr.getValue() == "cube_or_vector") {
+          // TODO: Pass TCoreType::CUBE_OR_VECTOR and rewrite it in npu-ir.
+          // currently inferred from `existDotFlag`
+        } else {
+          return op.emitError("invalid distributed.core_type '")
+                 << attr.getValue()
+                 << "'; expected one of: cube, vector, cube_and_vector, "
+                    "cube_or_vector";
+        }
+        if (coreType) {
+          op->setAttr(hivm::TCoreTypeAttr::name,
+                      hivm::TCoreTypeAttr::get(op->getContext(), *coreType));
+          return success();
+        }
+      } else {
+        return op.emitError(
+            "distributed op requires a distributed.core_type attribute;"
+            " expected one of: cube, vector, cube_and_vector, cube_or_vector");
       }
     }
+    // TODO: Remove existDotFlag, Pass TCoreType::CUBE_OR_VECTOR and rewrite it in npu-ir.
     auto coreType = existDotFlag ? hivm::TCoreType::CUBE_AND_VECTOR
                                  : hivm::TCoreType::VECTOR;
     op->setAttr(hivm::TCoreTypeAttr::name,
                 hivm::TCoreTypeAttr::get(op->getContext(), coreType));
+    return success();
   }
 
   LogicalResult getTypeName(Type type, std::string &typeName) const {
@@ -161,7 +174,9 @@ public:
             op, "notify requires an i32, i64, or ui64 signal pointer");
       }
     }
-    inferCoreType(op);
+    if (failed(inferCoreType(op))) {
+      return failure();
+    }
     std::string symbolName;
     if (auto sym = op->template getAttrOfType<StringAttr>("symbol")) {
       symbolName = sym.str();
@@ -279,6 +294,7 @@ public:
         rewriter.create<hivm::CustomOp>(loc, op->getResultTypes(), customName,
                                         operands, customResults, ValueRange{});
     customOp->setAttrs(op->getAttrs());
+    customOp->removeAttr("distributed.core_type");
     customOp->setAttr("hivm.is_distributed", rewriter.getUnitAttr());
     if (isSubBlockBindingException(symbolName)) {
       // These operations must be executed by all participants and cannot be

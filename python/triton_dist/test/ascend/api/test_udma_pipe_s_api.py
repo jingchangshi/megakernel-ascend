@@ -26,11 +26,11 @@ module {
     %rhs = arith.constant dense<0.000000e+00> : tensor<1x1xbf16>
     %acc = arith.constant dense<0.000000e+00> : tensor<1x1xf32>
     %dot = tt.dot %lhs, %rhs, %acc, inputPrecision = tf32 : tensor<1x1xbf16> * tensor<1x1xbf16> -> tensor<1x1xf32>
-    "distributed.extern_call"(%bf16_dst, %bf16_src, %num_elements, %pe) {libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemi_udma_put_nbi_bfloat16"} : (!tt.ptr<bf16>, !tt.ptr<bf16>, i32, i32) -> ()
-    "distributed.extern_call"(%bf16_dst, %bf16_src, %num_elements, %sig_addr, %signal, %pe) {libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemx_udma_put_signal_nbi_bfloat16"} : (!tt.ptr<bf16>, !tt.ptr<bf16>, i32, !tt.ptr<i64>, i64, i32) -> ()
-    "distributed.extern_call"(%i8_dst, %i8_src, %num_elements, %pe) {libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemi_udma_put_nbi_int8"} : (!tt.ptr<i8>, !tt.ptr<i8>, i32, i32) -> ()
-    "distributed.extern_call"(%i8_dst, %i8_src, %num_elements, %sig_addr, %signal, %pe) {libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemx_udma_put_signal_nbi_int8"} : (!tt.ptr<i8>, !tt.ptr<i8>, i32, !tt.ptr<i64>, i64, i32) -> ()
-    "distributed.extern_call"(%pe) {libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemx_udma_quiet"} : (i32) -> ()
+    "distributed.extern_call"(%bf16_dst, %bf16_src, %num_elements, %pe) {distributed.core_type = "vector", libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemi_udma_put_nbi_bfloat16"} : (!tt.ptr<bf16>, !tt.ptr<bf16>, i32, i32) -> ()
+    "distributed.extern_call"(%bf16_dst, %bf16_src, %num_elements, %sig_addr, %signal, %pe) {distributed.core_type = "vector", libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemx_udma_put_signal_nbi_bfloat16"} : (!tt.ptr<bf16>, !tt.ptr<bf16>, i32, !tt.ptr<i64>, i64, i32) -> ()
+    "distributed.extern_call"(%i8_dst, %i8_src, %num_elements, %pe) {distributed.core_type = "vector", libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemi_udma_put_nbi_int8"} : (!tt.ptr<i8>, !tt.ptr<i8>, i32, i32) -> ()
+    "distributed.extern_call"(%i8_dst, %i8_src, %num_elements, %sig_addr, %signal, %pe) {distributed.core_type = "vector", libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemx_udma_put_signal_nbi_int8"} : (!tt.ptr<i8>, !tt.ptr<i8>, i32, !tt.ptr<i64>, i64, i32) -> ()
+    "distributed.extern_call"(%pe) {distributed.core_type = "vector", libname = "libshmem_device", libpath = "", pure = false, symbol = "aclshmemx_udma_quiet"} : (i32) -> ()
     tt.return
   }
 }
@@ -101,6 +101,7 @@ def _expected_put_signal_type_map():
 def test_udma_pipe_s_python_extern_abi(monkeypatch):
     semantic = object()
     calls = []
+    core_types = []
 
     def fake_cast(value, dtype, _semantic=None):
         assert _semantic is semantic
@@ -126,8 +127,14 @@ def test_udma_pipe_s_python_extern_abi(monkeypatch):
         )
         return "extern_result"
 
+    def fake_mark_core_type(call, core_type, _semantic=None):
+        assert _semantic is semantic
+        core_types.append((call, core_type))
+        return call
+
     monkeypatch.setattr(libaclshmem_device.tl, "cast", fake_cast)
     monkeypatch.setattr(libaclshmem_device, "extern_call", fake_extern_call)
+    monkeypatch.setattr(libaclshmem_device, "_mark_core_type", fake_mark_core_type)
 
     dest = object()
     source = object()
@@ -157,6 +164,7 @@ def test_udma_pipe_s_python_extern_abi(monkeypatch):
     assert put_result == "extern_result"
     assert signal_result == "extern_result"
     assert quiet_result == "extern_result"
+    assert core_types == [("extern_result", "vector")] * 3
 
     assert calls[0] == {
         "lib_name": "libshmem_device",
