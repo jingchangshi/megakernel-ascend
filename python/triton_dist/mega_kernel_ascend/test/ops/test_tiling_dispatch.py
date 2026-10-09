@@ -7,10 +7,7 @@ covered by the existing operator smoke tests on the test machine.
 import struct
 from types import SimpleNamespace
 
-from triton_dist.mega_kernel_ascend.models_blade.model_builder import (
-    ModelBuilder,
-    TILING_BYTES_PER_OP,
-)
+from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.driver import MegaKernelLauncher
 
 
@@ -34,21 +31,15 @@ def _builder_with(*payloads):
     return builder
 
 
-def test_runtime_slots_are_dense_and_zero_padded():
-    packed = _builder_with(struct.pack("<3i", 4, 8, 2), b"\x01\x02")._pack_tiling_data()
-    assert len(packed) == 2 * TILING_BYTES_PER_OP
-    assert packed[:12] == struct.pack("<3i", 4, 8, 2)
-    assert packed[12:TILING_BYTES_PER_OP] == b"\0" * (TILING_BYTES_PER_OP - 12)
-    assert packed[TILING_BYTES_PER_OP:TILING_BYTES_PER_OP + 2] == b"\x01\x02"
+def test_runtime_payloads_are_per_op_and_unpadded():
+    packed = _builder_with(
+        struct.pack("<3i", 4, 8, 2), b"\x01\x02")._pack_tiling_data()
+    assert packed == [struct.pack("<3i", 4, 8, 2), b"\x01\x02"]
 
 
-def test_runtime_slot_rejects_oversized_payload():
-    _assert_raises(
-        ValueError,
-        "slot capacity",
-        lambda: _builder_with(
-            b"x" * (TILING_BYTES_PER_OP + 1))._pack_tiling_data(),
-    )
+def test_runtime_payloads_have_no_capacity_limit():
+    big = b"x" * 32768
+    assert _builder_with(big)._pack_tiling_data() == [big]
 
 
 def test_runtime_slot_rejects_sparse_op_ids():
@@ -67,7 +58,7 @@ def test_launcher_forwards_tilegraph_and_packed_args():
     captured = []
     launcher = MegaKernelLauncher.__new__(MegaKernelLauncher)
     launcher.launch = lambda *args: captured.append(args)
-    payload = b"runtime-args"
+    payload = [b"runtime-args", b"\x01\x02"]
     launcher(0, 24, 1, "kernel.o", "op.bin", "callback.so",
              kernel_type=2, tilegraph_path="tile.bin", tiling_data=payload)
     assert captured == [(
@@ -77,8 +68,8 @@ def test_launcher_forwards_tilegraph_and_packed_args():
 
 def main():
     tests = (
-        test_runtime_slots_are_dense_and_zero_padded,
-        test_runtime_slot_rejects_oversized_payload,
+        test_runtime_payloads_are_per_op_and_unpadded,
+        test_runtime_payloads_have_no_capacity_limit,
         test_runtime_slot_rejects_sparse_op_ids,
         test_runtime_slot_rejects_missing_tail_op,
         test_launcher_forwards_tilegraph_and_packed_args,
