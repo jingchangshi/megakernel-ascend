@@ -64,6 +64,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "dynamic_mx_quant.rows",
     "dynamic_mx_quant_3d.experts",
     "equal.1d",
+    "indexer_rope.rows",
     "matmul.mn.kn",
     "matmul.mn.nk",
     "matmul.mn.nk.fc1",
@@ -137,6 +138,11 @@ def _problem_for(spec):
             _Tensor((4, 16, 6144), element_size=1, dtype="float8_e4m3"),
             _Tensor((4, 16, 96, 2), element_size=1, dtype="uint8"),
         )
+    elif spec.key == "indexer_rope.rows":
+        inputs = (_Tensor((130,), element_size=8, dtype="int64"),
+                  _Tensor((130, 3, 128)), _Tensor((130, 1, 128)),
+                  _Tensor((257, 64)))
+        outputs = (_Tensor((130, 3, 128)), _Tensor((130, 1, 128)))
     elif spec.key == "add_rms_norm.rows":
         inputs = (
             _Tensor((130, 769)),
@@ -323,6 +329,12 @@ def test_runtime_derivation_matches_each_contract_family():
                 "NUM_CORE": 25,
             }
             expected_tilecnt = 25
+        elif key == "indexer_rope.rows":
+            request = TilingRequest(tile_geometry={"TILE_ROWS": 8})
+            expected_args = {"M": 130, "QH": 3, "KH": 1, "QS": 384,
+                             "KS": 128, "CS": 64, "QOS": 384, "KOS": 128,
+                             "P": 257, "TILE_ROWS": 8}
+            expected_tilecnt = 17
         elif key == "matmul.n.kn":
             request = TilingRequest(tile_geometry={"TILE_N": 256})
             expected_args = {

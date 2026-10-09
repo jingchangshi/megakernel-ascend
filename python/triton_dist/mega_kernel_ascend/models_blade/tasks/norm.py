@@ -1,11 +1,11 @@
-﻿# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Blade norm codegen, laid out like ``mega_triton_kernel.tasks.norm``.
 # Blade's norm is the fused add + rms_norm that Ascend ``ops::add_rms_norm``
 # docks with; rms_eps stays a compile-time parameter, as it is on the TD side.
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.norm import add_rms_norm_compute
+from ...kernels.norm import add_rms_norm_compute, indexer_rope_compute
 
 
 def codegen_add_rms_norm(task: OpTask) -> str:
@@ -25,3 +25,18 @@ registry.register_op(op_type="add_rms_norm", compute=add_rms_norm_compute,
                      tiling_spec_key="add_rms_norm.rows",
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({2})))
+
+
+def codegen_indexer_rope(task: OpTask) -> str:
+    """Inject only the compiled lane block; dimensions/strides stay runtime."""
+    return (
+        "\nindexer_rope_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_N={task.inner_block['BLOCK_N']})\n"
+    )
+
+
+registry.register_op(
+    op_type="indexer_rope", compute=indexer_rope_compute,
+    codegen_func=codegen_indexer_rope, wire_op_name="indexer_rope",
+    tiling_spec_key="indexer_rope.rows", io_policy=OpIOPolicy(external=True),
+)
