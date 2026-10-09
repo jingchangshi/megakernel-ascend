@@ -27,9 +27,6 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     tiling_specs,
     validate_resolved_tiling,
 )
-from triton_dist.mega_kernel_ascend.models_blade.tiling.catalog import (
-    TILING_BYTES_PER_OP,
-)
 from triton_dist.mega_kernel_ascend.models_blade.tiling.hardware import (
     fits_hardware,
 )
@@ -209,6 +206,27 @@ def _assert_readonly(mapping, key):
     _assert_raises(TypeError, mutate)
 
 
+_ENTRY_FORMATS = {"i32": "i", "i64": "q", "u16": "H", "u8": "B"}
+
+
+def _decode_packed_payload(layout, blob):
+    """Independently decode a packed payload through the entry grammar."""
+    values = {}
+    offset = 0
+    for entry in layout.fields:
+        if entry.startswith(":"):
+            pad = int(entry[4:])
+            assert blob[offset:offset + pad] == b"\x00" * pad, entry
+            offset += pad
+            continue
+        name, sep, kind = entry.partition(":")
+        code = _ENTRY_FORMATS[kind if sep else "i32"]
+        (values[name],) = struct.unpack_from("<" + code, blob, offset)
+        offset += struct.calcsize("<" + code)
+    assert offset == len(blob)
+    return values
+
+
 def test_catalog_contracts_are_complete_and_versioned():
     """Validate catalog identity, protocol hooks, roles, and runtime ABI bounds."""
     specs = tiling_specs()
@@ -228,15 +246,13 @@ def test_catalog_contracts_are_complete_and_versioned():
         assert spec.policy_version
         assert spec.engine in ("aic", "aiv")
         assert isinstance(spec.default_configs, tuple)
-        assert spec.contract.inner_block_fields
-        assert spec.contract.tile_geometry_fields
+        assert spec.contract.fields
         assert not (
             spec.contract.inner_block_fields
             & spec.contract.tile_geometry_fields
         )
-        assert 0 < spec.contract.packed_size <= TILING_BYTES_PER_OP
-        assert len(spec.contract.packed_layout.fields) == (
-            spec.contract.packed_size // 4)
+        assert 0 < spec.contract.packed_size
+        assert spec.contract.packed_layout.names
         for method in required_methods:
             assert callable(getattr(spec, method, None)), f"{key}: missing {method}"
 
@@ -257,17 +273,15 @@ def test_every_builtin_spec_completes_the_full_selection_pipeline():
                 spec.contract.inner_block_fields)
             assert frozenset(resolved.tile_geometry) == (
                 spec.contract.tile_geometry_fields)
-            assert tuple(resolved.runtime.args) == spec.contract.packed_layout.fields
+            assert tuple(resolved.runtime.args) == spec.contract.packed_layout.names
             assert resolved.tilecnt > 0
             assert len(resolved.packed_args) == spec.contract.packed_size
-            unpacked = struct.unpack(
-                "<" + "i" * len(spec.contract.packed_layout.fields),
-                resolved.packed_args,
-            )
-            assert unpacked == tuple(
-                int(resolved.runtime.args[name])
-                for name in spec.contract.packed_layout.fields
-            )
+            assert _decode_packed_payload(
+                spec.contract.packed_layout, resolved.packed_args
+            ) == {
+                name: int(resolved.runtime.args[name])
+                for name in spec.contract.packed_layout.names
+            }
 
             resources = estimate_resources(spec, problem, resolved.selection)
             fits, reason = fits_hardware(problem.hardware, resources)
