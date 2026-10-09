@@ -17,6 +17,7 @@ from .matmul_mxfp8 import (
     matmul_mxfp8_compute,
     matmul_mxfp8_compute as matmul_mxfp8_colmajor_compute,
 )
+from .grouped_matmul_w4a8 import grouped_matmul_w4a8_compute
 from .matmul_rope import matmul_rope_compute
 from .matmul_f32_bf16 import matmul_f32_bf16_compute
 from .moe_finalize_routing_v2 import moe_finalize_routing_v2_compute
