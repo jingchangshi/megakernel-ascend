@@ -400,15 +400,22 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
         }
         MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.ioTableOffset,
             opLen * ioBytes, io_start, opLen * ioBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        size_t total = 0;
+        for (const auto &payload : tiling_ops) {
+            total = (total + 7) & ~size_t(7);
+            total += payload.size();
+        }
+        if (total != env.tilingTableBytes) {
+            printf("tiling table layout changed on refresh: bytes=%zu expected=%u\n",
+                   total, env.tilingTableBytes);
+            return -1;
+        }
         size_t cursor = 0;
         for (const auto &payload : tiling_ops) {
             cursor = (cursor + 7) & ~size_t(7);
             memcpy(static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset + cursor,
                    payload.data(), payload.size());
             cursor += payload.size();
-        }
-        if (cursor != env.tilingTableBytes) {
-            return -1;
         }
         MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.tilingTableOffset,
             env.tilingTableBytes, static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset,
