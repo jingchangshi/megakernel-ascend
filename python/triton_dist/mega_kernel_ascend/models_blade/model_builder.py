@@ -142,7 +142,7 @@ _OP_KERNEL_TYPE = {
     "matmul_mxfp8": _BLADE_KERNEL_TYPE["aic"],
     "matmul_mxfp8_colmajor": _BLADE_KERNEL_TYPE["aic"],
     # OP_SLOT: matmul_rope
-    # OP_SLOT: matmul_transpose
+    "matmul_transpose": _BLADE_KERNEL_TYPE["aic"],
     # OP_SLOT: moe_gating_topk
     # OP_SLOT: moe_init_routing
     # OP_SLOT: moe_sort_expertidx_and_token_count
@@ -1699,6 +1699,54 @@ class ModelBuilder:
                         "BLOCK_SIZE_N": BLOCK_SIZE_N,
                         "BLOCK_SIZE_K": BLOCK_SIZE_K,
                         "TILE_M": TILE_M, "TILE_N": TILE_N},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_matmul_transpose(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "matmul_transpose",
+        tiling: Optional[TilingRequest] = None,
+        BLOCK_SIZE_M: Optional[int] = None,   # compiled inner row block assertion
+        BLOCK_SIZE_N: Optional[int] = None,   # compiled inner column block assertion
+        BLOCK_SIZE_K: Optional[int] = None,   # compiled reduction step assertion
+        TILE_M: Optional[int] = None,         # runtime outer row extent
+        TILE_N: Optional[int] = None,         # runtime outer column extent
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register a batched matmul whose batch axis is interleaved.
+
+        ``a`` is [M, BATCH, K] and ``output`` is [M, BATCH, N], the layout the
+        Ascend C kernel reaches through strides so no data is transposed. In
+        the GLM value projection M is the token count, BATCH the head count,
+        K the latent width and N the value head dim.
+        """
+        del layer_id
+        assert a.ndim == b.ndim == output.ndim == 3
+        m, batch, k = a.shape
+        n = b.shape[2]
+        assert b.shape == (batch, k, n), (
+            f"A is [M={m}, BATCH={batch}, K={k}] so B must be "
+            f"[{batch}, {k}, N], got {tuple(b.shape)}")
+        assert output.shape == (m, batch, n), (
+            f"output must be [M={m}, BATCH={batch}, N={n}], "
+            f"got {tuple(output.shape)}")
+        assert a.dtype == b.dtype == output.dtype == torch.bfloat16
+        assert a.is_contiguous() and b.is_contiguous() and output.is_contiguous()
+        return self._register_op(
+            "matmul_transpose",
+            [[a, b], [output]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"BLOCK_SIZE_M": BLOCK_SIZE_M,
+                           "BLOCK_SIZE_N": BLOCK_SIZE_N,
+                           "BLOCK_SIZE_K": BLOCK_SIZE_K,
+                           "TILE_M": TILE_M, "TILE_N": TILE_N},
             tiling_options=tiling_options,
             configs=configs,
         )

@@ -13,7 +13,8 @@ from .shared_for_add import shared_for_add_compute
 from .equal import equal_scalar_1d_compute
 from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
 from .gather_v2 import gather_v2_compute
-from .matmul import matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute
+from .matmul import (matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute,
+                     matmul_transpose_compute)
 from .matmul_mxfp8 import (
     matmul_mxfp8_compute,
     matmul_mxfp8_compute as matmul_mxfp8_colmajor_compute,
@@ -71,7 +72,7 @@ __all__ = [
     "matmul_mxfp8_compute",
     "matmul_mxfp8_colmajor_compute",
     # OP_SLOT: matmul_rope
-    # OP_SLOT: matmul_transpose
+    "matmul_transpose_compute",
     # OP_SLOT: moe_gating_topk
     # OP_SLOT: moe_init_routing
     # OP_SLOT: moe_sort_expertidx_and_token_count

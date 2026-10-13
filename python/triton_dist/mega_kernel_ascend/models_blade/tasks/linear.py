@@ -9,6 +9,7 @@ from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
 from ...kernels.matmul import (
     matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute,
+    matmul_transpose_compute,
 )
 
 def _codegen_matmul(task: OpTask, compute_name: str) -> str:
@@ -47,6 +48,10 @@ def codegen_o_proj(task: OpTask) -> str:
 
 def codegen_matmul_lmhead(task: OpTask) -> str:
     return _codegen_matmul(task, "matmul_lmhead_compute")
+
+
+def codegen_matmul_transpose(task: OpTask) -> str:
+    return _codegen_matmul(task, "matmul_transpose_compute")
 
 
 registry.register_op(op_type="matmul_colmajor", compute=matmul_colmajor_compute,
@@ -95,5 +100,13 @@ registry.register_op(op_type="matmulA5", compute=matmul_compute,
 registry.register_op(op_type="matmul_lmhead", compute=matmul_lmhead_compute,
                      codegen_func=codegen_matmul_lmhead, wire_op_name="matmul_lmhead",
                      tiling_spec_key="matmul.n.kn",
+                     io_policy=OpIOPolicy(
+                         external=True, weight_input_indices=frozenset({1})))
+
+# The per-head B operand is a derived projection weight, hence weight input 1.
+registry.register_op(op_type="matmul_transpose", compute=matmul_transpose_compute,
+                     codegen_func=codegen_matmul_transpose,
+                     wire_op_name="matmul_transpose",
+                     tiling_spec_key="matmul_transpose.batched.mn",
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({1})))
