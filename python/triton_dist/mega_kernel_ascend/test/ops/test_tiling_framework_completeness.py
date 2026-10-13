@@ -61,6 +61,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "dynamic_mx_quant.rows",
     "dynamic_mx_quant_3d.experts",
     "equal.1d",
+    "index.rows",
     "indexer_rope.rows",
     "matmul.mn.kn",
     "matmul.mn.nk",
@@ -134,6 +135,16 @@ def _problem_for(spec):
         outputs = (
             _Tensor((4, 16, 6144), element_size=1, dtype="float8_e4m3"),
             _Tensor((4, 16, 96, 2), element_size=1, dtype="uint8"),
+        )
+    elif spec.key == "index.rows":
+        # INT32 path: x[D, N] with int64 indices[M] writes y and y_before.
+        inputs = (
+            _Tensor((11, 769), element_size=4, dtype="int32"),
+            _Tensor((130,), element_size=8, dtype="int64"),
+        )
+        outputs = (
+            _Tensor((130, 769), element_size=4, dtype="int32"),
+            _Tensor((130, 769), element_size=4, dtype="int32"),
         )
     elif spec.key == "indexer_rope.rows":
         inputs = (_Tensor((130,), element_size=8, dtype="int64"),
@@ -323,6 +334,10 @@ def test_runtime_derivation_matches_each_contract_family():
         }:
             request = TilingRequest(tile_geometry={"TILE_ROWS": 8})
             expected_args = {"M": 130, "N": 769, "TILE_ROWS": 8}
+            expected_tilecnt = 17
+        elif key == "index.rows":
+            request = TilingRequest(tile_geometry={"TILE_ROWS": 8})
+            expected_args = {"M": 130, "N": 769, "TILE_ROWS": 8, "D": 11}
             expected_tilecnt = 17
         elif key == "dynamic_mx_quant.rows":
             request = TilingRequest(tile_geometry={"TILE_ROWS": 8})

@@ -133,7 +133,7 @@ _OP_KERNEL_TYPE = {
     "gather_v2": _BLADE_KERNEL_TYPE["aiv"],
     "grouped_matmul_w4a8": _BLADE_KERNEL_TYPE["mix"],
     # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
-    # OP_SLOT: index
+    "index": _BLADE_KERNEL_TYPE["aiv"],
     "index_3d": _BLADE_KERNEL_TYPE["aiv"],
     "indexer_rope": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: kv_quant_sparse_flash_attention
@@ -1240,6 +1240,74 @@ class ModelBuilder:
             },
             tiling_options=tiling_options,
             configs=configs,
+        )
+
+    def make_index(
+        self,
+        x: torch.Tensor,
+        indices: torch.Tensor,
+        y: torch.Tensor,
+        y_before: Optional[torch.Tensor] = None,
+        *,
+        support_negative: bool = True,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Select x[D, N] rows into y[M, N] using indices[M] (aclnnIndex on dim 0).
+
+        ``y[m, :] = x[indices[m], :]``. x/y are BF16 or INT32; indices are int32
+        or int64. INT32 follows the Ascend C kernel: ``y_before`` (required)
+        receives the selected row and ``y`` receives it plus one. BF16 writes y
+        only and takes no ``y_before``. With ``support_negative`` an index in
+        [-D, 0) counts from the end. An index outside the accepted range leaves
+        its output rows untouched instead of raising. All tensors must be on
+        NPU; outputs must not overlap inputs or each other.
+        """
+        assert x.ndim == 2 and indices.ndim == 1
+        assert x.dtype in (torch.bfloat16, torch.int32), (
+            f"unsupported index x dtype: {x.dtype}")
+        assert indices.dtype in (torch.int32, torch.int64), (
+            f"unsupported index indices dtype: {indices.dtype}")
+        if x.dtype == torch.int32:
+            assert y_before is not None, "INT32 index writes y_before; pass it"
+            outputs = [y, y_before]
+        else:
+            assert y_before is None, "BF16 index writes y only"
+            outputs = [y]
+        for output in outputs:
+            assert output.shape == (indices.numel(), x.shape[1])
+            assert output.dtype == x.dtype
+        tensors = (x, indices, *outputs)
+        assert all(t.device == x.device for t in tensors)
+        assert all(t.is_contiguous() for t in tensors)
+        if x.device.type != "npu":
+            raise ValueError("index tensors must be on NPU")
+        # Contiguous tensors occupy one byte interval. Include storage offsets
+        # via data_ptr(), allowing disjoint views of the same allocation.
+        def overlaps(a, b):
+            a_start, b_start = a.data_ptr(), b.data_ptr()
+            return (a_start < b_start + b.numel() * b.element_size()
+                    and b_start < a_start + a.numel() * a.element_size())
+
+        for i, output in enumerate(outputs):
+            if any(overlaps(output, other) for other in (x, indices, *outputs[:i])):
+                raise ValueError("index outputs must not overlap inputs or other outputs")
+        return self._register_op(
+            "index",
+            [[x, indices], outputs],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"support_negative": bool(support_negative)},
         )
 
     def make_indexer_rope(
