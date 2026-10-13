@@ -5,7 +5,8 @@
 
 from . import ascendc
 from .ascendc import ascendc_add_compute
-from .elementwise import abs_compute, add_compute, concat_d_compute, silu_mul_up_compute
+from .elementwise import (abs_compute, add_compute, concat_d_compute, silu_mul_up_compute,
+                          zeros_like_compute)
 from .select_v2 import select_v2_compute
 from .index import index_compute
 from .index_3d import index_3d_compute
@@ -84,5 +85,5 @@ __all__ = [
     "scatter_update_scalar_compute",
     "shared_for_add_compute",
     # OP_SLOT: swiglu
-    # OP_SLOT: zeros_like
+    "zeros_like_compute",
 ]
