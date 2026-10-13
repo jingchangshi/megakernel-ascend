@@ -8,6 +8,7 @@
       --mode=both --case=random
 """
 
+import gc
 import os
 
 import numpy as np
@@ -31,12 +32,6 @@ kernel_module = load_kernel("all_to_all_single_2d")
 
 SHMEM_BYTES = 8 * 1024 * 1024 * 1024
 DTYPES = (torch.bfloat16, torch.float16, torch.int8, torch.int32)
-THRESHOLDS = {
-    torch.bfloat16: 6e-2,
-    torch.float16: 1e-2,
-    torch.int8: 0.0,
-    torch.int32: 0.0,
-}
 
 
 def _get_ash_ip_port():
@@ -150,12 +145,11 @@ def run_case(max_m, hidden_dim, split_pattern, dtype, rank, world_size, device):
         expected_result = run_golden()
         actual = run_kernel()
         prof_report(run_golden, run_kernel, context=case)
-        tolerance = THRESHOLDS[dtype]
         check_all_ranks_close(
             actual,
             expected_result,
-            rtol=tolerance,
-            atol=tolerance,
+            rtol=0.0,
+            atol=0.0,
             context=case,
         )
     finally:
@@ -192,6 +186,8 @@ def main():
                     flush=True,
                 )
             run_case(max_m, hidden_dim, split_pattern, dtype, rank, world_size, device)
+            gc.collect()
+            torch.npu.empty_cache()
         if rank == 0:
             print(f"[DONE] Completed {len(cases)} cases in {options.mode} mode.", flush=True)
     finally:
