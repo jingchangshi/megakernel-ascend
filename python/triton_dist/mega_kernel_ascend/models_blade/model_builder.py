@@ -149,7 +149,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: quant_lightning_indexer
     # OP_SLOT: rms_norm
     "rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: rms_norm_rope_scatter
+    "rms_norm_rope_scatter": _BLADE_KERNEL_TYPE["aiv"],
     "scatter_update": _BLADE_KERNEL_TYPE["aiv"],
     "scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
     "shared_for_add": _BLADE_KERNEL_TYPE["aiv"],
@@ -1959,6 +1959,75 @@ class ModelBuilder:
             wire_op_name=op_name,
             tiling=tiling,
             tiling_fields={"TILE_ROWS": TILE_ROWS, "BLOCK_N": BLOCK_N},
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"rms_eps": rms_eps},
+        )
+
+    def make_rms_norm_rope_scatter(
+        self,
+        x: torch.Tensor,
+        gamma: torch.Tensor,
+        sin: torch.Tensor,
+        cos: torch.Tensor,
+        kv_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+        kv_cache_update: torch.Tensor,
+        rms_eps: float = 1e-6,
+        layer_id: int = 0,
+        op_name: str = "rms_norm_rope_scatter",
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Fused MLA rms_norm + rope scattered into a paged kv cache.
+
+        ``x`` is ``[rows, kv_head + rope_head]`` fp32: the leading ``kv_head``
+        columns normalize and quantize to E4M3, the trailing ``rope_head``
+        columns rotate to bf16. Both halves land in the cache row that
+        ``cache_index`` names, whose byte layout is ``[kv | kr | scales]``.
+
+        The cache is updated in place, so ``kv_cache`` and ``kv_cache_update``
+        must be the same tensor: this op writes only the rows it scatters to
+        and never copies the rest forward.
+        """
+        del layer_id
+        # codegen interpolates rms_eps into the generated source as a literal,
+        # where a non-finite value becomes a bare nan or inf name that fails to
+        # resolve; a negative one makes the norm take the square root of a
+        # negative sum whenever a row is all zeros.
+        assert math.isfinite(rms_eps) and rms_eps >= 0.0, (
+            f"rms_eps must be finite and non-negative, got {rms_eps}")
+        assert x.ndim == 2 and x.dtype == torch.float32
+        assert gamma.ndim == 1 and gamma.dtype == torch.bfloat16
+        rows, width = int(x.shape[0]), int(x.shape[-1])
+        kv_head = int(gamma.shape[0])
+        rope_head = width - kv_head
+        assert rope_head > 0 and rope_head % 2 == 0, (
+            f"rope width must be positive and even, got {rope_head}")
+        assert sin.shape == cos.shape == (rows, rope_head)
+        assert sin.dtype == cos.dtype == torch.bfloat16
+        assert cache_index.shape == (rows,) and cache_index.dtype == torch.int64
+        assert kv_cache_update.data_ptr() == kv_cache.data_ptr(), (
+            "the kv cache is updated in place; pass the same tensor twice")
+        # The cache row layout is the tiling contract's business; it owns the
+        # pitch capacity and alignment rules that produce D_TILE.
+        assert kv_cache_update.ndim == 2
+        # The kernel takes each operand's pointer from the io table and walks
+        # it as a dense row-major buffer, so a strided view would be read at
+        # the wrong addresses and a tensor on another device at a host one.
+        operands = (x, gamma, sin, cos, kv_cache, cache_index, kv_cache_update)
+        assert all(t.is_contiguous() for t in operands), (
+            "every rms_norm_rope_scatter operand must be contiguous")
+        _assert_same_npu("rms_norm_rope_scatter", operands)
+        assert rows > 0
+        return self._register_op(
+            "rms_norm_rope_scatter",
+            [[x, gamma, sin, cos, kv_cache, cache_index], [kv_cache_update]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
             tiling_options=tiling_options,
             configs=configs,
             extra_params={"rms_eps": rms_eps},
