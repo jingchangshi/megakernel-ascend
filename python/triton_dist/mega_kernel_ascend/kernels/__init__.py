@@ -9,6 +9,7 @@ from .elementwise import (abs_compute, add_compute, concat_d_compute, silu_mul_u
                           zeros_like_compute)
 from .select_v2 import select_v2_compute
 from .index import index_compute
+from .all_gather import all_gather_compute
 from .index_3d import index_3d_compute
 from .shared_for_add import shared_for_add_compute
 from .equal import equal_scalar_1d_compute
@@ -51,8 +52,7 @@ __all__ = [
     "swiglu_group_quant_compute",
     # Replace only the matching slot with the exported compute symbol.
     "abs_compute",
-    # OP_SLOT: all_gather
-    # OP_SLOT: allreduce
+    "all_gather_compute",
     "arg_max_v2_compute",
     # OP_SLOT: batchmatmul
     # OP_SLOT: compact_active_experts
