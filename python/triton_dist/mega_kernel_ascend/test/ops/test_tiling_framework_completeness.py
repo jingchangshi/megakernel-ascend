@@ -72,6 +72,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "rms_norm_rope_scatter.rows",
     "rms_norm_dynamic_mxfp8.rows",
     "silu_mul_up.rows",
+    "zeros_like.rows",
 })
 
 
@@ -169,6 +170,10 @@ def _problem_for(spec):
             _Tensor((130, 769)),
             _Tensor((130, 1), element_size=4, dtype="float32"),
         )
+    elif spec.key == "zeros_like.rows":
+        # One int32 input that the kernel never loads, one int32 output.
+        inputs = (_Tensor((130, 769), element_size=4, dtype="int32"),)
+        outputs = (_Tensor((130, 769), element_size=4, dtype="int32"),)
     elif spec.key == "rms_norm_rope_scatter.rows":
         # An fp32 [kv | rope] activation, a bf16 gamma, per-row bf16 sin and
         # cos, and a byte-addressed cache whose row holds kv, rope, and scales.
@@ -361,6 +366,7 @@ def test_runtime_derivation_matches_each_contract_family():
             "add_rms_norm.rows",
             "rms_norm_dynamic_mxfp8.rows",
             "silu_mul_up.rows",
+            "zeros_like.rows",
         }:
             request = TilingRequest(tile_geometry={"TILE_ROWS": 8})
             expected_args = {"M": 130, "N": 769, "TILE_ROWS": 8}

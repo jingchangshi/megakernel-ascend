@@ -111,6 +111,7 @@ _OP_KERNEL_TYPE = {
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
+    "zeros_like": _BLADE_KERNEL_TYPE["aiv"],
     "moe_finalize_routing_v2": _BLADE_KERNEL_TYPE["aiv"],
     "matmul": _BLADE_KERNEL_TYPE["aic"],
     "matmul_colmajor": _BLADE_KERNEL_TYPE["aic"],
@@ -1238,6 +1239,44 @@ class ModelBuilder:
                 "BLOCK_M": BLOCK_M,
                 "BLOCK_N": BLOCK_N,
             },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_zeros_like(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        op_name: str = "zeros_like",  # OpGraph wire name for this node
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register a zero fill shaped like ``input``.
+
+        ``input`` is retained for compatibility with the Ascend C ZerosLike
+        ABI, which takes x for shape and dtype only and never reads it.
+        """
+        del layer_id
+        assert input.shape == output.shape
+        assert input.dtype == output.dtype == torch.int32
+        assert output.device.type == "npu", (
+            "zeros_like output must be on an NPU, "
+            f"got {output.device}")
+        # The compute addresses the output as ``rows * N + cols``, so a
+        # non-contiguous view of the same shape would be written at the wrong
+        # offsets. ``input`` carries shape and dtype only and is never loaded,
+        # so its layout does not have to be contiguous.
+        assert output.is_contiguous()
+        assert output.numel() > 0
+        return self._register_op(
+            "zeros_like",
+            [[input], [output]],
+            wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
             tiling_options=tiling_options,
             configs=configs,
         )
