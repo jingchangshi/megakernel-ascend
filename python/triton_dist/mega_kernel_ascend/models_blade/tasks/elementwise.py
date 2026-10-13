@@ -8,7 +8,7 @@ import torch
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
 from ...kernels.elementwise import (
-    abs_compute, add_compute, add_1d_compute, concat_d_compute)
+    abs_compute, add_compute, add_1d_compute, concat_d_compute, zeros_like_compute)
 
 
 def codegen_add(task: OpTask) -> str:
@@ -39,6 +39,12 @@ concat_d_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"
 """
 
 
+def codegen_zeros_like(task: OpTask) -> str:
+    return f"""
+zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]})
+"""
+
+
 registry.register_op(op_type="add", compute=add_compute,
                      codegen_func=codegen_add, wire_op_name="Add",
                      tiling_spec_key="add.rows",
@@ -57,4 +63,9 @@ registry.register_op(op_type="abs", compute=abs_compute,
 registry.register_op(op_type="concat_d", compute=concat_d_compute,
                      codegen_func=codegen_concat_d, wire_op_name="ConcatD",
                      tiling_spec_key="concat_d.rows",
+                     io_policy=OpIOPolicy(external=True))
+
+registry.register_op(op_type="zeros_like", compute=zeros_like_compute,
+                     codegen_func=codegen_zeros_like, wire_op_name="zeros_like",
+                     tiling_spec_key="zeros_like.rows",
                      io_policy=OpIOPolicy(external=True))
