@@ -20,8 +20,10 @@ from triton.backends.ascend.driver import NPUUtils
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
 
-COMM_BLOCK_SIZE_M = 256
 COMM_BLOCK_SIZE_H = 128
+UB_SIZE_BYTES = 2031616 // 8  # 2031616 bits = 8192 * 31 bytes
+COMM_BLOCK_SIZE_M_BYTES = UB_SIZE_BYTES // COMM_BLOCK_SIZE_H  # full use of ub
+COMM_BLOCK_SIZE_M_BYTES = COMM_BLOCK_SIZE_M_BYTES // 2  # 992 = 32 * 31, reserved for double buffer
 SIG_SLOT_STRIDE = 8  # 8 * sizeof(int64) = one 64-byte cache line.
 
 
@@ -250,6 +252,8 @@ class AllToAllSingle2DContext:
             else torch.device("npu", torch.npu.current_device())
         )
         self.element_size = torch.tensor([], dtype=dtype).element_size()
+        self.comm_block_size_m = COMM_BLOCK_SIZE_M_BYTES // self.element_size
+        self.comm_block_size_h = COMM_BLOCK_SIZE_H
 
         # role assignment across vector cores
         self.aivectorcore_num = NPUUtils().get_aivector_core_num()
@@ -268,7 +272,7 @@ class AllToAllSingle2DContext:
             [peer_mem_size], dtype=dtype, device_id=rank
         )
         signal_mem_size = (
-            triton.cdiv(max_m, COMM_BLOCK_SIZE_M) * world_size * SIG_SLOT_STRIDE
+            triton.cdiv(max_m, self.comm_block_size_m) * world_size * SIG_SLOT_STRIDE
         )
         self.signal_mem = ash.aclshmem_create_tensor(
             [signal_mem_size], dtype=torch.int64, device_id=rank
@@ -333,8 +337,8 @@ def all_to_all_single_2d(
         input_tensor.stride(1),
         output_tensor.stride(0),
         output_tensor.stride(1),
-        COMM_BLOCK_M=COMM_BLOCK_SIZE_M,
-        COMM_BLOCK_H=COMM_BLOCK_SIZE_H,
+        COMM_BLOCK_M=ctx.comm_block_size_m,
+        COMM_BLOCK_H=ctx.comm_block_size_h,
         SIG_STRIDE=SIG_SLOT_STRIDE,
     )
     return output_tensor
