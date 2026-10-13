@@ -122,7 +122,7 @@ _OP_KERNEL_TYPE = {
     # implementation determines its actual op_type and dispatch engine.
     "abs": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: all_gather
-    # OP_SLOT: allreduce
+    "allreduce": _BLADE_KERNEL_TYPE["aiv"],
     "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: batchmatmul
     # OP_SLOT: compact_active_experts
@@ -185,8 +185,12 @@ class ModelBuilder:
         mix_mode: Optional[str] = None,
         tiling_plan: Optional[str] = None,
     ):
-        del rank, world_size, local_world_size
+        del local_world_size
         del enable_profiling, enable_dep_opt, enable_runtime_scheduler
+        # rank/world_size are kept: allreduce codegen bakes WORLD_SIZE into the
+        # kernel and the megakernel pulls from every rank's symmetric buffer.
+        self._rank = rank
+        self._world_size = world_size
         self.num_warps = num_warps
         self._auto_declare = auto_declare
         self._platform = platform
@@ -2790,8 +2794,27 @@ class ModelBuilder:
     def make_barrier_all_intra_node(self, *args, **kwargs):
         return self._unsupported("barrier_all_intra_node")
 
-    def make_allreduce(self, *args, **kwargs):
-        return self._unsupported("allreduce")
+    def make_allreduce(self, input, output, layer_id: int = 0,
+                       block_size: int = 1024) -> int:
+        """Sum ``input`` across all ranks into ``output`` (pull variant).
+
+        ``input`` must be a symmetric-memory tensor (``aclshmem_create_tensor``);
+        ``output`` is a regular local tensor. Same shape and dtype (bfloat16 --
+        the kernel casts io to ``tl.bfloat16``) on every rank.
+        """
+        del layer_id
+        assert input.shape == output.shape, f"allreduce io shape mismatch: {input.shape} vs {output.shape}"
+        assert input.dtype == torch.bfloat16 and output.dtype == torch.bfloat16, (
+            f"allreduce expects bf16 io (kernel casts to tl.bfloat16, "
+            f"vendor all_reduce uses bfloat16), got input={input.dtype} "
+            f"output={output.dtype}")
+        assert self._world_size >= 1
+        return self._register_op(
+            "allreduce",
+            [[input], [output]],
+            tiling_fields={"TILE_N": int(block_size)},
+            extra_params={"world_size": self._world_size},
+        )
 
     def make_prefetch(self, *args, **kwargs):
         return self._unsupported("prefetch")
