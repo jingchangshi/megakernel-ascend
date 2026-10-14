@@ -38,6 +38,8 @@ CLANG_VERSION ?= -15
 LLVM_SYSPATH ?=
 LLVM_SYSPATH_FLAG := $(if $(LLVM_SYSPATH),LLVM_SYSPATH=$(LLVM_SYSPATH))
 
+SKIP_SUBMODULES ?= 0
+
 GREEN  := \033[0;32m
 RED    := \033[0;31m
 YELLOW := \033[0;33m
@@ -185,10 +187,14 @@ llvm:
 	fi
 
 submodules:
-	@printf "$(BLUE)==> Initializing submodule...$(RESET)\n"
-	time git submodule update --init --depth=1 3rdparty/triton-ascend 3rdparty/triton 3rdparty/shmem
-	@printf "$(BLUE)==> Initializing triton-ascend inner submodules...$(RESET)\n"
-	cd 3rdparty/triton-ascend && time git submodule update --init --depth=1
+	@if [ "$(SKIP_SUBMODULES)" = "1" ]; then \
+		printf "$(GREEN)==> Skipping submodule fetch (manually configured)...$(RESET)\n"; \
+	else \
+		printf "$(BLUE)==> Initializing submodule...$(RESET)\n"; \
+		time git submodule update --init --depth=1 3rdparty/triton-ascend 3rdparty/triton 3rdparty/shmem; \
+		printf "$(BLUE)==> Initializing triton-ascend inner submodules...$(RESET)\n"; \
+		cd 3rdparty/triton-ascend && time git submodule update --init --depth=1; \
+	fi
 
 shmem: submodules
 	@printf "$(BLUE)==> Building shmem...$(RESET)\n"
