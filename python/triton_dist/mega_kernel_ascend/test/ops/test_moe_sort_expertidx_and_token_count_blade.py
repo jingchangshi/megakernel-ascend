@@ -11,7 +11,7 @@ tiling space, expertStart=0 / expertEnd=256):
     ios1 doubles as the AscendC workspace: [0, Align(N,4)) sorted ids,
     [Align(N,4), 2*Align(N,4)) token-major dst->src row map
     (expandDstToSrcRow), then expertTotalCount = N after
-    Align(N,4)*2 + Align(256,4).
+    Align(N,4)*2 + Align(activeCount,4) (activeCount = active_experts[0]).
 
 Cases cover a ragged-tail N with random routing over the expert space,
 a second runtime TOP_K through the same kernel shape (TOP_K rides
@@ -92,7 +92,7 @@ def golden_moe_sort(expert_idx_cpu: torch.Tensor):
                      dtype=torch.int32)
     ws[:n] = values
     ws[align_n:align_n + n] = indices.to(torch.int32)
-    ws[align_n * 2 + E_LOCAL] = n
+    ws[align_n * 2 + _align(active_count, 4)] = n
     return row_map.to(torch.int32), tokens_count, active_ids, active_count, ws
 
 

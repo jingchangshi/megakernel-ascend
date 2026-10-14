@@ -37,12 +37,11 @@ def moe_sort_expertidx_and_token_count_compute(
         lane_mask = (tileid < tilecnt) & (rows < N)
         expert_idx = tl.load(expert_idx_ptr + rows, mask=lane_mask, other=0)
 
-        # Descending integer keys (inverted expert, inverted row) sort to
-        # expert-asc / row-asc. The expert field spans the FIXED
-        # [EXPERT_START, EXPERT_END) space, never BLOCK_SORT (expert 255
-        # would go negative once BLOCK_SORT < 256); +1 puts the 0 pads
-        # last. The two stores around the sort are redundant (overwritten
-        # below) but LOAD-BEARING: dropping either re-faults 507035.
+        # Descending keys (inverted expert, inverted row) sort to
+        # expert-asc / row-asc. The expert field spans the fixed
+        # [EXPERT_START, EXPERT_END) space, never BLOCK_SORT (which can
+        # drop below 256); +1 puts the 0 pads last. The stores around
+        # the sort are load-bearing workarounds.
         expert_num = EXPERT_END - EXPERT_START
         key = tl.where(
             lane_mask,
@@ -66,7 +65,7 @@ def moe_sort_expertidx_and_token_count_compute(
 
         # ios1 layout: [0, Align(N,4)) sorted ids, [Align(N,4),
         # 2*Align(N,4)) token-major dst->src row map, then
-        # expertTotalCount = N at Align(N,4)*2 + Align(actualExpertNum,4).
+        # expertTotalCount = N at Align(N,4)*2 + Align(activeCount,4).
         align_n = (N + 3) // 4 * 4
         tl.store(meta_ptr + rows, sorted_expert, mask=lane_mask)
         tl.store(meta_ptr + align_n + rows, sorted_row, mask=lane_mask)
@@ -104,10 +103,10 @@ def moe_sort_expertidx_and_token_count_compute(
             e_vec += 1
         tl.store(active_experts_ptr + tl.arange(0, 1), active_count)
 
-        # expertTotalCount = N: N rides a pure-int one-hot over the
-        # static window (computed single-address stores and constant
-        # non-pow2 masks are 507035 scatters).
-        align_slot = BLOCK_E
+        # expertTotalCount = N rides a pure-int one-hot (computed
+        # single-address stores are broken on the backend); slot =
+        # Align(active_count,4).
+        align_slot = (active_count + 3) & -4
         n1 = N + tl.zeros((1,), dtype=tl.int32)
         lane_a = tl.arange(0, BLOCK_E)
         ind_a = tl.maximum(
@@ -126,10 +125,9 @@ def moe_sort_expertidx_and_token_count_compute(
         tl.store(active_experts_ptr + 1 + tl.arange(0, BLOCK_E),
                  sorted_keys % BLOCK_E)
 
-        # K-major row map (sourceRowGm): row_map[k*tokenNum + token] =
-        # slot of source row token*TOP_K + k, via the inverse
-        # permutation (dst-keyed unique descending keys put dst=d at
-        # position d); tl.gather is wrong on 950.
+        # K-major row map: row_map[k*tokenNum + token] = slot of row
+        # token*TOP_K + k, via the inverse permutation (dst-keyed keys
+        # put dst=d at position d).
         token_num = N // TOP_K
         token = sorted_row // TOP_K
         dst = (sorted_row - token * TOP_K) * token_num + token

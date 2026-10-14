@@ -90,9 +90,10 @@ def _mx_quant_row_loop(
                 yv = x.to(tl.float32) * recip[:, None]
                 yv = tl.where(yv > FP8_E4M3FN_MAX, FP8_E4M3FN_MAX, yv)
                 yv = tl.where(yv < -FP8_E4M3FN_MAX, -FP8_E4M3FN_MAX, yv)
+                y = yv.to(tl.float8e4nv)
                 tl.store(
                     y_ptr + row_offsets + cols[None, :],
-                    yv.to(tl.float8e4nv),
+                    y,
                     mask=row_mask[:, None] & col_mask[None, :],
                 )
 
