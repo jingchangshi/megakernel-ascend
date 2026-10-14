@@ -87,7 +87,7 @@ check_all_ranks_close(C, C_golden, rtol=1e-3, atol=1e-3, context="C")
 Every round is `prepare() -> barrier -> sync -> invoke -> sync -> barrier`, and timed rounds additionally record NPU events around the invoke, so state resets stay outside the measured window:
 
 - `prepare=` — optional hook run at the start of every round, before the barrier and outside the event window. It is the hook for resets that must precede each launch, such as `signal_mem.fill_(0)` for wait/notify kernels or `C.zero_()` before accumulate-style kernels.
-- `barrier=` — optional custom rank barrier. Defaults to `dist.barrier()`; UDMA scripts pass the TCPStore `host_barrier` wrapper instead, because HCCL collectives may not be submitted after ACLSHMEM UDMA has begun.
+- `barrier=` — optional custom rank barrier. Defaults to `dist.barrier()`.
 - `label=` — name used in the `EVENT_TIMING` output.
 - `warmup=` / `iters=` — round counts. Resolution order: `ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` environment variables (when set) > decorator arguments > defaults (`5` / `50`).
 
@@ -144,7 +144,7 @@ The table lists the current operator entry points. `prof.py` is a shared helper 
 | `allgather.py` | AllGather using UDMA and notify/wait synchronization | 108 matrix cases plus 9 boundary cases |
 | `allgather-gemm.py` | AllGather fused with GEMM using MTE | Single fixed shape |
 | `allgather-gemm-udma.py` | AllGather fused with GEMM using UDMA | Reads and iterates over M/K/N combinations from  `allgather-gemm-case.csv`. |
-| `alltoallv-gmm-udma.py` | UDMA AllToAllV-GMM | One shape from `TRITON_M/K/N`; HCCL reference before UDMA, TCPStore synchronization afterwards |
+| `alltoallv-gmm-udma.py` | UDMA-based fused AllToAll and GEMM operator | Reads `alltoallv-gmm-udma-case.csv`, or accepts a shape via `TRITON_M/K/N` |
 | `alltoallv-gmm.py` | MTE AllToAllV-GMM | One shape from `TRITON_M/K/N`; separate first-warmup timing |
 | `gemm-allreduce-oneshot-notify.py` | GEMM fused with AllReduce using MTE and notify/wait synchronization | Single fixed shape; resets `C` and `signal_mem` |
 | `gemm-allreduce-oneshot.py` | GEMM fused with one-shot AllReduce using MTE | Single fixed shape; `prepare=C.zero_` |

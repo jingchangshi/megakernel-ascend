@@ -18,7 +18,6 @@ prefix is grouped by local expert and source rank; its unused tail is zero.
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 
@@ -344,13 +343,6 @@ def gather_timings(timings: list[float], world_size: int) -> list[list[float]]:
     ]
 
 
-def host_store():
-    """Return the torchrun TCPStore without submitting an HCCL operation."""
-    from torch.distributed.distributed_c10d import _get_default_store
-
-    return _get_default_store()
-
-
 def build_routing_metadata(
     token_counts: torch.Tensor,
     rank: int,
@@ -547,16 +539,13 @@ def _expert_ids(
 
 
 def _exchange_counts(
-    store, local_counts: torch.Tensor, epoch: int, rank: int, world_size: int
+    local_counts: torch.Tensor, world_size: int
 ) -> torch.Tensor:
-    """Exchange CPU count rows through the torchrun TCPStore."""
-    key_prefix = f"alltoallv_gmm/route/{epoch}"
-    store.set(f"{key_prefix}/{rank}", json.dumps(local_counts.tolist()))
-    rows = [
-        json.loads(store.get(f"{key_prefix}/{peer}").decode("utf-8"))
-        for peer in range(world_size)
-    ]
-    return torch.tensor(rows, dtype=torch.int32)
+    """Gather token counts through HCCL and return the CPU matrix in rank order."""
+    local = local_counts.npu()
+    rows = [torch.empty_like(local) for _ in range(world_size)]
+    dist.all_gather(rows, local)
+    return torch.stack(rows).cpu()
 
 
 def prepare_route(
@@ -567,7 +556,6 @@ def prepare_route(
     rank: int,
     epoch: int,
     mode: str,
-    store,
     sparse: bool,
 ) -> RouteSample:
     """Create one route epoch and return expert-major activations plus global counts."""
@@ -588,7 +576,7 @@ def prepare_route(
         local_counts = torch.bincount(expert_ids, minlength=total_experts).to(
             torch.int32
         )
-        token_counts = _exchange_counts(store, local_counts, epoch, rank, world_size)
+        token_counts = _exchange_counts(local_counts, world_size)
     if token_counts.shape != (world_size, total_experts) or torch.any(token_counts < 0):
         raise ValueError("invalid global token-count matrix")
     if not torch.equal(
@@ -671,7 +659,6 @@ def run() -> None:
     dist.init_process_group("hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    store = host_store()
     m = int(os.environ.get("TRITON_M", 64))
     k = int(os.environ.get("TRITON_K", 128))
     n = int(os.environ.get("TRITON_N", 128))
@@ -769,7 +756,6 @@ def run() -> None:
                 rank,
                 epoch,
                 route_mode,
-                store,
                 sparse,
             )
             metadata = build_routing_metadata(

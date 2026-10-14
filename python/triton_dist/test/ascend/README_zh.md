@@ -89,7 +89,7 @@ check_all_ranks_close(C, C_golden, rtol=1e-3, atol=1e-3, context="C")
 每一轮的流程是 `prepare() -> barrier -> sync -> invoke -> sync -> barrier`，计时轮额外在 invoke 两侧记录 NPU event，因此状态重置的开销不会进入计时窗口：
 
 - `prepare=` — 可选钩子，在每轮开头、barrier 之前、event 窗口之外执行。用于必须在每次 launch 前完成的重置，例如 wait/notify kernel 的 `signal_mem.fill_(0)`，或累加型 kernel 之前的 `C.zero_()`。
-- `barrier=` — 可选的自定义 rank 同步。默认 `dist.barrier()`；UDMA 脚本传入 TCPStore `host_barrier` 包装，因为 ACLSHMEM UDMA 启动之后不能再提交 HCCL 集合通信。
+- `barrier=` — 可选的自定义 rank 同步。默认 `dist.barrier()`。
 - `label=` — `EVENT_TIMING` 输出中使用的名称。
 - `warmup=` / `iters=` — 轮数。解析优先级：`ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` 环境变量（若已设置）> 装饰器参数 > 默认值（`5` / `50`）。
 
@@ -146,8 +146,8 @@ torchrun --standalone --nproc_per_node=2 \
 | `allgather.py` | 基于 UDMA 和 notify/wait 同步机制的 AllGather 纯通信算子 | 108 个矩阵 case，以及 9 个边界 case |
 | `allgather-gemm.py` | 基于 MTE 的 AllGather 与 GEMM 融合算子 | 单个固定 shape |
 | `allgather-gemm-udma.py` | 基于 UDMA 的 AllGather 与 GEMM 融合算子 | 从同目录 `allgather-gemm-udma.csv`读取并遍历M/K/N组合 |
-| `alltoallv-gmm-udma.py` | UDMA AllToAllV-GMM | 通过 `TRITON_M/K/N` 配置单个 shape；UDMA 初始化前执行 HCCL 参考计算，之后通过 TCPStore 同步 |
-| `alltoallv-gmm.py` | MTE AllToAllV-GMM | 通过 `TRITON_M/K/N` 配置单个 shape；单独报告首次预热耗时 |
+| `alltoallv-gmm-udma.py` | 基于UDMA的AllToAll与GEMM 融合算子 | 读取 `alltoallv-gmm-udma-case.csv`，也可用 `TRITON_M/K/N` 指定 shape |
+| `alltoallv-gmm.py` | 基于MTE的AllToAll与GEMM 融合算子 | 通过 `TRITON_M/K/N` 配置单个 shape；单独报告首次预热耗时 |
 | `gemm-allreduce-oneshot-notify.py` | 采用 MTE 和 notify/wait 同步机制的 GEMM 与 AllReduce 融合算子 | 单个固定 shape；重置 `C` 和 `signal_mem` |
 | `gemm-allreduce-oneshot.py` | 基于 MTE 的 GEMM 与 one-shot AllReduce 融合算子 | 单个固定 shape；`prepare=C.zero_` |
 | `gemm-allreduce-udma.py` | 基于 UDMA 的 GEMM 与 AllReduce 融合算子 | BF16；从 `allgather-gemm-case.csv` 读取 M/K/N，从 `gemm-allreduce-udma-config.csv` 读取调优配置；根据 shape 选择 one-shot 或 Owner-RSAG |

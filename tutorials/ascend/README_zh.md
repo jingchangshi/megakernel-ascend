@@ -24,7 +24,7 @@ PY
 
 ## 通用启动方式
 
-除 UDMA autotune 编译探针外，多数示例按下面方式启动：
+多数示例按下面方式启动：
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
@@ -48,7 +48,7 @@ shape 遍历参数（选择要跑的 case，教程和 perf 脚本通用）：
 | `A2A_BENCH_S` | 脚本默认 shape 集合 | transpose UDMA 的序列长度，逗号分隔 |
 | `A2A_BENCH_H` | 脚本默认 shape 集合 | transpose UDMA 每 rank 的 head 数，逗号分隔 |
 
-需要 Event 计时和 speedup 数据时，请运行 `perf/` 下的对应脚本；`@prof` 装饰器和 `ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` 的说明见 [perf/README.md](../../perf/README.md)。
+需要 Event 计时和 speedup 数据时，请运行 `python/triton_dist/test/ascend/` 下的对应脚本；`@prof` 装饰器和 `ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` 的说明见 [python/triton_dist/test/ascend/README_zh.md](../../python/triton_dist/test/ascend/README_zh.md)。
 
 ## 用例总览与运行指引
 
@@ -183,6 +183,8 @@ torchrun --standalone --nproc_per_node=2 \
 | `FUSED_COMM_BLOCK_S` | `1024` | S 维度的通信分块大小 |
 
 ### AllToAllV-GMM
+
+UDMA 版本将分发、本地拷贝、就绪等待和分组 GEMM 融合在一个混合 kernel 中；固定路由的无效输出尾部在计时前一次性清零。使用固定分块和 expert 内的 `gemm_swizzle2d` 调度；批量测试脚本为 `python/triton_dist/test/ascend/alltoallv-gmm-udma.py`。
 
 | 文件 | 版本 | 设备要求 |
 | --- | --- | --- |
