@@ -1,6 +1,6 @@
 # Ascend Triton Operator Examples
 
-This directory contains standalone operator examples for Triton Distributed Ascend. Each `.py` file can be used directly as an entry point for execution and correctness checking: it runs the Torch golden reference and the Triton kernel once, then verifies the results. Event timing and speedup measurement live in the sibling [`perf/`](../../perf/README.md) directory; except for the autotune example described separately, no additional analysis or pytest driver is required.
+This directory contains standalone operator examples for Triton Distributed Ascend. Each `.py` file can be used directly as an entry point for execution and correctness checking: it runs the Torch golden reference and the Triton kernel once, then verifies the results. Event timing and speedup measurement live in the [`python/triton_dist/test/ascend/`](../../python/triton_dist/test/ascend/README.md) directory; except for the autotune example described separately, no additional analysis or pytest driver is required.
 
 ## Prerequisites
 
@@ -23,7 +23,7 @@ PY
 
 ## General Launch Method
 
-Except for the UDMA autotune compilation probe, most examples can be launched as follows:
+Most examples can be launched as follows:
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
@@ -47,7 +47,7 @@ Shape sweep parameters (they select which cases run and are used by both the tut
 | `A2A_BENCH_S` | Script-defined shape set | Transpose UDMA sequence lengths, comma-separated |
 | `A2A_BENCH_H` | Script-defined shape set | Number of heads per rank for transpose UDMA, comma-separated |
 
-For event timing and speedup numbers, run the matching script under `perf/`; see [perf/README.md](../../perf/README.md) for the `@prof` decorator and its `ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` controls.
+For event timing and speedup numbers, run the matching script under `python/triton_dist/test/ascend/`; see [python/triton_dist/test/ascend/README.md](../../python/triton_dist/test/ascend/README.md) for the `@prof` decorator and its `ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` controls.
 
 ## Example Overview and Launch Instructions
 
@@ -184,6 +184,8 @@ torchrun --standalone --nproc_per_node=2 \
 | `FUSED_COMM_BLOCK_S` | `1024` | Communication block size along S |
 
 ### AllToAllV-GMM
+
+The UDMA version fuses dispatch, local copy, ready waits and grouped GEMM into one mixed kernel. The unused output tail is initialized to zero once per fixed route, outside timing. It uses fixed tiles and expert-local `gemm_swizzle2d` scheduling; batch testing lives in `python/triton_dist/test/ascend/alltoallv-gmm-udma.py`.
 
 | File | Version | Device requirement |
 | --- | --- | --- |

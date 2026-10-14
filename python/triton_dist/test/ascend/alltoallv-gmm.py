@@ -45,7 +45,6 @@ def main() -> None:
     dist.init_process_group("hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    store = tut.host_store()
     m = int(os.environ.get("TRITON_M", 64))
     k = int(os.environ.get("TRITON_K", 128))
     n = int(os.environ.get("TRITON_N", 128))
@@ -152,7 +151,6 @@ def main() -> None:
                 rank,
                 epoch,
                 route_mode,
-                store,
                 sparse,
             )
             metadata = tut.build_routing_metadata(
