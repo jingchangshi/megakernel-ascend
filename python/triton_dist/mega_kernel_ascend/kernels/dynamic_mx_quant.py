@@ -1,37 +1,4 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#
-# Named dynamic MX quant compute for Blade megakernel. Runtime shape/geometry
-# values are loaded from ``args``; only inner block sizes stay compile-time
-# constexprs filled in by the matching ``codegen_dynamic_mx_quant(3d)`` in
-# models_blade/tasks. Keep the two in sync.
-#
-# Semantics (aclnn dynamic_mx_quant, OCP MX spec, scaleAlg=0):
-#   per 32-element block along the last dim:
-#     amax       = max_i(|V_i|)
-#     shared_exp = floor(log2(amax)) - emax        (emax = 8 for FP8_E4M3FN)
-#     mxscale    = 2^shared_exp                    (E8M0 byte = shared_exp+127)
-#     y_i        = cast_fp8(sat(V_i * recip(mxscale)))  (saturate to +-448,
-#                  round to nearest even; the NPU fp8 cast emits NaN on
-#                  overflow, so the saturate must happen pre-cast)
-#
-# Mirrors the AscendC design: ONE kernel entry serves 2D
-# and 3D. Tiling flattens [E, M, K] into rows E*M of a 2D image and hands the
-# coarse TILE_EXPERTS*M rows to the same row-window dispatch; the pair-packed
-# scale row stride 2*S falls out of N = K. The quant math lives in the
-# inlined ``_mx_quant_row_loop``; the entry adds ~15 lines of decoding.
-#
-# v1 assumptions:
-#   - arbitrary last dim (matching the AscendC tiling, any colNum): the
-#     32-block tail may be partial (zero-filled lanes do not affect amax)
-#     and the block count may be odd -- the pair-packed scale row stays
-#     2*S bytes (S = ceil(N/64), the matmul_mxfp8 compact layout) with the
-#     trailing pad byte of an odd block count written 0
-#   - amax is a normal bf16 number; exponent is extracted via the bit field
-#     (subnormal amax is not special-cased)
-#   - NaN/Inf blocks (exponent field 0xFF) follow ops-nn: scale byte 0xFF
-#     plus a NaN reciprocal, so y quantizes to the E4M3FN NaN marker
-#   - amax == 0 degenerates to scale byte 0 and y = 0
-#   - E8M0 scale is stored as uint8; y is stored as fp8 e4m3
 
 import triton
 import triton.language as tl
@@ -69,10 +36,9 @@ def _mx_quant_row_loop(
 ):
     """Block-quant the rows [row_start, row_end) of a contiguous 2D image.
 
-    One 32-element block per scale byte; block b of row r lands at
-    scale_ptr + r * scale_stride + b. Callers pass the even-aligned,
-    pair-packed row stride (2*S bytes, S = ceil(nb/2)), matching the
-    design-doc scale schema {.., scaleDim, 2}.
+    Per 32-element block: amax -> shared_exp -> E8M0 scale byte, then
+    y = cast_fp8(sat(x / scale)). One scale byte per block; the row stride
+    is the even-aligned pair-packed 2*S bytes (S = ceil(N / 64)).
     """
     lanes = tl.arange(0, MX_BLOCK_SIZE)
     NB: tl.constexpr = BLOCK_N // MX_BLOCK_SIZE
@@ -90,56 +56,43 @@ def _mx_quant_row_loop(
                     x_ptr + row_offsets + cols[None, :],
                     mask=row_mask[:, None] & col_mask[None, :],
                     other=0.0,
-                )  # [BLOCK_M, 32] bf16
-                amax = tl.max(tl.abs(x), axis=1)  # [BLOCK_M] bf16 (may promote to fp32)
+                )
+                amax = tl.max(tl.abs(x), axis=1)
                 bits = amax.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
                 exp_field = (bits >> BF16_MANT_BITS) & BF16_EXP_ALL_ONES
-                # All-ones exponent field == ops-nn NaN/Inf predicate
-                # ((bits & 0x7F80) == 0x7F80); sign/mantissa carry no info.
                 is_nan_blk = exp_field == BF16_EXP_ALL_ONES
                 shared_exp = tl.minimum(
                     tl.maximum(exp_field - (BF16_EXP_BIAS + MX_EMAX),
                                MX_EXP_MIN), MX_EXP_MAX)
-                # NaN/Inf block: scale byte is the E8M0 invalid marker and
-                # the reciprocal is NaN, so y quantizes to the E4M3FN NaN
-                # encoding.
+                # NaN/Inf block: E8M0 invalid marker byte + NaN reciprocal,
+                # so y quantizes to the E4M3FN NaN marker (ops-nn parity).
                 scale_byte = tl.where(is_nan_blk, MX_SCALE_BYTE_NAN,
                                       shared_exp + MX_SCALE_BYTE_BIAS)
-                # Scale-store mask: the loop iterates every NB block even
-                # when the last ones start past N. blk < scale_stride (2*S
-                # bytes) covers the trailing pad byte of an odd block count
-                # -- an all-masked block degenerates to amax == 0, hence
-                # scale_byte 0 (the deterministic pad value) -- and masks
-                # out blocks past the pad byte, so the store never spills
-                # into the next row's scale bytes.
+                # blk < scale_stride keeps the store inside this row's 2*S
+                # bytes; a block fully past N (odd block count) degenerates
+                # to amax == 0, so the trailing pad byte is written 0.
                 tl.store(
                     scale_ptr + rows * scale_stride + blk,
                     scale_byte.to(tl.uint8),
                     mask=row_mask & (blk < scale_stride),
                 )
-                # recipScale via bf16 bit arithmetic, mirroring C++
-                # ComputeScaleOCP: bf16 bits of 2^(-shared_exp). Note
-                # shared_exp == -127 yields 2**127 (not 0), so amax == 0
-                # still quantizes to y == 0 and tiny amax does not collapse.
+                # recipScale = bf16 bits of 2^(-shared_exp), ComputeScaleOCP
+                # parity. amax == 0 lands on 2^127, so y == 0 still holds.
                 shared_exp_u16 = (shared_exp + MX_SCALE_BYTE_BIAS) << BF16_MANT_BITS
                 recip_bits = BF16_ONE_BITS - shared_exp_u16
-                # C++ parity: shared_exp == 127 would bitcast to bf16 0;
-                # select the subnormal 2^-127 instead (unreachable for bf16).
                 recip_bits = tl.where(shared_exp_u16 == BF16_ONE_BITS,
                                       BF16_2POW_M127_BITS, recip_bits)
                 recip_bits = tl.where(is_nan_blk, BF16_NAN_BITS, recip_bits)
                 recip = recip_bits.to(tl.uint16).to(
                     tl.bfloat16, bitcast=True).to(tl.float32)
-                # Saturate pre-cast (amax/scale can reach (448, 512); the NPU
-                # fp8 cast emits NaN on overflow). tl.where not clamp: NaN
-                # compares false, so the NaN reciprocal still propagates.
+                # Saturate pre-cast: the NPU fp8 cast emits NaN on overflow.
+                # tl.where, not clamp: NaN compares false and must propagate.
                 yv = x.to(tl.float32) * recip[:, None]
                 yv = tl.where(yv > FP8_E4M3FN_MAX, FP8_E4M3FN_MAX, yv)
                 yv = tl.where(yv < -FP8_E4M3FN_MAX, -FP8_E4M3FN_MAX, yv)
-                y = yv.to(tl.float8e4nv)
                 tl.store(
                     y_ptr + row_offsets + cols[None, :],
-                    y,
+                    yv.to(tl.float8e4nv),
                     mask=row_mask[:, None] & col_mask[None, :],
                 )
 
@@ -155,10 +108,9 @@ def dynamic_mx_quant_rows_compute(
 ):
     """Quantize rows [tileid*TILE_ROWS, ...) of a 2D [M, N] tensor.
 
-    ios: [x (bf16 [M, N]), y (fp8 e4m3 [M, N]), scale (uint8 [M, S, 2])],
-    where S = ceil(N / 64) and each scale row is an even-aligned 2*S-byte
-    pair-packed run (design-doc schema: {M, scaleDim, 2}).
-    args: int32 [M, N, TILE_ROWS], from the row tiling contract.
+    ios: [x bf16 [M, N], y fp8 e4m3 [M, N], scale uint8 [M, S, 2]] with
+    S = ceil(N / 64); args: int32 [M, N, TILE_ROWS]. The 3D [E, M, K]
+    registration shares this kernel: tiling flattens to E*M rows.
     """
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))

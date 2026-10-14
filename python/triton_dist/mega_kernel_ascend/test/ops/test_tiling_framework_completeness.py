@@ -71,6 +71,7 @@ _BUILTIN_SPEC_KEYS = frozenset({
     "matmul_transpose.batched.mn",
     "rms_norm_rope_scatter.rows",
     "rms_norm_dynamic_mxfp8.rows",
+    "moe_sort_expertidx.1d",
     "silu_mul_up.rows",
     "zeros_like.rows",
 })
@@ -195,6 +196,24 @@ def _problem_for(spec):
             _Tensor((130, 769), element_size=1, dtype="float8_e4m3"),
             _Tensor((130, 25), element_size=1, dtype="uint8"),
         )
+    elif spec.key == "moe_sort_expertidx.1d":
+        # int32[tokens, topK] token-major input; n = tokens * topK = 737.
+        # The expert space is the fixed tiling constant expertEnd -
+        # expertStart = 256: output shapes must match it, never define it.
+        tokens, top_k, e = 67, 11, 256
+        n = tokens * top_k
+        inputs = (_Tensor((tokens, top_k), element_size=4, dtype="int32"),)
+        outputs = (
+            # ios1 doubles as the AscendC workspace: sorted ids |
+            # token-major dst->src row map | expert_total_count, so the
+            # buffer holds Align(N,4)*2 + Align(actualExpertNum,4) + 1
+            # int32 elements.
+            _Tensor(((n + 3) // 4 * 4) * 2 + ((e + 3) // 4 * 4) + 1,
+                    element_size=4, dtype="int32"),
+            _Tensor((n,), element_size=4, dtype="int32"),
+            _Tensor((e,), element_size=8, dtype="int64"),
+            _Tensor((e + 1,), element_size=4, dtype="int32"),
+        )
     else:
         inputs = (_Tensor((130, 769)), _Tensor((130, 769)))
         outputs = (_Tensor((130, 769)),)
@@ -310,6 +329,9 @@ def test_every_builtin_spec_completes_the_full_selection_pipeline():
                 spec.contract.tile_geometry_fields)
             assert tuple(resolved.runtime.args) == spec.contract.packed_layout.names
             assert resolved.tilecnt > 0
+            if not spec.contract.tile_geometry_fields:
+                # Whole-array op: exactly one tile by contract.
+                assert resolved.tilecnt == 1
             assert len(resolved.packed_args) == spec.contract.packed_size
             assert _decode_packed_payload(
                 spec.contract.packed_layout, resolved.packed_args
@@ -425,6 +447,25 @@ def test_runtime_derivation_matches_each_contract_family():
                 "NUM_TILES_N": 2,
             }
             expected_tilecnt = 12  # 3 batches * 2 M tiles * 2 N tiles
+        elif key == "moe_sort_expertidx.1d":
+            # Whole-array op: no runtime geometry fields exist, so no
+            # pins are possible; the packed args carry the AscendC
+            # ``n`` / ``k`` / ``expertStart`` / ``expertEnd`` tiling
+            # fields (N = flattened tokens*topK = 67*11, TOP_K = 11, v1
+            # full-space shard [0, 256)) plus the reserved single-core
+            # VBS work split.
+            request = TilingRequest()
+            expected_args = {
+                "N": 737, "TOP_K": 11, "EXPERT_START": 0, "EXPERT_END": 256,
+                "VBS_NEED_CORE_NUM": 1, "VBS_PER_CORE_ELEMENTS": 737,
+                "VBS_PER_CORE_LOOPS": 1,
+                "VBS_PER_CORE_PER_LOOP_ELEMENTS": 737,
+                "VBS_PER_CORE_LAST_LOOP_ELEMENTS": 737,
+                "VBS_LAST_CORE_ELEMENTS": 737, "VBS_LAST_CORE_LOOPS": 1,
+                "VBS_LAST_CORE_PER_LOOP_ELEMENTS": 737,
+                "VBS_LAST_CORE_LAST_LOOP_ELEMENTS": 737,
+            }
+            expected_tilecnt = 1
         else:
             request = TilingRequest(
                 tile_geometry={"TILE_M": 128, "TILE_N": 256})
@@ -450,6 +491,11 @@ def test_runtime_derivation_matches_each_contract_family():
 def test_geometry_changes_dispatch_but_not_resident_resources():
     """Ensure Geometry remains runtime state while resources depend on InnerBlock."""
     for key, spec in _current_builtin_specs():
+        if not spec.contract.tile_geometry_fields:
+            # Whole-array plugins schedule exactly one tile with the empty
+            # geometry; a second distinct geometry cannot exist by contract
+            # (the full-pipeline test above locks tilecnt == 1 instead).
+            continue
         problem = _problem_for(spec)
         _, valid = _valid_candidates(spec, problem)
         distinct = []
