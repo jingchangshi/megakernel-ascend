@@ -121,7 +121,7 @@ _OP_KERNEL_TYPE = {
     # Planned operator slots: replace only the matching comment after the
     # implementation determines its actual op_type and dispatch engine.
     "abs": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: all_gather
+    "all_gather": _BLADE_KERNEL_TYPE["aiv"],
     "allreduce": _BLADE_KERNEL_TYPE["aiv"],
     "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: batchmatmul
@@ -187,10 +187,10 @@ class ModelBuilder:
     ):
         del local_world_size
         del enable_profiling, enable_dep_opt, enable_runtime_scheduler
-        # rank/world_size are kept: allreduce codegen bakes WORLD_SIZE into the
-        # kernel and the megakernel pulls from every rank's symmetric buffer.
-        self._rank = rank
-        self._world_size = world_size
+        # rank/world_size are kept: allreduce/all_gather codegen bake them into
+        # the kernel and the megakernel pulls from every rank's symmetric buffer.
+        self._rank = int(rank)
+        self._world_size = int(world_size)
         self.num_warps = num_warps
         self._auto_declare = auto_declare
         self._platform = platform
@@ -233,6 +233,8 @@ class ModelBuilder:
         self._compiled_tiling: Optional[Dict[int, tuple]] = None
         self._compiled_intended_block_dim: Optional[int] = None
         self._dump_dir: Optional[str] = None
+        # peer_mem is written in-place; the graph only tracks output producers.
+        self._all_gather_peer_keys: Set[int] = set()
 
     # ------------------------------------------------------------------ helpers
     def declare_tensor(
@@ -1184,6 +1186,67 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
         )
+
+    def make_all_gather(
+        self,
+        local: torch.Tensor,
+        output: torch.Tensor,
+        peer_mem: torch.Tensor,
+        *,
+        rank: Optional[int] = None,
+        world_size: Optional[int] = None,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Gather every rank's local[M, N] into output[M * WORLD_SIZE, N].
+
+        Rank r publishes ``local`` into ``peer_mem[r * M:(r + 1) * M]`` with
+        UDMA putmem, then copies the assembled peer buffer into ``output``.
+        ``peer_mem`` is Persistent (whole-tensor). world_size=1 is a local
+        copy and does not issue putmem or barrier_all. Multi-rank stays one
+        tile (``TILE_ROWS=M``) because each tile calls ``barrier_all()`` and
+        tile ids are not synchronized across ranks. The same ``peer_mem``
+        cannot be reused by another ``make_all_gather`` in this graph: the
+        kernel writes it, but the graph only tracks output producers, and a
+        faster rank can overwrite it while a slower rank is still copying.
+        """
+        rank = self._rank if rank is None else int(rank)
+        world_size = self._world_size if world_size is None else int(world_size)
+        assert (
+            local.is_contiguous()
+            and peer_mem.is_contiguous()
+            and output.is_contiguous()
+        ), "all_gather requires contiguous local, peer_mem and output"
+        assert local.device == peer_mem.device == output.device, (
+            f"local, peer_mem and output must be on the same device, "
+            f"got {local.device}, {peer_mem.device} and {output.device}"
+        )
+        peer_key = int(peer_mem.data_ptr())
+        if peer_key in self._all_gather_peer_keys:
+            raise ValueError(
+                "all_gather peer_mem cannot be reused by another all_gather "
+                "in this graph; a faster rank can overwrite it while a "
+                "slower rank is still copying. Pass a distinct peer buffer."
+            )
+        op_id = self._register_op(
+            "all_gather",
+            [[local, peer_mem], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+            extra_params={"rank": rank, "world_size": world_size},
+        )
+        self._all_gather_peer_keys.add(peer_key)
+        return op_id
 
     def make_select_v2(
         self,
