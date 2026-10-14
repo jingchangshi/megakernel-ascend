@@ -2750,7 +2750,7 @@ class ModelBuilder:
         the sorted-ids output (segment [0, N)) and the workspace --
         token-major dst->src row map at [Align(N,4), 2*Align(N,4)),
         expert_total_count = N at Align(N,4)*2 +
-        Align(actualExpertNum,4). ``source_row_to_dst`` (int32[N]) is the
+        Align(activeCount,4). ``source_row_to_dst`` (int32[N]) is the
         K-major map: the sorted slot of element (token, k) at k*tokens +
         token (AscendC sourceRowGm). The expert space is the fixed
         tiling constant expertStart=0 / expertEnd=256 (actualExpertNum =
