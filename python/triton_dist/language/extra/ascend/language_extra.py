@@ -56,22 +56,10 @@ def dcci(ptr, mode, data_cache_kind, _semantic=None):
 
 
 @builtin
-def st_io(addr, val, _semantic=None):
-    addr = _semantic.to_tensor(addr)
-    val = _semantic.to_tensor(val)
-    _semantic.builder.create_st_io(addr.handle, val.handle)
-
-@builtin
 def set_status(addr, val, _semantic=None):
     addr = _semantic.to_tensor(addr)
     val = _semantic.to_tensor(val)
     _semantic.builder.create_set_status(addr.handle, val.handle)
-
-@builtin
-def ld_io(ptr, _semantic=None):
-    ptr = _semantic.to_tensor(ptr)
-    result = _semantic.builder.create_ld_io(ptr.handle)
-    return tlc.tensor(result, ptr.type.element_ty)
 
 @builtin
 def st_dev(ptr, val, _semantic=None):
@@ -91,8 +79,6 @@ __all__ = [
     "query_ts_condition",
     "global_block_idx_mix",
     "dcci",
-    "st_io",
-    "ld_io",
     "set_status",
     "st_dev",
     "ld_dev",

@@ -244,6 +244,10 @@ class BackendInstaller:
                                 cwd=TA_dir,
                             )
                             subprocess.check_call(
+                                ["git", "fetch", "--depth", "1", "origin", "af366381db32f9c4c73521a2fe54647bf77e0614"],
+                                cwd=NPU_IR_dir,
+                            )
+                            subprocess.check_call(
                                 ["git", "checkout", "af366381db32f9c4c73521a2fe54647bf77e0614"],
                                 cwd=NPU_IR_dir,
                             )
