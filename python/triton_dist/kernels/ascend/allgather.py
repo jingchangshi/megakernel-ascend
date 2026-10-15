@@ -30,7 +30,8 @@ from triton_dist.language.extra import libshmem_device
 
 
 UDMA_MAX_SEND_BYTES = 256 * 1024 * 1024
-COPY_BLOCK_NUMEL = 32 * 1024
+UB_SIZE_BYTES = 2031616 // 8  # 2031616 bits = 248 * 1024 bytes
+COPY_BLOCK_SIZE_BYTES = UB_SIZE_BYTES // 2  # 124 * 1024 bytes
 SIGNAL_DTYPE = torch.int64
 SIGNAL_SLOT_STRIDE = 8  # 8 * sizeof(int64) = one 64-byte cache line.
 
@@ -189,6 +190,7 @@ class AllGatherContext:
         self.dtype = dtype
         self.device = device if device is not None else torch.device("npu", torch.npu.current_device())
         self.element_size = torch.empty((), dtype=dtype).element_size()
+        self.copy_block_size = COPY_BLOCK_SIZE_BYTES // self.element_size
 
         # core number requirement
         self.num_aivector_cores = NPUUtils().get_aivector_core_num()
@@ -281,7 +283,7 @@ def allgather(
         SEND_CHUNK_NUMEL=ctx.send_chunk_numel,
         NUM_SEND_CHUNKS=ctx.num_send_chunks,
         NUM_ROLE_CORES=ctx.num_aivector_cores // 2,
-        COPY_BLOCK=COPY_BLOCK_NUMEL,
+        COPY_BLOCK=ctx.copy_block_size,
         SIGNAL_STRIDE=SIGNAL_SLOT_STRIDE,
     )
     return output_tensor

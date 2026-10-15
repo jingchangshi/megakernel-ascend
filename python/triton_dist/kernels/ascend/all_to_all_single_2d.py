@@ -21,9 +21,9 @@ from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
 
 COMM_BLOCK_SIZE_H = 128
-UB_SIZE_BYTES = 2031616 // 8  # 2031616 bits = 8192 * 31 bytes
-COMM_BLOCK_SIZE_M_BYTES = UB_SIZE_BYTES // COMM_BLOCK_SIZE_H  # full use of ub
-COMM_BLOCK_SIZE_M_BYTES = COMM_BLOCK_SIZE_M_BYTES // 2  # 992 = 32 * 31, reserved for double buffer
+UB_SIZE_BYTES = 2031616 // 8  # 2031616 bits = 248 * 1024 bytes
+COMM_BLOCK_SIZE_M_BYTES = UB_SIZE_BYTES // COMM_BLOCK_SIZE_H  # 1984 bytes, full use of ub
+COMM_BLOCK_SIZE_M_BYTES = COMM_BLOCK_SIZE_M_BYTES // 2  # 992 bytes, reserved for double buffer
 SIG_SLOT_STRIDE = 8  # 8 * sizeof(int64) = one 64-byte cache line.
 
 
