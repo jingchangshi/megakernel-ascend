@@ -257,35 +257,6 @@ public:
               std::to_string(
                   static_cast<int32_t>(dcciOp.getDataCacheKind()));
         })
-        .Case([&](dtile::StIOOp stioOp) {
-          auto valTy = stioOp.getVal().getType();
-          if (auto intTy = llvm::dyn_cast<mlir::IntegerType>(valTy)) {
-            unsigned width = intTy.getWidth();
-            if (width <= 16)
-              symbolName = "dtile_st_io_u16";
-            else if (width <= 32)
-              symbolName = "dtile_st_io_u32";
-            else
-              symbolName = "dtile_st_io_u64";
-          } else {
-            symbolName = "dtile_st_io_u64";
-          }
-        })
-        .Case([&](dtile::LdIOOp ldioOp) {
-          auto ptrTy = llvm::cast<triton::PointerType>(ldioOp.getPtr().getType());
-          auto elemTy = ptrTy.getPointeeType();
-          if (auto intTy = llvm::dyn_cast<mlir::IntegerType>(elemTy)) {
-            unsigned width = intTy.getWidth();
-            if (width <= 16)
-              symbolName = "dtile_ld_io_u16";
-            else if (width <= 32)
-              symbolName = "dtile_ld_io_u32";
-            else
-              symbolName = "dtile_ld_io_u64";
-          } else {
-            symbolName = "dtile_ld_io_u64";
-          }
-        })
         .Case([&](dtile::SetStatusOp) {
           symbolName = "dtile_set_status";
         })
@@ -469,8 +440,6 @@ void mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(
                               dtile::QueryTsConditionOp,
                               dtile::GlobalBlockIdxMixOp,
                               dtile::DcciOp,
-                              dtile::StIOOp,
-                              dtile::LdIOOp,
                               dtile::SetStatusOp,
                               dtile::StDevOp,
                               dtile::LdDevOp>(

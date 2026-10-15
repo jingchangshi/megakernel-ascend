@@ -289,6 +289,32 @@ index 952f94ddd..e124bc94e 100644
  #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.cpp.inc"
  #define GET_ATTRDEF_CLASSES
  #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsAttrDefs.cpp.inc"
+diff --git a/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp b/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp
+index 836730703..9ff002079 100644
+--- a/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp
++++ b/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp
+@@ -1541,6 +1541,21 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
+
+   // 2. Simple load with no mask
+   if (!mask) {
++    // Transform scalar store with constant offset into a simple memref.store
++    auto valSplat = val.getDefiningOp<triton::SplatOp>();
++    if (valSplat && valSplat.getSrc().getType().isIntOrIndexOrFloat()) {
++      if (auto memref = dyn_cast<MemRefType>(ptr.getType())) {
++        auto [_, offset] = memref.getStridesAndOffset();
++        if (offset == 0 && memref.hasStaticShape() &&
++            memref.getRank() == 1 && memref.getNumElements() == 1) {
++          auto idxZero =
++              rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(0));
++          rewriter.replaceOpWithNewOp<memref::StoreOp>(op,
++            valSplat.getSrc(), ptr, idxZero.getResult());
++          return success();
++        }
++      }
++    }
+     auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
+         loc, val, ptr);
+     storeOp.setWritable(true);
 diff --git a/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp b/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp
 index 2ef5b14dc..6467c92e7 100644
 --- a/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp

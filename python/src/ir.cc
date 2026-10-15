@@ -331,16 +331,6 @@ void init_triton_distributed_ir(py::module &&m) {
                     static_cast<mlir::triton::dtile::DataCacheKind>(
                         dataCacheKind));
               })
-        .def("create_st_io",
-              [](TritonOpBuilder &self, Value addr, Value val) -> void {
-                self.create<mlir::triton::dtile::StIOOp>(addr, val);
-              })
-        .def("create_ld_io",
-              [](TritonOpBuilder &self, Value ptr) -> Value {
-                auto ptrTy = llvm::cast<triton::PointerType>(ptr.getType());
-                Type resultTy = ptrTy.getPointeeType();
-                return self.create<mlir::triton::dtile::LdIOOp>(resultTy, ptr);
-              })
         .def("create_set_status",
               [](TritonOpBuilder &self, Value addr, Value val) -> void {
                 self.create<mlir::triton::dtile::SetStatusOp>(addr, val);

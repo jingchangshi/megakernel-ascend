@@ -85,24 +85,6 @@ def DTile_DcciOp : DTile_Op<"dcci", [
   let assemblyFormat = "$ptr `,` $mode `,` $data_cache_kind attr-dict `:` type($ptr)";
 }
 
-def DTile_StIOOp : DTile_Op<"st_io", [
-  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
-]> {
-  let summary = "Store scalar to GM via ST_IO.";
-  let arguments = (ins I64:$addr, AnyType:$val);
-  let results = (outs);
-  let assemblyFormat = "$addr `,` $val attr-dict `:` type($addr) `,` type($val)";
-}
-
-def DTile_LdIOOp : DTile_Op<"ld_io", [
-  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
-]> {
-  let summary = "Load scalar from GM via LD_IO.";
-  let arguments = (ins TT_Ptr:$ptr);
-  let results = (outs AnyType:$result);
-  let assemblyFormat = "$ptr attr-dict `:` type($ptr) `->` type($result)";
-}
-
 def DTile_SetStatusOp : DTile_Op<"set_status", [
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
 ]> {
