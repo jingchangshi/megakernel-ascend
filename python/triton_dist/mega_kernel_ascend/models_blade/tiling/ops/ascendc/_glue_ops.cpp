@@ -76,6 +76,13 @@ void td_register_moe_init_routing_v3(pybind11::module_& m);
 void td_register_moe_sort_expertidx_and_token_count(pybind11::module_& m);
 
 void td_register_quant_lightning_indexer(pybind11::module_& m);
+void td_register_equal(pybind11::module_& m);
+void td_register_zeros_like(pybind11::module_& m);
+void td_register_select_v2(pybind11::module_& m);
+void td_register_concat_d_2d(pybind11::module_& m);
+void td_register_index(pybind11::module_& m);
+void td_register_arg_max_v2(pybind11::module_& m);
+void td_register_scatter_update_scalar(pybind11::module_& m);
 
 void td_register_rms_norm(pybind11::module_& m);
 
@@ -127,6 +134,13 @@ PYBIND11_MODULE(megakernel_ascendc_tiling, m) {
     td_register_matmul_rope(m);
     td_register_kv_quant_sparse_flash_attention(m);
     td_register_quant_lightning_indexer(m);
+    td_register_equal(m);
+    td_register_zeros_like(m);
+    td_register_select_v2(m);
+    td_register_concat_d_2d(m);
+    td_register_index(m);
+    td_register_arg_max_v2(m);
+    td_register_scatter_update_scalar(m);
 }
 
 
@@ -1876,5 +1890,418 @@ void td_register_all_reduce(pybind11::module_& m) {
     td_field(tiling_data_cls, "rankSize", &AllReduceTilingData::rankSize);
     m.def("all_reduce_tiling",
           triton_dist::wrap_tiling_func(&AllReduceTilingFuncFlat),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== equal ============================================================
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "equal/register/register_equal.h"
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "equal/register/op_host/equal_tiling.h"
+
+// Tiling entry redeclared directly: the register header is
+// MK_DECLARE_OP-only per the blade convention.
+namespace mk::operators {
+
+std::vector<mk::TileSize> EqualTilingFunc(
+    const OpTilingContext &ctx,
+    EqualTilingData &tilingData);
+
+}  // namespace mk::operators
+
+using triton_dist::td_field;
+
+void td_register_equal(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, mk::operators::EqualTilingData, "EqualTilingData")
+    td_field(tiling_data_cls, "scalarValue", &mk::operators::EqualTilingData::scalarValue);
+    td_field(tiling_data_cls, "numElement", &mk::operators::EqualTilingData::numElement);
+    td_field(tiling_data_cls, "blockSize", &mk::operators::EqualTilingData::blockSize);
+    td_field(tiling_data_cls, "numCore", &mk::operators::EqualTilingData::numCore);
+    m.def("equal_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::EqualTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== zeros_like =======================================================
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "zeros_like/register/register_zeros_like.h"
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "zeros_like/register/op_host/zeros_like_tiling.h"
+
+// Tiling entry redeclared directly: the register header is
+// MK_DECLARE_OP-only per the blade convention.
+namespace mk::operators {
+
+std::vector<mk::TileSize> ZerosLikeTilingFunc(
+    const OpTilingContext &ctx,
+    ZerosLikeTilingData &tilingData);
+
+}  // namespace mk::operators
+
+void td_register_zeros_like(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, mk::operators::ZerosLikeTilingData, "ZerosLikeTilingData")
+    td_field(tiling_data_cls, "numElement", &mk::operators::ZerosLikeTilingData::numElement);
+    td_field(tiling_data_cls, "rows", &mk::operators::ZerosLikeTilingData::rows);
+    td_field(tiling_data_cls, "inner", &mk::operators::ZerosLikeTilingData::inner);
+    td_field(tiling_data_cls, "blockRows", &mk::operators::ZerosLikeTilingData::blockRows);
+    td_field(tiling_data_cls, "numCore", &mk::operators::ZerosLikeTilingData::numCore);
+    m.def("zeros_like_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::ZerosLikeTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== select_v2 ========================================================
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "select_v2/register/register_select_v2.h"
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "select_v2/register/op_host/select_v2_tiling.h"
+
+// Tiling entry redeclared directly: the register header is
+// MK_DECLARE_OP-only per the blade convention.
+namespace mk::operators {
+
+std::vector<mk::TileSize> SelectV2TilingFunc(
+    const OpTilingContext &ctx,
+    SelectV2TilingData &tilingData);
+
+}  // namespace mk::operators
+
+void td_register_select_v2(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, mk::operators::SelectV2TilingData, "SelectV2TilingData")
+    td_field(tiling_data_cls, "m", &mk::operators::SelectV2TilingData::m);
+    td_field(tiling_data_cls, "inner", &mk::operators::SelectV2TilingData::inner);
+    td_field(tiling_data_cls, "rowBlock", &mk::operators::SelectV2TilingData::rowBlock);
+    td_field(tiling_data_cls, "numCore", &mk::operators::SelectV2TilingData::numCore);
+    td_field(tiling_data_cls, "maxChunk", &mk::operators::SelectV2TilingData::maxChunk);
+    td_field(tiling_data_cls, "dtypeKey", &mk::operators::SelectV2TilingData::dtypeKey);
+    td_field(tiling_data_cls, "elementSize", &mk::operators::SelectV2TilingData::elementSize);
+    m.def("select_v2_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::SelectV2TilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== concat_D (2-D schema; the bundle also registers concat_D_3d) =====
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "concat_D/register/register_concat_D.h"
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "concat_D/register/op_host/concat_D_tiling.h"
+
+// Tiling entry redeclared directly: the register header is
+// MK_DECLARE_OP-only per the blade convention. ConcatOpTilingData is at
+// global scope in the vendor header.
+namespace mk::operators {
+
+std::vector<mk::TileSize> Concat2dTilingFunc(
+    const OpTilingContext &ctx,
+    ::ConcatOpTilingData &tilingData);
+
+}  // namespace mk::operators
+
+void td_register_concat_d_2d(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, ::ConcatOpTilingData, "ConcatOpTilingData")
+    td_field(tiling_data_cls, "totalRows", &::ConcatOpTilingData::totalRows);
+    td_field(tiling_data_cls, "x1Col", &::ConcatOpTilingData::x1Col);
+    td_field(tiling_data_cls, "x2Col", &::ConcatOpTilingData::x2Col);
+    td_field(tiling_data_cls, "yCol", &::ConcatOpTilingData::yCol);
+    td_field(tiling_data_cls, "blockRows", &::ConcatOpTilingData::blockRows);
+    m.def("concat_d_2d_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::Concat2dTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== index / index_3d (one bundle, two schemas, one kernel) ===========
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "index/register/register_index.h"
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "index/register/op_host/index_tiling.h"
+
+// Tiling entries redeclared directly: the register header is
+// MK_DECLARE_OP-only per the blade convention.
+namespace mk::operators {
+
+std::vector<mk::TileSize> IndexTilingFunc(
+    const OpTilingContext &ctx,
+    IndexTilingData &tilingData);
+
+std::vector<mk::TileSize> Index3dTilingFunc(
+    const OpTilingContext &ctx,
+    IndexTilingData &tilingData);
+
+}  // namespace mk::operators
+
+void td_register_index(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, mk::operators::IndexTilingData, "IndexTilingData")
+    td_field(tiling_data_cls, "xSize", &mk::operators::IndexTilingData::xSize);
+    td_field(tiling_data_cls, "dimSize", &mk::operators::IndexTilingData::dimSize);
+    td_field(tiling_data_cls, "inner", &mk::operators::IndexTilingData::inner);
+    td_field(tiling_data_cls, "mSize", &mk::operators::IndexTilingData::mSize);
+    td_field(tiling_data_cls, "numCore", &mk::operators::IndexTilingData::numCore);
+    td_field(tiling_data_cls, "perCoreElements", &mk::operators::IndexTilingData::perCoreElements);
+    td_field(tiling_data_cls, "lastCoreElements", &mk::operators::IndexTilingData::lastCoreElements);
+    td_field(tiling_data_cls, "maxChunk", &mk::operators::IndexTilingData::maxChunk);
+    td_field(tiling_data_cls, "indicesDtypeSize", &mk::operators::IndexTilingData::indicesDtypeSize);
+    td_field(tiling_data_cls, "inputDtypeKey", &mk::operators::IndexTilingData::inputDtypeKey);
+    td_field(tiling_data_cls, "supportNegative", &mk::operators::IndexTilingData::supportNegative);
+    m.def("index_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::IndexTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+    m.def("index_3d_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::Index3dTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== arg_max_v2 =======================================================
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "arg_max_v2/register/register_arg_max_v2.h"
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "arg_max_v2/register/op_host/arg_max_v2_tiling.h"
+
+// Tiling entry redeclared directly: the register header is
+// MK_DECLARE_OP-only per the blade convention. ArgMaxV2OpArgs is a
+// pack(1) struct at global scope; the func lives in mk::operators.
+namespace mk::operators {
+
+std::vector<mk::TileSize> ArgMaxV2TilingFunc(
+    const OpTilingContext &ctx,
+    ::ArgMaxV2OpArgs &tilingData);
+
+}  // namespace mk::operators
+
+void td_register_arg_max_v2(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, ::ArgMaxV2OpArgs, "ArgMaxV2OpArgs")
+    td_field(tiling_data_cls, "aSize", &::ArgMaxV2OpArgs::aSize);
+    td_field(tiling_data_cls, "cutASize", &::ArgMaxV2OpArgs::cutASize);
+    td_field(tiling_data_cls, "rSize", &::ArgMaxV2OpArgs::rSize);
+    td_field(tiling_data_cls, "cutRSize", &::ArgMaxV2OpArgs::cutRSize);
+    td_field(tiling_data_cls, "nextASize", &::ArgMaxV2OpArgs::nextASize);
+    td_field(tiling_data_cls, "cutNextASize", &::ArgMaxV2OpArgs::cutNextASize);
+    td_field(tiling_data_cls, "realCoreNum", &::ArgMaxV2OpArgs::realCoreNum);
+    td_field(tiling_data_cls, "blkFactor", &::ArgMaxV2OpArgs::blkFactor);
+    td_field(tiling_data_cls, "blkTailFactor", &::ArgMaxV2OpArgs::blkTailFactor);
+    td_field(tiling_data_cls, "tilingMode", &::ArgMaxV2OpArgs::tilingMode);
+    td_field(tiling_data_cls, "aRaMode", &::ArgMaxV2OpArgs::aRaMode);
+    td_field(tiling_data_cls, "workspaceSize", &::ArgMaxV2OpArgs::workspaceSize);
+    td_field(tiling_data_cls, "batch", &::ArgMaxV2OpArgs::batch);
+    td_field(tiling_data_cls, "vocabSize", &::ArgMaxV2OpArgs::vocabSize);
+    td_field(tiling_data_cls, "dim", &::ArgMaxV2OpArgs::dim);
+    td_field(tiling_data_cls, "keepdim", &::ArgMaxV2OpArgs::keepdim);
+    td_field(tiling_data_cls, "strideBatch", &::ArgMaxV2OpArgs::strideBatch);
+    td_field(tiling_data_cls, "inputDtype", &::ArgMaxV2OpArgs::inputDtype);
+    td_field(tiling_data_cls, "outputDtype", &::ArgMaxV2OpArgs::outputDtype);
+    td_field(tiling_data_cls, "elementSize", &::ArgMaxV2OpArgs::elementSize);
+    m.def("arg_max_v2_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::ArgMaxV2TilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== scatter_update_scalar ============================================
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "scatter_update_scalar/register/register_scatter_update_scalar.h"
+// Cross-bundle macro hygiene: earlier sections may have defined these
+// object-like macros; later enum-based headers reuse the names.
+#undef TENSOR_DTYPE_FLOAT16
+#undef TENSOR_DTYPE_FLOAT
+#undef TENSOR_DTYPE_BF16
+#undef TENSOR_DTYPE_FP16
+#undef UB_FACTOR_B16
+#undef UB_FACTOR_B32
+#undef GAMMA_INDEX
+#undef WRONG_STATUS
+#undef OK_STATUS
+#undef MAX_CORE_NUMBER
+#undef UB_RESERVED_BUFF
+#undef RMS_UB_SIZE
+#include "scatter_update_scalar/register/op_host/scatter_update_scalar_tiling.h"
+
+// Tiling entry redeclared directly: the register header is
+// MK_DECLARE_OP-only per the blade convention.
+namespace mk::operators {
+
+std::vector<mk::TileSize> ScatterUpdateScalarTilingFunc(
+    const OpTilingContext &ctx,
+    ScatterUpdateScalarTilingData &t);
+
+}  // namespace mk::operators
+
+void td_register_scatter_update_scalar(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, mk::operators::ScatterUpdateScalarTilingData, "ScatterUpdateScalarTilingData")
+    td_field(tiling_data_cls, "totalRows", &mk::operators::ScatterUpdateScalarTilingData::totalRows);
+    td_field(tiling_data_cls, "rowSize", &mk::operators::ScatterUpdateScalarTilingData::rowSize);
+    td_field(tiling_data_cls, "dtypeSize", &mk::operators::ScatterUpdateScalarTilingData::dtypeSize);
+    td_field(tiling_data_cls, "dtypeKey", &mk::operators::ScatterUpdateScalarTilingData::dtypeKey);
+    td_field(tiling_data_cls, "isFp8", &mk::operators::ScatterUpdateScalarTilingData::isFp8);
+    td_field(tiling_data_cls, "numCores", &mk::operators::ScatterUpdateScalarTilingData::numCores);
+    td_field(tiling_data_cls, "index", &mk::operators::ScatterUpdateScalarTilingData::index);
+    m.def("scatter_update_scalar_tiling",
+          triton_dist::wrap_tiling_func(&::mk::operators::ScatterUpdateScalarTilingFunc),
           py::arg("ctx"), py::arg("tiling_data") = py::none());
 }

@@ -321,6 +321,102 @@ _mlir_ciface_dtile_ascendc_all_reduce(uint64_t ios_addr,
                           static_cast<uint16_t>(tile_cnt));
 }
 
+// ---- GLM5.2 MTP op set --------------------------------------
+
+extern __aicore__ void equal_impl(__gm__ uint8_t* ios, __gm__ uint8_t* args,
+                                  uint16_t tId, uint16_t tCnt);
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_equal(uint64_t ios_addr, uint64_t args_addr,
+                                 int32_t tile_id, int32_t tile_cnt) {
+    equal_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+               reinterpret_cast<__gm__ uint8_t*>(args_addr),
+               static_cast<uint16_t>(tile_id),
+               static_cast<uint16_t>(tile_cnt));
+}
+
+extern __aicore__ void zeros_like_impl(__gm__ uint8_t* ios,
+                                       __gm__ uint8_t* args,
+                                       uint16_t tId, uint16_t tCnt);
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_zeros_like(uint64_t ios_addr, uint64_t args_addr,
+                                      int32_t tile_id, int32_t tile_cnt) {
+    zeros_like_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+                    reinterpret_cast<__gm__ uint8_t*>(args_addr),
+                    static_cast<uint16_t>(tile_id),
+                    static_cast<uint16_t>(tile_cnt));
+}
+
+extern __aicore__ void select_v2_impl(__gm__ uint8_t* ios,
+                                      __gm__ uint8_t* args,
+                                      uint16_t tId, uint16_t tCnt);
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_select_v2(uint64_t ios_addr, uint64_t args_addr,
+                                     int32_t tile_id, int32_t tile_cnt) {
+    select_v2_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+                   reinterpret_cast<__gm__ uint8_t*>(args_addr),
+                   static_cast<uint16_t>(tile_id),
+                   static_cast<uint16_t>(tile_cnt));
+}
+
+extern __aicore__ void concat_D_impl(__gm__ uint8_t* ios,
+                                     __gm__ uint8_t* args,
+                                     uint16_t tId, uint16_t tCnt);
+
+// One kernel serves both registered schemas (concat_D_2d / concat_D_3d);
+// the 2-D variant is the MTP wiring.
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_concat_D(uint64_t ios_addr, uint64_t args_addr,
+                                    int32_t tile_id, int32_t tile_cnt) {
+    concat_D_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+                  reinterpret_cast<__gm__ uint8_t*>(args_addr),
+                  static_cast<uint16_t>(tile_id),
+                  static_cast<uint16_t>(tile_cnt));
+}
+
+extern __aicore__ void index_impl(__gm__ uint8_t* ios, __gm__ uint8_t* args,
+                                  uint16_t tId, uint16_t tCnt);
+
+// One kernel serves both registered schemas (index / index_3d).
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_index(uint64_t ios_addr, uint64_t args_addr,
+                                 int32_t tile_id, int32_t tile_cnt) {
+    index_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+               reinterpret_cast<__gm__ uint8_t*>(args_addr),
+               static_cast<uint16_t>(tile_id),
+               static_cast<uint16_t>(tile_cnt));
+}
+
+extern __aicore__ void tiled_arg_max_v2_impl(__gm__ uint8_t* ios,
+                                             __gm__ uint8_t* args,
+                                             uint16_t tId, uint16_t tCnt);
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_arg_max_v2(uint64_t ios_addr, uint64_t args_addr,
+                                      int32_t tile_id, int32_t tile_cnt) {
+    tiled_arg_max_v2_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+                          reinterpret_cast<__gm__ uint8_t*>(args_addr),
+                          static_cast<uint16_t>(tile_id),
+                          static_cast<uint16_t>(tile_cnt));
+}
+
+extern __aicore__ void scatter_update_scalar_impl(__gm__ uint8_t* ios,
+                                                  __gm__ uint8_t* args,
+                                                  uint16_t tId, uint16_t tCnt);
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_scatter_update_scalar(uint64_t ios_addr,
+                                                 uint64_t args_addr,
+                                                 int32_t tile_id,
+                                                 int32_t tile_cnt) {
+    scatter_update_scalar_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+                               reinterpret_cast<__gm__ uint8_t*>(args_addr),
+                               static_cast<uint16_t>(tile_id),
+                               static_cast<uint16_t>(tile_cnt));
+}
+
 #endif  // vector ops
 
 #if defined(__DAV_CUBE__)

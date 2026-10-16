@@ -70,6 +70,22 @@ def _assert_same_npu(op_name: str, tensors: Sequence[torch.Tensor]) -> None:
         f"{op_name} requires all tensors on the same NPU, got {devices}")
 
 
+def _assert_no_io_overlap(op_name: str, inputs, outputs) -> None:
+    """Reject outputs aliasing inputs or each other. Contiguous tensors
+    occupy one byte interval; data_ptr() includes storage offsets, so
+    disjoint views of the same allocation stay legal."""
+    def overlaps(a, b):
+        a_start, b_start = a.data_ptr(), b.data_ptr()
+        return (a_start < b_start + b.numel() * b.element_size()
+                and b_start < a_start + a.numel() * a.element_size())
+
+    for i, output in enumerate(outputs):
+        if any(overlaps(output, other) for other in (*inputs, *outputs[:i])):
+            raise ValueError(
+                f"{op_name} outputs must not overlap inputs or other "
+                f"outputs")
+
+
 def _pins_every_dimension(user_tiling: TilingRequest, contract) -> bool:
     """Whether every runtime geometry dimension is pinned."""
     return (bool(contract.tile_geometry_fields) and
@@ -186,6 +202,15 @@ _OP_KERNEL_TYPE = {
     "ascendc_quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
     "ascendc_all_gather": _BLADE_KERNEL_TYPE["aiv"],
     "ascendc_all_reduce": _BLADE_KERNEL_TYPE["aiv"],
+    # MTP op set (all vector-side).
+    "ascendc_equal": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_zeros_like": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_select_v2": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_concat_d": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_index": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_index_3d": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
 }
 
 
@@ -1424,16 +1449,7 @@ class ModelBuilder:
         assert all(t.is_contiguous() for t in tensors)
         if x.device.type != "npu":
             raise ValueError("index tensors must be on NPU")
-        # Contiguous tensors occupy one byte interval. Include storage offsets
-        # via data_ptr(), allowing disjoint views of the same allocation.
-        def overlaps(a, b):
-            a_start, b_start = a.data_ptr(), b.data_ptr()
-            return (a_start < b_start + b.numel() * b.element_size()
-                    and b_start < a_start + a.numel() * a.element_size())
-
-        for i, output in enumerate(outputs):
-            if any(overlaps(output, other) for other in (x, indices, *outputs[:i])):
-                raise ValueError("index outputs must not overlap inputs or other outputs")
+        _assert_no_io_overlap("index", [x, indices], outputs)
         return self._register_op(
             "index",
             [[x, indices], outputs],
@@ -2627,6 +2643,288 @@ class ModelBuilder:
             tiling_options=tiling_options, configs=configs,
             extra_params=extra)
 
+    # ---- MTP op set ---------------------------------------------------------
+
+    def make_ascendc_equal(
+        self,
+        x: torch.Tensor,
+        scalar: int,
+        y: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_equal",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route equal: y = (x == scalar), blockrt calling
+        convention (equal_impl bitcode entry). The scalar rides as the
+        ``scalar_value`` attr, not a tensor ios slot.
+
+        x is INT32 [N]; y is BOOL/U8 [N] (the position-zero mask in MTP).
+        """
+        del layer_id
+        assert x.ndim == 1 and y.ndim == 1 and y.shape == x.shape
+        assert x.dtype == torch.int32 and y.dtype == torch.uint8
+        assert -(2 ** 31) <= int(scalar) <= 2 ** 31 - 1, (
+            f"equal scalar {scalar} outside int32 range")
+        attrs = {"scalar_value": int(scalar)}
+        tiling_data = self._ascendc_tiling("equal", [x], [y], attrs=attrs)
+        assert x.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_equal", [[x], [y]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.blockSize)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
+
+    def make_ascendc_zeros_like(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_zeros_like",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route zeros_like (zeros_like_impl bitcode entry).
+
+        INT32 only: the vendor kernel is compiled for int32 elements
+        (sizeof(int32_t) byte math, no dtype field in the tiling), so a
+        bf16 buffer would be written with 2x its element count and
+        overrun. The MTP reference feeds bf16 here -- until the vendor
+        kernel grows dtype support, route bf16 zero-fills elsewhere.
+        """
+        del layer_id
+        assert x.ndim == 2 and y.shape == x.shape
+        assert x.dtype == torch.int32 and y.dtype == torch.int32
+        tiling_data = self._ascendc_tiling("zeros_like", [x], [y])
+        assert x.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_zeros_like", [[x], [y]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.blockRows)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_select_v2(
+        self,
+        cond: torch.Tensor,
+        true_val: torch.Tensor,
+        false_val: torch.Tensor,
+        y: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_select_v2",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route select: y = cond ? true_val : false_val
+        (select_v2_impl bitcode entry, row-broadcast).
+
+        cond is 1-D BOOL/U8 [M]; true/false are [M, inner] INT32 or BF16
+        (the output dtype follows true_val).
+        """
+        del layer_id
+        assert cond.ndim == 1 and true_val.ndim == 2
+        assert cond.shape[0] == true_val.shape[0], (
+            f"select_v2 cond rows {cond.shape[0]} != true_val rows "
+            f"{true_val.shape[0]}: the kernel tiles by cond's row count")
+        assert false_val.shape == true_val.shape and y.shape == true_val.shape
+        assert cond.dtype == torch.uint8
+        assert true_val.dtype in (torch.int32, torch.bfloat16)
+        assert false_val.dtype == true_val.dtype and y.dtype == true_val.dtype
+        tiling_data = self._ascendc_tiling(
+            "select_v2", [cond, true_val, false_val], [y])
+        assert cond.is_contiguous() and true_val.is_contiguous()
+        assert false_val.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_select_v2",
+            [[cond, true_val, false_val], [y]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.rowBlock)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_concat_d(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        y: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_concat_d",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route feature-dim concat (concat_D_impl bitcode
+        entry, 2-D schema): y = cat([x1, x2], dim=-1).
+
+        The bundle also registers a 3-D schema; the MTP wiring is 2-D
+        ([X, H] + [X, H] -> [X, 2H] before eh_proj).
+        """
+        del layer_id
+        assert x1.ndim == 2 and x2.ndim == 2 and y.ndim == 2
+        assert x1.shape[0] == x2.shape[0] == y.shape[0]
+        assert y.shape[1] == x1.shape[1] + x2.shape[1]
+        assert x1.dtype == x2.dtype == y.dtype == torch.bfloat16, (
+            f"concat_d is bf16-only (the vendor kernel instantiates "
+            f"bfloat16 only), got {x1.dtype}")
+        tiling_data = self._ascendc_tiling("concat_d_2d", [x1, x2], [y])
+        assert x1.is_contiguous() and x2.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_concat_d", [[x1, x2], [y]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.blockRows)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_index(
+        self,
+        x: torch.Tensor,
+        indices: torch.Tensor,
+        y: torch.Tensor,
+        y_before: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_index",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route leading-dim index_select (index_impl bitcode
+        entry): yBefore[m] = x[indices[m]]; INT32 x additionally gets
+        y = yBefore + 1 (the position+1 convention), BF16 x gets a pure
+        copy with y_before left unwritten by the kernel.
+        """
+        del layer_id
+        assert x.ndim == 2 and indices.ndim == 1
+        assert y.shape == y_before.shape == (indices.shape[0], x.shape[1])
+        assert y.dtype == y_before.dtype == x.dtype
+        assert x.dtype in (torch.int32, torch.bfloat16), (
+            f"ascendc_index x must be int32 or bfloat16, got {x.dtype}")
+        assert indices.dtype in (torch.int32, torch.int64)
+        tiling_data = self._ascendc_tiling("index", [x, indices],
+                                           [y, y_before])
+        assert x.is_contiguous() and indices.is_contiguous()
+        assert y.is_contiguous() and y_before.is_contiguous()
+        _assert_no_io_overlap(
+            "ascendc_index", [x, indices], [y, y_before])
+        return self._register_op(
+            "ascendc_index", [[x, indices], [y, y_before]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.perCoreElements)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_index_3d(
+        self,
+        x: torch.Tensor,
+        indices: torch.Tensor,
+        y: torch.Tensor,
+        y_before: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_index_3d",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route 3-D index_select (index_impl bitcode entry,
+        index_3d schema): y[m] = x[indices[m]] over [D, H, W] with the
+        [H, W] tail flattened to inner = H * W. Same INT32 dual-output
+        convention as the 2-D schema."""
+        del layer_id
+        assert x.ndim == 3 and indices.ndim == 1
+        assert y.shape == y_before.shape == (
+            indices.shape[0], x.shape[1], x.shape[2])
+        assert y.dtype == y_before.dtype == x.dtype
+        assert x.dtype in (torch.int32, torch.bfloat16), (
+            f"ascendc_index_3d x must be int32 or bfloat16, got {x.dtype}")
+        assert indices.dtype in (torch.int32, torch.int64)
+        tiling_data = self._ascendc_tiling("index_3d", [x, indices],
+                                           [y, y_before])
+        assert x.is_contiguous() and indices.is_contiguous()
+        assert y.is_contiguous() and y_before.is_contiguous()
+        _assert_no_io_overlap(
+            "ascendc_index_3d", [x, indices], [y, y_before])
+        return self._register_op(
+            "ascendc_index_3d", [[x, indices], [y, y_before]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.perCoreElements)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_arg_max_v2(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        dim: int = -1,
+        keepdim: int = 0,
+        layer_id: int = 0,
+        op_name: str = "ascendc_arg_max_v2",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route arg-max over the last dimension
+        (tiled_arg_max_v2_impl bitcode entry): logits [batch, vocab] ->
+        token_ids [batch] INT32. Only dim=-1 is supported (the kernel is
+        hard-wired to the innermost dimension); dim/keepdim ride as
+        attrs for op-contract completeness."""
+        del layer_id
+        assert x.ndim == 2 and y.ndim == 1 and y.shape[0] == x.shape[0]
+        assert x.dtype in (torch.float16, torch.bfloat16, torch.float32), (
+            f"ascendc_arg_max_v2 x must be fp16/bf16/fp32, got {x.dtype} "
+            f"(int32 falls into the kernel's float path)")
+        assert y.dtype == torch.int32
+        assert dim == -1 and keepdim == 0
+        attrs = {"dim": int(dim), "keepdim": int(keepdim)}
+        tiling_data = self._ascendc_tiling("arg_max_v2", [x], [y],
+                                           attrs=attrs)
+        assert x.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_arg_max_v2", [[x], [y]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.batch)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
+
+    def make_ascendc_scatter_update_scalar(
+        self,
+        data: torch.Tensor,
+        index: int,
+        updates: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_scatter_update_scalar",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route scalar-row scatter (scatter_update_scalar_impl
+        bitcode entry): data[index, :] = updates[0, :], strictly in-place
+        blockrt calling convention -- the kernel copies every data row to
+        y and replaces row ``index``, so the output is an alias
+        manufactured from data and data stays the tensor's re-producer in
+        the graph. Negative indices wrap (index -> index + totalRows).
+        The row index rides as the ``index`` attr, not a tensor slot."""
+        del layer_id
+        assert data.ndim == 2 and updates.ndim == 2
+        assert updates.shape == (1, data.shape[1])
+        assert updates.dtype == data.dtype
+        index = int(index)
+        rows = int(data.shape[0])
+        if not -rows <= index < rows:
+            raise ValueError(
+                f"scatter_update_scalar index {index} is out of range for "
+                f"{rows} rows; expected [-{rows}, {rows - 1}]")
+        update_out = data.detach().as_strided(data.shape, data.stride())
+        attrs = {"index": index}
+        tiling_data = self._ascendc_tiling(
+            "scatter_update_scalar", [data, updates], [update_out],
+            attrs=attrs)
+        assert data.is_contiguous() and updates.is_contiguous()
+        assert update_out.is_contiguous()
+        return self._register_op(
+            "ascendc_scatter_update_scalar",
+            [[data, updates], [update_out]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.totalRows)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
 
     # ---- Cube/mix ops: matmul family + fused/attention ---------------------
 

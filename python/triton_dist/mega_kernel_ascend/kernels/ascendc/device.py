@@ -37,6 +37,14 @@ CORE_TYPE = {
     "dtile_ascendc_scatter_update": "vector",
     "dtile_ascendc_swiglu_forward_2d": "vector",
     "dtile_ascendc_swiglu_group_quant": "vector",
+    # MTP op set: index serves index/index_3d, concat_D serves 2d/3d.
+    "dtile_ascendc_equal": "vector",
+    "dtile_ascendc_zeros_like": "vector",
+    "dtile_ascendc_select_v2": "vector",
+    "dtile_ascendc_concat_D": "vector",
+    "dtile_ascendc_index": "vector",
+    "dtile_ascendc_arg_max_v2": "vector",
+    "dtile_ascendc_scatter_update_scalar": "vector",
     # __DAV_CUBE__ wrappers -- aic / mix.aic halves only.
     "dtile_ascendc_matmulA5": "cube",
     "dtile_ascendc_matmulA5_f32_bf16": "cube",
@@ -154,6 +162,14 @@ moe_finalize_routing_v2 = _extern_op("dtile_ascendc_moe_finalize_routing_v2")
 all_gather = _extern_op("dtile_ascendc_all_gather")
 all_reduce = _extern_op("dtile_ascendc_all_reduce")
 
+equal = _extern_op("dtile_ascendc_equal")
+zeros_like = _extern_op("dtile_ascendc_zeros_like")
+select_v2 = _extern_op("dtile_ascendc_select_v2")
+concat_D = _extern_op("dtile_ascendc_concat_D")
+index = _extern_op("dtile_ascendc_index")
+arg_max_v2 = _extern_op("dtile_ascendc_arg_max_v2")
+scatter_update_scalar = _extern_op("dtile_ascendc_scatter_update_scalar")
+
 
 matmul_mxfp8 = _extern_op("dtile_ascendc_matmul_mxfp8")
 matmulA5 = _extern_op("dtile_ascendc_matmulA5")
@@ -189,6 +205,13 @@ __all__ = [
     "moe_finalize_routing_v2",
     "all_gather",
     "all_reduce",
+    "equal",
+    "zeros_like",
+    "select_v2",
+    "concat_D",
+    "index",
+    "arg_max_v2",
+    "scatter_update_scalar",
     "matmul_mxfp8",
     "matmulA5",
     "matmul_lmheadA5",

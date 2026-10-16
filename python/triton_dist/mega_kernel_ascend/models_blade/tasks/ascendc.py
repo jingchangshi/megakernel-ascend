@@ -11,10 +11,17 @@ from ...kernels.ascendc import (
     ascendc_abs_compute,
     ascendc_add_compute,
     ascendc_add_rms_norm_compute,
+    ascendc_all_gather_compute,
+    ascendc_all_reduce_compute,
+    ascendc_arg_max_v2_compute,
+    ascendc_concat_d_compute,
     ascendc_dynamic_mx_quant_compute,
     ascendc_dynamic_quant_v2_compute,
+    ascendc_equal_compute,
     ascendc_gather_v2_compute,
     ascendc_indexer_rope_compute,
+    ascendc_index_compute,
+    ascendc_index_3d_compute,
     ascendc_layer_norm_v4_a5_compute,
     ascendc_moe_finalize_routing_v2_compute,
     ascendc_moe_gating_topk_compute,
@@ -24,10 +31,11 @@ from ...kernels.ascendc import (
     ascendc_rms_norm_dynamic_mxfp8_compute,
     ascendc_rms_norm_rope_scatter_compute,
     ascendc_scatter_update_compute,
+    ascendc_scatter_update_scalar_compute,
+    ascendc_select_v2_compute,
     ascendc_swiglu_forward_2d_compute,
     ascendc_swiglu_group_quant_compute,
-    ascendc_all_gather_compute,
-    ascendc_all_reduce_compute,
+    ascendc_zeros_like_compute,
 )
 
 
@@ -84,7 +92,27 @@ _WAVE1_OPS = (
      "ascendc_all_reduce.rows"),
 )
 
-for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS:
+# MTP op set: index/index_3d and concat_d map to their own tiling entries
+# (the vendor bundles register two schemas over one kernel each).
+_MTP_OPS = (
+    ("ascendc_equal", "equal", ascendc_equal_compute, "ascendc_equal.rows"),
+    ("ascendc_zeros_like", "zeros_like", ascendc_zeros_like_compute,
+     "ascendc_zeros_like.rows"),
+    ("ascendc_select_v2", "select_v2", ascendc_select_v2_compute,
+     "ascendc_select_v2.rows"),
+    ("ascendc_concat_d", "concat_D_2d", ascendc_concat_d_compute,
+     "ascendc_concat_d.rows"),
+    ("ascendc_index", "index", ascendc_index_compute, "ascendc_index.rows"),
+    ("ascendc_index_3d", "index_3d", ascendc_index_3d_compute,
+     "ascendc_index_3d.rows"),
+    ("ascendc_arg_max_v2", "arg_max_v2", ascendc_arg_max_v2_compute,
+     "ascendc_arg_max_v2.rows"),
+    ("ascendc_scatter_update_scalar", "scatter_update_scalar",
+     ascendc_scatter_update_scalar_compute,
+     "ascendc_scatter_update_scalar.rows"),
+)
+
+for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS + _MTP_OPS:
     registry.register_op(
         op_type=_op_type,
         compute=_compute,

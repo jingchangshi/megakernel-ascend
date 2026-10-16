@@ -42,6 +42,13 @@ from .device import (
     matmul_rope,
     kv_quant_sparse_flash_attention,
     swiglu_group_quant,
+    equal,
+    zeros_like,
+    select_v2,
+    concat_D,
+    index,
+    arg_max_v2,
+    scatter_update_scalar,
 )
 from .ops import (
     ascendc_abs_compute,
@@ -75,6 +82,14 @@ from .ops import (
     ascendc_matmul_rope_compute,
     ascendc_kv_quant_sparse_flash_attention_compute,
     ascendc_quant_lightning_indexer_compute,
+    ascendc_equal_compute,
+    ascendc_zeros_like_compute,
+    ascendc_select_v2_compute,
+    ascendc_concat_d_compute,
+    ascendc_index_compute,
+    ascendc_index_3d_compute,
+    ascendc_arg_max_v2_compute,
+    ascendc_scatter_update_scalar_compute,
 )
 
 __all__ = [

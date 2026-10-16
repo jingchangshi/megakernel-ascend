@@ -46,6 +46,13 @@ from .device import (
     matmul_rope,
     kv_quant_sparse_flash_attention,
     quant_lightning_indexer,
+    equal,
+    zeros_like,
+    select_v2,
+    concat_D,
+    index,
+    arg_max_v2,
+    scatter_update_scalar,
 )
 
 
@@ -266,3 +273,60 @@ def ascendc_kv_quant_sparse_flash_attention_compute(ios, args, tileid, tilecnt):
 def ascendc_quant_lightning_indexer_compute(ios, args, tileid, tilecnt):
     """Dispatch one tile to the AscendC quant_lightning_indexer entry."""
     quant_lightning_indexer(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_equal_compute(ios, args, tileid, tilecnt):
+    """Dispatch one element window to the AscendC equal_impl entry."""
+    with al.scope(core_mode="vector"):
+        equal(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_zeros_like_compute(ios, args, tileid, tilecnt):
+    """Dispatch one row window to the AscendC zeros_like_impl entry."""
+    with al.scope(core_mode="vector"):
+        zeros_like(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_select_v2_compute(ios, args, tileid, tilecnt):
+    """Dispatch one row window to the AscendC select_v2_impl entry."""
+    with al.scope(core_mode="vector"):
+        select_v2(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_concat_d_compute(ios, args, tileid, tilecnt):
+    """Dispatch one row window to the AscendC concat_D_impl entry."""
+    with al.scope(core_mode="vector"):
+        concat_D(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_index_compute(ios, args, tileid, tilecnt):
+    """Dispatch one row window to the AscendC index_impl entry."""
+    with al.scope(core_mode="vector"):
+        index(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_index_3d_compute(ios, args, tileid, tilecnt):
+    """Dispatch one row window to the AscendC index_impl entry (3-D mode)."""
+    with al.scope(core_mode="vector"):
+        index(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_arg_max_v2_compute(ios, args, tileid, tilecnt):
+    """Dispatch the arg-max task to the AscendC tiled_arg_max_v2_impl entry."""
+    with al.scope(core_mode="vector"):
+        arg_max_v2(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_scatter_update_scalar_compute(ios, args, tileid, tilecnt):
+    """Dispatch the single-row update to the AscendC
+    scatter_update_scalar_impl entry."""
+    with al.scope(core_mode="vector"):
+        scatter_update_scalar(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)

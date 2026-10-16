@@ -486,7 +486,6 @@ def ascendc_all_gather_contract() -> TilingContract:
         tile_geometry_fields=frozenset({"TILE_ROWS"}),
     )
 
-
 def ascendc_all_reduce_contract() -> TilingContract:
     """allreduce_kernel_impl (A5 oneshot) ABI: AllReduceTilingData
     (4 x uint32, 16 B).
@@ -500,6 +499,116 @@ def ascendc_all_reduce_contract() -> TilingContract:
     return TilingContract(
         packed_layout=PackedLayout(
             fields=("len", "rowSize", "rank", "rankSize"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+# ---- MTP op set ---------------------------------------------------------
+
+def ascendc_equal_contract() -> TilingContract:
+    """equal_impl ABI: EqualTilingData (16 B)."""
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("scalarValue", "numElement", "TILE_ROWS", "numCore"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+def ascendc_zeros_like_contract() -> TilingContract:
+    """zeros_like_impl ABI: ZerosLikeTilingData (20 B).
+
+    The kernel is INT32-only (GlobalTensor<int32_t> and sizeof(int32_t)
+    byte math; the tiling struct carries no dtype field), so the make_*
+    layer rejects other dtypes instead of letting the kernel overrun the
+    output buffer.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("numElement", "rows", "inner", "TILE_ROWS", "numCore"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+
+def ascendc_select_v2_contract() -> TilingContract:
+    """select_v2_impl ABI: SelectV2TilingData (28 B)."""
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("m", "inner", "TILE_ROWS", "numCore", "maxChunk",
+                    "dtypeKey", "elementSize"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+
+def ascendc_concat_d_contract() -> TilingContract:
+    """concat_D_impl (2-D schema) ABI: ConcatOpTilingData (20 B).
+
+    The struct has no core-count member: numCore lives only in the tiling
+    func; the spec derives tilecnt as cdiv(totalRows, blockRows).
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("totalRows", "x1Col", "x2Col", "yCol", "TILE_ROWS"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+
+def ascendc_index_contract() -> TilingContract:
+    """index_impl ABI: IndexTilingData (80 B with C++ alignment).
+
+    u32 numCore between u64 members forces :pad4 before
+    perCoreElements, and the struct tail pads to the 8-byte multiple.
+    Shared by the index and index_3d schemas (same kernel, same struct).
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("xSize:i64", "dimSize:i64", "inner:i64", "mSize:i64",
+                    "numCore", ":pad4",
+                    "TILE_ROWS:i64", "lastCoreElements:i64", "maxChunk:i64",
+                    "indicesDtypeSize", "inputDtypeKey", "supportNegative",
+                    ":pad4"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+
+ascendc_index_3d_contract = ascendc_index_contract
+
+
+def ascendc_arg_max_v2_contract() -> TilingContract:
+    """tiled_arg_max_v2_impl ABI: ArgMaxV2OpArgs (142 B, pragma pack(1)).
+
+    The vendor struct is packed (no alignment padding), so the u16
+    cutASize/cutRSize/cutNextASize members sit flush between u64s.
+    Single task (realCoreNum = 1); the geometry pin is the full batch,
+    packed at the struct's batch offset.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("aSize:i64", "cutASize:u16", "rSize:i64", "cutRSize:u16",
+                    "nextASize:i64", "cutNextASize:u16",
+                    "realCoreNum:i64", "blkFactor:i64", "blkTailFactor:i64",
+                    "tilingMode:i64", "aRaMode:i64", "workspaceSize:i64",
+                    "TILE_ROWS:i64", "vocabSize:i64", "dim:i64", "keepdim:i64",
+                    "strideBatch:i64", "inputDtype:i64", "outputDtype:i64",
+                    "elementSize:i64"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+
+def ascendc_scatter_update_scalar_contract() -> TilingContract:
+    """scatter_update_scalar_impl ABI: ScatterUpdateScalarTilingData (32 B).
+
+    Six u32 members end exactly on the 8-byte boundary, so the trailing
+    int64_t index needs no :pad4 (natural offset 24).
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("TILE_ROWS", "rowSize", "dtypeSize", "dtypeKey",
+                    "isFp8", "numCores", "index:i64"),
         ),
         tile_geometry_fields=frozenset({"TILE_ROWS"}),
     )
