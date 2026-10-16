@@ -34,7 +34,9 @@ def _init_aclshmem(rank, world_size):
         raise ValueError("[ERROR] aclshmem_init failed")
 
 
-@triton.jit
+# Keep team handles dynamic: specializing team=1 currently crashes NPU-IR
+# in DelayedCrossCoreGSS for this conditional cube/vector barrier kernel.
+@triton.jit(do_not_specialize=["team"])
 def _increase_with_barrier_kernel(counter_ptr, team):
     team_rank = libshmem_device.team_my_pe(team)
 
