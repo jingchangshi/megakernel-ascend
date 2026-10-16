@@ -69,6 +69,15 @@ set(_ascendc_vec_ops
     moe_finalize_routing_v2
     all_gather
     all_reduce
+    # MTP op set: index hosts index+index_3d (one kernel), concat_D hosts
+    # concat_D_2d/_3d (one kernel).
+    equal
+    zeros_like
+    select_v2
+    concat_D
+    index
+    arg_max_v2
+    scatter_update_scalar
 )
 set(_ascendc_cube_ops
     matmulA5
