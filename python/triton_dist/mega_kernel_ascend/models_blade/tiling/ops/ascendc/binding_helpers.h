@@ -155,10 +155,21 @@ pybind11::class_<Cls> &td_field(pybind11::class_<Cls> &cls,
         .def_readwrite("inputs", &triton_dist::OpTilingContext::inputs) \
         .def_readwrite("outputs", &triton_dist::OpTilingContext::outputs) \
         /* attrs: OpAttributes is a custom struct pybind cannot cast  */ \
-        /* from a dict, so expose per-key set_attr instead.           */ \
+        /* from a dict, so expose per-key setters instead. The variant */ \
+        /* getter is exact-typed: ints must land in the int64_t slot.  */ \
         .def("set_attr",                                              \
             [](triton_dist::OpTilingContext &c,                       \
                const std::string &key, double value) {                \
+                c.attrs.items[key] = value;                           \
+            })                                                        \
+        .def("set_attr_i64",                                          \
+            [](triton_dist::OpTilingContext &c,                       \
+               const std::string &key, int64_t value) {               \
+                c.attrs.items[key] = value;                           \
+            })                                                        \
+        .def("set_attr_str",                                          \
+            [](triton_dist::OpTilingContext &c,                       \
+               const std::string &key, const std::string &value) {    \
                 c.attrs.items[key] = value;                           \
             });                                                       \
     py::class_<triton_dist::RepeatedTile>(m, "RepeatedTile")          \

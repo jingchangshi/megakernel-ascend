@@ -1,16 +1,9 @@
 # Repo-local device sources (Megakernel.cpp, MegakernelExtra.cpp, ...) are
 # globbed. Structural AscendC op sources live in 3rdparty/ascendc-ops/
-# (_ascendc_op_cpps below, the shmem pattern: drop the op directory in and
-# re-configure -- no variables, no CMake edits). There is no way to link a
-# prebuilt .o -- the pipeline is bitcode-only, and flags must match exactly
+# -- the pipeline is bitcode-only, and flags must match exactly
 # (--cce-auto-sync=off, --cce-generic-addrspace=off, mix, arch,
 # -disable-llvm-optzns), which is why sources are recompiled here instead
-# of reusing external build products. Quoted includes resolve relative to
-# each source file, so "../op_host/..." style includes work as in the
-# original tree; EXTRA_INCLUDE_PATH adds extra search dirs if needed.
-# Ported sources need no modification: the cube variants compile vector
-# intrinsics as unreferenced dead code. (Fallback if a cube-arch compile
-# ever rejects vector intrinsics: guard the source with #ifdef __DAV_VEC__.)
+# of reusing external build products.
 
 # Prebuilt-bitcode route: link external .bc at the merge stage (llvm-link).
 # llvm-link is an IR linker -- it reads bitcode only; a prebuilt .o (machine
@@ -51,31 +44,67 @@ endif()
 #   host-side .cpp
 #       host-side registration/tiling logic -- NOT part of the bitcode
 #
-# Opt-in manifest: only the ops listed in _ascendc_ops are compiled in;
-# directories not listed are ignored. A listed op without any
-# register/op_kernel/*.cpp fails loudly (typo / wrong layout).
-set(_ascendc_ops
+# Opt-in, kind-split manifests: only the listed ops are compiled in, each
+# kind on its halves only. 
+# MegakernelExtra.cpp guards its wrappers with ccec's arch-agnostic
+# macros __DAV_VEC__ / __DAV_CUBE__ / __CCE_AICORE_ENABLE_MIX__.
+set(_ascendc_vec_ops
     add
     add_rms_norm
+    abs
+    rms_norm
+    gather_v2
+    layer_norm_v4_a5
+    dynamic_quant_v2
+    scatter_update
+    swiglu
+    indexer_rope
+    dynamic_mx_quant
+    swiglu_group_quant
+    moe_gating_topk
+    moe_sort_expertidx_and_token_count
+    moe_init_routing_v3
+    rms_norm_dynamic_mxfp8
+    rms_norm_rope_scatter
+    moe_finalize_routing_v2
 )
-# TRITON_ENABLE_ASCENDC_OPS=OFF disables the whole op-bundle surface
-# (host ext + device bitcode): the manifest empties out here and the root
-# skips the ext's add_subdirectory.
+set(_ascendc_cube_ops
+    matmulA5
+    matmulA5_fp8_2d
+    matmul_mxfp8
+    matmul_transpose
+)
+set(_ascendc_mix_ops
+    grouped_matmul_w4a8
+    kv_quant_sparse_flash_attention
+    matmul_rope
+    quant_lightning_indexer
+)
 if(NOT TRITON_ENABLE_ASCENDC_OPS)
-    set(_ascendc_ops "")
+    set(_ascendc_vec_ops "")
+    set(_ascendc_cube_ops "")
+    set(_ascendc_mix_ops "")
 endif()
-set(_ascendc_op_cpps)
-foreach(_op ${_ascendc_ops})
-    file(GLOB _op_cpps "${PROJECT_SOURCE_DIR}/3rdparty/ascendc-ops/${_op}/register/op_kernel/*.cpp")
-    if(NOT _op_cpps)
-        message(FATAL_ERROR "ascendc op '${_op}' is listed in _ascendc_ops but has no register/op_kernel/*.cpp")
-    endif()
-    list(APPEND _ascendc_op_cpps ${_op_cpps})
-endforeach()
-message(STATUS "ascendc ops compiled into megakernel_op bitcode: ${_ascendc_ops}")
+function(_ascendc_op_cpps manifest_var out_var)
+    set(_out)
+    foreach(_op ${${manifest_var}})
+        set(_cpp "${PROJECT_SOURCE_DIR}/3rdparty/ascendc-ops/${_op}/register/op_kernel/${_op}.cpp")
+        if(NOT EXISTS "${_cpp}")
+            message(FATAL_ERROR "ascendc op '${_op}' is listed in ${manifest_var} but has no register/op_kernel/${_op}.cpp")
+        endif()
+        list(APPEND _out "${_cpp}")
+    endforeach()
+    set(${out_var} ${_out} PARENT_SCOPE)
+endfunction()
+_ascendc_op_cpps(_ascendc_vec_ops _vec_op_cpps)
+_ascendc_op_cpps(_ascendc_cube_ops _cube_op_cpps)
+_ascendc_op_cpps(_ascendc_mix_ops _mix_op_cpps)
+message(STATUS "ascendc ops -> vec: ${_ascendc_vec_ops}")
+message(STATUS "ascendc ops -> cube: ${_ascendc_cube_ops}")
+message(STATUS "ascendc ops -> mix: ${_ascendc_mix_ops}")
 
-set(_all_device_cpps ${_megakernel_local_cpps} ${_ascendc_op_cpps})
-
+# Kind-aware variant matrix (see the manifests above): Megakernel.cpp and
+# friends compile everywhere; op bundles land only on their half(s).
 # Compile matrix: Ascend910D (c310) only -- the target device; the backend
 # links megakernel_op.{mix.aic,mix.aiv,aiv}.c310.bc. Ascend910B (c220) is
 # deliberately NOT compiled: its asc impl generation (dav_c220, raw vadd
@@ -84,10 +113,10 @@ set(_all_device_cpps ${_megakernel_local_cpps} ${_ascendc_op_cpps})
 # flags, with "the 1st parameter maybe need a type __ubuf__ <T> *"; the
 # c310 impls (dav_m310/dav_l311 register-compute style) accept it. Revisit
 # via the standard bisheng --asc-aicore-lang flow if 910B is ever needed.
-compile_cpp_to_bc("aic" "Ascend910D" ${_all_device_cpps})
-compile_cpp_to_bc("aiv" "Ascend910D" ${_all_device_cpps})
-compile_cpp_to_bc("mix_aiv" "Ascend910D" ${_all_device_cpps})
-compile_cpp_to_bc("mix_aic" "Ascend910D" ${_all_device_cpps})
+compile_cpp_to_bc("aic" "Ascend910D" ${_megakernel_local_cpps} ${_cube_op_cpps})
+compile_cpp_to_bc("aiv" "Ascend910D" ${_megakernel_local_cpps} ${_vec_op_cpps})
+compile_cpp_to_bc("mix_aiv" "Ascend910D" ${_megakernel_local_cpps} ${_vec_op_cpps} ${_mix_op_cpps})
+compile_cpp_to_bc("mix_aic" "Ascend910D" ${_megakernel_local_cpps} ${_cube_op_cpps} ${_mix_op_cpps})
 
 # Merge every cpp's bitcode (Megakernel.cpp + MegakernelExtra.cpp + any cpp
 # added here later) into megakernel_op.*.bc per variant, mirroring bishengir's
