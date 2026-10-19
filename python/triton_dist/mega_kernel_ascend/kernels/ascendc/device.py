@@ -16,8 +16,38 @@ from triton.language import core as tlc
 from triton.language.core import builtin
 
 CORE_TYPE = {
+    # __DAV_VEC__ wrappers -- aiv / mix.aiv halves only.
+    "dtile_ascendc_abs": "vector",
     "dtile_ascendc_add": "vector",
     "dtile_ascendc_add_rms_norm": "vector",
+    "dtile_ascendc_dynamic_mx_quant": "vector",
+    "dtile_ascendc_dynamic_quant_v2": "vector",
+    "dtile_ascendc_gather_v2": "vector",
+    "dtile_ascendc_indexer_rope": "vector",
+    "dtile_ascendc_layer_norm_v4_a5": "vector",
+    "dtile_ascendc_moe_finalize_routing_v2": "vector",
+    "dtile_ascendc_moe_gating_topk": "vector",
+    "dtile_ascendc_moe_init_routing_v3": "vector",
+    "dtile_ascendc_moe_sort_expertidx_and_token_count": "vector",
+    "dtile_ascendc_rms_norm": "vector",
+    "dtile_ascendc_rms_norm_dynamic_mxfp8": "vector",
+    "dtile_ascendc_rms_norm_rope_scatter": "vector",
+    "dtile_ascendc_scatter_update": "vector",
+    "dtile_ascendc_swiglu_forward_2d": "vector",
+    "dtile_ascendc_swiglu_group_quant": "vector",
+    # __DAV_CUBE__ wrappers -- aic / mix.aic halves only.
+    "dtile_ascendc_matmulA5": "cube",
+    "dtile_ascendc_matmulA5_f32_bf16": "cube",
+    "dtile_ascendc_matmulA5_fp8_transB": "cube",
+    "dtile_ascendc_matmul_lmheadA5": "cube",
+    "dtile_ascendc_matmul_mxfp8": "cube",
+    "dtile_ascendc_matmul_transpose": "cube",
+    # __CCE_AICORE_ENABLE_MIX__ wrappers -- both mix halves.
+    "dtile_ascendc_grouped_matmul_w4a8": "cube_and_vector",
+    "dtile_ascendc_grouped_matmul_w4a8_swiglu": "cube_and_vector",
+    "dtile_ascendc_kv_quant_sparse_flash_attention": "cube_and_vector",
+    "dtile_ascendc_matmul_rope": "cube_and_vector",
+    "dtile_ascendc_quant_lightning_indexer": "cube_and_vector",
 }
 
 
@@ -86,8 +116,82 @@ def add_rms_norm(ios, args, tile_id, tile_cnt, _semantic=None):
                 _semantic=_semantic)
 
 
+def _extern_op(symbol):
+    """Build the standard 4-arg sugar for one extern AscendC entry.
+
+    Only routes the call; the symbol's core-type placement is declared once
+    in CORE_TYPE above and applied by call().
+    """
+    @builtin
+    def op(ios, args, tile_id, tile_cnt, _semantic=None):
+        return call(symbol, [ios, args, tile_id, tile_cnt],
+                    _semantic=_semantic)
+    op.__name__ = symbol[len("dtile_ascendc_"):]
+    op.__qualname__ = op.__name__
+    op.__doc__ = f"AscendC {op.__name__} ({symbol}); ios/args uint64."
+    return op
+
+
+abs = _extern_op("dtile_ascendc_abs")
+rms_norm = _extern_op("dtile_ascendc_rms_norm")
+gather_v2 = _extern_op("dtile_ascendc_gather_v2")
+layer_norm_v4_a5 = _extern_op("dtile_ascendc_layer_norm_v4_a5")
+dynamic_quant_v2 = _extern_op("dtile_ascendc_dynamic_quant_v2")
+scatter_update = _extern_op("dtile_ascendc_scatter_update")
+swiglu_forward_2d = _extern_op("dtile_ascendc_swiglu_forward_2d")
+indexer_rope = _extern_op("dtile_ascendc_indexer_rope")
+dynamic_mx_quant = _extern_op("dtile_ascendc_dynamic_mx_quant")
+swiglu_group_quant = _extern_op("dtile_ascendc_swiglu_group_quant")
+moe_gating_topk = _extern_op("dtile_ascendc_moe_gating_topk")
+moe_sort_expertidx_and_token_count = _extern_op(
+    "dtile_ascendc_moe_sort_expertidx_and_token_count")
+moe_init_routing_v3 = _extern_op("dtile_ascendc_moe_init_routing_v3")
+rms_norm_dynamic_mxfp8 = _extern_op("dtile_ascendc_rms_norm_dynamic_mxfp8")
+rms_norm_rope_scatter = _extern_op("dtile_ascendc_rms_norm_rope_scatter")
+moe_finalize_routing_v2 = _extern_op("dtile_ascendc_moe_finalize_routing_v2")
+
+
+matmul_mxfp8 = _extern_op("dtile_ascendc_matmul_mxfp8")
+matmulA5 = _extern_op("dtile_ascendc_matmulA5")
+matmul_lmheadA5 = _extern_op("dtile_ascendc_matmul_lmheadA5")
+matmulA5_f32_bf16 = _extern_op("dtile_ascendc_matmulA5_f32_bf16")
+matmulA5_fp8_transB = _extern_op("dtile_ascendc_matmulA5_fp8_transB")
+matmul_transpose = _extern_op("dtile_ascendc_matmul_transpose")
+grouped_matmul_w4a8 = _extern_op("dtile_ascendc_grouped_matmul_w4a8")
+grouped_matmul_w4a8_swiglu = _extern_op("dtile_ascendc_grouped_matmul_w4a8_swiglu")
+matmul_rope = _extern_op("dtile_ascendc_matmul_rope")
+kv_quant_sparse_flash_attention = _extern_op("dtile_ascendc_kv_quant_sparse_flash_attention")
+quant_lightning_indexer = _extern_op("dtile_ascendc_quant_lightning_indexer")
+
 __all__ = [
     "add",
     "add_rms_norm",
     "call",
+    "abs",
+    "rms_norm",
+    "gather_v2",
+    "layer_norm_v4_a5",
+    "dynamic_quant_v2",
+    "scatter_update",
+    "swiglu_forward_2d",
+    "indexer_rope",
+    "dynamic_mx_quant",
+    "swiglu_group_quant",
+    "moe_gating_topk",
+    "moe_sort_expertidx_and_token_count",
+    "moe_init_routing_v3",
+    "rms_norm_dynamic_mxfp8",
+    "rms_norm_rope_scatter",
+    "moe_finalize_routing_v2",
+    "matmul_mxfp8",
+    "matmulA5",
+    "matmul_lmheadA5",
+    "matmulA5_f32_bf16",
+    "matmulA5_fp8_transB",
+    "matmul_transpose",
+    "grouped_matmul_w4a8",
+    "grouped_matmul_w4a8_swiglu",
+    "matmul_rope",
+    "kv_quant_sparse_flash_attention",
+    "quant_lightning_indexer",
 ]

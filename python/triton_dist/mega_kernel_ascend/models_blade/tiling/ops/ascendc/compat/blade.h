@@ -39,9 +39,13 @@
 // MK_ stubs below).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <iostream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "OpTiling.h"
@@ -54,23 +58,47 @@ using DType = ::triton_dist::DType;
 using TileSize = ::triton_dist::TileSize;
 using OpTilingContext = ::triton_dist::OpTilingContext;
 using MemoryPool = ::triton_dist::MemoryPool;
+using LayoutTag = ::triton_dist::LayoutTag;
+using OpAttributes = ::triton_dist::OpAttributes;
+
+// ---- Graph-op helper surface: declarations only ---------------------------
+// Some register headers (matmulA5, matmulA5_fp8_2d) carry a TritonOperator
+// template glue block for the blade graph runtime. The ext never calls it;
+// these stubs only satisfy the template definitions at compile time.
+namespace detail {
+template <typename T> struct IsGraphOpNameArg : std::false_type {};
+template <typename T>
+struct IsOpAttributes : std::is_same<T, OpAttributes> {};
+template <std::size_t N, typename... A>
+inline int callGraphTensorOp(A &&...) {
+    return 0;
+}
+template <typename T> inline std::string_view toOpNameView(T &&) {
+    return {};
+}
+}  // namespace detail
+
+namespace op_defs {
+// Instantiated by the glue blocks; never used at runtime in the ext.
+}  // namespace op_defs
+
+// ---- Logging macros: no-ops (the real blade.h logs through its runtime) --
+#define mk_info(...)
+#define mk_warn(...)
+#define mk_err(...)
+#define mk_debug(...)
 
 // ---- Registration macros: no-ops ----
-// The TD ext never registers with the blade runtime; the glue calls the
-// tiling function directly. Per the blade contract (docs/blade开发.md 2.2),
-// the tiling/schema functions are PLAIN C++ functions in the bundle and
-// MK_DEFINE_OP only references them for registration -- so emptying the
-// macro removes the registration, not the code the ext needs.
+// The ext needs neither registration nor harness call glue: the glue
+// calls the tiling func directly, and the schema is dead code (see
+// SchemaStub below). The bundle's functions are plain C++ definitions,
+// so emptying the macros drops only the wiring.
 //
-// Both stubs MUST be fully variadic AND empty, never fixed-arity:
-// MK_DEFINE_OP's trailing kernel descriptor is a braced list with top-level
-// commas ({ "tiled_xxx", "xxx", "./...", mk::TileOpTypeCube, }) -- the
-// preprocessor does not treat braces as comma-protecting, so the arguments
-// split; only a fully variadic macro absorbs every shape. The trailing ';'
-// the bundles write after the invocation expands to a valid empty
-// declaration (C++11+). The real MK_DECLARE_OP expansion references
-// defineXxxSchema (as a type in current blade) -- stubbed empty, that
-// reference (and its "no type named defineXxxSchema" error) vanishes.
+// Both stubs MUST stay fully variadic (...), never fixed-arity: the
+// kernel descriptor argument is a braced list with top-level commas, and
+// the preprocessor splits those into extra arguments. The trailing ';'
+// after the invocation then expands to a valid empty declaration
+// (C++11+).
 #define MK_DECLARE_OP(...)
 #define MK_DEFINE_OP(...)
 
@@ -81,6 +109,7 @@ struct DimExpr;
 struct SchemaStub {
     template <typename... A> SchemaStub &inputs(A &&...) { return *this; }
     template <typename... A> SchemaStub &outputs(A &&...) { return *this; }
+    template <typename... A> SchemaStub &workspaces(A &&...) { return *this; }
     template <typename... A> SchemaStub &input(A &&...) { return *this; }
     template <typename... A> SchemaStub &output(A &&...) { return *this; }
     template <typename... A> SchemaStub &outputTile(A &&...) { return *this; }
@@ -94,6 +123,11 @@ struct SchemaStub {
     // .reads("x1", {axismap::dim("m"), axismap::all()}) -- braced AxisExpr list
     SchemaStub &reads(std::string, std::initializer_list<DimExpr>) { return *this; }
     template <typename... A> SchemaStub &reads(A &&...) { return *this; }
+    template <typename... A> SchemaStub &workspace(A &&...) { return *this; }
+    template <typename... A> SchemaStub &layout(A &&...) { return *this; }
+    template <typename... A> SchemaStub &shapeLike(A &&...) { return *this; }
+    SchemaStub &coarse() { return *this; }
+    SchemaStub &skipPreDispatch() { return *this; }
 };
 
 using SchemaBuilder = SchemaStub;
@@ -104,10 +138,62 @@ struct DimExpr {};
 inline DimExpr dim(std::string, std::int64_t) { return DimExpr{}; }
 // .shape({dim("x1", 0), cst(1)}) -- constant axis expression
 inline DimExpr cst(std::int64_t) { return DimExpr{}; }
+// .shape({... , attr("sparse_count")}) -- attribute axis expression
+inline DimExpr attr(std::string) { return DimExpr{}; }
+
+// dtype_size(DType) -- REAL implementation (verbatim from the blade tree,
+// builder/include/common/types.h): tiling funcs call it to compute byte
+// sizes, and its result lands in the packed tiling struct the device
+// reads, so this is NOT a no-op stub.
+inline std::int64_t dtype_size(DType dt) {
+    switch (dt) {
+    case DType::FP16:
+    case DType::BF16:
+        return 2;
+    case DType::F32:
+    case DType::I32:
+        return 4;
+    case DType::I64:
+        return 8;
+    case DType::FP8_E4M3:
+    case DType::FP8_E8M0:
+    case DType::I8:
+    case DType::U8:
+        return 1;
+    default:
+        return 0;
+    }
+}
+// Schema arithmetic like (dim("X", 1) + 31) / 32 and
+// dim("a", 0) * dim("a", 1) stays inside the stub.
+inline DimExpr operator+(DimExpr, std::int64_t) { return DimExpr{}; }
+inline DimExpr operator+(std::int64_t, DimExpr) { return DimExpr{}; }
+inline DimExpr operator+(DimExpr, DimExpr) { return DimExpr{}; }
+inline DimExpr operator-(DimExpr, std::int64_t) { return DimExpr{}; }
+inline DimExpr operator-(DimExpr, DimExpr) { return DimExpr{}; }
+inline DimExpr operator*(DimExpr, std::int64_t) { return DimExpr{}; }
+inline DimExpr operator*(DimExpr, DimExpr) { return DimExpr{}; }
+inline DimExpr operator/(DimExpr, std::int64_t) { return DimExpr{}; }
+inline DimExpr operator/(DimExpr, DimExpr) { return DimExpr{}; }
 
 namespace axismap {
 inline DimExpr dim(std::string) { return DimExpr{}; }
 inline DimExpr all() { return DimExpr{}; }
+inline DimExpr offset(std::string, DimExpr) { return DimExpr{}; }
 }  // namespace axismap
+
+// mk::repeatedTile("y", {m, n}, repeat) / ("y", sizes, repeat) -- returns
+// the real TileSize (registers build their return lists from it).
+inline triton_dist::TileSize repeatedTile(
+    std::string name, std::initializer_list<std::int64_t> sizes,
+    std::int64_t repeat) {
+    return triton_dist::repeatedTile(name,
+                                     std::vector<std::int64_t>(sizes),
+                                     repeat);
+}
+inline triton_dist::TileSize repeatedTile(
+    std::string name, std::vector<std::int64_t> sizes, std::int64_t repeat) {
+    return triton_dist::repeatedTile(name, std::move(sizes), repeat);
+}
 
 }  // namespace mk

@@ -156,6 +156,34 @@ _OP_KERNEL_TYPE = {
     "shared_for_add": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: swiglu
     # OP_SLOT: zeros_like
+    "ascendc_abs": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_gather_v2": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_layer_norm_v4_a5": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_dynamic_quant_v2": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_scatter_update": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_swiglu_forward_2d": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_indexer_rope": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_dynamic_mx_quant": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_moe_gating_topk": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_moe_sort_expertidx_and_token_count":
+        _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_moe_init_routing_v3": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_rms_norm_rope_scatter": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_moe_finalize_routing_v2": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_matmul_mxfp8": _BLADE_KERNEL_TYPE["aic"],
+    "ascendc_matmulA5": _BLADE_KERNEL_TYPE["aic"],
+    "ascendc_matmul_lmheadA5": _BLADE_KERNEL_TYPE["aic"],
+    "ascendc_matmulA5_f32_bf16": _BLADE_KERNEL_TYPE["aic"],
+    "ascendc_matmulA5_fp8_transB": _BLADE_KERNEL_TYPE["aic"],
+    "ascendc_matmul_transpose": _BLADE_KERNEL_TYPE["aic"],
+    "ascendc_grouped_matmul_down": _BLADE_KERNEL_TYPE["mix"],
+    "ascendc_grouped_matmul_gateup_swiglu": _BLADE_KERNEL_TYPE["mix"],
+    "ascendc_matmul_rope": _BLADE_KERNEL_TYPE["mix"],
+    "ascendc_kv_quant_sparse_flash_attention": _BLADE_KERNEL_TYPE["mix"],
+    "ascendc_quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
 }
 
 
@@ -1124,15 +1152,6 @@ class ModelBuilder:
     ) -> int:
         del layer_id
         assert lhs.shape == rhs.shape == output.shape
-        if TILE_ROWS is None:
-            # C++ tiling decides the row window; its blockRows pins TILE_ROWS.
-            # A caller-provided TILE_ROWS still wins as an explicit override.
-            from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc import (
-                load_op_tiling_ext, make_ctx)
-            ext = load_op_tiling_ext("add")
-            ctx = make_ctx("add", [lhs, rhs], [output])
-            tiling_data, _ = ext.add_tiling(ctx)
-            TILE_ROWS = int(tiling_data.blockRows)
         return self._register_op(
             "add",
             [[lhs, rhs], [output]],
@@ -1835,6 +1854,7 @@ class ModelBuilder:
         ctx = make_ctx("add", [lhs, rhs], [output])
         tiling_data, _ = ext.add_tiling(ctx)
         tile_rows = int(tiling_data.blockRows)  # vendor geometry
+        assert lhs.is_contiguous() and rhs.is_contiguous() and output.is_contiguous()
         return self._register_op(
             "ascendc_add",
             [[lhs, rhs], [output]],
@@ -1875,6 +1895,7 @@ class ModelBuilder:
                        attrs={"epsilon": rms_eps})
         tiling_data, _ = ext.add_rms_norm_tiling(ctx)
         tile_rows = int(tiling_data.blockFactor)  # vendor geometry
+        assert all(t.is_contiguous() for t in (x1, x2, gamma, y, x, rstd))
         return self._register_op(
             "ascendc_add_rms_norm",
             [[x1, x2, gamma], [y, x, rstd]],
@@ -1885,6 +1906,718 @@ class ModelBuilder:
             configs=configs,
             extra_params={"epsilon": rms_eps},
         )
+
+    def _ascendc_tiling(
+        self, op: str, inputs, outputs, attrs=None
+    ):
+        """Call the op's ext tiling func once (vendor geometry + fields).
+
+        Device gate: every tensor reaching the tiling call must sit on
+        one NPU -- the ext only reads shape/dtype and the graph later
+        serializes data_ptr() as a device address, so a host or
+        cross-card tensor would register silently and read the wrong
+        memory at run time. Shmem-allocated workspaces never reach this
+        call (the comm ops pass only their data tensors here), so the
+        gate cannot reject symmetric buffers.
+        """
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc import (
+            load_op_tiling_ext, make_ctx)
+        _assert_same_npu(op, list(inputs) + list(outputs))
+        ext = load_op_tiling_ext(op)
+        ctx = make_ctx(op, list(inputs), list(outputs), attrs=attrs)
+        return getattr(ext, f"{op}_tiling")(ctx)[0]
+
+    def make_ascendc_abs(
+        self,
+        x: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_abs",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route abs: y = |x| (abs_impl bitcode entry)."""
+        del layer_id
+        assert x.shape == output.shape and x.ndim == 2
+        tiling_data = self._ascendc_tiling("abs", [x], [output])
+        assert x.is_contiguous() and output.is_contiguous()
+        return self._register_op(
+            "ascendc_abs", [[x], [output]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.blockRows)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_rms_norm(
+        self,
+        x: torch.Tensor,
+        gamma: torch.Tensor,
+        y: torch.Tensor,
+        rms_eps: float = 1e-5,
+        head_dim: Optional[int] = None,
+        num_heads: Optional[int] = None,
+        stride: Optional[int] = None,
+        offset: Optional[int] = None,
+        layer_id: int = 0,
+        op_name: str = "ascendc_rms_norm",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route RMSNorm: y = rms_norm(x) * gamma (rms_norm_forward
+        bitcode entry; per-head mode via head_dim/num_heads)."""
+        del layer_id
+        assert x.ndim == 2 and gamma.ndim == 1 and gamma.shape[0] == x.shape[1]
+        assert y.shape == x.shape
+        extra = {"epsilon": rms_eps}
+        attrs = dict(extra)
+        for key, value in (("head_dim", head_dim), ("num_heads", num_heads),
+                           ("stride", stride), ("offset", offset)):
+            if value is not None:
+                extra[key] = int(value)
+                attrs[key] = int(value)
+        tiling_data = self._ascendc_tiling("rms_norm", [x, gamma], [y],
+                                           attrs=attrs)
+        assert x.is_contiguous() and gamma.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_rms_norm", [[x, gamma], [y]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.blockFactor)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=extra)
+
+    def make_ascendc_gather_v2(
+        self,
+        x: torch.Tensor,
+        indices: torch.Tensor,
+        y: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_gather_v2",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route gather (embedding lookup): y = x[indices]
+        (gather_v2_impl bitcode entry)."""
+        del layer_id
+        assert x.ndim == 2 and indices.ndim <= 2 and y.ndim == 2
+        assert y.shape[1] == x.shape[1]
+        assert y.shape[0] == indices.numel()
+        tiling_data = self._ascendc_tiling("gather_v2", [x, indices], [y])
+        assert x.is_contiguous() and indices.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_gather_v2", [[x, indices], [y]], wire_op_name=op_name,
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.perCoreElements)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_layer_norm_v4_a5(
+        self,
+        x: torch.Tensor,
+        normalized_shape: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        y: torch.Tensor,
+        mean: torch.Tensor,
+        rstd: torch.Tensor,
+        eps: float = 1e-6,
+        layer_id: int = 0,
+        op_name: str = "ascendc_layer_norm_v4_a5",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route LayerNorm (tiled_layer_norm_v4_a5_impl bitcode
+        entry, the A5 two-pass kernel).
+
+        mean/rstd are [M, 1] F32; gamma/beta may be empty (nullptr path).
+        """
+        del layer_id
+        assert y.shape == x.shape
+        assert mean.shape == rstd.shape == (x.shape[0], 1)
+        tiling_data = self._ascendc_tiling(
+            "layer_norm_v4_a5", [x, normalized_shape, gamma, beta],
+            [y, mean, rstd], attrs={"epsilon": eps})
+        assert all(t.is_contiguous() for t in (x, normalized_shape, gamma, beta, y, mean, rstd))
+        return self._register_op(
+            "ascendc_layer_norm_v4_a5",
+            [[x, normalized_shape, gamma, beta], [y, mean, rstd]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.aBlockFactor)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params={"epsilon": eps})
+
+    def make_ascendc_dynamic_quant_v2(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        scale: torch.Tensor,
+        offset: torch.Tensor,
+        is_symmetrical: int = 0,
+        layer_id: int = 0,
+        op_name: str = "ascendc_dynamic_quant_v2",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route per-token dynamic quant to FP8 (tiled_
+        dynamic_quant_v2_impl bitcode entry): y [M,N] FP8, scale/offset
+        [M] F32."""
+        del layer_id
+        assert x.ndim == 2 and y.shape == x.shape
+        assert scale.shape == offset.shape == (x.shape[0],)
+        tiling_data = self._ascendc_tiling(
+            "dynamic_quant_v2", [x], [y, scale, offset],
+            attrs={"is_symmetrical": int(is_symmetrical)})
+        assert x.is_contiguous() and y.is_contiguous() and scale.is_contiguous() and offset.is_contiguous()
+        return self._register_op(
+            "ascendc_dynamic_quant_v2", [[x], [y, scale, offset]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.rowPerHeadCore)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params={"is_symmetrical": int(is_symmetrical)})
+
+    def make_ascendc_scatter_update(
+        self,
+        data: torch.Tensor,
+        indices: torch.Tensor,
+        updates: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_scatter_update",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route scatter: data[indices[i]] = updates[i], strictly
+        in-place, blockrt calling convention (no update tensor; the output
+        is an alias manufactured from data -- the kernel writes through the
+        data buffer only, the vendor y ios slot is dead). data is both
+        input and output, making this op the tensor's re-producer in the
+        graph."""
+        del layer_id
+        assert data.ndim == 2 and updates.ndim == 2
+        assert updates.shape[1] == data.shape[1]
+        update_out = data.detach().as_strided(data.shape, data.stride())
+        tiling_data = self._ascendc_tiling(
+            "scatter_update", [data, indices, updates], [update_out])
+        assert data.is_contiguous() and indices.is_contiguous() and updates.is_contiguous() and update_out.is_contiguous()
+        return self._register_op(
+            "ascendc_scatter_update", [[data, indices, updates], [update_out]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.updateBlockRows)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_swiglu_forward_2d(
+        self,
+        x: torch.Tensor,
+        group_list: torch.Tensor,
+        output: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_swiglu_forward_2d",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route SwiGLU on [M, 2N] -> [M, N]
+        (swiglu_forward_impl bitcode entry, struct ABI)."""
+        del layer_id
+        assert x.ndim == 2 and output.ndim == 2
+        assert output.shape == (x.shape[0], x.shape[1] // 2)
+        tiling_data = self._ascendc_tiling(
+            "swiglu_forward_2d", [x, group_list], [output])
+        assert x.is_contiguous() and group_list.is_contiguous() and output.is_contiguous()
+        return self._register_op(
+            "ascendc_swiglu_forward_2d", [[x, group_list], [output]],
+            wire_op_name=op_name, tiling=tiling,
+            # Single tile: the vendor leaves rowLenPerTile 0 (the row
+            # split lives in the kernel); the geometry pin is the row count.
+            tiling_fields={"TILE_ROWS": int(tiling_data.rowLen)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_indexer_rope(
+        self,
+        position: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        query_out: torch.Tensor,
+        key_out: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_indexer_rope",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route DSA indexer RoPE (interleave, 128-dim heads,
+        64-dim rope): one tile per token (indexer_rope_impl entry)."""
+        del layer_id
+        assert position.ndim == 1 and query.ndim == 2 and key.ndim == 2
+        assert query.shape[0] == key.shape[0] == position.shape[0]
+        assert query_out.shape == query.shape and key_out.shape == key.shape
+        tiling_data = self._ascendc_tiling(
+            "indexer_rope", [position, query, key, cos_sin_cache],
+            [query_out, key_out])
+        assert all(t.is_contiguous() for t in (position, query, key, cos_sin_cache, query_out, key_out))
+        return self._register_op(
+            "ascendc_indexer_rope",
+            [[position, query, key, cos_sin_cache], [query_out, key_out]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": 1},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_dynamic_mx_quant(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        scale: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_dynamic_mx_quant",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route MX FP8 quant (tiled_dynamic_mx_quant_impl entry):
+        y [M,N] FP8_E4M3, scale [M, ceil(N/32/2), 2] FP8_E8M0."""
+        del layer_id
+        assert x.ndim == 2 and y.shape == x.shape
+        assert scale.ndim == 3 and scale.shape[0] == x.shape[0]
+        tiling_data = self._ascendc_tiling("dynamic_mx_quant", [x],
+                                           [y, scale])
+        assert x.is_contiguous() and y.is_contiguous() and scale.is_contiguous()
+        return self._register_op(
+            "ascendc_dynamic_mx_quant", [[x], [y, scale]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.rowNormalBlockNum)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_swiglu_group_quant(
+        self,
+        x: torch.Tensor,
+        group_list: torch.Tensor,
+        expert_depend: torch.Tensor,
+        y: torch.Tensor,
+        y_scale: torch.Tensor,
+        y_origin: torch.Tensor,
+        expert: torch.Tensor,
+        expert_tile_count: int = 32,
+        layer_id: int = 0,
+        op_name: str = "ascendc_swiglu_group_quant",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route grouped SwiGLU + MX quant (swiglu_group_quant_impl
+        bitcode entry): y FP8, y_scale E8M0, y_origin BF16, per expert lane."""
+        del layer_id
+        assert x.ndim == 2 and y.ndim == 2
+        assert y.shape == (x.shape[0], x.shape[1] // 2)
+        assert y_origin.shape == y.shape
+        tiling_data = self._ascendc_tiling(
+            "swiglu_group_quant", [x, group_list, expert_depend],
+            [y, y_scale, y_origin, expert],
+            attrs={"expert_tile_count": int(expert_tile_count)})
+        assert all(t.is_contiguous() for t in (x, group_list, expert_depend, y, y_scale, y_origin, expert))
+        return self._register_op(
+            "ascendc_swiglu_group_quant",
+            [[x, group_list, expert_depend],
+             [y, y_scale, y_origin, expert]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.bs)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params={"expert_tile_count": int(expert_tile_count)})
+
+    def make_ascendc_moe_gating_topk(
+        self,
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        workspace: torch.Tensor,
+        y: torch.Tensor,
+        expert_idx: torch.Tensor,
+        out: torch.Tensor,
+        k: int = 8,
+        renorm: Optional[int] = None,
+        add_bias: Optional[int] = None,
+        layer_id: int = 0,
+        op_name: str = "ascendc_moe_gating_topk",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route MoE gating topk (moe_gating_topk_impl bitcode
+        entry): x [M,E] F32 logits -> y/expert_idx [M,k], out [M,E]."""
+        del layer_id
+        assert x.ndim == 2 and out.shape == x.shape
+        assert y.shape == expert_idx.shape == (x.shape[0], k)
+        extra = {"k": int(k)}
+        attrs = dict(extra)
+        if renorm is not None:
+            extra["renorm"] = attrs["renorm"] = int(renorm)
+        if add_bias is not None:
+            extra["addBias"] = attrs["addBias"] = int(add_bias)
+        tiling_data = self._ascendc_tiling(
+            "moe_gating_topk", [x, bias, workspace], [y, expert_idx, out],
+            attrs=attrs)
+        assert all(t.is_contiguous() for t in (x, bias, workspace, y, expert_idx, out))
+        return self._register_op(
+            "ascendc_moe_gating_topk", [[x, bias, workspace],
+                                        [y, expert_idx, out]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.perCoreRowCount)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=extra)
+
+    def make_ascendc_moe_sort_expertidx_and_token_count(
+        self,
+        expert_idx: torch.Tensor,
+        sort_expert_and_token_count: torch.Tensor,
+        expanded_row_idx: torch.Tensor,
+        expert_tokens_count_or_cumsum: torch.Tensor,
+        active_experts: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_moe_sort_expertidx_and_token_count",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route MoE sort (single tile, vendor coreNum=1)."""
+        del layer_id
+        assert expert_idx.ndim == 2
+        assert expanded_row_idx.numel() == expert_idx.numel()
+        tiling_data = self._ascendc_tiling(
+            "moe_sort_expertidx_and_token_count", [expert_idx],
+            [sort_expert_and_token_count, expanded_row_idx,
+             expert_tokens_count_or_cumsum, active_experts])
+        assert all(t.is_contiguous() for t in (expert_idx, sort_expert_and_token_count, expanded_row_idx, expert_tokens_count_or_cumsum, active_experts))
+        return self._register_op(
+            "ascendc_moe_sort_expertidx_and_token_count",
+            [[expert_idx], [sort_expert_and_token_count, expanded_row_idx,
+                            expert_tokens_count_or_cumsum, active_experts]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.activeNum)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_moe_init_routing_v3(
+        self,
+        x: torch.Tensor,
+        expert_idx: torch.Tensor,
+        expanded_row_idx: torch.Tensor,
+        sort_expert_and_token_count: torch.Tensor,
+        expanded_x: torch.Tensor,
+        expanded_scale: torch.Tensor,
+        layer_id: int = 0,
+        op_name: str = "ascendc_moe_init_routing_v3",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route MoE gather-out + MX quant (moe_init_routing_v3_impl
+        bitcode entry): expanded_x [n*k, cols] FP8, expanded_scale E8M0."""
+        del layer_id
+        assert x.ndim == 2 and expert_idx.ndim == 2
+        assert expanded_x.shape == (expert_idx.numel(), x.shape[1])
+        tiling_data = self._ascendc_tiling(
+            "moe_init_routing_v3",
+            [x, expert_idx, expanded_row_idx, sort_expert_and_token_count],
+            [expanded_x, expanded_scale])
+        assert all(t.is_contiguous() for t in (x, expert_idx, expanded_row_idx, sort_expert_and_token_count, expanded_x, expanded_scale))
+        return self._register_op(
+            "ascendc_moe_init_routing_v3",
+            [[x, expert_idx, expanded_row_idx, sort_expert_and_token_count],
+             [expanded_x, expanded_scale]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": int(
+                    tiling_data.gor_perCoreIndicesElements)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_rms_norm_dynamic_mxfp8(
+        self,
+        x: torch.Tensor,
+        gamma: torch.Tensor,
+        y: torch.Tensor,
+        y_scale: torch.Tensor,
+        rms_eps: float = 1e-5,
+        layer_id: int = 0,
+        op_name: str = "ascendc_rms_norm_dynamic_mxfp8",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route fused RMSNorm + MX FP8 quant (rms_norm_
+        dynamic_mxfp8_impl bitcode entry): x F32, y FP8_E4M3,
+        y_scale FP8_E8M0."""
+        del layer_id
+        assert x.ndim == 2 and y.shape == x.shape
+        assert gamma.ndim == 1 and gamma.shape[0] == x.shape[1]
+        tiling_data = self._ascendc_tiling(
+            "rms_norm_dynamic_mxfp8", [x, gamma], [y, y_scale],
+            attrs={"epsilon": rms_eps})
+        assert x.is_contiguous() and gamma.is_contiguous() and y.is_contiguous() and y_scale.is_contiguous()
+        return self._register_op(
+            "ascendc_rms_norm_dynamic_mxfp8", [[x, gamma], [y, y_scale]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.rowTile)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params={"epsilon": rms_eps})
+
+    def make_ascendc_rms_norm_rope_scatter(
+        self,
+        x: torch.Tensor,
+        gamma: torch.Tensor,
+        sin: torch.Tensor,
+        cos: torch.Tensor,
+        kv_kr_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+        rms_eps: float = 1e-5,
+        layer_id: int = 0,
+        op_name: str = "ascendc_rms_norm_rope_scatter",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route fused RMSNorm+quant scatter / RoPE scatter into the
+        packed KV-KR cache, in-place (blockrt calling convention: no separate
+        update tensor -- the output is an alias manufactured from the cache.
+        The kernel writes only the cache_index-hit slots and never reads the
+        old cache, so non-hit slots must carry over by aliasing)."""
+        del layer_id
+        assert x.ndim == 2 and gamma.ndim == 1
+        assert sin.ndim == 2 and cos.ndim == 2
+        assert cache_index.ndim == 1 and cache_index.shape[0] == x.shape[0]
+        kv_kr_cache_update = kv_kr_cache.detach().as_strided(
+            kv_kr_cache.shape, kv_kr_cache.stride())
+        tiling_data = self._ascendc_tiling(
+            "rms_norm_rope_scatter",
+            [x, gamma, sin, cos, kv_kr_cache, cache_index],
+            [kv_kr_cache_update], attrs={"epsilon": rms_eps})
+        assert all(t.is_contiguous() for t in (x, gamma, sin, cos, kv_kr_cache, cache_index, kv_kr_cache_update))
+        return self._register_op(
+            "ascendc_rms_norm_rope_scatter",
+            [[x, gamma, sin, cos, kv_kr_cache, cache_index],
+             [kv_kr_cache_update]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.rowTile)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params={"epsilon": rms_eps})
+
+    def make_ascendc_moe_finalize_routing_v2(
+        self,
+        expanded_x: torch.Tensor,
+        expanded_row_idx: torch.Tensor,
+        skip1: torch.Tensor,
+        skip2: torch.Tensor,
+        bias: torch.Tensor,
+        scales: torch.Tensor,
+        expert_idx: torch.Tensor,
+        user_ws: torch.Tensor,
+        y: torch.Tensor,
+        skip2_is_null: int = 1,
+        bias_is_null: int = 1,
+        round_routed_before_skip: int = 0,
+        layer_id: int = 0,
+        op_name: str = "ascendc_moe_finalize_routing_v2",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route MoE finalize routing (moe_finalize_routing_v2_impl
+        bitcode entry). The tiling ext queries the ACL core count through
+        weak fallback stubs (20 cores) unless real symbols are linked."""
+        del layer_id
+        assert y.ndim == 2 and expanded_row_idx.ndim == 1
+        extra = {"skip2_is_null": int(skip2_is_null),
+                 "bias_is_null": int(bias_is_null),
+                 "round_routed_before_skip": int(round_routed_before_skip)}
+        tiling_data = self._ascendc_tiling(
+            "moe_finalize_routing_v2",
+            [expanded_x, expanded_row_idx, skip1, skip2, bias, scales,
+             expert_idx, user_ws],
+            [y], attrs=extra)
+        assert all(t.is_contiguous() for t in (expanded_x, expanded_row_idx, skip1, skip2, bias, scales, expert_idx, user_ws, y))
+        return self._register_op(
+            "ascendc_moe_finalize_routing_v2",
+            [[expanded_x, expanded_row_idx, skip1, skip2, bias, scales,
+              expert_idx, user_ws], [y]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(tiling_data.normalCoreHandleNum)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=extra)
+
+
+    # ---- Cube/mix ops: matmul family + fused/attention ---------------------
+
+    def make_ascendc_matmul_mxfp8(
+        self, a, b, scale_a, scale_b, c, layer_id=0,
+        op_name="ascendc_matmul_mxfp8", tiling=None,
+        tiling_options=None, configs=None,
+    ):
+        """AscendC MX-FP8 matmul (a [M,K] e4m3, b NZ-packed [n/32,k/16,16,32],
+        scales e8m0, c [M,N] f32)."""
+        del layer_id
+        td = self._ascendc_tiling(
+            "matmul_mxfp8", [a, b, scale_a, scale_b], [c])
+        assert all(t.is_contiguous() for t in (a, b, scale_a, scale_b, c))
+        return self._register_op(
+            "ascendc_matmul_mxfp8", [[a, b, scale_a, scale_b], [c]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            tiling_options=tiling_options, configs=configs)
+
+    def _ascendc_mm2(self, op, wire, a, b, c, **kw):
+        td = self._ascendc_tiling(wire, [a, b], [c])
+        assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous()
+        return self._register_op(
+            op, [[a, b], [c]], wire_op_name=kw.pop("op_name", wire),
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            **kw)
+
+    def make_ascendc_matmul(self, a, b, c, **kw):
+        """AscendC bf16 matmul (a [M,K], b [K,N], c [M,N] bf16)."""
+        return self._ascendc_mm2("ascendc_matmulA5", "matmulA5", a, b, c, **kw)
+
+    def make_ascendc_matmul_lmhead(self, a, b, c, **kw):
+        """AscendC lm_head matmul (b stored [N,K] column-major)."""
+        return self._ascendc_mm2("ascendc_matmul_lmheadA5",
+                                 "matmul_lmheadA5", a, b, c, **kw)
+
+    def make_ascendc_matmul_f32_bf16(self, a, b, c, **kw):
+        """AscendC bf16 x bf16 -> f32 matmul (b [N,K] column-major)."""
+        return self._ascendc_mm2("ascendc_matmulA5_f32_bf16",
+                                 "matmulA5_f32_bf16", a, b, c, **kw)
+
+    def make_ascendc_matmul_mxfp8_colmajor(self, a, b, scale_a, scale_b, c,
+                                           **kw):
+        """AscendC MX-FP8 transB matmul (b [N,K] column-major, c bf16)."""
+        td = self._ascendc_tiling(
+            "matmulA5_fp8_transB", [a, b, scale_a, scale_b], [c])
+        assert all(t.is_contiguous() for t in (a, b, scale_a, scale_b, c))
+        return self._register_op(
+            "ascendc_matmulA5_fp8_transB", [[a, b, scale_a, scale_b], [c]],
+            wire_op_name=kw.pop("op_name", "matmulA5_fp8_transB"),
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)}, **kw)
+
+    def make_ascendc_matmul_transpose(self, a, b, y, layer_id=0,
+                                      op_name="ascendc_matmul_transpose",
+                                      tiling=None, tiling_options=None,
+                                      configs=None):
+        """AscendC strided-batched matmul (a [M,B,K], b [B,K,N], y [M,B,N])."""
+        del layer_id
+        td = self._ascendc_tiling("matmul_transpose", [a, b], [y])
+        assert a.is_contiguous() and b.is_contiguous() and y.is_contiguous()
+        return self._register_op(
+            "ascendc_matmul_transpose", [[a, b], [y]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_grouped_matmul_down(self, x, w, group_list, scale_a,
+                                         scale_b, active_experts,
+                                         expert_depend, y, expert,
+                                         expert_tile_count=32, **kw):
+        """AscendC W4A8 grouped matmul (down proj; Mix kernel)."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [y, expert])
+        assert all(t.is_contiguous() for t in (
+            x, w, group_list, scale_a, scale_b, active_experts,
+            expert_depend, y, expert))
+        attrs = {"expert_tile_count": int(expert_tile_count)}
+        td = self._ascendc_tiling("tiled_grouped_matmul_down_w4a8",
+                                  ios[0], ios[1], attrs=attrs)
+        return self._register_op(
+            "ascendc_grouped_matmul_down", [list(ios[0]), list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_down_w4a8",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
+    def make_ascendc_grouped_matmul_gateup_swiglu_quant(
+        self, x, w, group_list, scale_a, scale_b, active_experts,
+        expert_depend, gate_up, y, y_scale, y_origin, expert,
+        expert_tile_count=32, **kw,
+    ):
+        """AscendC fused W4A8 grouped gate/up matmul + SwiGLU + MX quant."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [gate_up, y, y_scale, y_origin, expert])
+        assert all(t.is_contiguous() for t in (
+            x, w, group_list, scale_a, scale_b, active_experts,
+            expert_depend, gate_up, y, y_scale, y_origin, expert))
+        attrs = {"expert_tile_count": int(expert_tile_count)}
+        td = self._ascendc_tiling("tiled_grouped_matmul_gateup_swiglu_w4a8",
+                                  ios[0], ios[1], attrs=attrs)
+        return self._register_op(
+            "ascendc_grouped_matmul_gateup_swiglu", [list(ios[0]),
+                                                     list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
+    def make_ascendc_matmul_rope(self, x, w, sin, cos, y, workspace,
+                                 layer_id=0, op_name="ascendc_matmul_rope",
+                                 tiling=None, tiling_options=None,
+                                 configs=None):
+        """AscendC fused matmul + RoPE (Mix kernel; workspace is the op's
+        scratch slot after the output in ios)."""
+        del layer_id
+        td = self._ascendc_tiling("matmul_rope", [x, w, sin, cos],
+                                  [y, workspace])
+        assert all(t.is_contiguous() for t in (x, w, sin, cos, y, workspace))
+        return self._register_op(
+            "ascendc_matmul_rope", [[x, w, sin, cos], [y, workspace]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(td.bs)},
+            tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_kv_quant_sparse_flash_attention(
+        self, query, key, value, sparse_indices, block_table, seq_q, seq_k,
+        out, workspace, layer_id=0, op_name="ascendc_kv_quant_sparse_"
+        "flash_attention", tiling=None, tiling_options=None, configs=None,
+        **attrs,
+    ):
+        """AscendC MLA-absorb sparse FA decode (Mix kernel). Keyword attrs
+        pass through to the vendor tiling (layout_query, layout_kv,
+        scale_value, ...)."""
+        del layer_id
+        td = self._ascendc_tiling(
+            "kv_quant_sparse_flash_attention",
+            [query, key, value, sparse_indices, block_table, seq_q, seq_k],
+            [out, workspace], attrs=attrs or None)
+        assert all(t.is_contiguous() for t in (query, key, value, sparse_indices, block_table, seq_q, seq_k, out, workspace))
+        return self._register_op(
+            "ascendc_kv_quant_sparse_flash_attention",
+            [[query, key, value, sparse_indices, block_table, seq_q, seq_k],
+             [out, workspace]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(td.mkBatchSize)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=dict(attrs) or None)
+
+    def make_ascendc_quant_lightning_indexer(
+        self, query, key, weights, q_dequant_scale, k_dequant_scale, seq_q,
+        seq_k, block_table, sparse_indices, workspace, layer_id=0,
+        op_name="ascendc_quant_lightning_indexer", tiling=None,
+        tiling_options=None, configs=None, **attrs,
+    ):
+        """AscendC DSA lightning indexer (Mix kernel). The 32KB embedded
+        seq-length arrays pack as zeros; the ios seq tensors are what the
+        device reads. Keyword attrs pass through to the vendor tiling."""
+        del layer_id
+        td = self._ascendc_tiling(
+            "quant_lightning_indexer",
+            [query, key, weights, q_dequant_scale, k_dequant_scale, seq_q,
+             seq_k, block_table], [sparse_indices],
+            attrs=attrs or None)
+        assert all(t.is_contiguous() for t in (query, key, weights, q_dequant_scale, k_dequant_scale, seq_q, seq_k, block_table, sparse_indices, workspace))
+        return self._register_op(
+            "ascendc_quant_lightning_indexer",
+            [[query, key, weights, q_dequant_scale, k_dequant_scale, seq_q,
+              seq_k, block_table], [sparse_indices, workspace]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_fields={"TILE_ROWS": int(td.bSize)},
+            tiling_options=tiling_options, configs=configs,
+            extra_params=dict(attrs) or None)
 
     def make_matmul(
         self,
@@ -3141,9 +3874,11 @@ class ModelBuilder:
     def _tile_footprint(self, op_id, tile_id, tensor, *, role, index):
         """Which slice of ``tensor`` this op's tile touches, or None if unknown.
 
-        A tiling spec without ``tile_footprint`` has no tile-id decode
-        we can reason about; None means "assume it touches everything", which
-        keeps edges rather than dropping them.
+        None is NOT conservative: _pair_edges drops every tile edge for the
+        op pair sharing this tensor and records the omission (surfaced via
+        tile_dependency_gap()). Specs must therefore return a sound window
+        (over-approximation is fine -- overlaps() clamps to the tensor shape)
+        or whole-tensor for data-dependent accesses like gather tables.
         """
         tiling_spec = self._tiling_specs.get(op_id)
         resolved = self._tiling.get(op_id)
