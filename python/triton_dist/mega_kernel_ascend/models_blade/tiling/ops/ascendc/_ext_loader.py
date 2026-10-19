@@ -57,7 +57,9 @@ def make_ctx(op_type: str, inputs, outputs, *, attrs=None):
     """Build an ``OpTilingContext`` from torch tensors.
 
     dtypes use the OpGraph DType enum values (op_graph.py::_dtype_to_enum),
-    which match the C++ enum.
+    which match the C++ enum.  Attr values are stored by Python type: ints
+    land in the variant's int64_t slot, floats in the double slot (the C++
+    getter is exact-typed, so a mismatch would throw).
     """
     ext = load_op_tiling_ext(op_type)
     ctx = ext.OpTilingContext()
@@ -65,7 +67,14 @@ def make_ctx(op_type: str, inputs, outputs, *, attrs=None):
     ctx.inputs = [_desc_tensor(ext, t) for t in inputs]
     ctx.outputs = [_desc_tensor(ext, t) for t in outputs]
     for key, value in (attrs or {}).items():
-        ctx.set_attr(key, value)
+        if isinstance(value, bool):
+            ctx.set_attr_i64(key, int(value))
+        elif isinstance(value, int):
+            ctx.set_attr_i64(key, value)
+        elif isinstance(value, str):
+            ctx.set_attr_str(key, value)
+        else:
+            ctx.set_attr(key, float(value))
     return ctx
 
 

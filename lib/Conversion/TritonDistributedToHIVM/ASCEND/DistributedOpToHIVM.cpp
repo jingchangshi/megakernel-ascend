@@ -65,6 +65,11 @@ public:
   }
 
   LogicalResult inferCoreType(DistOp op) const {
+    // The conversion pass assigns DTile handshake placement before rewriting
+    // any cube-side extern calls, so preserve that feature-specific decision.
+    if (op->getName().getDialectNamespace() == "dtile" &&
+        op->template getAttrOfType<hivm::TCoreTypeAttr>(hivm::TCoreTypeAttr::name))
+      return success();
     if constexpr (std::is_same_v<DistOp, distributed::ExternCallOp>) {
       if (auto attr =
               op->template getAttrOfType<StringAttr>("distributed.core_type")) {
