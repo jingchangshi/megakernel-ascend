@@ -163,7 +163,7 @@ class MoeSortExpertIdxSpec:
         ios1 doubles as the AscendC workspace: [0, Align(N,4)) sorted
         ids, [Align(N,4), 2*Align(N,4)) token-major dst->src row map,
         expert_total_count = N at element offset Align(N,4)*2 +
-        Align(actualExpertNum,4). Output shapes must match the fixed
+        Align(activeCount,4). Output shapes must match the fixed
         expert space E_LOCAL = expertEnd - expertStart = 256, never
         define it.
         v2: AscendC GetWorkspaceSize reserves 6N + 4N + coreNum*64 +
