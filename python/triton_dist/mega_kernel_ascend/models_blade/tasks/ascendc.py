@@ -1,36 +1,193 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # AscendC-route task codegen: the branch body calls the wrapper kernel that
-# routes to the bitcode implementation. Runtime geometry (AddOpTilingData)
-# is packed by the ascendc_add.rows tiling plugin; ios marshalling is the
-# standard external-tensor layout the driver already provides.
+# routes to the bitcode implementation. Runtime geometry (the vendor tiling
+# struct) is packed by the op's ascendc tiling plugin; ios marshalling is
+# the standard external-tensor layout the driver already provides (inputs
+# in schema order, then outputs -- see each op's make_ascendc_*).
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.ascendc import ascendc_add_compute, ascendc_add_rms_norm_compute
+from ...kernels.ascendc import (
+    ascendc_abs_compute,
+    ascendc_add_compute,
+    ascendc_add_rms_norm_compute,
+    ascendc_dynamic_mx_quant_compute,
+    ascendc_dynamic_quant_v2_compute,
+    ascendc_gather_v2_compute,
+    ascendc_indexer_rope_compute,
+    ascendc_layer_norm_v4_a5_compute,
+    ascendc_moe_finalize_routing_v2_compute,
+    ascendc_moe_gating_topk_compute,
+    ascendc_moe_init_routing_v3_compute,
+    ascendc_moe_sort_expertidx_and_token_count_compute,
+    ascendc_rms_norm_compute,
+    ascendc_rms_norm_dynamic_mxfp8_compute,
+    ascendc_rms_norm_rope_scatter_compute,
+    ascendc_scatter_update_compute,
+    ascendc_swiglu_forward_2d_compute,
+    ascendc_swiglu_group_quant_compute,
+)
 
 
-def codegen_ascendc_add(task: OpTask) -> str:
-    del task  # geometry is runtime-only; the device reads it from args
-    return f"""
-ascendc_add_compute(ios, args, tileid, tilecnt)
-"""
+def _codegen(compute):
+    """Branch body: one dispatch line; geometry is runtime-only."""
+    def codegen(task: OpTask) -> str:
+        del task
+        return f"\n{compute.__name__}(ios, args, tileid, tilecnt)\n"
+    return codegen
 
 
-def codegen_ascendc_add_rms_norm(task: OpTask) -> str:
-    del task  # geometry is runtime-only; the device reads it from args
-    return f"""
-ascendc_add_rms_norm_compute(ios, args, tileid, tilecnt)
-"""
+_WAVE1_OPS = (
+    # (op_type, vendor op name, compute, tiling spec key)
+    ("ascendc_abs", "abs", ascendc_abs_compute, "ascendc_abs.rows"),
+    ("ascendc_rms_norm", "rms_norm", ascendc_rms_norm_compute,
+     "ascendc_rms_norm.rows"),
+    ("ascendc_gather_v2", "gather_v2", ascendc_gather_v2_compute,
+     "ascendc_gather_v2.rows"),
+    ("ascendc_layer_norm_v4_a5", "layer_norm_v4_a5",
+     ascendc_layer_norm_v4_a5_compute, "ascendc_layer_norm_v4_a5.rows"),
+    ("ascendc_dynamic_quant_v2", "dynamic_quant_v2",
+     ascendc_dynamic_quant_v2_compute, "ascendc_dynamic_quant_v2.rows"),
+    ("ascendc_scatter_update", "scatter_update",
+     ascendc_scatter_update_compute, "ascendc_scatter_update.rows"),
+    ("ascendc_swiglu_forward_2d", "swiglu_forward_2d",
+     ascendc_swiglu_forward_2d_compute, "ascendc_swiglu_forward_2d.rows"),
+    ("ascendc_indexer_rope", "indexer_rope", ascendc_indexer_rope_compute,
+     "ascendc_indexer_rope.rows"),
+    ("ascendc_dynamic_mx_quant", "dynamic_mx_quant",
+     ascendc_dynamic_mx_quant_compute, "ascendc_dynamic_mx_quant.rows"),
+    ("ascendc_swiglu_group_quant", "swiglu_group_quant",
+     ascendc_swiglu_group_quant_compute, "ascendc_swiglu_group_quant.rows"),
+    ("ascendc_moe_gating_topk", "moe_gating_topk",
+     ascendc_moe_gating_topk_compute, "ascendc_moe_gating_topk.rows"),
+    ("ascendc_moe_sort_expertidx_and_token_count",
+     "moe_sort_expertidx_and_token_count",
+     ascendc_moe_sort_expertidx_and_token_count_compute,
+     "ascendc_moe_sort_expertidx_and_token_count.rows"),
+    ("ascendc_moe_init_routing_v3", "moe_init_routing_v3",
+     ascendc_moe_init_routing_v3_compute,
+     "ascendc_moe_init_routing_v3.rows"),
+    ("ascendc_rms_norm_dynamic_mxfp8", "rms_norm_dynamic_mxfp8",
+     ascendc_rms_norm_dynamic_mxfp8_compute,
+     "ascendc_rms_norm_dynamic_mxfp8.rows"),
+    ("ascendc_rms_norm_rope_scatter", "rms_norm_rope_scatter",
+     ascendc_rms_norm_rope_scatter_compute,
+     "ascendc_rms_norm_rope_scatter.rows"),
+    ("ascendc_moe_finalize_routing_v2", "moe_finalize_routing_v2",
+     ascendc_moe_finalize_routing_v2_compute,
+     "ascendc_moe_finalize_routing_v2.rows"),
+)
 
+for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS:
+    registry.register_op(
+        op_type=_op_type,
+        compute=_compute,
+        codegen_func=_codegen(_compute),
+        wire_op_name=_wire,
+        tiling_spec_key=_spec_key,
+        io_policy=OpIOPolicy(external=True))
 
 registry.register_op(op_type="ascendc_add", compute=ascendc_add_compute,
-                     codegen_func=codegen_ascendc_add, wire_op_name="Add",
+                     codegen_func=_codegen(ascendc_add_compute),
+                     wire_op_name="Add",
                      tiling_spec_key="ascendc_add.rows",
                      io_policy=OpIOPolicy(external=True))
 
 registry.register_op(op_type="ascendc_add_rms_norm",
                      compute=ascendc_add_rms_norm_compute,
-                     codegen_func=codegen_ascendc_add_rms_norm,
+                     codegen_func=_codegen(ascendc_add_rms_norm_compute),
                      wire_op_name="add_rms_norm",
                      tiling_spec_key="ascendc_add_rms_norm.rows",
                      io_policy=OpIOPolicy(external=True))
+
+from ...kernels.ascendc import (  # noqa: E402
+    ascendc_matmul_mxfp8_compute,
+    ascendc_matmulA5_compute,
+    ascendc_matmul_lmheadA5_compute,
+    ascendc_matmulA5_f32_bf16_compute,
+    ascendc_matmulA5_fp8_transB_compute,
+    ascendc_matmul_transpose_compute,
+    ascendc_grouped_matmul_w4a8_compute,
+    ascendc_grouped_matmul_w4a8_swiglu_compute,
+    ascendc_matmul_rope_compute,
+    ascendc_kv_quant_sparse_flash_attention_compute,
+    ascendc_quant_lightning_indexer_compute,
+)
+
+registry.register_op(
+    op_type="ascendc_matmul_mxfp8",
+    compute=ascendc_matmul_mxfp8_compute,
+    codegen_func=_codegen(ascendc_matmul_mxfp8_compute),
+    wire_op_name="matmul_mxfp8",
+    tiling_spec_key="ascendc_matmul_mxfp8.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_matmulA5",
+    compute=ascendc_matmulA5_compute,
+    codegen_func=_codegen(ascendc_matmulA5_compute),
+    wire_op_name="matmulA5",
+    tiling_spec_key="ascendc_matmulA5.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_matmul_lmheadA5",
+    compute=ascendc_matmul_lmheadA5_compute,
+    codegen_func=_codegen(ascendc_matmul_lmheadA5_compute),
+    wire_op_name="matmul_lmheadA5",
+    tiling_spec_key="ascendc_matmul_lmheadA5.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_matmulA5_f32_bf16",
+    compute=ascendc_matmulA5_f32_bf16_compute,
+    codegen_func=_codegen(ascendc_matmulA5_f32_bf16_compute),
+    wire_op_name="matmulA5_f32_bf16",
+    tiling_spec_key="ascendc_matmulA5_f32_bf16.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_matmulA5_fp8_transB",
+    compute=ascendc_matmulA5_fp8_transB_compute,
+    codegen_func=_codegen(ascendc_matmulA5_fp8_transB_compute),
+    wire_op_name="matmulA5_fp8_transB",
+    tiling_spec_key="ascendc_matmulA5_fp8_transB.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_matmul_transpose",
+    compute=ascendc_matmul_transpose_compute,
+    codegen_func=_codegen(ascendc_matmul_transpose_compute),
+    wire_op_name="matmul_transpose",
+    tiling_spec_key="ascendc_matmul_transpose.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_grouped_matmul_down",
+    compute=ascendc_grouped_matmul_w4a8_compute,
+    codegen_func=_codegen(ascendc_grouped_matmul_w4a8_compute),
+    wire_op_name="tiled_grouped_matmul_down_w4a8",
+    tiling_spec_key="tiled_grouped_matmul_down_w4a8.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_grouped_matmul_gateup_swiglu",
+    compute=ascendc_grouped_matmul_w4a8_swiglu_compute,
+    codegen_func=_codegen(ascendc_grouped_matmul_w4a8_swiglu_compute),
+    wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8",
+    tiling_spec_key="tiled_grouped_matmul_gateup_swiglu_w4a8.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_matmul_rope",
+    compute=ascendc_matmul_rope_compute,
+    codegen_func=_codegen(ascendc_matmul_rope_compute),
+    wire_op_name="matmul_rope",
+    tiling_spec_key="ascendc_matmul_rope.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_kv_quant_sparse_flash_attention",
+    compute=ascendc_kv_quant_sparse_flash_attention_compute,
+    codegen_func=_codegen(ascendc_kv_quant_sparse_flash_attention_compute),
+    wire_op_name="kv_quant_sparse_flash_attention",
+    tiling_spec_key="ascendc_kv_quant_sparse_flash_attention.rows",
+    io_policy=OpIOPolicy(external=True))
+registry.register_op(
+    op_type="ascendc_quant_lightning_indexer",
+    compute=ascendc_quant_lightning_indexer_compute,
+    codegen_func=_codegen(ascendc_quant_lightning_indexer_compute),
+    wire_op_name="quant_lightning_indexer",
+    tiling_spec_key="ascendc_quant_lightning_indexer.rows",
+    io_policy=OpIOPolicy(external=True))

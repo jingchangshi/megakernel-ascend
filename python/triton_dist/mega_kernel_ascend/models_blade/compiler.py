@@ -80,24 +80,13 @@ class MegaKernelBackend(AscendBackend):
             "megakernel_op.mix.aic.c310.bc",
             "megakernel_op.mix.aiv.c310.bc",
             "megakernel_op.aiv.c310.bc",
+            "megakernel_op.aic.c310.bc",
         ]
         object.__setattr__(options, "bisheng_options",
                            options.bisheng_options
                            + " ".join([f" -cce-link-aicore-ll-module {lib_dir}/{bc}" for bc in megakernel_bitcodes])
-                        #    + f" --extra-bitcode-dir={lib_dir}" 
-                        #    + f" --extra-bitcode-prefix=Megakernel"
                            )
         return options
 
-    def add_stages(self, stages, options, language):
-        super().add_stages(stages, options, language)
-        _ttadapter = stages["ttadapter"]
-        def _force_mix_ttadapter(src, metadata):
-            linalg = _ttadapter(src, metadata)
-            '''
-            if isinstance(linalg, str):
-                linalg = linalg.replace('mix_mode = "aiv"', 'mix_mode = "mix"')
-            '''
-            return linalg
-        stages["ttadapter"] = _force_mix_ttadapter
+    # def add_stages(self, stages, options, language)
 

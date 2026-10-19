@@ -138,6 +138,18 @@ function(compile_single_cpp_to_bc cpp_with_path core_type platform_type)
     list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/shmem/include/)
     list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/shmem/src/device/)
 
+    # catlass headers for ascendC op_kernel sources. 910D is the A5
+    # platform: -DENABLE_PLATFORM_A5 is used in ascendC megakernel.
+    if (${platform_type} STREQUAL "Ascend910D")
+        list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/catlass_a5/include/)
+        list(APPEND bisheng_args -DCATLASS_ARCH=3510)
+        list(APPEND bisheng_args -DENABLE_PLATFORM_A5)
+    else ()
+        list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/catlass/include/)
+        list(APPEND bisheng_args -DCATLASS_ARCH=2201)
+        list(APPEND bisheng_args -DENABLE_PLATFORM_A3)
+    endif ()
+
     if (EXTRA_INCLUDE_PATH)
         list(APPEND bisheng_args -I ${EXTRA_INCLUDE_PATH})
     endif()

@@ -65,6 +65,30 @@ struct ConvertTritonDistributedToHIVM
       existDot = true;
       return WalkResult::interrupt();
     });
+    // Cube-side work also arrives as AscendC extern calls (hivm.custom), not
+    // only as tl.dot. Such kernels are mix kernels too: their unclassified
+    // ops (the dtile control ops) must stay CUBE_AND_VECTOR so both halves
+    // run the AICPU handshake; otherwise the split leaves the cube half
+    // without set_status and only AIV cores ever check in.
+    //
+    // Placement is read from the distributed.core_type attribute that
+    // kernels/ascendc/device.py attaches from its CORE_TYPE table. It is
+    // still readable here: DistributedOpToHIVM strips the attribute only
+    // after the rewrite. Scoped to the dtile_ascendc_ namespace on purpose
+    // -- libaclshmem_device.py marks two shmem externs cube_and_vector, and
+    // those must not promote a pure shmem kernel to a mix kernel.
+    mod.walk([&](distributed::ExternCallOp callOp) {
+      if (!callOp.getSymbol().starts_with("dtile_ascendc_"))
+        return WalkResult::advance();
+      auto coreType =
+          callOp->getAttrOfType<StringAttr>("distributed.core_type");
+      if (coreType && (coreType.getValue() == "cube" ||
+                       coreType.getValue() == "cube_and_vector")) {
+        existDot = true;
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
     RewritePatternSet patterns(context);
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
 
