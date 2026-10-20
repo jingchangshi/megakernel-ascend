@@ -8,6 +8,7 @@ import torch.multiprocessing as mp
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "dist: mark distributed Ascend tests")
+    config.addinivalue_line("markers", "ci: mark tests suitable for CI")
 
 
 def _worker_wrapper(rank, world_size, backend, fn, args, error_queue):

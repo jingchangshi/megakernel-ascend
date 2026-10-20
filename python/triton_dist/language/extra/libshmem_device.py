@@ -83,6 +83,95 @@ def int_p(dest, value, pe, qp_id=0):
 
 
 @_shmem_module.dispatch
+def g(source, pe):
+    """ACLSHMEM only: read a scalar from symmetric memory on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_fetch_add(dest, value, pe):
+    """ACLSHMEM only: scalar atomic fetch add on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_add(dest, value, pe):
+    """ACLSHMEM only: scalar atomic add on a remote PE."""
+    ...
+
+@_shmem_module.dispatch
+def atomic_inc(dest, pe):
+    """ACLSHMEM only: scalar atomic inc on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_fetch_inc(dest, pe):
+    """ACLSHMEM only: scalar atomic fetch inc on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_and(dest, value, pe):
+    """ACLSHMEM only: scalar atomic and on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_or(dest, value, pe):
+    """ACLSHMEM only: scalar atomic or on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_xor(dest, value, pe):
+    """ACLSHMEM only: scalar atomic xor on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_fetch_and(dest, value, pe):
+    """ACLSHMEM only: scalar atomic fetch and on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_fetch_or(dest, value, pe):
+    """ACLSHMEM only: scalar atomic fetch or on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_fetch_xor(dest, value, pe):
+    """ACLSHMEM only: scalar atomic fetch xor on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_fetch(dest, pe):
+    """ACLSHMEM only: scalar atomic fetch on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_set(dest, value, pe):
+    """ACLSHMEM only: scalar atomic set on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_swap(dest, value, pe):
+    """ACLSHMEM only: scalar atomic swap on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
+def atomic_compare_swap(dest, cond, value, pe):
+    """ACLSHMEM only: scalar atomic compare swap on a remote PE."""
+    ...
+
+
+@_shmem_module.dispatch
 def remote_ptr(local_ptr, pe):
     """Both NVSHMEM and ROCSHMEM"""
     ...
@@ -138,6 +227,24 @@ def barrier_warp(team): ...
 
 @_shmem_module.dispatch
 def sync_all(): ...
+
+
+@_shmem_module.dispatch
+def sync(team):
+    """ACLSHMEM only: synchronize the PEs in a team."""
+    ...
+
+
+@_shmem_module.dispatch
+def sync_vec(team):
+    """ACLSHMEM only: synchronize the vector cores in a team."""
+    ...
+
+
+@_shmem_module.dispatch
+def sync_vec_all():
+    """ACLSHMEM only: synchronize the vector cores of all PEs."""
+    ...
 
 
 @_shmem_module.dispatch
@@ -422,6 +529,10 @@ def putmem_signal_rma_nbi_block(dest, source, bytes, sig_addr, signal, sig_op, p
 # TEAM translate
 @_shmem_module.dispatch
 def team_translate_pe(src_team, pe_in_src_team, dest_team): ...
+
+
+@_shmem_module.dispatch
+def team_pe_mapping(team, pe): ...
 
 
 # class nvshmemi_cmp_type(Enum):

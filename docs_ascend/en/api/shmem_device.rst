@@ -75,6 +75,32 @@ Topology and Team Information
       world_pe = libshmem_device.team_translate_pe(
           world_team, team_pe, libshmem_device.ACLSHMEM_TEAM_WORLD)
 
+.. py:function:: team_pe_mapping(team: int32, pe: int32) -> int32
+
+   Convert a PE number local to ``team`` into its global PE number in
+   ``ACLSHMEM_TEAM_WORLD``. For valid inputs, this is equivalent to
+   ``team_translate_pe(team, pe, libshmem_device.ACLSHMEM_TEAM_WORLD)``.
+   For example, in a team containing global PEs ``[1, 3, 5]``, local PE ``1``
+   maps to global PE ``3``. For the world team, the PE number is unchanged.
+
+   :param team: Team handle available on the calling PE
+   :param pe: Nonnegative PE number within the specified team
+   :returns: int32 — Global PE number, or ``-1`` if ``team`` is
+             ``ACLSHMEM_TEAM_INVALID`` or ``pe`` is at least the team size
+
+   Both arguments are cast to ``int32``. Use a valid team handle and a PE
+   number in the range ``0 <= pe < team_n_pes(team)``. Negative PE numbers
+   and other invalid team handles are not checked by the underlying operation.
+
+   Example (``team`` is a valid team handle passed to the kernel):
+
+   .. code-block:: python
+
+      # team is the valid team handle passed to the kernel.
+      team_pe = libshmem_device.team_my_pe(team)
+      # global_pe equals libshmem_device.my_pe()
+      global_pe = libshmem_device.team_pe_mapping(team, team_pe)
+
 Remote Memory Access (RMA)
 ---------------------------
 
@@ -148,6 +174,51 @@ Remote Memory Access (RMA)
    :param qp_id: Queue pair ID (default: 0, currently unused)
 
    Operation may complete asynchronously. Use ``quiet()`` or ``fence()`` to ensure completion.
+
+Scalar Get and Atomics
+----------------------
+
+.. py:function:: g(source, pe: int32)
+
+   Read one scalar from symmetric memory on ``pe``. The result has the
+   source pointer's element type. Supports the RMA data types listed below.
+
+The scalar atomic operations take a symmetric destination pointer and a
+remote PE. Values and comparison operands are cast to the destination
+pointer's element type; PE arguments are cast to ``int32``.
+
+.. list-table::
+   :header-rows: 1
+
+   * - API
+     - Result
+   * - ``atomic_fetch(dest, pe)``
+     - Current value
+   * - ``atomic_inc(dest, pe)``
+     - None
+   * - ``atomic_fetch_inc(dest, pe)``
+     - Value before increment
+   * - ``atomic_add(dest, value, pe)``
+     - None
+   * - ``atomic_fetch_add(dest, value, pe)``
+     - Value before addition
+   * - ``atomic_and/or/xor(dest, value, pe)``
+     - None
+   * - ``atomic_fetch_and/or/xor(dest, value, pe)``
+     - Value before the bitwise operation
+   * - ``atomic_set(dest, value, pe)``
+     - None
+   * - ``atomic_swap(dest, value, pe)``
+     - Value before replacement
+   * - ``atomic_compare_swap(dest, cond, value, pe)``
+     - Previous value; replacement occurs only when it equals ``cond``
+
+``atomic_add`` supports ``int8``, ``int16``, ``bf16``, ``fp16``, ``int32``
+and ``fp32``. The other atomics support ``int32``, ``uint32``, ``int64``
+and ``uint64``.
+``atomic_set`` and ``atomic_swap`` additionally support ``fp32``. Returning
+operations return the destination element type. Hardware and transport
+support must match the underlying ACLSHMEM operation.
 
 Signaling Operations
 --------------------
@@ -260,6 +331,17 @@ Synchronization
    Vectorized team barrier (optimized implementation).
 
    :param team: Valid team handle, such as ``libshmem_device.ACLSHMEM_TEAM_WORLD`` or a subteam created by the host API
+
+.. py:function:: sync(team: int32) -> void
+                 sync_all() -> void
+                 sync_vec(team: int32) -> void
+                 sync_vec_all() -> void
+
+   Synchronize the PEs in a team or in the world team (``*_all``).
+   The ``sync_vec`` variants involve vector cores only; ``sync`` and
+   ``sync_all`` involve both cube and vector cores. Every participating
+   core must call the operation. Unlike barriers, these operations do not
+   complete outstanding remote memory operations; use ``quiet()`` when needed.
 
 .. py:function:: quiet() -> void
 
