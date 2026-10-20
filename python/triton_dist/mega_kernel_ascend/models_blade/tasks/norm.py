@@ -5,7 +5,7 @@
 # docks with; rms_eps stays a compile-time parameter, as it is on the TD side.
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.norm import add_rms_norm_compute, rms_norm_rope_scatter_compute, indexer_rope_compute
+from ...kernels.norm import add_rms_norm_compute, indexer_rope_compute, rms_norm_compute, rms_norm_rope_scatter_compute
 
 
 def codegen_add_rms_norm(task: OpTask) -> str:
@@ -60,4 +60,28 @@ registry.register_op(
     op_type="indexer_rope", compute=indexer_rope_compute,
     codegen_func=codegen_indexer_rope, wire_op_name="indexer_rope",
     tiling_spec_key="indexer_rope.rows", io_policy=OpIOPolicy(external=True),
+)
+
+
+def codegen_rms_norm(task: OpTask) -> str:
+    inputs, outputs = task.io_tensors
+    return (
+        "rms_norm_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_N={task.inner_block['BLOCK_N']!r}, "
+        f"CACHE_N={inputs[1].numel() <= task.inner_block['BLOCK_N']!r}, "
+        f"DTYPE=tl.{str(inputs[0].dtype).removeprefix('torch.')}, "
+        f"EPSILON={task.extra_params['epsilon']!r}, "
+        f"WRITE_RSTD={task.extra_params['write_rstd']!r})"
+    )
+
+
+registry.register_op(
+    op_type="rms_norm",
+    compute=rms_norm_compute,
+    codegen_func=codegen_rms_norm,
+    wire_op_name="rms_norm",
+    tiling_spec_key="rms_norm.rows",
+    io_policy=OpIOPolicy(external=True, weight_input_indices=frozenset({1})),
+    opgraph_omit_attrs=False,
+    opgraph_omit_deps=False,
 )
