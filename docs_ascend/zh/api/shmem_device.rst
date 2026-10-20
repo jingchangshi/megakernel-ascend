@@ -71,6 +71,27 @@ SHMEM 设备端接口
       world_pe = libshmem_device.team_translate_pe(
           world_team, team_pe, libshmem_device.ACLSHMEM_TEAM_WORLD)
 
+.. py:function:: team_pe_mapping(team: int32, pe: int32) -> int32
+
+   将指定 team 内的局部 PE 编号转换为全局 team（``ACLSHMEM_TEAM_WORLD``）中对应的 PE 编号。对于有效输入，该接口等价于 ``team_translate_pe(team, pe, libshmem_device.ACLSHMEM_TEAM_WORLD)``。
+
+   :param team: 有效的 team 句柄（int32），必须在调用方 PE 上可用
+   :param pe: 指定 team 内的 PE 编号（非负 int32）
+   :returns: int32 -- 对应的全局 PE 编号；若 team 句柄为 ``ACLSHMEM_TEAM_INVALID`` 或 PE 编号大于等于 team 中的 PE 数量，则返回 ``-1``
+
+   两个参数均转换为 ``int32``。PE 编号必须满足 ``0 <= pe < team_n_pes(team)``。底层操作不会检查负数 PE 编号或其他无效的 team 句柄。
+
+   例如，在包含全局 PE ``[1, 3, 5]`` 的 team 中，局部 PE ``1`` 对应全局 PE ``3``。对于全局 team，PE 编号保持不变。
+
+   示例：
+
+   .. code-block:: python
+
+      # team 是传入 kernel 的有效 team 句柄
+      team_pe = libshmem_device.team_my_pe(team)
+      # world_pe 等于 libshmem_device.my_pe()
+      world_pe = libshmem_device.team_pe_mapping(team, team_pe)
+
 远程内存访问（RMA）
 -------------------
 
@@ -143,6 +164,45 @@ SHMEM 设备端接口
    :param qp_id: 队列对 ID（默认：0，当前未使用）
 
    操作可能异步完成。使用 ``quiet()`` 或 ``fence()`` 确保操作完成。
+
+标量读取与原子操作
+------------------
+
+.. py:function:: g(source, pe: int32)
+
+   从 ``pe`` 上的对称内存中读取一个标量。返回值的类型与源指针的元素类型相同。支持下文列出的 RMA 数据类型。
+
+标量原子操作接收对称内存目标指针和远程 PE 编号。值和比较操作数会转换为目标指针的元素类型；PE 参数会转换为 ``int32``。
+
+.. list-table::
+   :header-rows: 1
+
+   * - API
+     - 返回值
+   * - ``atomic_fetch(dest, pe)``
+     - 当前值
+   * - ``atomic_inc(dest, pe)``
+     - 无
+   * - ``atomic_fetch_inc(dest, pe)``
+     - 自增前的值
+   * - ``atomic_add(dest, value, pe)``
+     - 无
+   * - ``atomic_fetch_add(dest, value, pe)``
+     - 加法操作前的值
+   * - ``atomic_and/or/xor(dest, value, pe)``
+     - 无
+   * - ``atomic_fetch_and/or/xor(dest, value, pe)``
+     - 按位操作前的值
+   * - ``atomic_set(dest, value, pe)``
+     - 无
+   * - ``atomic_swap(dest, value, pe)``
+     - 替换前的值
+   * - ``atomic_compare_swap(dest, cond, value, pe)``
+     - 操作前的值；仅当该值等于 ``cond`` 时才执行替换
+
+``atomic_add`` 支持 ``int8``、``int16``、``bf16``、``fp16``、``int32`` 和 ``fp32``。其他原子操作均支持 ``int32``、``uint32``、``int64`` 和 ``uint64``。
+``atomic_set`` 和 ``atomic_swap`` 还支持 ``fp32``。有返回值的操作返回目标元素类型的值。
+硬件和传输方式必须支持对应的底层 ACLSHMEM 操作。
 
 信号操作
 --------
@@ -252,6 +312,13 @@ SHMEM 设备端接口
    向量化 team 屏障（优化实现）。
 
    :param team: 有效的 team 句柄，例如 ``libshmem_device.ACLSHMEM_TEAM_WORLD`` 或通过主机端接口创建的子 team
+
+.. py:function:: sync(team: int32) -> void
+                 sync_all() -> void
+                 sync_vec(team: int32) -> void
+                 sync_vec_all() -> void
+
+   同步指定 team 或全局 team（``*_all``）中的 PE。``sync_vec`` 系列接口仅涉及 vector core；``sync`` 和 ``sync_all`` 同时涉及 cube core 和 vector core。每个参与的核都必须调用该操作。与屏障操作不同，这些操作不会等待未完成的远程内存操作完成；需要时请使用 ``quiet()``。
 
 .. py:function:: quiet() -> void
 
