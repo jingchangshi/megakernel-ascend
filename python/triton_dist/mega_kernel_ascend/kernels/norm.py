@@ -344,3 +344,78 @@ def indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
                 result = tl.where(rotary, rotated.to(tl.bfloat16), raw)
                 tl.store(ko_ptr + row * KOS + h * 128 + cols,
                          result, mask=valid)
+
+
+@triton.jit
+def _rms_ptr(ios, slot: tl.constexpr, dtype: tl.constexpr):
+    return tl.load((ios.to(tl.uint64) + slot * 8).to(tl.pointer_type(tl.int64))).to(
+        tl.pointer_type(dtype)
+    )
+
+
+@triton.jit
+def rms_norm_compute(
+    ios,
+    args,
+    tileid,
+    tilecnt,
+    DTYPE: tl.constexpr,
+    EPSILON: tl.constexpr,
+    WRITE_RSTD: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    CACHE_N: tl.constexpr,
+):
+    with al.scope(core_mode="vector"):
+        p = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        M, N, TILE_ROWS = tl.load(p), tl.load(p + 1), tl.load(p + 2)
+        STRIDE, OFFSET, HEADS = tl.load(p + 3), tl.load(p + 4), tl.load(p + 5)
+        x, gamma, y = (
+            _rms_ptr(ios, 0, DTYPE),
+            _rms_ptr(ios, 1, DTYPE),
+            _rms_ptr(ios, 2, DTYPE),
+        )
+        if WRITE_RSTD:
+            rstd_out = _rms_ptr(ios, 3, tl.float32)
+        features = tl.arange(0, BLOCK_N)
+        avg_factor = 1.0 / N.to(tl.float32)
+        # Python tiling sets tilecnt = ceil_div(M, TILE_ROWS); these are
+        # logical tasks, not physical cores. Their row intervals cover [0,M).
+        first = tileid.to(tl.int64) * TILE_ROWS
+        for row in tl.range(first, tl.minimum(first + TILE_ROWS, M)):
+            # STRIDE is between tokens; heads are adjacent within a token.
+            source_row = OFFSET.to(tl.int64) + (row // HEADS) * STRIDE + (row % HEADS) * N
+            mean_square = tl.full((), 0.0, tl.float32)
+            if CACHE_N:
+                # Codegen enables caching only when gamma.numel() == N <=
+                # BLOCK_N, so the cached row and the output loop both fit.
+                cached = tl.load(x + source_row + features, features < N, other=0.0).to(
+                    tl.float32
+                )
+                mean_square = tl.sum((cached * cached) * avg_factor, axis=0)
+            else:
+                for start in tl.range(0, N, BLOCK_N):
+                    cols = start + features
+                    value = tl.load(x + source_row + cols, cols < N, other=0.0).to(
+                        tl.float32
+                    )
+                    mean_square += tl.sum((value * value) * avg_factor, axis=0)
+            rstd = 1.0 / tl.sqrt(mean_square + EPSILON)
+            if WRITE_RSTD:
+                tl.store(rstd_out + row, rstd)
+            for start in tl.range(0, N, BLOCK_N):
+                cols = start + features
+                if CACHE_N:
+                    value = cached
+                else:
+                    value = tl.load(x + source_row + cols, cols < N, other=0.0).to(
+                        tl.float32
+                    )
+                weight = tl.load(gamma + cols, cols < N, other=0.0)
+                normalized = value * rstd
+                if DTYPE.is_fp16():
+                    # AscendC half path rounds x*rstd before multiplying gamma.
+                    result = normalized.to(tl.float16) * weight
+                else:
+                    # BF16 and FP32 keep x*rstd*gamma in FP32 until the store.
+                    result = normalized * weight.to(tl.float32)
+                tl.store(y + row * N + cols, result.to(DTYPE), cols < N)

@@ -25,8 +25,11 @@ from .grouped_matmul_w4a8 import grouped_matmul_w4a8_compute
 from .matmul_rope import matmul_rope_compute
 from .matmul_f32_bf16 import matmul_f32_bf16_compute
 from .moe_finalize_routing_v2 import moe_finalize_routing_v2_compute
-from .norm import add_rms_norm_compute, indexer_rope_compute, rms_norm_rope_scatter_compute
+from .norm import add_rms_norm_compute, indexer_rope_compute, rms_norm_compute, rms_norm_rope_scatter_compute
 from .rms_norm_dynamic_mxfp8 import rms_norm_dynamic_mxfp8_compute
+from .swiglu import swiglu_compute
+from .moe_gating_topk import moe_gating_topk_compute
+from .moe_init_routing import moe_init_routing_compute
 from .layer_norm_v4 import layer_norm_v4_compute
 from .swiglu_group_quant import swiglu_group_quant_compute
 from .reduction import arg_max_v2_compute, cumsum_compute
@@ -79,16 +82,16 @@ __all__ = [
     "matmul_mxfp8_colmajor_compute",
     # OP_SLOT: matmul_rope
     "matmul_transpose_compute",
-    # OP_SLOT: moe_gating_topk
-    # OP_SLOT: moe_init_routing
+    "moe_gating_topk_compute",
+    "moe_init_routing_compute",
     "moe_sort_expertidx_and_token_count_compute",
     "quant_lightning_indexer_compute",
-    # OP_SLOT: rms_norm
+    "rms_norm_compute",
     "rms_norm_dynamic_mxfp8_compute",
     "rms_norm_rope_scatter_compute",
     "scatter_update_compute",
     "scatter_update_scalar_compute",
     "shared_for_add_compute",
-    # OP_SLOT: swiglu
+    "swiglu_compute",
     "zeros_like_compute",
 ]

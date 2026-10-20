@@ -144,17 +144,17 @@ _OP_KERNEL_TYPE = {
     "matmul_mxfp8_colmajor": _BLADE_KERNEL_TYPE["aic"],
     # OP_SLOT: matmul_rope
     "matmul_transpose": _BLADE_KERNEL_TYPE["aic"],
-    # OP_SLOT: moe_gating_topk
-    # OP_SLOT: moe_init_routing
+    "moe_gating_topk": _BLADE_KERNEL_TYPE["aiv"],
+    "moe_init_routing": _BLADE_KERNEL_TYPE["aiv"],
     "moe_sort_expertidx_and_token_count": _BLADE_KERNEL_TYPE["aiv"],
     "quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
-    # OP_SLOT: rms_norm
+    "rms_norm": _BLADE_KERNEL_TYPE["aiv"],
     "rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
     "rms_norm_rope_scatter": _BLADE_KERNEL_TYPE["aiv"],
     "scatter_update": _BLADE_KERNEL_TYPE["aiv"],
     "scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
     "shared_for_add": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: swiglu
+    "swiglu": _BLADE_KERNEL_TYPE["aiv"],
     # OP_SLOT: zeros_like
     "ascendc_abs": _BLADE_KERNEL_TYPE["aiv"],
     "ascendc_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
@@ -227,6 +227,8 @@ class ModelBuilder:
             tiling_options=tiling_options,
             tiling_plan=tiling_plan, hardware=hardware)
         # Candidate exploration requires a complete hardware profile.
+        self._intended_block_dim_explicit = intended_block_dim is not None
+        self._mix_mode = mix_mode
         self._hardware = hardware
         if hardware is None and self._tiling_options.selection_path() != "builtin":
             self._hardware = hardware = self._acquire_hardware()
@@ -240,13 +242,11 @@ class ModelBuilder:
                 )
             self._require_complete_hardware(hardware)
         # Derive launch width from the profile, retaining the 24-core fallback.
-        self._intended_block_dim_explicit = intended_block_dim is not None
         if intended_block_dim is None:
             intended_block_dim = default_intended_block_dim(hardware, mix_mode)
         self._intended_block_dim = 24 if intended_block_dim is None else int(intended_block_dim)
         if self._intended_block_dim <= 0:
             raise ValueError("intended_block_dim must be positive")
-        self._mix_mode = mix_mode
         self._compiled_mix_mode = None
         self._tiling_decisions: Dict[int, TilingDecision] = {}
         self._code_generator = CodeGenerator()
@@ -3772,8 +3772,244 @@ class ModelBuilder:
     def make_qkv_pack_qk_norm_rope_split_v(self, *args, **kwargs):
         return self._unsupported("qkv_pack_qk_norm_rope_split_v")
 
-    def make_rms_norm(self, *args, **kwargs):
-        return self._unsupported("rms_norm")
+    def make_rms_norm(
+        self,
+        input: torch.Tensor,
+        rms_weight: torch.Tensor,
+        output: torch.Tensor,
+        rms_eps: float = 1e-06,
+        layer_id: int = 0,
+        *,
+        rstd: Optional[torch.Tensor] = None,
+        stride: Optional[int] = None,
+        offset: int = 0,
+        head_dim: Optional[int] = None,
+        num_heads: Optional[int] = None,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """FP16/BF16/FP32 RMSNorm with optional FP32 inverse RMS output.
+
+        Dense mode: gamma matches one or more trailing dimensions of input;
+        output has the input shape and rstd keeps reduced dimensions as ones.
+        Explicit layout: input is a contiguous [tokens, storage_width] backing
+        buffer, gamma is [N], and stride/offset are in elements. Read token t
+        at offset + t*stride; stride defaults to storage_width. Output is [tokens,N].
+        With positive head_dim and num_heads, read head h at an additional
+        h*head_dim offset and normalize each head independently. Output may
+        be [tokens,num_heads*head_dim] or [tokens,num_heads,head_dim]; rstd is
+        [tokens,num_heads] or [tokens,num_heads,1]. This supports Q/K segments
+        inside a fused QKV buffer without materializing a contiguous copy.
+        In-place output is permitted only when the read/write address mapping
+        is identical. Epsilon remains configurable, defaulting to 1e-6.
+        """
+        from .tiling.ops.rms_norm import validate_rms_norm
+
+        attrs = validate_rms_norm(
+            input, rms_weight, output, rstd, epsilon=rms_eps,
+            stride=stride, offset=offset, head_dim=head_dim, num_heads=num_heads,
+        )
+        outputs = [output] + ([] if rstd is None else [rstd])
+        _assert_same_npu("rms_norm", [input, rms_weight, *outputs])
+        return self._register_op(
+            "rms_norm",
+            [[input, rms_weight], outputs],
+            extra_params={"layer_id": layer_id, **attrs},
+            tiling=tiling,
+            tiling_fields={"TILE_ROWS": TILE_ROWS},
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_swiglu(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        group_list: Optional[torch.Tensor] = None,
+        layer_id: int = 0,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Dense FP32 SiLU(gate)*up then one output cast.
+
+        Optional int32 group_list is accepted but does not change the rows
+        computed, matching the supplied AscendC implementation.
+        """
+        from .tiling.ops.swiglu import validate_swiglu
+
+        attrs = validate_swiglu(input, group_list, output)
+        inputs = [input] + ([] if group_list is None else [group_list])
+        _assert_same_npu("swiglu", [*inputs, output])
+        return self._register_op(
+            "swiglu",
+            [inputs, [output]],
+            extra_params={"layer_id": layer_id, **attrs},
+            tiling=tiling,
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_moe_gating_topk(
+        self,
+        input: torch.Tensor,
+        y: torch.Tensor,
+        expert_idx: torch.Tensor,
+        *,
+        k: int,
+        bias: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
+        group_count: int = 1,
+        k_group: int = 1,
+        group_select_mode: int = 0,
+        norm_type: int = 0,
+        renorm: int = 0,
+        routed_scaling_factor: float = 2.5,
+        eps: float = 1e-20,
+        out_mode: str = "all",
+        out_flag: Optional[bool] = None,
+        hash_flag: bool = False,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Select experts from finite logits; bias changes ranking only.
+
+        norm_type=1 is sigmoid; 0 and 2 use sqrt(log(1+exp(x))). Types 1/2
+        always renormalize selected scores; type 0 does so iff renorm=1.
+        The activation mapping follows the supplied AscendC ComputeX, not its
+        enum names. Softplus is evaluated stably rather than reproducing the
+        source implementation's FP32 overflow/cancellation. Group mode 0 uses max,
+        mode 1 uses the sum of the top two corrected scores. Ties use smaller
+        group/expert IDs. Same-dtype out holds unbiased scores before
+        selected-score renormalization/scaling: [T,E] for all, [T,K] for selected.
+        out_flag defaults to whether out is supplied; False leaves it untouched.
+        Each tile prepares FP32 padded logits
+        and optional bias for its own token rows, then performs selection.
+        Scratch buffers are hidden outputs owned by those same rows; no
+        cross-tile preparation dependency. Bias scratch is replicated per
+        token to avoid sharing a producer across tiles. Returns one op_id.
+        """
+        from .tiling.ops.moe_gating_topk import validate_gating
+
+        attrs = validate_gating(
+            input,
+            bias,
+            y,
+            expert_idx,
+            out,
+            k=k,
+            group_count=group_count,
+            k_group=k_group,
+            group_select_mode=group_select_mode,
+            norm_type=norm_type,
+            renorm=renorm,
+            routed_scaling_factor=routed_scaling_factor,
+            eps=eps,
+            out_mode=out_mode,
+            out_flag=out_flag,
+            hash_flag=hash_flag,
+        )
+        _assert_same_npu(
+            "moe_gating_topk",
+            [tensor for tensor in (input, bias, y, expert_idx, out) if tensor is not None],
+        )
+        groups = attrs["group_count"]
+        stride = (input.shape[1] // groups + 127) // 128 * 128
+        prepared = [
+            torch.empty(
+                (input.shape[0], groups, stride),
+                dtype=torch.float32,
+                device=input.device,
+            )
+        ]
+        if bias is not None:
+            prepared.append(
+                torch.empty((input.shape[0], groups, stride), dtype=torch.float32, device=input.device)
+            )
+        attrs = dict(layer_id=layer_id, group_stride=stride, **attrs)
+        inputs = [input] + ([] if bias is None else [bias])
+        outputs = [y, expert_idx] + ([out] if attrs["out_mode"] else [])
+        return self._register_op(
+            "moe_gating_topk", [inputs, [*outputs, *prepared]],
+            extra_params=attrs, tiling=tiling, tiling_options=tiling_options, configs=configs,
+        )
+
+    def make_moe_init_routing(
+        self,
+        input: torch.Tensor,
+        row_idx: torch.Tensor,
+        expert_idx: torch.Tensor,
+        expanded_x: torch.Tensor,
+        expanded_row_idx: torch.Tensor,
+        expanded_expert_idx: torch.Tensor,
+        *,
+        num_experts: int,
+        layer_id: int = 0,
+        tiling=None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs=None,
+    ) -> int:
+        """Stable expert ordering; full expansion, no dropped routes.
+
+        row_idx must permute [0,T*K); expert_idx values must be in [0,E).
+        Ties preserve flattened expert_idx order. For source identifier s,
+        expanded_row_idx[s] is its sorted destination and the feature is x[s%T].
+        Single-tile sorting implementation, limited to 2048 routes. Up to 256
+        routes use repeated max reductions; larger inputs use al.sort. Integer
+        keys are sorted as FP32 under an exact-representation bound; scratch
+        and permutation decoding remain INT32. Small inputs use at least 256
+        sort slots, with dummy routes excluded from the T*K public outputs.
+        Validates index ranges and the row permutation on-device each replay,
+        before public output writes. Blade's debug compilation reports invalid
+        values with device assertions. Metadata is written in contiguous
+        batches using sort-based permutation inversions; features copy by row.
+        Private scratch holds six INT32 sort buffers. One node and one exported compute;
+        Python auto tiling selects the feature block, with NUM_WORKERS fixed to 1.
+        Returns one op_id. Final-stage tiling/config dictionaries are accepted,
+        but BLOCK_R must cover the full sort width and NUM_WORKERS must be 1.
+        Dictionaries referring to removed stages are rejected.
+        """
+        from .tiling.ops.moe_init_routing import validate_routing, routing_sort_width
+
+        attrs = validate_routing(
+            input,
+            row_idx,
+            expert_idx,
+            expanded_x,
+            expanded_row_idx,
+            expanded_expert_idx,
+            num_experts=num_experts,
+        )
+        _assert_same_npu(
+            "moe_init_routing",
+            [input, row_idx, expert_idx, expanded_x, expanded_row_idx, expanded_expert_idx],
+        )
+        # Keep the final-stage mapping accepted by the previous interface,
+        # and also allow a direct TilingRequest/config list for this single op.
+        # Removed stage names are rejected rather than silently ignored.
+        from collections.abc import Mapping
+
+        if isinstance(tiling, Mapping):
+            if set(tiling) - {"moe_init_routing"}:
+                raise ValueError("single-compute routing only accepts moe_init_routing tiling")
+            tiling = tiling.get("moe_init_routing")
+        if isinstance(configs, Mapping):
+            if set(configs) - {"moe_init_routing"}:
+                raise ValueError("single-compute routing only accepts moe_init_routing configs")
+            configs = configs.get("moe_init_routing")
+        width = routing_sort_width(row_idx.numel())
+        ordered = torch.empty((6, width), dtype=torch.int32, device=input.device)
+        return self._register_op(
+            "moe_init_routing",
+            [[input, row_idx, expert_idx], [expanded_x, expanded_row_idx, expanded_expert_idx, ordered]],
+            extra_params=dict(layer_id=layer_id, **attrs),
+            tiling=tiling, tiling_options=tiling_options, configs=configs,
+        )
 
     def make_barrier_all_intra_node(self, *args, **kwargs):
         return self._unsupported("barrier_all_intra_node")
