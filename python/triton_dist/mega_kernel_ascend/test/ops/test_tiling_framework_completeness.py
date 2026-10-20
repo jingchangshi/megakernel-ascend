@@ -208,7 +208,7 @@ def _problem_for(spec):
             # token-major dst->src row map | expert_total_count, so the
             # buffer holds Align(N,4)*2 + Align(actualExpertNum,4) + 1
             # int32 elements.
-            _Tensor(((n + 3) // 4 * 4) * 2 + ((e + 3) // 4 * 4) + 1,
+            _Tensor((((n + 3) // 4 * 4) * 2 + ((e + 3) // 4 * 4) + 1,),
                     element_size=4, dtype="int32"),
             _Tensor((n,), element_size=4, dtype="int32"),
             _Tensor((e,), element_size=8, dtype="int64"),
@@ -781,10 +781,27 @@ def main():
         test_structured_state_owns_inputs_and_is_deeply_readonly,
         test_selection_sources_are_ordered_and_preserve_strict_errors,
         test_plan_v5_roundtrip_and_corruption_fail_closed,
+        test_detected_hardware_initializes_builder_launch_preferences,
     )
     for test in tests:
         test()
         print(f"[PASS] {test.__name__}")
+
+
+def test_detected_hardware_initializes_builder_launch_preferences():
+    """Constructor-side detection must see the launch preference fields."""
+    from unittest.mock import patch
+    from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+
+    profile = HardwareProfile.pinned("950")
+    with patch.object(HardwareProfile, "detect", return_value=profile):
+        for intended in (None, 24):
+            for mode in (None, "aiv"):
+                builder = ModelBuilder(prune=True, intended_block_dim=intended, mix_mode=mode)
+                assert builder._hardware is profile
+                assert builder._intended_block_dim > 0
+                if intended is not None:
+                    assert builder._intended_block_dim == intended
 
 
 if __name__ == "__main__":
