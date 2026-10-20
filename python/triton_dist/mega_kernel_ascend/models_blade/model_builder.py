@@ -133,7 +133,7 @@ _OP_KERNEL_TYPE = {
     # OP_SLOT: dynamic_quant_v2
     "gather_v2": _BLADE_KERNEL_TYPE["aiv"],
     "grouped_matmul_w4a8": _BLADE_KERNEL_TYPE["mix"],
-    # OP_SLOT: grouped_matmul_w4a8_swiglu_quant
+    "grouped_matmul_w4a8_swiglu_quant": _BLADE_KERNEL_TYPE["mix"],
     "index": _BLADE_KERNEL_TYPE["aiv"],
     "index_3d": _BLADE_KERNEL_TYPE["aiv"],
     "indexer_rope": _BLADE_KERNEL_TYPE["aiv"],
@@ -3144,6 +3144,57 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params={"epsilon": float(epsilon)},
+        )
+
+    def make_grouped_matmul_w4a8_swiglu_quant(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        group_counts: torch.Tensor,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        y: torch.Tensor,
+        y_scale: torch.Tensor,
+        *,
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register MX W4A8 grouped matmul, SwiGLU and MX32 E4M3 quantization.
+
+        ``x`` is E4M3 ``[M,K]`` or a contiguous 3D tensor flattened into
+        rows. ``weight`` is raw Weight4BitnZ bytes
+        ``[G,K/32,N/16,16,16]``, with even K in the low nibble. K and the
+        complete matmul width N must be divisible by 32. Input E8M0 scales
+        are ``[M,ceil(K/64),2]`` and ``[G,N,ceil(K/64),2]``; flattened
+        pairs are also accepted. FP8 and E8M0 tensors may use raw byte views.
+
+        The first N/2 columns form the SiLU gate and the second N/2 columns
+        the up projection. Their FP32 SwiGLU result is rounded to BF16 before
+        MX32 quantization, matching CANN grouped_matmul_swiglu_quant_v2's MX
+        path. ``y`` is E4M3 ``[M,N/2]`` and ``y_scale`` is E8M0
+        ``[M,ceil((N/2)/64),2]`` (or flattened pairs). Each scale encodes
+        the group's maximum BF16 exponent minus 8; zero groups use byte 0
+        and nonfinite groups use byte 255. Unused groups in the last pair
+        have scale byte 0.
+
+        INT64 ``group_counts[G]`` contains nonnegative expert row counts
+        whose sum is at most M. Trailing rows beyond that sum are untouched.
+        All tensors must be contiguous and on the same NPU; outputs must
+        not overlap inputs or each other. Tiling validates metadata without
+        reading counts or synchronizing the device. Runtime arguments are
+        four uint64 values ``[M,N,K,numGroups]`` with G repeated workers.
+        """
+        _assert_same_npu(
+            "grouped_matmul_w4a8_swiglu_quant",
+            (x, weight, group_counts, scale_a, scale_b, y, y_scale),
+        )
+        return self._register_op(
+            "grouped_matmul_w4a8_swiglu_quant",
+            [[x, weight, group_counts, scale_a, scale_b], [y, y_scale]],
+            tiling=tiling,
+            tiling_options=tiling_options,
+            configs=configs,
         )
 
     def make_swiglu_group_quant(
