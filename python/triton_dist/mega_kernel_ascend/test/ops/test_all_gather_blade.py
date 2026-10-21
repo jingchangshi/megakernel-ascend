@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Blade megakernel smoke: make_all_gather -> codegen.
-# world_size=1 is a local copy (no UDMA). Multi-rank UDMA needs torchrun
-# plus aclshmem peer_mem.
+# world_size=1 is a local copy (no shmem). Multi-rank needs torchrun plus
+# an aclshmem local shard.
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_all_gather_blade
 
@@ -22,8 +22,8 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (
         "all_gather_compute(ios, args, tileid, tilecnt, "
-        "BLOCK_M=32, BLOCK_N=256, RANK=0, WORLD_SIZE=1, "
-        "DATA_DTYPE=tl.bfloat16, ELEM_BYTES=2)" in src
+        "BLOCK_M=32, BLOCK_N=256, WORLD_SIZE=1, "
+        "DATA_DTYPE=tl.bfloat16)" in src
     )
     assert "if op_id == 0:" in src
     resolved = builder.tiling_table()[0]
@@ -39,11 +39,10 @@ def main():
     torch.npu.set_device(device_id)
 
     local = torch.randn(M, N, dtype=torch.bfloat16, device="npu")
-    peer = torch.empty(M, N, dtype=torch.bfloat16, device="npu")
     out = torch.empty(M, N, dtype=torch.bfloat16, device="npu")
 
     builder = ModelBuilder(rank=0, world_size=1)
-    builder.make_all_gather(local, out, peer)
+    builder.make_all_gather(local, out)
     builder.compile()
     check_codegen(builder, builder._dsl_src)
 
@@ -55,7 +54,6 @@ def main():
 
     builder.run(device_id=device_id)
     torch.testing.assert_close(local, out, atol=0, rtol=0)
-    torch.testing.assert_close(local, peer, atol=0, rtol=0)
     print(f"[PASS] all_gather world_size=1 precision check passed ({M}x{N}, bf16)")
 
 

@@ -25,9 +25,8 @@ M, N, WORLD_SIZE = 128, 256, 4
 
 def make_tensors(m=M, n=N, world_size=WORLD_SIZE, dtype=torch.bfloat16):
     local = torch.empty((m, n), dtype=dtype, device="cpu")
-    peer = torch.empty((world_size * m, n), dtype=dtype, device="cpu")
-    out = torch.empty((world_size * m, n), dtype=dtype, device="cpu")
-    return local, peer, out
+    out = torch.empty((m, n * world_size), dtype=dtype, device="cpu")
+    return local, out
 
 
 class AllGatherAutoTilingTests(unittest.TestCase):
@@ -41,10 +40,10 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.addCleanup(builder.finalize)
         return builder
 
-    def test_resolved_args_and_peer_whole_footprint(self):
-        local, peer, out = make_tensors()
+    def test_resolved_args_and_column_concat_footprint(self):
+        local, out = make_tensors()
         builder = self.make_builder()
-        op_id = builder.make_all_gather(local, out, peer)
+        op_id = builder.make_all_gather(local, out)
         resolved = builder.tiling_table()[op_id]
         decision = builder.tiling_report()[op_id]
 
@@ -56,19 +55,16 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(resolved.tilecnt, 1)
 
         local_fp = builder._tile_footprint(op_id, 0, local, role="input", index=0)
-        peer_fp = builder._tile_footprint(op_id, 0, peer, role="input", index=1)
         out_fp = builder._tile_footprint(op_id, 0, out, role="output", index=0)
         self.assertEqual(local_fp, TileFootprint((0, 0), (M, N)))
-        self.assertEqual(peer_fp, TileFootprint.whole(peer))
-        self.assertEqual(out_fp, TileFootprint.whole(out))
+        self.assertEqual(out_fp, TileFootprint((0, 0), (M, N * WORLD_SIZE)))
 
     def test_builtin_default_is_one_tile(self):
         builder = self.make_builder()
-        local, peer, out = make_tensors()
+        local, out = make_tensors()
         op_id = builder.make_all_gather(
             local,
             out,
-            peer,
             tiling_options=TilingOptions(prune=False),
         )
         resolved = builder.tiling_table()[op_id]
@@ -78,12 +74,11 @@ class AllGatherAutoTilingTests(unittest.TestCase):
 
     def test_multi_rank_rejects_split_tiles(self):
         builder = self.make_builder()
-        local, peer, out = make_tensors()
+        local, out = make_tensors()
         with self.assertRaises(ValueError) as ctx:
             builder.make_all_gather(
                 local,
                 out,
-                peer,
                 tiling=TilingRequest(tile_geometry={"TILE_ROWS": 8}),
                 tiling_options=TilingOptions(prune=False),
             )
@@ -91,11 +86,10 @@ class AllGatherAutoTilingTests(unittest.TestCase):
 
     def test_world_size_one_can_split_rows(self):
         builder = self.make_builder(world_size=1)
-        local, peer, out = make_tensors(world_size=1)
+        local, out = make_tensors(world_size=1)
         op_id = builder.make_all_gather(
             local,
             out,
-            peer,
             tiling=TilingRequest(tile_geometry={"TILE_ROWS": 8}),
             tiling_options=TilingOptions(prune=False),
         )
@@ -105,66 +99,46 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(builder.tiling_report()[op_id].origin, "builtin")
 
     def test_requires_contiguous_same_device(self):
-        local, peer, out = make_tensors()
+        local, out = make_tensors()
         builder = self.make_builder()
         noncontig = torch.empty((M, N + 1), dtype=torch.bfloat16)[:, :N]
         self.assertFalse(noncontig.is_contiguous())
         with self.assertRaises(AssertionError):
-            builder.make_all_gather(noncontig, out, peer)
+            builder.make_all_gather(noncontig, out)
+        out_nc = torch.empty((M, WORLD_SIZE * N + 1), dtype=torch.bfloat16)[
+            :, : WORLD_SIZE * N
+        ]
         with self.assertRaises(AssertionError):
-            builder.make_all_gather(local, noncontig, peer)
-        peer_nc = torch.empty((WORLD_SIZE * M, N + 1), dtype=torch.bfloat16)[:, :N]
-        with self.assertRaises(AssertionError):
-            builder.make_all_gather(local, out, peer_nc)
+            builder.make_all_gather(local, out_nc)
 
     def test_rejects_wrong_gathered_shape(self):
-        local, peer, out = make_tensors()
+        local, out = make_tensors()
         builder = self.make_builder()
-        bad = torch.empty((M, N), dtype=torch.bfloat16, device="cpu")
+        bad = torch.empty((WORLD_SIZE * M, N), dtype=torch.bfloat16, device="cpu")
         with self.assertRaises(ValueError):
-            builder.make_all_gather(local, bad, peer)
-        with self.assertRaises(ValueError):
-            builder.make_all_gather(local, out, bad)
-
-    def test_rejects_reused_peer_mem(self):
-        builder = self.make_builder()
-        local, peer, out = make_tensors()
-        builder.make_all_gather(local, out, peer)
-        other_local, _, other_out = make_tensors()
-        with self.assertRaises(ValueError) as ctx:
-            builder.make_all_gather(other_local, other_out, peer)
-        self.assertIn("cannot be reused", str(ctx.exception))
-
-    def test_distinct_peer_mems_are_allowed(self):
-        builder = self.make_builder()
-        local_a, peer_a, out_a = make_tensors()
-        local_b, peer_b, out_b = make_tensors()
-        first = builder.make_all_gather(local_a, out_a, peer_a)
-        second = builder.make_all_gather(local_b, out_b, peer_b)
-        self.assertEqual((first, second), (0, 1))
+            builder.make_all_gather(local, bad)
 
     def test_make_overrides_builder_world_size(self):
-        local, peer, out = make_tensors(world_size=2)
+        local, out = make_tensors(world_size=2)
         builder = self.make_builder(world_size=8)
-        op_id = builder.make_all_gather(local, out, peer, world_size=2, rank=1)
+        op_id = builder.make_all_gather(local, out, world_size=2, rank=1)
         extra = builder._op_table[op_id].extra_params
         self.assertEqual(extra["rank"], 1)
         self.assertEqual(extra["world_size"], 2)
 
     def test_work_estimate_counts_inner_blocks(self):
-        """TILE_ROWS=4 still pays a 32x256 block per tile, times publish+gather."""
-        # M, N, TILE_ROWS, world_size, expected work.
+        """TILE_ROWS=4 still pays a 32x256 block per tile, times world shards."""
         cases = (
-            (128, 256, 128, 1, WorkEstimate(32768, 65536, 65536, 32768)),
-            (128, 256, 128, 4, WorkEstimate(131072, 163840, 163840, 32768)),
-            (128, 256, 4, 1, WorkEstimate(32768, 524288, 16384, 491520)),
+            (128, 256, 128, 1, WorkEstimate(32768, 32768, 32768, 0)),
+            (128, 256, 128, 4, WorkEstimate(131072, 131072, 131072, 0)),
+            (128, 256, 4, 1, WorkEstimate(32768, 262144, 8192, 229376)),
         )
         for m, n, rows, world_size, expected in cases:
             with self.subTest(m=m, n=n, tile_rows=rows, world_size=world_size):
-                local, peer, out = make_tensors(m, n, world_size)
+                local, out = make_tensors(m, n, world_size)
                 problem = TilingProblem(
                     op_type="all_gather",
-                    inputs=(local, peer),
+                    inputs=(local,),
                     outputs=(out,),
                     hardware=HardwareProfile.pinned("950"),
                     intended_block_dim=24,
