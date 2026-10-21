@@ -118,6 +118,7 @@ def _assert_raises(error_type, function, *args, contains=None, **kwargs):
 def _problem_for(spec):
     """Create a non-aligned shape appropriate for one built-in plugin."""
     hardware = HardwareProfile.pinned("950")
+    attrs = {"test_marker": 7}
     if spec.key == "matmul_transpose.batched.mn":
         # A is [M, BATCH, K] and C is [M, BATCH, N]: the batch axis sits
         # between the row and column axes, while B stays [BATCH, K, N].
@@ -132,7 +133,7 @@ def _problem_for(spec):
     elif spec.key == "equal.1d":
         inputs = (_Tensor((769,), element_size=4, dtype="int32"),)
         outputs = (_Tensor((769,), element_size=1, dtype="int8"),)
-        attrs = {"scalar_value": 3, "test_marker": 7}
+        attrs["scalar_value"] = 3
     elif spec.key == "dynamic_mx_quant.rows":
         inputs = (_Tensor((130, 768)),)
         outputs = (
@@ -223,7 +224,7 @@ def _problem_for(spec):
         outputs=outputs,
         hardware=hardware,
         intended_block_dim=28,
-        semantic_attrs=attrs if spec.key == "equal.1d" else {"test_marker": 7},
+        semantic_attrs=attrs,
     )
 
 

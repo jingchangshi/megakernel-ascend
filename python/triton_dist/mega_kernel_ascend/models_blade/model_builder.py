@@ -170,7 +170,11 @@ _OP_KERNEL_TYPE = {
     "index": _BLADE_KERNEL_TYPE["aiv"],
     "index_3d": _BLADE_KERNEL_TYPE["aiv"],
     "indexer_rope": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: kv_quant_sparse_flash_attention
+    "kv_quant_sparse_prepare": _BLADE_KERNEL_TYPE["aiv"],
+    "kv_quant_sparse_qk_cube": _BLADE_KERNEL_TYPE["aic"],
+    "kv_quant_sparse_softmax": _BLADE_KERNEL_TYPE["aiv"],
+    "kv_quant_sparse_pv_cube": _BLADE_KERNEL_TYPE["aic"],
+    "kv_quant_sparse_flash_attention": _BLADE_KERNEL_TYPE["mix"],
     # OP_SLOT: matmul_colmajor
     "matmul_f32_bf16": _BLADE_KERNEL_TYPE["aic"],
     "matmul_mxfp8": _BLADE_KERNEL_TYPE["aic"],
@@ -4259,6 +4263,217 @@ class ModelBuilder:
             configs=configs,
         )
 
+    def make_kv_quant_sparse_flash_attention_cube(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        sparse_indices: torch.Tensor,
+        block_table: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_kv: torch.Tensor,
+        attention_out: torch.Tensor,
+        *,
+        scale_value: float = 0.041666666666666664,
+        sparse_mode: int = 0,
+        layout_query: str = "BSND",
+        layout_kv: str = "BSND",
+        key_dtype: str = "int8",
+        tiling_options: Optional[TilingOptions] = None,
+    ) -> int:
+        """Register the staged AIV/AIC Phase-A attention pipeline.
+
+        The stages are dequantize/gather (AIV), QK matmul (AIC), stable
+        softmax (AIV), and PV matmul (AIC).  Intermediate tensors are explicit
+        so Blade's OpGraph owns cross-engine ordering; the canonical mixed
+        method instead fuses all four stages in one task.
+        """
+        assert query.ndim == 4 and query.shape[-1] == 576
+        batch, q_seq, heads, _ = query.shape
+        assert key.ndim == 4 and value.shape == key.shape
+        assert key.shape[0] == batch and key.shape[2:] == (1, 656)
+        assert sparse_indices.shape[:3] == (batch, q_seq, 1)
+        assert sparse_indices.ndim == 4 and sparse_indices.shape[-1] > 0
+        assert block_table.ndim == 2 and block_table.shape[0] == batch
+        assert actual_seq_lengths_query.shape == (batch,)
+        assert actual_seq_lengths_kv.shape == (batch,)
+        assert attention_out.shape == (batch, q_seq, heads, 512)
+        assert query.dtype == attention_out.dtype
+        assert query.dtype in (torch.float16, torch.bfloat16)
+        # Packed KV is a mixed-format 656-byte record, represented externally
+        # as int8 storage even when its first 512 bytes encode FP8-E4M3FN.
+        assert key.dtype == value.dtype == torch.int8
+        assert key_dtype in ("int8", "float8_e4m3fn", "hifloat8")
+        if key_dtype == "hifloat8":
+            assert sparse_indices.shape[-1] == 2048, (
+                "HiFloat8 sparse attention requires sparse_count == 2048"
+            )
+        assert sparse_indices.dtype == torch.int32
+        assert block_table.dtype == torch.int32
+        assert actual_seq_lengths_query.dtype == torch.int32
+        assert actual_seq_lengths_kv.dtype == torch.int32
+        assert bool(torch.all(actual_seq_lengths_query == q_seq).item()), (
+            "staged KV sparse attention currently requires every query "
+            "sequence to have its full padded length"
+        )
+        assert layout_query == "BSND" and layout_kv == "BSND"
+        assert int(sparse_mode) in (0, 3), (
+            "staged KV sparse attention supports sparse_mode 0 or 3"
+        )
+        assert float(scale_value) > 0.0
+        tensors = (
+            query, key, value, sparse_indices, block_table,
+            actual_seq_lengths_query, actual_seq_lengths_kv, attention_out,
+        )
+        assert all(tensor.is_contiguous() for tensor in tensors)
+        assert len({tensor.device for tensor in tensors}) == 1
+
+        sparse_count = int(sparse_indices.shape[-1])
+        selected_k = torch.empty(
+            (batch, q_seq, sparse_count, 576),
+            dtype=query.dtype,
+            device=query.device,
+        )
+        selected_v = torch.empty(
+            (batch, q_seq, sparse_count, 512),
+            dtype=query.dtype,
+            device=query.device,
+        )
+        scores = torch.empty(
+            (batch, q_seq, heads, sparse_count),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        probabilities = torch.empty(
+            (batch, q_seq, heads, sparse_count),
+            dtype=query.dtype,
+            device=query.device,
+        )
+        # Graph nodes retain tensor objects; this explicit list also makes the
+        # workspace lifetime obvious while the builder exists.
+        if not hasattr(self, "_kv_sparse_cube_workspace"):
+            self._kv_sparse_cube_workspace = []
+        self._kv_sparse_cube_workspace.extend(
+            (selected_k, selected_v, scores, probabilities)
+        )
+
+        common_extra = {
+            "sparse_mode": int(sparse_mode),
+            "layout_query": layout_query,
+            "layout_kv": layout_kv,
+            "query_dtype": (
+                "bfloat16" if query.dtype == torch.bfloat16 else "float16"
+            ),
+            "key_dtype": key_dtype,
+        }
+        self._register_op(
+            "kv_quant_sparse_prepare",
+            [[key, sparse_indices], [selected_k, selected_v]],
+            tiling_options=tiling_options,
+            extra_params=common_extra,
+        )
+        self._register_op(
+            "kv_quant_sparse_qk_cube",
+            [[query, selected_k], [scores]],
+            tiling_options=tiling_options,
+            extra_params=common_extra,
+        )
+        self._register_op(
+            "kv_quant_sparse_softmax",
+            [[scores, actual_seq_lengths_kv], [probabilities]],
+            tiling_options=tiling_options,
+            extra_params={
+                **common_extra,
+                "scale_value": float(scale_value),
+            },
+        )
+        return self._register_op(
+            "kv_quant_sparse_pv_cube",
+            [[probabilities, selected_v], [attention_out]],
+            tiling_options=tiling_options,
+            extra_params=common_extra,
+        )
+
+    def make_kv_quant_sparse_flash_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        sparse_indices: torch.Tensor,
+        actual_seq_lengths_kv: torch.Tensor,
+        selected_k: torch.Tensor,
+        selected_v: torch.Tensor,
+        scores: torch.Tensor,
+        probabilities: torch.Tensor,
+        attention_out: torch.Tensor,
+        *,
+        scale_value: float,
+        sparse_mode: int = 0,
+        key_dtype: str = "int8",
+        block_table: Optional[torch.Tensor] = None,
+        layout_kv: str = "BSND",
+        block_size: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+    ) -> int:
+        """Register one shallow mixed V0/C1/V1/C2 op with caller-owned GM buffers.
+
+        ``BSND`` stores each batch's KV records contiguously. ``PA_BSND``
+        translates sparse logical token IDs through ``block_table`` before V0
+        reads the packed records.
+        """
+        assert query.ndim == 4 and query.shape[-1] == 576
+        batch, q_seq, heads, _ = query.shape
+        assert min(batch, q_seq, heads) > 0
+        assert layout_kv in ("BSND", "PA_BSND")
+        assert key.ndim == 4 and key.shape[2:] == (1, 656)
+        assert key.shape[0] > 0 and key.shape[1] > 0 and key.dtype == torch.int8
+        if layout_kv == "BSND":
+            assert key.shape[0] == batch
+            assert int(block_size) == 0
+            if block_table is None:
+                # Keep one stable input ABI. The kernel does not read this
+                # placeholder unless PA_BSND is selected.
+                block_table = actual_seq_lengths_kv
+        else:
+            assert int(block_size) > 0 and key.shape[1] == int(block_size)
+            assert block_table is not None
+            assert block_table.ndim == 2 and block_table.shape[0] == batch
+            assert block_table.shape[1] > 0
+            assert key.shape[0] == batch * block_table.shape[1]
+        assert block_table is not None and block_table.dtype == torch.int32
+        assert key_dtype in ("int8", "float8_e4m3fn", "hifloat8")
+        if key_dtype == "hifloat8":
+            assert query.dtype == torch.float16, "HIFLOAT8 requires FP16 queries"
+        assert sparse_indices.ndim == 4 and sparse_indices.shape[:3] == (batch, q_seq, 1)
+        count = int(sparse_indices.shape[-1])
+        assert count > 0 and sparse_indices.dtype == torch.int32
+        assert actual_seq_lengths_kv.shape == (batch,) and actual_seq_lengths_kv.dtype == torch.int32
+        assert query.dtype in (torch.float16, torch.bfloat16)
+        assert selected_k.shape == (batch, q_seq, count, 576)
+        assert selected_v.shape == (batch, q_seq, count, 512)
+        assert scores.shape == probabilities.shape == (batch, q_seq, heads, count)
+        assert query.dtype == selected_k.dtype == selected_v.dtype == probabilities.dtype
+        assert attention_out.shape == (batch, q_seq, heads, 512)
+        assert attention_out.dtype == query.dtype
+        assert scores.dtype == torch.float32
+        assert int(sparse_mode) in (0, 3)
+        assert math.isfinite(float(scale_value)) and float(scale_value) >= 0
+        tensors = (key, sparse_indices, query, actual_seq_lengths_kv, block_table,
+                   selected_k, selected_v, scores, probabilities, attention_out)
+        assert all(t.is_contiguous() for t in tensors)
+        assert len({t.device for t in tensors}) == 1
+        return self._register_op(
+            "kv_quant_sparse_flash_attention",
+            [list(tensors[:5]), list(tensors[5:])],
+            tiling=tiling, tiling_options=tiling_options,
+            extra_params={
+                "scale_value": float(scale_value), "sparse_mode": int(sparse_mode),
+                "query_dtype": "bfloat16" if query.dtype == torch.bfloat16 else "float16",
+                "key_dtype": key_dtype, "layout_kv": layout_kv,
+                "block_size": int(block_size),
+            },
+        )
+
     def make_matmul_lmhead(
         self,
         a: torch.Tensor,
@@ -5023,10 +5238,10 @@ class ModelBuilder:
 
             kernel = module.kernel
             sig = {"ctxData": "i64"}
+            compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
             compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
                                       target=mega_target(),
-                                      options={'disable_auto_inject_block_sync': True,
-                                               'debug': True})
+                                      options=compile_options)
         finally:
             # The generated DSL is already returned as a string and lives on in
             # ``self._dsl_src``; the file existed only so importlib could load

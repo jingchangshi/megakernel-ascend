@@ -1,0 +1,141 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Blade registration for correctness-first KV-quant sparse attention."""
+
+from ...core.registry import OpIOPolicy, registry
+from ...core.task_base import OpTask
+from ...kernels.kv_quant_sparse_flash_attention import (
+    kv_quant_sparse_flash_attention_compute,
+    kv_quant_sparse_prepare_compute,
+    kv_quant_sparse_pv_cube_compute,
+    kv_quant_sparse_qk_cube_compute,
+    kv_quant_sparse_softmax_compute,
+)
+
+
+def _query_dtype(task: OpTask) -> str:
+    dtype = task.extra_params.get("query_dtype", "float16")
+    return {"float16": "tl.float16", "bfloat16": "tl.bfloat16"}[dtype]
+
+
+def _kv_dtype(task: OpTask) -> str:
+    dtype = task.extra_params.get("key_dtype", "int8")
+    return {
+        "int8": "tl.int8",
+        "float8_e4m3fn": "tl.float8e4nv",
+        "hifloat8": "tl.uint8",
+    }[dtype]
+
+
+def _kv_is_hifloat8(task: OpTask) -> str:
+    return str(task.extra_params.get("key_dtype") == "hifloat8")
+
+
+def _kv_is_pa(task: OpTask) -> str:
+    return str(task.extra_params.get("layout_kv", "BSND") == "PA_BSND")
+
+
+def codegen_kv_quant_sparse_prepare(task: OpTask) -> str:
+    return (
+        "\nkv_quant_sparse_prepare_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_D={task.inner_block['BLOCK_D']}, "
+        f"BLOCK_ROPE={task.inner_block['BLOCK_ROPE']}, "
+        f"QUERY_DTYPE={_query_dtype(task)}, "
+        f"KV_DTYPE={_kv_dtype(task)}, KV_IS_HIFLOAT8={_kv_is_hifloat8(task)}, "
+        "KV_IS_PA=False, IO_INDICES=(0, 1, 2, 3), "
+        "BLOCK_TABLE_INDEX=4, PA_ARG_INDICES=(6, 7))\n"
+    )
+
+
+def codegen_kv_quant_sparse_qk_cube(task: OpTask) -> str:
+    return (
+        "\nkv_quant_sparse_qk_cube_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M={task.inner_block['BLOCK_M']}, "
+        f"BLOCK_N={task.inner_block['BLOCK_N']}, "
+        f"BLOCK_K={task.inner_block['BLOCK_K']}, "
+        f"QUERY_DTYPE={_query_dtype(task)}, "
+        "IO_INDICES=(0, 1, 2), ARG_INDICES=(0, 1, 2, 3, 4, 5, 6))\n"
+    )
+
+
+def codegen_kv_quant_sparse_softmax(task: OpTask) -> str:
+    scale = float(task.extra_params["scale_value"])
+    return (
+        "\nkv_quant_sparse_softmax_compute(ios, args, tileid, tilecnt, "
+        f"SOFTMAX_SCALE={scale!r}, "
+        f"BLOCK_S={task.inner_block['BLOCK_S']}, "
+        f"QUERY_DTYPE={_query_dtype(task)}, "
+        "IO_INDICES=(0, 1, 2), ARG_INDICES=(0, 1, 2, 3, 4))\n"
+    )
+
+
+def codegen_kv_quant_sparse_pv_cube(task: OpTask) -> str:
+    return (
+        "\nkv_quant_sparse_pv_cube_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M={task.inner_block['BLOCK_M']}, "
+        f"BLOCK_N={task.inner_block['BLOCK_N']}, "
+        f"BLOCK_K={task.inner_block['BLOCK_K']}, "
+        f"QUERY_DTYPE={_query_dtype(task)}, "
+        "IO_INDICES=(0, 1, 2), ARG_INDICES=(0, 1, 2, 3, 4, 5))\n"
+    )
+
+
+registry.register_op(
+    op_type="kv_quant_sparse_prepare",
+    compute=kv_quant_sparse_prepare_compute,
+    codegen_func=codegen_kv_quant_sparse_prepare,
+    wire_op_name="kv_quant_sparse_prepare",
+    tiling_spec_key="kv_quant_sparse_flash_attention.prepare",
+    io_policy=OpIOPolicy(external=True),
+)
+
+registry.register_op(
+    op_type="kv_quant_sparse_qk_cube",
+    compute=kv_quant_sparse_qk_cube_compute,
+    codegen_func=codegen_kv_quant_sparse_qk_cube,
+    wire_op_name="kv_quant_sparse_qk_cube",
+    tiling_spec_key="kv_quant_sparse_flash_attention.qk_cube",
+    io_policy=OpIOPolicy(external=True),
+)
+
+registry.register_op(
+    op_type="kv_quant_sparse_softmax",
+    compute=kv_quant_sparse_softmax_compute,
+    codegen_func=codegen_kv_quant_sparse_softmax,
+    wire_op_name="kv_quant_sparse_softmax",
+    tiling_spec_key="kv_quant_sparse_flash_attention.softmax",
+    io_policy=OpIOPolicy(external=True),
+)
+
+registry.register_op(
+    op_type="kv_quant_sparse_pv_cube",
+    compute=kv_quant_sparse_pv_cube_compute,
+    codegen_func=codegen_kv_quant_sparse_pv_cube,
+    wire_op_name="kv_quant_sparse_pv_cube",
+    tiling_spec_key="kv_quant_sparse_flash_attention.pv_cube",
+    io_policy=OpIOPolicy(external=True),
+)
+
+
+def codegen_kv_quant_sparse_flash_attention(task: OpTask) -> str:
+    block = task.inner_block
+    return (
+        "\nkv_quant_sparse_flash_attention_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_D={block['BLOCK_D']}, BLOCK_ROPE={block['BLOCK_ROPE']}, "
+        f"BLOCK_M={block['BLOCK_M']}, BLOCK_N={block['BLOCK_N']}, "
+        f"BLOCK_K={block['BLOCK_K']}, BLOCK_S={block['BLOCK_S']}, "
+        f"PV_BLOCK_M={block['PV_BLOCK_M']}, PV_BLOCK_N={block['PV_BLOCK_N']}, "
+        f"PV_BLOCK_K={block['PV_BLOCK_K']}, "
+        f"SOFTMAX_SCALE={float(task.extra_params['scale_value'])!r}, "
+        f"QUERY_DTYPE={_query_dtype(task)}, KV_DTYPE={_kv_dtype(task)}, "
+        f"KV_IS_HIFLOAT8={_kv_is_hifloat8(task)}, KV_IS_PA={_kv_is_pa(task)})\n"
+    )
+
+
+registry.register_op(
+    op_type="kv_quant_sparse_flash_attention",
+    compute=kv_quant_sparse_flash_attention_compute,
+    codegen_func=codegen_kv_quant_sparse_flash_attention,
+    wire_op_name="kv_quant_sparse_flash_attention",
+    tiling_spec_key="kv_quant_sparse_flash_attention.query",
+    io_policy=OpIOPolicy(external=True),
+)

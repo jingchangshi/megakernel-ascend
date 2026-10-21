@@ -34,6 +34,13 @@ from .swiglu import swiglu_compute
 from .moe_gating_topk import moe_gating_topk_compute
 from .moe_init_routing import moe_init_routing_compute
 from .layer_norm_v4 import layer_norm_v4_compute
+from .kv_quant_sparse_flash_attention import (
+    kv_quant_sparse_flash_attention_compute,
+    kv_quant_sparse_prepare_compute,
+    kv_quant_sparse_pv_cube_compute,
+    kv_quant_sparse_qk_cube_compute,
+    kv_quant_sparse_softmax_compute,
+)
 from .swiglu_group_quant import swiglu_group_quant_compute
 from .reduction import arg_max_v2_compute, cumsum_compute
 from .scatter_update import scatter_update_compute
@@ -78,7 +85,11 @@ __all__ = [
     "index_compute",
     "index_3d_compute",
     "indexer_rope_compute",
-    # OP_SLOT: kv_quant_sparse_flash_attention
+    "kv_quant_sparse_flash_attention_compute",
+    "kv_quant_sparse_prepare_compute",
+    "kv_quant_sparse_qk_cube_compute",
+    "kv_quant_sparse_softmax_compute",
+    "kv_quant_sparse_pv_cube_compute",
     # OP_SLOT: matmul_colmajor
     "matmul_f32_bf16_compute",
     "matmul_mxfp8_compute",
