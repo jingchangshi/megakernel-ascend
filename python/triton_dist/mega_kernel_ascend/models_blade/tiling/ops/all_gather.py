@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Row tiling for multi-rank all_gather; peer_mem is a whole-tensor input."""
+"""Row tiling for column-concat all_gather over a symmetric local shard."""
 
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -48,35 +48,32 @@ class AllGatherSpec(RowTilingSpec):
     _include_default_candidate = True
 
     def _shape(self, problem):
-        if len(problem.inputs) != 2 or len(problem.outputs) != 1:
-            raise ValueError("all_gather expects 2 inputs and 1 output")
-        local, peer = problem.inputs
+        if len(problem.inputs) != 1 or len(problem.outputs) != 1:
+            raise ValueError("all_gather expects 1 input and 1 output")
+        (local,) = problem.inputs
         (output,) = problem.outputs
-        if local.ndim != 2 or peer.ndim != 2 or output.ndim != 2:
+        if local.ndim != 2 or output.ndim != 2:
             raise ValueError(
-                "all_gather expects local[M, N], peer[M * WORLD_SIZE, N], "
-                "output[M * WORLD_SIZE, N]"
+                "all_gather expects local[M, N] and output[M, N * WORLD_SIZE]"
             )
         m, n = map(int, local.shape)
         world_size = _world_size(problem)
-        gathered = (world_size * m, n)
+        gathered = (m, n * world_size)
         if any(d <= 0 or d > 2**31 - 1 for d in (m, n, world_size)):
             raise ValueError("all_gather dimensions must be positive int32 values")
-        if tuple(peer.shape) != gathered or tuple(output.shape) != gathered:
+        if tuple(output.shape) != gathered:
             raise ValueError(
-                "all_gather peer_mem and output must have shape "
-                f"[M * WORLD_SIZE, N] = {gathered}"
+                "all_gather output must have shape " f"[M, N * WORLD_SIZE] = {gathered}"
             )
         if local.dtype not in (torch.bfloat16, torch.float16, torch.float32):
             raise ValueError("all_gather local must be BF16, FP16, or FP32")
-        if peer.dtype != local.dtype or output.dtype != local.dtype:
-            raise ValueError("all_gather peer_mem and output dtype must match local")
-        tensors = (local, peer, output)
-        if any(t.device != local.device for t in tensors):
+        if output.dtype != local.dtype:
+            raise ValueError("all_gather output dtype must match local")
+        if local.device != output.device:
             raise ValueError("all_gather tensors must be on the same device")
         if local.device.type not in ("cpu", "npu"):
             raise ValueError("all_gather expects CPU metadata or NPU tensors")
-        if any(not t.is_contiguous() for t in tensors):
+        if not local.is_contiguous() or not output.is_contiguous():
             raise ValueError("all_gather tensors must be contiguous")
         return m, n
 
@@ -123,7 +120,7 @@ class AllGatherSpec(RowTilingSpec):
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Count BLOCK_M x BLOCK_N trips for the local publish and gather copy."""
+        """Count BLOCK_M x BLOCK_N trips over each rank's column shard."""
         del runtime
         m, n = self._shape(problem)
         world_size = _world_size(problem)
@@ -134,25 +131,24 @@ class AllGatherSpec(RowTilingSpec):
         executed_rows = tiles * cdiv(tile_rows, block_m) * block_m
         executed_cols = cdiv(n, block_n) * block_n
         logical = world_size * m * n
-        # Publish the local window, then copy every rank's window into output.
-        executed = executed_rows * executed_cols * (1 + world_size)
+        executed = executed_rows * executed_cols * world_size
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
-            tile_volume=cdiv(tile_rows, block_m)
-            * block_m
-            * executed_cols
-            * (1 + world_size),
+            tile_volume=cdiv(tile_rows, block_m) * block_m * executed_cols * world_size,
             padding=executed - logical,
         )
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
-        """local uses the row window; peer_mem and output are whole-tensor."""
-        if role == "input" and index == 1:
-            return TileFootprint.whole(tensor)
+        """local is the row window; output is the same rows across world*N."""
+        rows = int(resolved.runtime.args["TILE_ROWS"])
+        start = int(tile_id) * rows
+        n = int(resolved.runtime.args["N"])
+        if role == "input" and index == 0:
+            return TileFootprint((start, 0), (rows, n))
         if role == "output" and index == 0:
-            return TileFootprint.whole(tensor)
-        return super().tile_footprint(resolved, tile_id, tensor, role=role, index=index)
+            return TileFootprint((start, 0), (rows, int(tensor.shape[1])))
+        return None
 
 
 ALL_GATHER = AllGatherSpec()

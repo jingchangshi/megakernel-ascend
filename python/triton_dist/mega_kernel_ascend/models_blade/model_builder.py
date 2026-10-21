@@ -261,8 +261,6 @@ class ModelBuilder:
         self._compiled_tiling: Optional[Dict[int, tuple]] = None
         self._compiled_intended_block_dim: Optional[int] = None
         self._dump_dir: Optional[str] = None
-        # peer_mem is written in-place; the graph only tracks output producers.
-        self._all_gather_peer_keys: Set[int] = set()
 
     # ------------------------------------------------------------------ helpers
     def declare_tensor(
@@ -1210,7 +1208,6 @@ class ModelBuilder:
         self,
         local: torch.Tensor,
         output: torch.Tensor,
-        peer_mem: torch.Tensor,
         *,
         rank: Optional[int] = None,
         world_size: Optional[int] = None,
@@ -1221,39 +1218,28 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Gather every rank's local[M, N] into output[M * WORLD_SIZE, N].
+        """Gather every rank's local[M, N] into output[M, N * WORLD_SIZE].
 
-        Rank r publishes ``local`` into ``peer_mem[r * M:(r + 1) * M]`` with
-        UDMA putmem, then copies the assembled peer buffer into ``output``.
-        ``peer_mem`` is Persistent (whole-tensor). world_size=1 is a local
-        copy and does not issue putmem or barrier_all. Multi-rank stays one
-        tile (``TILE_ROWS=M``) because each tile calls ``barrier_all()`` and
-        tile ids are not synchronized across ranks. The same ``peer_mem``
-        cannot be reused by another ``make_all_gather`` in this graph: the
-        kernel writes it, but the graph only tracks output producers, and a
-        faster rank can overwrite it while a slower rank is still copying.
+        ``local`` must be symmetric memory (``aclshmem_create_tensor``) on
+        multi-rank; ``output`` is a regular local tensor. Rank r's shard is
+        written to ``output[:, r * N:(r + 1) * N]``. The kernel publishes
+        with ``barrier_all``, pulls via ``dl.symm_at``, then barriers again
+        so a later write cannot overlap a slower rank's copy. world_size=1
+        is a local copy. Multi-rank stays one tile (``TILE_ROWS=M``) because
+        tile ids are not synchronized across ranks.
         """
         rank = self._rank if rank is None else int(rank)
         world_size = self._world_size if world_size is None else int(world_size)
         assert (
-            local.is_contiguous()
-            and peer_mem.is_contiguous()
-            and output.is_contiguous()
-        ), "all_gather requires contiguous local, peer_mem and output"
-        assert local.device == peer_mem.device == output.device, (
-            f"local, peer_mem and output must be on the same device, "
-            f"got {local.device}, {peer_mem.device} and {output.device}"
+            local.is_contiguous() and output.is_contiguous()
+        ), "all_gather requires contiguous local and output"
+        assert local.device == output.device, (
+            f"local and output must be on the same device, "
+            f"got {local.device} and {output.device}"
         )
-        peer_key = int(peer_mem.data_ptr())
-        if peer_key in self._all_gather_peer_keys:
-            raise ValueError(
-                "all_gather peer_mem cannot be reused by another all_gather "
-                "in this graph; a faster rank can overwrite it while a "
-                "slower rank is still copying. Pass a distinct peer buffer."
-            )
-        op_id = self._register_op(
+        return self._register_op(
             "all_gather",
-            [[local, peer_mem], [output]],
+            [[local], [output]],
             tiling=tiling,
             tiling_fields={
                 "TILE_ROWS": TILE_ROWS,
@@ -1264,8 +1250,6 @@ class ModelBuilder:
             configs=configs,
             extra_params={"rank": rank, "world_size": world_size},
         )
-        self._all_gather_peer_keys.add(peer_key)
-        return op_id
 
     def make_select_v2(
         self,
@@ -2196,7 +2180,7 @@ class ModelBuilder:
         assert position.ndim == 1 and query.ndim == 2 and key.ndim == 2
         assert query.shape[0] == key.shape[0] == position.shape[0]
         assert query_out.shape == query.shape and key_out.shape == key.shape
-        tiling_data = self._ascendc_tiling(
+        self._ascendc_tiling(
             "indexer_rope", [position, query, key, cos_sin_cache],
             [query_out, key_out])
         assert all(t.is_contiguous() for t in (position, query, key, cos_sin_cache, query_out, key_out))
