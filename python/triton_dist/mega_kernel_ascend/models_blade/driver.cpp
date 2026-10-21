@@ -75,6 +75,25 @@ struct DevEnv {
 static DevEnv g_devEnv[kMaxDeviceNum];
 static void *g_aicCopyBuf = nullptr;
 
+// ABI guards: these layouts must stay in lockstep with the aicpu runtime
+// (libaicpu_manager.so / libprint_callback.so) and with the Triton mirrors in
+// kernels/task_context_blade.py.
+static_assert(offsetof(TaskEle, dispatchHeader) == 8, "TaskEle ABI drift");
+static_assert(offsetof(TaskEle, launchMeta) == 16, "TaskEle ABI drift");
+static_assert(offsetof(TaskEle, data) == 24, "TaskEle ABI drift");
+static_assert(offsetof(TaskEle, dependInfo) == 32, "TaskEle ABI drift");
+static_assert(offsetof(TaskEle, addr) == 40, "TaskEle ABI drift");
+static_assert(offsetof(TaskEle, mix_aiv_offset) == 48, "TaskEle ABI drift");
+static_assert(offsetof(TaskEle, args_offset) == 56, "TaskEle ABI drift");
+static_assert(sizeof(TaskEle) == 64, "TaskEle ABI drift");
+static_assert(offsetof(OpCtx, syncMeta) == 32, "OpCtx ABI drift");
+static_assert(offsetof(AicCtx, cbHash) == 24, "AicCtx ABI drift");
+static_assert(offsetof(AicCtx, countersBase) == 72, "AicCtx ABI drift");
+// OpCtx is aligned(64), so the flexible opCtx[] member lands on the next
+// 64B boundary after countersBase (72+8=80 -> 128).
+static_assert(offsetof(AicCtx, opCtx) == 128, "AicCtx ABI drift");
+static_assert(sizeof(AicLocal) == 64 + TASK_RING_SIZE * 64, "AicLocal ABI drift");
+
 static uint32_t get_device_count()
 {
     uint32_t count = 0;
@@ -275,6 +294,7 @@ static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opL
             ((cursor - payload.size() + 7) & ~size_t(7)));
         y.type = OP_TYPE_CUBE + (static_cast<uint32_t>(oh[i].kernel_type) & OP_TYPE_MASK);
         y.kernel_type = oh[i].kernel_type;
+        y.syncMeta = oh[i].unifiedSyncMeta;
     }
     env.ioTableOffset = static_cast<uint32_t>(io_start - ctx_base);
     env.tilingTableOffset = static_cast<uint32_t>(tiling_offset);
@@ -295,6 +315,12 @@ static void fill_aic_ctx_meta(AicCtx *ctx, const DevEnv &env, size_t opLen,
     ctx->aivCnt = env.aivDim;
     ctx->devId = env.devId;
     ctx->ioCapacity = triton_dist::OpHandle::kIoCapacity;
+    ctx->profileFlags = 0;
+    ctx->profileFilterLevel = 0;
+    // countersBase = cbData + the serialized counters-segment offset;
+    // cbData is set up before this call, so the offset is ready here.
+    ctx->countersBase = reinterpret_cast<__gm__ uint8_t*>(
+        reinterpret_cast<uintptr_t>(env.cbData) + env.cbDependScoreBoardOffset);
 }
 
 static void init_aic_ctx(AicCtx *ctx, const DevEnv &env, size_t opLen, uint32_t blockDim, const std::string &cb) {
@@ -618,6 +644,9 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
             op_kernel_types[op.id] >= 0)
             kt = op_kernel_types[op.id];
         handle.kernel_type = static_cast<MK_KernelType>(kt | TRITON_FLAG);
+        // No per-op syncMeta aggregation: the sentinel makes the aicpu
+        // side fall back to per-tile dependInfo reads.
+        handle.unifiedSyncMeta = SYNC_META_SENTINEL;
         printf("[bind] op%d %-16s kernel_type=0x%x\n",
                op.id, op.type.c_str(), kt | TRITON_FLAG);
         size_t ioIdx = 0;
@@ -737,6 +766,7 @@ struct BuiltCbCtxData {
     std::vector<char> opTypesBuf;
     uint32_t opTypeStride{0};
     std::vector<int32_t> countersBuf;
+    std::vector<uint32_t> counterDepListBuf;
     std::vector<triton_dist::HostCounterSyncInfo> counterSyncInfoBuf;
 };
 
@@ -804,20 +834,33 @@ static BuiltCbCtxData buildCbCtxData(
             storage.opTypesBuf.data() + static_cast<size_t>(op.id) * storage.opTypeStride);
     }
 
-    // counters[] (hardcoded opIsMix=all 1 → +3)
+    // counters[] (hardcoded opIsMix=all 1 → +3). One int32 per tile:
+    // on A5 COUNTER_INTERVAL == 4, so the serialized counters segment
+    // (totalTileCount * COUNTER_INTERVAL / sizeof(int32_t) int32s) is exactly
+    // this buffer, matching upstream launch_planner.
+    static_assert(COUNTER_INTERVAL == sizeof(int32_t),
+        "vendored driver is A5-only: counters buffers are sized one int32 "
+        "per tile (build with ENABLE_PLATFORM_A5)");
     storage.countersBuf.assign(nodeCount, 0);
     for (const auto &e : edges) {
         storage.countersBuf[e.dst] += 3;
     }
 
-    // counterSyncInfo[]
+    // counterDepList[]: per-tile packed successor byte offsets, followed by
+    // counterSyncInfo[] with uint32 offsets relative to countersBase (the
+    // device rebuilds absolute addresses via AicCtx.countersBase + offset).
+    storage.counterDepListBuf.assign(storage.edgesBuf.size(), 0);
     storage.counterSyncInfoBuf.resize(nodeCount);
+    uint32_t depListCursor = 0;
+    const uint32_t depListBaseOffset = 2U * nodeCount * COUNTER_INTERVAL;
     for (uint32_t i = 0; i < nodeCount; ++i) {
         auto &info = storage.counterSyncInfoBuf[i];
         info.depCount = 0;
         info.myCount = 0;
         info.skipPreDispatch = 0;
         info.nextTileSkipPreDispatch = 0;
+        info.depListOffset = depListBaseOffset +
+            depListCursor * static_cast<uint32_t>(sizeof(uint32_t));
 
         // Guard fixed-size dependency arrays.
         bool hasMySelf = false;
@@ -830,32 +873,32 @@ static BuiltCbCtxData buildCbCtxData(
                         std::to_string(MY_COUNTER_MAX_NUM) +
                         " virtual predecessors; raise MY_COUNTER_MAX_NUM");
                 }
-                info.myCounter[info.myCount++] = static_cast<uint64_t>(prev * 64);
+                info.myCounter[info.myCount++] =
+                    static_cast<uint32_t>(prev * COUNTER_INTERVAL);
             } else {
                 if (!hasMySelf) {
-                    info.myCounter[info.myCount++] = static_cast<uint64_t>(i * 64);
+                    info.myCounter[info.myCount++] =
+                        static_cast<uint32_t>(i * COUNTER_INTERVAL);
                     hasMySelf = true;
                 }
             }
         }
-        // A3 Platform fine-grained control needs
-        // for (uint32_t post : tileToPostTiles[i]) {
-        //     if (info.depCount >= COUNTER_DEP_MAX_NUM) {
-        //         throw std::runtime_error(
-        //             "tile " + std::to_string(i) + " has more than " +
-        //             std::to_string(COUNTER_DEP_MAX_NUM) +
-        //             " successors; raise COUNTER_DEP_MAX_NUM or tile coarser");
-        //     }
-        //     info.depList[info.depCount++] = static_cast<uint64_t>(post * 64);
-        // }
+        for (uint32_t post : tileToPostTiles[i]) {
+            if (info.depCount >= COUNTER_DEP_MAX_NUM) {
+                throw std::runtime_error(
+                    "tile " + std::to_string(i) + " has more than " +
+                    std::to_string(COUNTER_DEP_MAX_NUM) +
+                    " successors; raise COUNTER_DEP_MAX_NUM or tile coarser");
+            }
+            if (depListCursor >= storage.counterDepListBuf.size()) {
+                throw std::runtime_error(
+                    "packed depList exceeds tile graph edge count");
+            }
+            storage.counterDepListBuf[depListCursor++] =
+                static_cast<uint32_t>(post * COUNTER_INTERVAL);
+            ++info.depCount;
+        }
     }
-
-    // expand counters to nodeCount*16
-    std::vector<int32_t> expanded(nodeCount * 16, 0);
-    for (uint32_t i = 0; i < nodeCount; ++i) {
-        expanded[i * 16] = storage.countersBuf[i];
-    }
-    storage.countersBuf = std::move(expanded);
 
     return storage;
 }
@@ -875,6 +918,7 @@ static Ctx makeCbCtxView(BuiltCbCtxData &storage) {
     base.opTypesData = storage.opTypesBuf.empty() ? nullptr : storage.opTypesBuf.data();
     base.counters = storage.countersBuf.empty() ? nullptr : storage.countersBuf.data();
     base.countersCopy = base.counters;
+    base.counterDepList = storage.counterDepListBuf.empty() ? nullptr : storage.counterDepListBuf.data();
     base.counterSyncInfo = storage.counterSyncInfoBuf.empty() ? nullptr : storage.counterSyncInfoBuf.data();
     base.opTypeStride = storage.opTypeStride;
     base.opCount = static_cast<uint32_t>(storage.opsBuf.size());
@@ -992,7 +1036,7 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
     // 5. Init ctx (setup_cb_data + setup_or_update_ctx + load_and_launch_callback)
     if ((ret = mega_init_ctx(env, plan.opHandles.data(), plan.opHandles.size(), block_dim,
                       callback_path, plan.serializedCbCtx.data(), plan.serializedCbCtx.size(),
-                      stream, tiling_data, false))) {
+                      stream, tiling_data, true))) {
         printf("mega_init_ctx failed: %d\n", ret);
         return ret;
     }
