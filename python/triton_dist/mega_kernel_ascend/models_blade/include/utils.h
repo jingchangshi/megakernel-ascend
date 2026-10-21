@@ -13,7 +13,24 @@
 #define MEGA_DEFAULT_CB_CTX_SIZE (4UL<<20)
 
 #define QUIT_OPCODE ((uint16_t)(-1))
-#define TASK_RING_SIZE 128
+#define TASK_RING_SIZE 16
+#define AICORE_MAX_EVENT_NUMS 10000
+
+struct TaskStat {
+    int16_t opId;
+    int16_t tileId;
+    int32_t reserved;
+    int64_t execStart;
+    int64_t execEnd;
+    int64_t align[5]; // Cacheline 对齐
+};
+
+struct Metrics {
+    int64_t taskCount;
+    int64_t isMetricStop;
+    int64_t align[6];  // Cacheline 对齐
+    TaskStat tasks[AICORE_MAX_EVENT_NUMS];
+};
 
 enum AicDfxSts {
     STAGE_INIT = 0,
@@ -59,27 +76,110 @@ enum {
     OP_TYPE_MIX,
 };
 
+#define COUNTER_DEP_MAX_NUM 768
+#define MY_COUNTER_MAX_NUM 8
+
+// launchMeta high 32 bits: the pre-dispatch sync fields below, read straight
+// from the task ring cacheline without fetching CounterSyncInfo.
+constexpr uint32_t TASK_SYNC_MY_COUNT_MASK = 0xFU;
+constexpr uint32_t TASK_SYNC_DEP_COUNT_SHIFT = 4U;
+constexpr uint32_t TASK_SYNC_DEP_COUNT_MASK = 0x3FFU;
+constexpr uint32_t TASK_SYNC_SKIP_SHIFT = 14U;
+constexpr uint32_t TASK_SYNC_NEXT_SKIP_SHIFT = 15U;
+
+// Marks an op whose tiles do NOT share one unified syncMeta; the host then
+// falls back to reading dependInfo per tile.
+constexpr uint32_t SYNC_META_SENTINEL = 0xFFFFFFFFu;
+
+// Per-tile sync info. myCounter/depList entries are byte offsets from
+// countersBase, not pointers; the device rebuilds absolute addresses.
 struct __attribute__((aligned(64))) CounterSyncInfo {
     uint16_t myCount;
-    __gm__ uint8_t *myCounter[5];
+    uint32_t myCounter[MY_COUNTER_MAX_NUM];
     uint16_t depCount;
     uint16_t skipPreDispatch;
     uint16_t nextTileSkipPreDispatch;
-    __gm__ uint8_t *depList[128];
+    uint32_t depListOffset;
+};
+
+// Packs opId/tileId/tileCnt/opType into the single header word AICore reads
+// from the ring; the individual fields are never read on dispatch.
+static inline uint64_t packDispatchHeader(uint16_t opId, uint16_t tileId, uint16_t tileCnt, uint8_t opType)
+{
+    return ((uint64_t)opId << 48) |
+           ((uint64_t)tileId << 32) |
+           ((uint64_t)tileCnt << 16) |
+           ((uint64_t)opType);
+}
+
+struct TaskEleSlot {
+    uint8_t opType; // aic/aiv/mix
+    uint8_t reverse[1];
+    uint16_t tileCnt;
+    uint16_t tileId;
+    uint16_t opId;
+};
+
+union TaskUnionSlot  {
+    uint64_t dispatchHeader;
+    struct TaskEleSlot eleSlot;
 };
 
 struct __attribute__((aligned(64))) TaskEle {
     uint16_t opId;
     uint16_t tileId;
     uint16_t tileCnt;
-    uint16_t taskMode = 0;
-    __gm__ void* scoreboradPtr = nullptr;
-    __gm__ void *data = nullptr;
+    uint8_t taskMode = 0; // default mode
+    uint8_t opType = 0; // aic/aiv/mix
+    uint64_t dispatchHeader; // packed opId/tileId/tileCnt in an AICore ring slot
+    uint64_t launchMeta = 0; // low 32 bits: MK_KernelType; high 32 bits: packed pre-dispatch metadata.
+    __gm__ void *data = nullptr; // args ptr
     __gm__ struct CounterSyncInfo *dependInfo = nullptr;
+    void *addr = nullptr;                // device kernel func addr (OpCtx.addr)
+    int64_t mix_aiv_offset = 0;           // AIV func offset (OpCtx.mix_aiv_offset)
+    uint32_t args_offset = 0;             // ios region offset (OpCtx.args_offset)
+    uint32_t tiling_offset = 0;           // args region offset (OpCtx.tiling_offset)
     TaskEle() = default;
     TaskEle(uint16_t opIdIN, uint16_t tileIdIn, uint16_t tileCntIn)
-        : opId(opIdIN), tileId(tileIdIn), tileCnt(tileCntIn) {}
+        : opId(opIdIN), tileId(tileIdIn), tileCnt(tileCntIn),
+          dispatchHeader(packDispatchHeader(opIdIN, tileIdIn, tileCntIn, 0)){}
 };
+
+// Pure-scalar pack of the pre-dispatch sync metadata (launchMeta high 32 bits).
+// Host-safe: no __gm__/CCE dependency.
+static inline uint32_t packSyncMeta(uint32_t myCount, uint32_t depCount,
+                                    uint32_t skipPreDispatch, uint32_t nextTileSkipPreDispatch)
+{
+    return myCount
+         | (depCount << TASK_SYNC_DEP_COUNT_SHIFT)
+         | (skipPreDispatch << TASK_SYNC_SKIP_SHIFT)
+         | ((nextTileSkipPreDispatch != 0) << TASK_SYNC_NEXT_SKIP_SHIFT);
+}
+
+
+static inline uint64_t packLaunchMeta(MK_KernelType kernelType,
+                                      __gm__ const CounterSyncInfo *dependInfo,
+                                      uint32_t opSyncMeta, int curTid)
+{
+    (void)curTid;
+    uint32_t syncMeta = 0;
+#if defined(ENABLE_PRE_DISPATCH)
+    if (opSyncMeta != SYNC_META_SENTINEL) {
+        syncMeta = opSyncMeta;
+    } else if (dependInfo != nullptr) {
+        uint32_t myCount = static_cast<uint32_t>(dependInfo->myCount);
+        uint32_t depCount = static_cast<uint32_t>(dependInfo->depCount);
+        uint32_t skipPreDispatch = static_cast<uint32_t>(dependInfo->skipPreDispatch);
+        uint32_t nextTileSkipPreDispatch = static_cast<uint32_t>(dependInfo->nextTileSkipPreDispatch);
+        syncMeta = packSyncMeta(myCount, depCount, skipPreDispatch, nextTileSkipPreDispatch);
+    }
+#else
+    (void)dependInfo;
+    (void)opSyncMeta;
+#endif
+    return static_cast<uint64_t>(static_cast<uint32_t>(kernelType))
+         | (static_cast<uint64_t>(syncMeta) << 32U);
+}
 
 struct __attribute__((aligned(64))) AicLocal {
     volatile uint64_t _lastInfo;
@@ -93,16 +193,21 @@ struct __attribute__((aligned(64))) AicLocal {
 
 struct __attribute__((aligned(64))) OpCtx {
     void *addr;
+    // In mix ops, addr stands for the addr of mix_aic, and addr + mix_aiv_offset stands for mix_aiv
     int64_t mix_aiv_offset;
     uint32_t args_offset;
     uint32_t tiling_offset;
     uint32_t type;
     MK_KernelType kernel_type;
+    uint32_t syncMeta;
     char _end_pos[0];
 };
 
 struct AicCtx {
     __gm__ struct AicLocal* local = nullptr;
+    __gm__ struct Metrics* profSts = nullptr;
+    uint32_t profileFlags = 0;
+    int32_t profileFilterLevel = 0;
     size_t cbHash;
     uint16_t opLen;
     uint16_t blockDim;
@@ -111,7 +216,13 @@ struct AicCtx {
     uint64_t fftsAddr;
     uint16_t ioCapacity;
     uintptr_t workspace;
+    __gm__ uint8_t *countersBase = nullptr;
     struct OpCtx opCtx[0];
+};
+
+enum MegaProfileFlags : uint32_t {
+    MEGA_PROFILE_AICPU = 1U << 0,
+    MEGA_PROFILE_AICORE = 1U << 1,
 };
 
 namespace DAV_3510 {
