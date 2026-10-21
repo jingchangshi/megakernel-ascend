@@ -74,7 +74,8 @@ def kernel(ctxData):
             if op_id == QUIT_OPCODE:
                 running = False
             else:
-                # Read dependInfo + scoreboradPtr from TaskEle
+                # Read the dispatch fields from the ring TaskEle; args come
+                # from TaskEle.data (or the op's tiling region when data==0).
                 tileid = ring.get_tileid()
                 tilecnt = ring.get_tilecnt()
                 opctx = ctx.opcontext_ref(op_id)
@@ -95,6 +96,7 @@ def kernel(ctxData):
 
                 # === notify wrapper for A3 ===
                 # lctx.release_tile(scoreboard, tile_id)
+                tl.debug_barrier()
 
                 al.set_cond(last_cond + 1)
                 last_cond = last_cond + 1

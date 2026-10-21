@@ -21,7 +21,7 @@ CACHELINE_OUT = tl.constexpr(2)
 STAGE_QUIT_ACK = tl.constexpr(6)
 
 QUIT_OPCODE = tl.constexpr(0xFFFF)
-TASK_RING_SIZE = tl.constexpr(128)
+TASK_RING_SIZE = tl.constexpr(16)
 
 @triton.jit
 def global_block_idx_mix():
@@ -57,9 +57,15 @@ class TaskBaseInfo:
     TILE_ID_OFFSET: tl.constexpr
     TILE_COUNT_OFFSET: tl.constexpr
     TASK_MODE_OFFSET: tl.constexpr
-    SCOREBOARD_PTR_OFFSET: tl.constexpr
+    OP_TYPE_OFFSET: tl.constexpr
+    DISPATCH_HEADER_OFFSET: tl.constexpr
+    LAUNCH_META_OFFSET: tl.constexpr
     DATA_PTR_OFFSET: tl.constexpr
     DEPEND_INFO_OFFSET: tl.constexpr
+    ADDR_OFFSET: tl.constexpr
+    MIX_AIV_OFFSET: tl.constexpr
+    ARGS_OFFSET: tl.constexpr
+    TILING_OFFSET: tl.constexpr
 
     @triton.constexpr_function
     def __init__(self, v_ref):
@@ -69,9 +75,17 @@ class TaskBaseInfo:
         self.TILE_ID_OFFSET = tl.constexpr(2)
         self.TILE_COUNT_OFFSET = tl.constexpr(4)
         self.TASK_MODE_OFFSET = tl.constexpr(6)
-        self.SCOREBOARD_PTR_OFFSET = tl.constexpr(8)
-        self.DATA_PTR_OFFSET = tl.constexpr(16)
-        self.DEPEND_INFO_OFFSET = tl.constexpr(24)
+        self.OP_TYPE_OFFSET = tl.constexpr(7)
+        self.DISPATCH_HEADER_OFFSET = tl.constexpr(8)
+        self.LAUNCH_META_OFFSET = tl.constexpr(16)
+        self.DATA_PTR_OFFSET = tl.constexpr(24)
+        self.DEPEND_INFO_OFFSET = tl.constexpr(32)
+        # OpCtx hot fields inlined into the ring cacheline
+        # AICore can serve dispatch without fetching OpCtx.
+        self.ADDR_OFFSET = tl.constexpr(40)
+        self.MIX_AIV_OFFSET = tl.constexpr(48)
+        self.ARGS_OFFSET = tl.constexpr(56)
+        self.TILING_OFFSET = tl.constexpr(60)
 
     @triton.jit
     def get_opId(self):
@@ -97,13 +111,6 @@ class TaskBaseInfo:
         return tl.load(
             (self.v_ref.to(tl.uint64) + self.DATA_PTR_OFFSET).to(tl.pointer_type(tl.uint64))
         )
-
-    @triton.jit
-    def scoreboard_ref(self):
-        ptr = tl.load(
-            (self.v_ref + self.SCOREBOARD_PTR_OFFSET).to(tl.pointer_type(tl.uint64))
-        ).to(tl.pointer_type(tl.uint8))
-        return Scoreboard(ptr)
 
 @tl.core._aggregate
 class Scoreboard:
@@ -231,6 +238,7 @@ class OpContext:
     TILING_OFFSET: tl.constexpr
     TYPE_OFFSET: tl.constexpr
     KERNEL_TYPE_OFFSET: tl.constexpr
+    SYNC_META_OFFSET: tl.constexpr
     END_POS_OFFSET: tl.constexpr
 
     @triton.constexpr_function
@@ -242,7 +250,8 @@ class OpContext:
         self.TILING_OFFSET = tl.constexpr(20)
         self.TYPE_OFFSET = tl.constexpr(24)
         self.KERNEL_TYPE_OFFSET = tl.constexpr(28)
-        self.END_POS_OFFSET = tl.constexpr(32)
+        self.SYNC_META_OFFSET = tl.constexpr(32)
+        self.END_POS_OFFSET = tl.constexpr(36)
 
     @triton.jit
     def addr(self):
@@ -265,6 +274,9 @@ class Context:
     ctx_ptr: tl.tensor  # __gm__ AicCtx*
 
     LOCAL_OFFSET: tl.constexpr  # __gm__ LocalContext*
+    PROF_STS_OFFSET: tl.constexpr
+    PROFILE_FLAGS_OFFSET: tl.constexpr
+    PROFILE_FILTER_LEVEL_OFFSET: tl.constexpr
     CBHASH_OFFSET: tl.constexpr
     OPLEN_OFFSET: tl.constexpr
     BLOCKDIM_OFFSET: tl.constexpr
@@ -274,6 +286,7 @@ class Context:
     FFTSADDR_OFFSET: tl.constexpr
     IOCAPACITY_OFFSET: tl.constexpr
     WORKSPACE_OFFSET: tl.constexpr
+    COUNTERS_BASE_OFFSET: tl.constexpr
     OPCTX_OFFSET: tl.constexpr
 
     LOCAL_CONTEXT_SIZE: tl.constexpr
@@ -283,18 +296,24 @@ class Context:
     def __init__(self, ctx_ptr):
         self.ctx_ptr = ctx_ptr
         self.LOCAL_OFFSET = tl.constexpr(0)
-        self.CBHASH_OFFSET = tl.constexpr(8)
-        self.OPLEN_OFFSET = tl.constexpr(16)
-        self.BLOCKDIM_OFFSET = tl.constexpr(18)
-        self.AICCNT_OFFSET = tl.constexpr(20)
-        self.AIVCNT_OFFSET = tl.constexpr(22)
-        self.DEVID_OFFSET = tl.constexpr(24)
-        self.FFTSADDR_OFFSET = tl.constexpr(32)
-        self.IOCAPACITY_OFFSET = tl.constexpr(40)
-        self.WORKSPACE_OFFSET = tl.constexpr(48)
-        self.OPCTX_OFFSET = tl.constexpr(64)
-        # AicLocal size: 64 (header) + 128 (ring) * 64 (TaskEle aligned 64)
-        self.LOCAL_CONTEXT_SIZE = tl.constexpr(8256)
+        self.PROF_STS_OFFSET = tl.constexpr(8)
+        self.PROFILE_FLAGS_OFFSET = tl.constexpr(16)
+        self.PROFILE_FILTER_LEVEL_OFFSET = tl.constexpr(20)
+        self.CBHASH_OFFSET = tl.constexpr(24)
+        self.OPLEN_OFFSET = tl.constexpr(32)
+        self.BLOCKDIM_OFFSET = tl.constexpr(34)
+        self.AICCNT_OFFSET = tl.constexpr(36)
+        self.AIVCNT_OFFSET = tl.constexpr(38)
+        self.DEVID_OFFSET = tl.constexpr(40)
+        self.FFTSADDR_OFFSET = tl.constexpr(48)
+        self.IOCAPACITY_OFFSET = tl.constexpr(56)
+        self.WORKSPACE_OFFSET = tl.constexpr(64)
+        self.COUNTERS_BASE_OFFSET = tl.constexpr(72)
+        # OpCtx is aligned(64): the flexible opCtx[] array starts on the next
+        # 64B boundary after countersBase (72+8=80 -> 128).
+        self.OPCTX_OFFSET = tl.constexpr(128)
+        # AicLocal size: 64 (header) + TASK_RING_SIZE(16) * 64 (TaskEle aligned 64)
+        self.LOCAL_CONTEXT_SIZE = tl.constexpr(1088)
         self.OPCTX_SIZE = tl.constexpr(64)
 
     @triton.jit
