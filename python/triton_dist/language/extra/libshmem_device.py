@@ -28,6 +28,7 @@ from importlib import import_module
 from .utils import ModuleProxy
 from triton_dist.utils import is_ascend, is_cuda, is_rocshmem, is_mori_shmem, is_maca
 from triton_dist.language.extra.ascend.aclshmem_constants import (
+    ACLSHMEMAtomicOp,
     ACLSHMEMCmpOp,
     ACLSHMEMSignalOp,
     ACLSHMEMTeam,
@@ -89,79 +90,22 @@ def g(source, pe):
 
 
 @_shmem_module.dispatch
-def atomic_fetch_add(dest, value, pe):
-    """ACLSHMEM only: scalar atomic fetch add on a remote PE."""
+def atomic_op(dest, value, pe, op):
+    """ACLSHMEM scalar update: add/and/or/xor/inc/set/swap.
+
+    op is a compile-time ACLSHMEMAtomicOp (ACLSHMEM_AMO_*). Pass None as value for inc.
+    Only swap returns the old value; other operations return void.
+    """
     ...
 
 
 @_shmem_module.dispatch
-def atomic_add(dest, value, pe):
-    """ACLSHMEM only: scalar atomic add on a remote PE."""
-    ...
+def atomic_fetch_op(dest, value, pe, op):
+    """ACLSHMEM scalar fetch-and-update: add/and/or/xor/inc/none.
 
-@_shmem_module.dispatch
-def atomic_inc(dest, pe):
-    """ACLSHMEM only: scalar atomic inc on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_fetch_inc(dest, pe):
-    """ACLSHMEM only: scalar atomic fetch inc on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_and(dest, value, pe):
-    """ACLSHMEM only: scalar atomic and on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_or(dest, value, pe):
-    """ACLSHMEM only: scalar atomic or on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_xor(dest, value, pe):
-    """ACLSHMEM only: scalar atomic xor on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_fetch_and(dest, value, pe):
-    """ACLSHMEM only: scalar atomic fetch and on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_fetch_or(dest, value, pe):
-    """ACLSHMEM only: scalar atomic fetch or on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_fetch_xor(dest, value, pe):
-    """ACLSHMEM only: scalar atomic fetch xor on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_fetch(dest, pe):
-    """ACLSHMEM only: scalar atomic fetch on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_set(dest, value, pe):
-    """ACLSHMEM only: scalar atomic set on a remote PE."""
-    ...
-
-
-@_shmem_module.dispatch
-def atomic_swap(dest, value, pe):
-    """ACLSHMEM only: scalar atomic swap on a remote PE."""
+    op is a compile-time ACLSHMEMAtomicOp (ACLSHMEM_AMO_*). Pass None as value for inc or none.
+    All selections return the old value; none performs an atomic read.
+    """
     ...
 
 
@@ -645,3 +589,14 @@ ACLSHMEM_CMP_LE = ACLSHMEMCmpOp.LE
 # aclshmem_signal_op_type_t
 ACLSHMEM_SIGNAL_SET = ACLSHMEMSignalOp.SET
 ACLSHMEM_SIGNAL_ADD = ACLSHMEMSignalOp.ADD
+
+
+# Compile-time scalar atomic operation selectors.
+ACLSHMEM_AMO_NONE = ACLSHMEMAtomicOp.NONE
+ACLSHMEM_AMO_INC = ACLSHMEMAtomicOp.INC
+ACLSHMEM_AMO_ADD = ACLSHMEMAtomicOp.ADD
+ACLSHMEM_AMO_AND = ACLSHMEMAtomicOp.AND
+ACLSHMEM_AMO_OR = ACLSHMEMAtomicOp.OR
+ACLSHMEM_AMO_XOR = ACLSHMEMAtomicOp.XOR
+ACLSHMEM_AMO_SET = ACLSHMEMAtomicOp.SET
+ACLSHMEM_AMO_SWAP = ACLSHMEMAtomicOp.SWAP
