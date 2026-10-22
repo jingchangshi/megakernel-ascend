@@ -88,7 +88,7 @@ def check_extern_lowering(symbol, arg_types, result_type, core_type, collective,
 
 
 def check_scalar_extern_abi(
-    monkeypatch, module, name, symbol, dtype, num_values, type_map
+    monkeypatch, module, name, symbol, dtype, num_values, type_map, *, op=None
 ):
     from types import SimpleNamespace
     import triton.language as tl
@@ -97,7 +97,10 @@ def check_scalar_extern_abi(
     ptr = SimpleNamespace(dtype=tl.pointer_type(dtype))
     values = [object() for _ in range(num_values)]
     pe = tl.constexpr(1)
-    result = getattr(module, name)(ptr, *values, pe, _semantic=semantic)
+    args = [ptr, *values, pe]
+    if op is not None:
+        args = [ptr, values[0] if values else None, pe, tl.constexpr(op)]
+    result = getattr(module, name)(*args, _semantic=semantic)
     assert result == "extern_result"
     assert calls == [
         (
@@ -111,7 +114,7 @@ def check_scalar_extern_abi(
     assert calls[0][1][signature][0] == symbol
 
 
-def check_unsupported_dtype(monkeypatch, name, dtype, num_values):
+def check_unsupported_dtype(monkeypatch, name, dtype, num_values, *, op=None):
     from types import SimpleNamespace
     import pytest
     import triton.language as tl
@@ -129,4 +132,7 @@ def check_unsupported_dtype(monkeypatch, name, dtype, num_values):
     ptr = tl.tensor(None, tl.pointer_type(dtype))
     values = [tl.tensor(None, tl.int32) for _ in range(num_values)]
     with pytest.raises(ValueError, match="input arg type does not match"):
-        getattr(libaclshmem_device, name)(ptr, *values, 1, _semantic=semantic)
+        args = [ptr, *values, 1]
+        if op is not None:
+            args = [ptr, values[0] if values else None, 1, tl.constexpr(op)]
+        getattr(libaclshmem_device, name)(*args, _semantic=semantic)

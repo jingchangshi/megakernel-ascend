@@ -179,30 +179,42 @@ SHMEM 设备端接口
 
    * - API
      - 返回值
-   * - ``atomic_fetch(dest, pe)``
-     - 当前值
-   * - ``atomic_inc(dest, pe)``
-     - 无
-   * - ``atomic_fetch_inc(dest, pe)``
-     - 自增前的值
-   * - ``atomic_add(dest, value, pe)``
-     - 无
-   * - ``atomic_fetch_add(dest, value, pe)``
-     - 加法操作前的值
-   * - ``atomic_and/or/xor(dest, value, pe)``
-     - 无
-   * - ``atomic_fetch_and/or/xor(dest, value, pe)``
-     - 按位操作前的值
-   * - ``atomic_set(dest, value, pe)``
-     - 无
-   * - ``atomic_swap(dest, value, pe)``
-     - 替换前的值
+   * - ``atomic_op(dest, value, pe, op)``
+     - ``op=shmem.ACLSHMEM_AMO_SWAP`` 返回旧值；其他操作无返回值
+   * - ``atomic_fetch_op(dest, value, pe, op)``
+     - 返回目标元素类型的旧值
    * - ``atomic_compare_swap(dest, cond, value, pe)``
-     - 操作前的值；仅当该值等于 ``cond`` 时才执行替换
+     - 返回旧值；仅当旧值等于 ``cond`` 时执行替换
 
-``atomic_add`` 支持 ``int8``、``int16``、``bf16``、``fp16``、``int32`` 和 ``fp32``。其他原子操作均支持 ``int32``、``uint32``、``int64`` 和 ``uint64``。
-``atomic_set`` 和 ``atomic_swap`` 还支持 ``fp32``。有返回值的操作返回目标元素类型的值。
-硬件和传输方式必须支持对应的底层 ACLSHMEM 操作。
+``op`` 必须是编译期 ``ACLSHMEMAtomicOp`` 枚举成员，通过 ``shmem.ACLSHMEM_AMO_*`` 暴露。不接受普通整数、布尔值、字符串或其他枚举类型。
+
+- ``atomic_op`` 支持：``shmem.ACLSHMEM_AMO_ADD``、``shmem.ACLSHMEM_AMO_AND``、``shmem.ACLSHMEM_AMO_OR``、``shmem.ACLSHMEM_AMO_XOR``、``shmem.ACLSHMEM_AMO_INC``、``shmem.ACLSHMEM_AMO_SET``、``shmem.ACLSHMEM_AMO_SWAP``
+- ``atomic_fetch_op`` 支持：``shmem.ACLSHMEM_AMO_ADD``、``shmem.ACLSHMEM_AMO_AND``、``shmem.ACLSHMEM_AMO_OR``、``shmem.ACLSHMEM_AMO_XOR``、``shmem.ACLSHMEM_AMO_INC``、``shmem.ACLSHMEM_AMO_NONE``
+
+当操作为 ``shmem.ACLSHMEM_AMO_INC`` 和 ``shmem.ACLSHMEM_AMO_NONE`` 时，``value`` 必须为 ``None``，且不会传递到底层包装器。``shmem.ACLSHMEM_AMO_NONE`` 仅原子读取，不修改目标。运行时选择器遇到不支持的操作，会在生成外部调用前报错。
+
+数据类型支持：
+
+- 全部操作支持：``int32``、``uint32``、``int64``、``uint64``
+- ``atomic_op`` 额外支持：
+
+  - ``shmem.ACLSHMEM_AMO_ADD``：``int8``、``int16``、``bf16``、``fp16``、``fp32``
+  - ``shmem.ACLSHMEM_AMO_SET``、``shmem.ACLSHMEM_AMO_SWAP``：``fp32``
+
+- fetch-add 不支持上述小类型或浮点类型
+
+约束：仅支持标量操作，不支持张量操作数或掩码；硬件必须支持对应的底层 ACLSHMEM 包装器。
+
+所有选择均支持 ``int32``、``uint32``、``int64`` 和 ``uint64``。``atomic_op`` 的 ``op=shmem.ACLSHMEM_AMO_ADD`` 还支持 ``int8``、``int16``、``bf16``、``fp16`` 和 ``fp32``；``op=shmem.ACLSHMEM_AMO_SET`` 和 ``op=shmem.ACLSHMEM_AMO_SWAP`` 还支持 ``fp32``。fetch-add 不支持上述小类型或浮点类型。仅支持标量操作，不支持张量操作数或掩码。硬件必须支持对应的底层 ACLSHMEM 包装器。
+
+原子操作由通用 SHMEM 在运行时选择传输方式。例如:
+
+    shmem.atomic_op(dest, 1, pe, shmem.ACLSHMEM_AMO_ADD)
+    old = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_INC)
+    current = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_NONE)
+    old = shmem.atomic_op(dest, value, pe, shmem.ACLSHMEM_AMO_SWAP)
+
+fetch 类操作和 swap 同步返回结果。无返回值的更新在依赖读取或缓冲区复用前，必须根据运行时所选传输方式的完成协议等待完成。在当前 ACLSHMEM 运行时中，``quiet`` 和 ``fence`` 会等待调用方 PE 发起的操作完成，但不会同步各个 PE。在多 PE 场景中，如果依赖其他 PE 的更新，每个参与的 PE 都必须先调用 ``quiet`` 或 ``fence``，再调用相互匹配的 ``sync``，之后才能读取这些更新。仅调用 ``sync`` 不会等待未完成的远程内存操作完成。
 
 信号操作
 --------

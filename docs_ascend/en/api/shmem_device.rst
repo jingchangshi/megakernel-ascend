@@ -192,33 +192,50 @@ pointer's element type; PE arguments are cast to ``int32``.
 
    * - API
      - Result
-   * - ``atomic_fetch(dest, pe)``
-     - Current value
-   * - ``atomic_inc(dest, pe)``
-     - None
-   * - ``atomic_fetch_inc(dest, pe)``
-     - Value before increment
-   * - ``atomic_add(dest, value, pe)``
-     - None
-   * - ``atomic_fetch_add(dest, value, pe)``
-     - Value before addition
-   * - ``atomic_and/or/xor(dest, value, pe)``
-     - None
-   * - ``atomic_fetch_and/or/xor(dest, value, pe)``
-     - Value before the bitwise operation
-   * - ``atomic_set(dest, value, pe)``
-     - None
-   * - ``atomic_swap(dest, value, pe)``
-     - Value before replacement
+   * - ``atomic_op(dest, value, pe, op)``
+     - Old value for ``op=shmem.ACLSHMEM_AMO_SWAP``; void otherwise
+   * - ``atomic_fetch_op(dest, value, pe, op)``
+     - Old value in the destination element type
    * - ``atomic_compare_swap(dest, cond, value, pe)``
-     - Previous value; replacement occurs only when it equals ``cond``
+     - Old value; replacement occurs only when it equals ``cond``
 
-``atomic_add`` supports ``int8``, ``int16``, ``bf16``, ``fp16``, ``int32``
-and ``fp32``. The other atomics support ``int32``, ``uint32``, ``int64``
-and ``uint64``.
-``atomic_set`` and ``atomic_swap`` additionally support ``fp32``. Returning
-operations return the destination element type. Hardware and transport
-support must match the underlying ACLSHMEM operation.
+``op`` must be a compile-time ``ACLSHMEMAtomicOp`` enum member, exposed as
+``shmem.ACLSHMEM_AMO_*``. Plain integers, booleans, strings and members of other
+enum classes are rejected. ``atomic_op`` accepts ``shmem.ACLSHMEM_AMO_ADD``,
+``shmem.ACLSHMEM_AMO_AND``, ``shmem.ACLSHMEM_AMO_OR``,
+``shmem.ACLSHMEM_AMO_XOR``, ``shmem.ACLSHMEM_AMO_INC``,
+``shmem.ACLSHMEM_AMO_SET`` and ``shmem.ACLSHMEM_AMO_SWAP``. ``atomic_fetch_op``
+accepts ``shmem.ACLSHMEM_AMO_ADD``, ``shmem.ACLSHMEM_AMO_AND``,
+``shmem.ACLSHMEM_AMO_OR``, ``shmem.ACLSHMEM_AMO_XOR``,
+``shmem.ACLSHMEM_AMO_INC`` and ``shmem.ACLSHMEM_AMO_NONE``. Pass ``None`` as
+``value`` for ``shmem.ACLSHMEM_AMO_INC`` and ``shmem.ACLSHMEM_AMO_NONE``; no
+placeholder operand is emitted. ``shmem.ACLSHMEM_AMO_NONE`` performs an atomic
+read without updating the destination. Runtime selectors and unsupported
+selections are rejected before emitting an external call.
+
+All selections support ``int32``, ``uint32``, ``int64`` and ``uint64``.
+``atomic_op`` with ``op=shmem.ACLSHMEM_AMO_ADD`` additionally supports ``int8``,
+``int16``, ``bf16``, ``fp16`` and ``fp32``; ``op=shmem.ACLSHMEM_AMO_SET`` and
+``op=shmem.ACLSHMEM_AMO_SWAP`` additionally support ``fp32``. Fetch-add does not
+inherit add's small or floating types. These are scalar operations; tensor
+operands and masks are not supported. Hardware support must match the underlying
+ACLSHMEM wrapper.
+
+Atomic operations use generic SHMEM runtime routing. For example::
+
+    shmem.atomic_op(dest, 1, pe, shmem.ACLSHMEM_AMO_ADD)
+    old = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_INC)
+    current = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_NONE)
+    old = shmem.atomic_op(dest, value, pe, shmem.ACLSHMEM_AMO_SWAP)
+
+Fetching operations and swap return synchronously. Void updates require
+completion before dependent reads or buffer reuse, according to the selected
+runtime transport's completion contract. In the current ACLSHMEM runtime,
+``quiet`` and ``fence`` complete operations issued by the calling rank; they
+do not synchronize ranks. In a multi-rank scenario, when ranks depend on
+updates from other ranks, each participating rank must call ``quiet`` or
+``fence`` followed by a matching ``sync`` before consuming those updates.
+``sync`` alone does not complete outstanding remote memory operations.
 
 Signaling Operations
 --------------------

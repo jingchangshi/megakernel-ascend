@@ -20,3 +20,16 @@ class ACLSHMEMSignalOp(IntEnum):
 class ACLSHMEMTeam:
     INVALID = -1
     WORLD = 0
+
+
+class ACLSHMEMAtomicOp(IntEnum):
+    """Compile-time selectors for grouped scalar atomic APIs."""
+
+    NONE = 0
+    INC = 1
+    ADD = 2
+    AND = 3
+    OR = 4
+    XOR = 5
+    SET = 6
+    SWAP = 7

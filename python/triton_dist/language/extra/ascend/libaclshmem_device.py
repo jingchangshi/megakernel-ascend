@@ -4,6 +4,7 @@ from triton.language import core
 import triton.language as tl
 from triton_dist.language.core import extern_call
 from triton_dist.language.extra.ascend.aclshmem_constants import (
+    ACLSHMEMAtomicOp,
     ACLSHMEMCmpOp,
     ACLSHMEMSignalOp,
 )
@@ -215,7 +216,7 @@ def int_p(dest, value, pe, _semantic=None):
 
 # Integer types instantiated by the scalar atomic template wrappers.
 ATOMIC_DTYPES = ("int32", "uint32", "int64", "uint64")
-ATOMIC_ADD_DTYPES = ("int8", "int16", "bf16", "fp16", "int32", "fp32")
+ATOMIC_ADD_DTYPES = ATOMIC_DTYPES + ("int8", "int16", "bf16", "fp16", "fp32")
 
 
 @core.extern
@@ -266,121 +267,67 @@ def _atomic_impl(
     return _mark_core_type(call, "vector", _semantic)
 
 
+def _atomic_selector(op, allowed, api):
+    op = core._unwrap_if_constexpr(op)
+    if not isinstance(op, ACLSHMEMAtomicOp) or op.name.lower() not in allowed:
+        raise ValueError(
+            f"{api}: op must be a compile-time ACLSHMEMAtomicOp in {allowed}, got {op!r}"
+        )
+    return op.name.lower()
+
+
+def _atomic_values(value, op, api):
+    if op in ("inc", "none"):
+        if core._unwrap_if_constexpr(value) is not None:
+            raise ValueError(f"{api}: value must be None for op={op!r}")
+        return ()
+    return (value,)
+
+
 @core.extern
-def atomic_add(dest, value, pe, _semantic=None):
+def atomic_op(dest, value, pe, op, _semantic=None):
+    """Scalar remote update selected by a compile-time ACLSHMEMAtomicOp.
+
+    Supported selectors: ADD, AND, OR, XOR, INC, SET, SWAP. Only swap
+    returns the old value. Pass None as value for inc. Generic SHMEM
+    routing selects the transport at runtime.
+    """
+    op = _atomic_selector(
+        op, ("add", "and", "or", "xor", "inc", "set", "swap"), "atomic_op"
+    )
+    dtypes = ATOMIC_DTYPES
+    if op == "add":
+        dtypes = ATOMIC_ADD_DTYPES
+    elif op in ("set", "swap"):
+        dtypes += ("fp32",)
     return _atomic_impl(
         dest,
-        (value,),
+        _atomic_values(value, op, "atomic_op"),
         pe,
-        "aclshmem_atomic_add",
-        dtypes=ATOMIC_ADD_DTYPES,
-        returns_value=False,
+        f"aclshmem_atomic_{op}",
+        dtypes=dtypes,
+        returns_value=op == "swap",
         _semantic=_semantic,
     )
 
 
 @core.extern
-def atomic_fetch_add(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest, (value,), pe, "aclshmem_atomic_fetch_add", _semantic=_semantic
+def atomic_fetch_op(dest, value, pe, op, _semantic=None):
+    """Return the old scalar value, optionally updating it atomically.
+
+    Supported ACLSHMEMAtomicOp selectors: ADD, AND, OR, XOR, INC, NONE.
+    Pass None as value for inc and none; none performs an atomic read.
+    Generic SHMEM routing selects the transport at runtime.
+    """
+    op = _atomic_selector(
+        op, ("add", "and", "or", "xor", "inc", "none"), "atomic_fetch_op"
     )
-
-
-@core.extern
-def atomic_inc(dest, pe, _semantic=None):
-    return _atomic_impl(
-        dest, (), pe, "aclshmem_atomic_inc", returns_value=False, _semantic=_semantic
-    )
-
-
-@core.extern
-def atomic_fetch_inc(dest, pe, _semantic=None):
-    return _atomic_impl(dest, (), pe, "aclshmem_atomic_fetch_inc", _semantic=_semantic)
-
-
-@core.extern
-def atomic_and(dest, value, pe, _semantic=None):
+    suffix = "fetch" if op == "none" else f"fetch_{op}"
     return _atomic_impl(
         dest,
-        (value,),
+        _atomic_values(value, op, "atomic_fetch_op"),
         pe,
-        "aclshmem_atomic_and",
-        returns_value=False,
-        _semantic=_semantic,
-    )
-
-
-@core.extern
-def atomic_or(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest,
-        (value,),
-        pe,
-        "aclshmem_atomic_or",
-        returns_value=False,
-        _semantic=_semantic,
-    )
-
-
-@core.extern
-def atomic_xor(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest,
-        (value,),
-        pe,
-        "aclshmem_atomic_xor",
-        returns_value=False,
-        _semantic=_semantic,
-    )
-
-
-@core.extern
-def atomic_fetch_and(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest, (value,), pe, "aclshmem_atomic_fetch_and", _semantic=_semantic
-    )
-
-
-@core.extern
-def atomic_fetch_or(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest, (value,), pe, "aclshmem_atomic_fetch_or", _semantic=_semantic
-    )
-
-
-@core.extern
-def atomic_fetch_xor(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest, (value,), pe, "aclshmem_atomic_fetch_xor", _semantic=_semantic
-    )
-
-
-@core.extern
-def atomic_fetch(dest, pe, _semantic=None):
-    return _atomic_impl(dest, (), pe, "aclshmem_atomic_fetch", _semantic=_semantic)
-
-
-@core.extern
-def atomic_set(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest,
-        (value,),
-        pe,
-        "aclshmem_atomic_set",
-        dtypes=ATOMIC_DTYPES + ("fp32",),
-        returns_value=False,
-        _semantic=_semantic,
-    )
-
-
-@core.extern
-def atomic_swap(dest, value, pe, _semantic=None):
-    return _atomic_impl(
-        dest,
-        (value,),
-        pe,
-        "aclshmem_atomic_swap",
-        dtypes=ATOMIC_DTYPES + ("fp32",),
+        f"aclshmem_atomic_{suffix}",
         _semantic=_semantic,
     )
 
