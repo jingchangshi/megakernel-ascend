@@ -65,7 +65,8 @@ def main():
 
     x = torch.randn(M, 2 * N, dtype=torch.bfloat16, device="npu")
     y = torch.empty(M, N, dtype=torch.float8_e4m3fn, device="npu")
-    y_scale = torch.empty(M, (N + 31) // 32, dtype=torch.uint8, device="npu")
+    y_scale = torch.empty(M, (N + 31) // 32, dtype=torch.float8_e8m0fnu,
+                          device="npu")
     y_origin = torch.empty(M, N, dtype=torch.bfloat16, device="npu")
 
     builder = make_builder()

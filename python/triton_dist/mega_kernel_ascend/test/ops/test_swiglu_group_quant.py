@@ -32,7 +32,11 @@ DEVICE_ID = int(os.environ.get("SWIGLU_TEST_DEVICE", "0"))
 
 
 def swiglu_group_quant_ref(x, weight=None, clamp_limit=0.0):
-    """CPU reference: (y fp8e4m3, y_scale uint8 E8M0 bits, y_origin bf16)."""
+    """CPU reference: (y fp8e4m3, y_scale uint8 E8M0 bits, y_origin bf16).
+
+    The reference keeps y_scale as uint8 bytes; the kernel-side tensor uses
+    the float8_e8m0fnu dtype and is byte-viewed before comparison.
+    """
     rows, half = x.shape[0], x.shape[1] // 2
     groups = (half + 31) // 32
     xf = x.float().cpu()
@@ -43,19 +47,28 @@ def swiglu_group_quant_ref(x, weight=None, clamp_limit=0.0):
     y32 = gate * torch.sigmoid(gate) * up
     if weight is not None:
         y32 = y32 * weight.float().cpu()[:, None]
+    # Round to bf16 first, then quantize from the bf16 value via the
+    # max bf16 exponent field per 32-element group.
+    value = y32.to(torch.bfloat16)
     pad = groups * 32
-    padded = torch.zeros(rows, pad)
-    padded[:, :half] = y32
-    amax = padded.abs().view(rows, groups, 32).amax(-1)
-    sf = torch.clamp(amax, min=1e-4) * (1.0 / 448.0)
-    sfb = sf.contiguous().view(torch.int32)
-    e8m0 = (((sfb >> 23) & 0xFF)
-            + ((sfb & 0x7FFFFF) != 0).to(torch.int32)).to(torch.uint8)
-    inv = torch.exp2((127 - e8m0.to(torch.int32)).to(torch.float32))
-    yq = padded.view(rows, groups, 32) * inv[:, :, None]
-    y8 = yq.view(rows, pad)[:, :half].to(torch.float8_e4m3fn)
-    origin = y32.to(torch.bfloat16)
-    return y8, e8m0, origin
+    padded = torch.zeros(rows, pad, dtype=torch.bfloat16)
+    padded[:, :half] = value
+    vbits = padded.view(torch.uint16).to(torch.int32)
+    exp_max = ((vbits >> 7) & 255).view(rows, groups, 32).amax(-1)
+    scale = torch.where(exp_max == 255, 255,
+                        torch.clamp(exp_max - 8, min=0)).to(torch.uint8)
+    scale_i = scale.to(torch.int32)
+    inverse_bits = torch.where(
+        exp_max == 0, 0,
+        torch.where(exp_max == 255, 0x7FC00000, (254 - scale_i) << 23))
+    inverse = inverse_bits.contiguous().view(torch.float32)
+    scaled = (padded.view(rows, groups, 32).float()
+              * inverse[:, :, None]).to(torch.bfloat16).float()
+    clipped = torch.where(scaled.isnan(), scaled,
+                          scaled.clamp(-448.0, 448.0))
+    y8 = clipped.view(rows, pad)[:, :half].to(torch.float8_e4m3fn)
+    origin = value
+    return y8, scale, origin
 
 
 def check_outputs(tag, y, y_scale, y_origin, ref):
@@ -69,7 +82,8 @@ def check_outputs(tag, y, y_scale, y_origin, ref):
     # path produced the right y and the fault is in amax/E8M0 only.
     org_diff = (ref_origin.float() - y_origin.cpu().float()).abs().max()
     print(f"[diag:{tag}] y_origin max abs diff = {float(org_diff)}")
-    s_k = y_scale.cpu().to(torch.int32)
+    s_k = (y_scale.cpu().contiguous().view(torch.uint8)
+           if y_scale.dtype != torch.uint8 else y_scale.cpu()).to(torch.int32)
     s_r = ref_scale.to(torch.int32)
     scale_gap = int((s_k - s_r).abs().max())
     if scale_gap > 1:
@@ -105,7 +119,8 @@ def run_case(tag, x, weight=None, clamp_limit=0.0, **make_kw):
     half = two_n // 2
     groups = (half + 31) // 32
     y = torch.empty(rows, half, dtype=torch.float8_e4m3fn, device="npu")
-    y_scale = torch.empty(rows, groups, dtype=torch.uint8, device="npu")
+    y_scale = torch.empty(rows, groups, dtype=torch.float8_e8m0fnu,
+                          device="npu")
     y_origin = torch.empty(rows, half, dtype=torch.bfloat16, device="npu")
 
     builder = ModelBuilder()
@@ -140,7 +155,7 @@ def case_basic():
     builder = ModelBuilder()
     builder.make_swiglu_group_quant(
         x, torch.empty(M, N, dtype=torch.float8_e4m3fn, device="npu"),
-        torch.empty(M, G, dtype=torch.uint8, device="npu"),
+        torch.empty(M, G, dtype=torch.float8_e8m0fnu, device="npu"),
         torch.empty(M, N, dtype=torch.bfloat16, device="npu"),
         TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
     resolved = builder.tiling_table()[0]
