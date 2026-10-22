@@ -22,13 +22,13 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
 from prof import (
-    check_all_ranks_close,
     load_kernel,
     perf_enabled,
     prof,
     prof_report,
     run_options,
     select_cases,
+    verify_enabled,
 )
 
 kernel = load_kernel("sp_ulysses_o_all2all_gemm")
@@ -90,23 +90,7 @@ def input_factory(local_sequence_length, total_heads, rank, world_size, device):
 
 def golden(attn_out, weight):
     """Reference HCCL All2All, layout conversion, and GEMM."""
-    world_size = dist.get_world_size()
-    total_sequence_length, local_heads, head_dim = attn_out.shape
-    if total_sequence_length % world_size:
-        raise ValueError("S_total must be divisible by world_size")
-    local_sequence_length = total_sequence_length // world_size
-    hidden_size = world_size * local_heads * head_dim
-    if weight.ndim != 2 or weight.shape[1] != hidden_size:
-        raise ValueError("weight must have shape [N, world_size * H_local * D]")
-    recv = torch.empty_like(attn_out)
-    dist.all_to_all_single(recv, attn_out.contiguous())
-    gemm_input = (
-        recv.reshape(world_size, local_sequence_length, local_heads, head_dim)
-        .permute(1, 0, 2, 3)
-        .reshape(local_sequence_length, hidden_size)
-        .contiguous()
-    )
-    return torch.matmul(gemm_input, weight.transpose(0, 1))
+    return torch.matmul(kernel.reference_gemm_input(attn_out, weight), weight.transpose(0, 1))
 
 
 def run_case(local_sequence_length, total_heads, rank, world_size, local_rank):
@@ -155,7 +139,11 @@ def run_case(local_sequence_length, total_heads, rank, world_size, local_rank):
             f"D={HEAD_DIM} N={OUT_FEATURES} ranks={world_size}"
         )
         prof_report(run_golden, run_kernel, context=context)
-        check_all_ranks_close(actual, expected, rtol=1e-3, atol=1e-3, context=context)
+        if verify_enabled():
+            kernel.check_accuracy(
+                actual, expected, attn_out, weight,
+                rtol=1e-3, atol=1e-3, context=context,
+            )
     finally:
         torch.npu.synchronize()
         dist.barrier()

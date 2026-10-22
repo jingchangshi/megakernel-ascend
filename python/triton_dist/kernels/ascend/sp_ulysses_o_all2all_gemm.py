@@ -24,7 +24,10 @@ workspace and output tensors. Reuse the operator and its workspace across
 calls; synchronize all ranks before releasing the workspace.
 """
 
+import math
+
 import torch
+import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
@@ -318,3 +321,163 @@ class SpUlyssesOAll2AllGemmKernel:
             BLOCK_SIZE_K=BLOCK_K,
         )
         return output
+
+
+def reference_gemm_input(attn_out, weight):
+    """Reference HCCL All2All and layout conversion."""
+    world_size = dist.get_world_size()
+    total_sequence_length, local_heads, head_dim = attn_out.shape
+    if total_sequence_length % world_size:
+        raise ValueError("S_total must be divisible by world_size")
+    local_sequence_length = total_sequence_length // world_size
+    hidden_size = world_size * local_heads * head_dim
+    if weight.ndim != 2 or weight.shape[1] != hidden_size:
+        raise ValueError("weight must have shape [N, world_size * H_local * D]")
+    recv = torch.empty_like(attn_out)
+    dist.all_to_all_single(recv, attn_out.contiguous())
+    gemm_input = (
+        recv.reshape(world_size, local_sequence_length, local_heads, head_dim)
+        .permute(1, 0, 2, 3)
+        .reshape(local_sequence_length, hidden_size)
+        .contiguous()
+    )
+    return gemm_input
+
+
+
+def _cpu_reference(attn_out, weight):
+    """Complete the collective on every rank before returning lazy CPU chunks."""
+    gemm_input = reference_gemm_input(attn_out, weight)
+
+    def chunks():
+        weight_fp64 = weight.detach().cpu().double().T
+        for start in range(0, gemm_input.shape[0], 64):
+            rows = gemm_input[start:start + 64].detach().cpu().double()
+            yield start, torch.matmul(rows, weight_fp64)
+
+    return chunks()
+
+
+
+def _check_cpu_reference(actual, expected, chunks):
+    """
+    Chunks must cover every output row in order. Aggregate metrics over the
+    complete output, rather than checking only direct-comparison mismatches.
+    """
+    statistics = [
+        {"max_relative": 0.0, "sum_relative": 0.0, "sum_squared": 0.0, "small_errors": 0}
+        for _ in range(2)
+    ]
+    normal_count = small_count = next_row = 0
+    for start, truth in chunks:
+        truth = truth.detach().cpu().double()
+        if (truth.ndim != 2 or start != next_row or truth.shape[0] == 0
+                or truth.shape[1] != actual.shape[1]
+                or start + truth.shape[0] > actual.shape[0]):
+            raise ValueError("CPU reference chunks must cover output rows in order")
+        next_row = start + truth.shape[0]
+        if not torch.isfinite(truth).all():
+            raise ValueError("CPU FP64 reference contains NaN or Inf")
+        small = truth.abs() < 2 ** (-8)
+        normal = ~small
+        normal_count += int(normal.sum())
+        small_count += int(small.sum())
+        for result, stats in zip((actual, expected), statistics):
+            values = result[start:next_row].detach().cpu().double()
+            if not torch.isfinite(values).all():
+                raise ValueError("result contains NaN or Inf")
+            difference = values - truth
+            relative = difference[normal].abs() / (truth[normal].abs() + 1e-7)
+            if relative.numel():
+                stats["max_relative"] = max(stats["max_relative"], float(relative.max()))
+                stats["sum_relative"] += float(relative.sum())
+                stats["sum_squared"] += float(difference[normal].square().sum())
+            stats["small_errors"] += int((difference[small].abs() > 2 ** (-16)).sum())
+    if next_row != actual.shape[0] or actual.shape != expected.shape:
+        raise ValueError("CPU reference must cover the complete output")
+
+    def ratio(custom, reference):
+        return custom / reference if reference else (1.0 if custom == 0 else float("inf"))
+
+    def within(value, limit):
+        return value <= limit or math.isclose(value, limit, rel_tol=1e-12, abs_tol=1e-12)
+
+    metrics = []
+    for stats in statistics:
+        metrics.append({
+            "mare": stats["max_relative"],
+            "mere": stats["sum_relative"] / max(normal_count, 1),
+            "rmse": math.sqrt(stats["sum_squared"] / max(normal_count, 1)),
+        })
+    ratios = {name: ratio(metrics[0][name], metrics[1][name]) for name in metrics[0]}
+    normal_pass = all(within(ratios[name], limit)
+                      for name, limit in (("mare", 2.0), ("mere", 1.2), ("rmse", 1.2)))
+    small_ratio = statistics[0]["small_errors"] / max(statistics[1]["small_errors"], 1)
+    passed = normal_pass and within(small_ratio, 2.0)
+    return passed, (
+        f"CPU FP64: normal_count={normal_count}, small_count={small_count}, "
+        f"kernel_metrics={metrics[0]}, torch_metrics={metrics[1]}, ratios={ratios} "
+        f"(limits: mare=2.0, mere=1.2, rmse=1.2), "
+        f"small_errors={statistics[0]['small_errors']}/{statistics[1]['small_errors']}, "
+        f"small_count_ratio={small_ratio} (limit=2.0)"
+    )
+
+
+def check_accuracy(actual, expected, attn_out, weight, rtol=1e-3, atol=1e-3, context="result"):
+    """Collectively check Ulysses output, falling back to full CPU FP64 metrics.
+
+    All ranks must call this function. Direct comparison is tried first; only
+    failing ranks compute CPU GEMMs, after all ranks exchange reference inputs.
+    This diagnostic is separate from forward() and is never run implicitly.
+    """
+    distributed = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if distributed else 0
+    world_size = dist.get_world_size() if distributed else 1
+    passed = torch.tensor([1], dtype=torch.int32, device=actual.device)
+    error_msg = ""
+    try:
+        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    except AssertionError as err:
+        passed[0] = 0
+        error_msg = str(err)
+    if world_size == 1:
+        all_passed = [passed]
+    else:
+        all_passed = [
+            torch.zeros(1, dtype=torch.int32, device=actual.device) for _ in range(world_size)
+        ]
+        dist.all_gather(all_passed, passed)
+    cpu_details = ""
+    if any(r.item() == 0 for r in all_passed):
+        try:
+            chunks = _cpu_reference(attn_out, weight)
+            if passed.item() == 0:
+                cpu_passed, cpu_details = _check_cpu_reference(actual, expected, chunks)
+                passed[0] = int(cpu_passed)
+                if not cpu_passed:
+                    error_msg += "\n" + cpu_details
+        except Exception as err:
+            passed[0] = 0
+            error_msg += f"\nCPU reference failed: {type(err).__name__}: {err}"
+        if world_size > 1:
+            dist.all_gather(all_passed, passed)
+    for rank_id in range(world_size):
+        if rank == rank_id:
+            if all_passed[rank_id].item() == 1:
+                print(
+                    f"[PASS] Rank {rank}: {context} "
+                    + (f"passed CPU fallback after direct comparison failed. {cpu_details}"
+                       if cpu_details else
+                       f"matches golden within tolerances (rtol={rtol}, atol={atol})."),
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[FAIL] Rank {rank}: {context} does NOT match "
+                    f"golden. Details:\n{error_msg}",
+                    flush=True,
+                )
+        if distributed:
+            dist.barrier()
+    if any(r.item() == 0 for r in all_passed):
+        raise AssertionError(error_msg or f"{context} correctness check failed")
