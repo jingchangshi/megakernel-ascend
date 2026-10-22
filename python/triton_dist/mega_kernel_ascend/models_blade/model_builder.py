@@ -267,6 +267,10 @@ class ModelBuilder:
         self._all_gather_peer_keys: Set[int] = set()
         # Symmetric comm workspaces: same no-ordering story as peer_mem.
         self._comm_workspace_keys: Set[int] = set()
+        # Dispatch-id compaction (compile-time, re-runnable): op ids
+        # relabelled so codegen-identical ops are contiguous. Signature/plan
+        # iteration keeps registration order through _op_original_order.
+        self._op_original_order: Optional[List[int]] = None
 
     # ------------------------------------------------------------------ helpers
     def declare_tensor(
@@ -520,6 +524,11 @@ class ModelBuilder:
         self._tiling_decisions[op_id] = decision
         self._op_types[op_id] = op_type
         self._op_occurrences[op_type] = occurrence + 1
+        if self._op_original_order is not None:
+            # Registration after a compacting compile(): extend the
+            # registration-order view so signature/plan iteration stays
+            # complete (ids were permuted, sorted() is no longer that order).
+            self._op_original_order.append(op_id)
         if selection_record is not None and selection_record.origin == "plan":
             self._plan_consumed.add(locator)
         self._tiling_frozen = True
@@ -528,7 +537,7 @@ class ModelBuilder:
     def _model_structure_signature(self) -> str:
         """Signature over the committed ops, in registration order."""
         ops = []
-        for op_id in sorted(self._tiling):
+        for op_id in self._registration_ordered_ids():
             op_type = self._op_types[op_id]
             tiling_spec = self._tiling_specs[op_id]
             ops.append((
@@ -574,7 +583,7 @@ class ModelBuilder:
         if not self._tiling:
             raise PlanError("nothing to export: register ops with make_*() first")
         entries, occurrence = [], {}
-        for op_id in sorted(self._tiling):
+        for op_id in self._registration_ordered_ids():
             op_type = self._op_types[op_id]
             resolved = self._tiling[op_id]
             tiling_spec = self._tiling_specs[op_id]
@@ -1089,12 +1098,16 @@ class ModelBuilder:
         self._tiling_spec_overrides[op_type] = tiling_spec
 
     def tiling_table(self) -> Dict[int, ResolvedTiling]:
-        """Resolved tiling per op_id (Graph node index)."""
-        return dict(self._tiling)
+        """Resolved tiling keyed by registration id (the value make_*()
+        returned); stable across dispatch-id compaction."""
+        return {index: self._tiling[op_id]
+                for index, op_id in enumerate(self._registration_ordered_ids())}
 
     def tiling_report(self) -> Dict[int, TilingDecision]:
-        """Return immutable per-op decisions for diagnostics and plan export."""
-        return dict(self._tiling_decisions)
+        """Per-op decisions keyed by registration id; stable across
+        compaction."""
+        return {index: self._tiling_decisions[op_id]
+                for index, op_id in enumerate(self._registration_ordered_ids())}
 
     def _default_matmul_wire_name(self, op_name: Optional[str] = None) -> str:
         if op_name is not None:
@@ -4391,7 +4404,11 @@ class ModelBuilder:
         producer: Dict[int, Tuple[int, int]] = {}     # tensor key -> (op_id, out index)
         edges = []
         self._tile_edge_skipped = []
-        for op_id, node in enumerate(self._graph._nodes):
+        # Scan in registration order: the last-writer-wins producer map
+        # below assumes dataflow order, which the (possibly compacted)
+        # node list does not preserve.
+        for op_id in self._registration_ordered_ids():
+            node = self._graph._nodes[op_id]
             inputs, outputs = node.io_tensors
             for in_idx, tensor in enumerate(inputs):
                 src = producer.get(_tensor_key(tensor))
@@ -4484,6 +4501,54 @@ class ModelBuilder:
                                            unmodelled=self._tile_edge_skipped))
 
 
+    def _registration_ordered_ids(self) -> List[int]:
+        """Op ids in original registration order, independent of compaction."""
+        if self._op_original_order is not None:
+            return self._op_original_order
+        return sorted(self._tiling)
+
+    def _compact_dispatch_ids(self) -> None:
+        """Relabel op ids so codegen-identical ops occupy contiguous ranges.
+
+        op_id is the Graph._nodes index and node edges are object references,
+        so reordering the list only relabels ids. The pass
+        is re-runnable: already-contiguous tables return early, and ops
+        registered after a compacting compile() are folded in by composing
+        permutations.
+        """
+        if len(self._graph._nodes) < 2:
+            return
+        bodies: Dict[str, List[int]] = {}
+        for op_id in sorted(self._op_table):
+            task = self._op_table[op_id]
+            body = registry.get_codegen(task.op_type)(task).strip()
+            bodies.setdefault(body, []).append(op_id)
+        ordered = sorted(bodies.values(), key=lambda ids: ids[0])
+        if all(ids == list(range(ids[0], ids[0] + len(ids))) for ids in ordered):
+            return  # already contiguous: nothing to relabel
+        permutation = [op_id for ids in ordered for op_id in ids]
+        old_to_new = {old: new for new, old in enumerate(permutation)}
+        self._graph._nodes = [self._graph._nodes[old] for old in permutation]
+        # Snapshot-then-rebuild: writing new keys in place could clobber old
+        # keys that have not been moved yet (new ids alias old ids).
+        for mapping in (self._op_table, self._tiling, self._tiling_specs,
+                        self._tiling_decisions, self._op_types):
+            old_items = list(mapping.items())
+            mapping.clear()
+            for old_id, value in old_items:
+                mapping[old_to_new[old_id]] = value
+        for new_id, task in self._op_table.items():
+            task.op_id = new_id
+        if self._op_original_order is None:
+            # First compaction: ids were still registration order.
+            self._op_original_order = [old_to_new[old] for old in range(len(permutation))]
+        else:
+            # Re-compaction after post-compile registrations: compose through
+            # the existing registration-order view.
+            self._op_original_order = [old_to_new[cid] for cid in self._op_original_order]
+        _LOGGER.info("compacted dispatch ids: %d ops -> %d distinct branches",
+                     len(permutation), len(ordered))
+
     def compile(self) -> str:
         """Generate + compile ONE megakernel; returns the generated source.
 
@@ -4491,7 +4556,9 @@ class ModelBuilder:
         do ``src = builder.compile()`` and assert on the dispatch table.
         """
         # Plan terminal checks come first: a mismatched or partly unused plan
-        # must not produce a binary (design section 7).
+        # must not produce a binary (design section 7). Compaction precedes
+        # them: it relabels ids, and every id consumer below runs after it.
+        self._compact_dispatch_ids()
         self._finalize_plan()
         # 1. Generate + compile ONE megakernel
         # Each OpTask carries only the InnerBlock its codegen_<op> injects.
