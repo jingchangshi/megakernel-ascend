@@ -89,6 +89,10 @@ void td_register_swiglu_forward_2d(pybind11::module_& m);
 
 void td_register_swiglu_group_quant(pybind11::module_& m);
 
+void td_register_all_gather(pybind11::module_& m);
+
+void td_register_all_reduce(pybind11::module_& m);
+
 PYBIND11_MODULE(megakernel_ascendc_tiling, m) {
     m.doc() = "AscendC host tiling exts (pristine register sources + TD glue)";
     TRITON_DIST_BIND_TILING_TYPES(m)
@@ -110,6 +114,8 @@ PYBIND11_MODULE(megakernel_ascendc_tiling, m) {
     td_register_rms_norm_dynamic_mxfp8(m);
     td_register_rms_norm_rope_scatter(m);
     td_register_moe_finalize_routing_v2(m);
+    td_register_all_gather(m);
+    td_register_all_reduce(m);
     td_register_matmul_mxfp8(m);
     td_register_matmulA5(m);
     td_register_matmul_lmheadA5(m);
@@ -1793,5 +1799,82 @@ void td_register_quant_lightning_indexer(pybind11::module_& m) {
     m.def("quant_lightning_indexer_tiling",
           triton_dist::wrap_tiling_func(
               &::mk::operators::QuantLightningIndexerTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== all_gather =========================================================
+// ios: [x, allgather_ranks, y, shmem_buf]; the kernel reads slots 0/2/3 only,
+// slot 1 is a schema shape-carrier. One tile per rank: tile i gathers
+// rank i's chunk and scatters it into the token-major y column slice.
+// len counts BYTES of one rank's data.
+#include "all_gather/register/register_all_gather.h"
+
+namespace mk::operators {
+std::vector<mk::TileSize> AllGatherTilingFunc(
+    const OpTilingContext &ctx,
+    AllGatherOpArgs &opArgs);
+
+}  // namespace mk::operators
+
+namespace {
+
+std::vector<mk::TileSize> AllGatherTilingFuncFlat(
+    const mk::OpTilingContext &ctx, AllGatherTilingData &td) {
+    mk::operators::AllGatherOpArgs args{};
+    args.tilingData = td;
+    std::vector<mk::TileSize> tiles =
+        mk::operators::AllGatherTilingFunc(ctx, args);
+    td = args.tilingData;
+    return tiles;
+}
+
+}  // namespace
+
+void td_register_all_gather(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, AllGatherTilingData, "AllGatherTilingData")
+    td_field(tiling_data_cls, "len", &AllGatherTilingData::len);
+    td_field(tiling_data_cls, "rank", &AllGatherTilingData::rank);
+    td_field(tiling_data_cls, "rankSize", &AllGatherTilingData::rankSize);
+    td_field(tiling_data_cls, "numTokens", &AllGatherTilingData::numTokens);
+    m.def("all_gather_tiling",
+          triton_dist::wrap_tiling_func(&AllGatherTilingFuncFlat),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+}
+
+// ==== all_reduce =========================================================
+// ios: [x, y, stage_shmem, sync_shmem]; tile i reduces chunk i of the
+// row-split. len counts ELEMENTS (bf16-only kernel).
+#include "all_reduce/register/register_all_reduce.h"
+
+namespace mk::operators {
+
+std::vector<mk::TileSize> AllReduceTilingFunc(
+    const OpTilingContext &ctx,
+    AllReduceOpArgs &opArgs);
+
+}  // namespace mk::operators
+
+namespace {
+
+std::vector<mk::TileSize> AllReduceTilingFuncFlat(
+    const mk::OpTilingContext &ctx, AllReduceTilingData &td) {
+    mk::operators::AllReduceOpArgs args{};
+    args.tilingData = td;
+    std::vector<mk::TileSize> tiles =
+        mk::operators::AllReduceTilingFunc(ctx, args);
+    td = args.tilingData;
+    return tiles;
+}
+
+}  // namespace
+
+void td_register_all_reduce(pybind11::module_& m) {
+    TRITON_DIST_BIND_TILING_DATA(m, AllReduceTilingData, "AllReduceTilingData")
+    td_field(tiling_data_cls, "len", &AllReduceTilingData::len);
+    td_field(tiling_data_cls, "rowSize", &AllReduceTilingData::rowSize);
+    td_field(tiling_data_cls, "rank", &AllReduceTilingData::rank);
+    td_field(tiling_data_cls, "rankSize", &AllReduceTilingData::rankSize);
+    m.def("all_reduce_tiling",
+          triton_dist::wrap_tiling_func(&AllReduceTilingFuncFlat),
           py::arg("ctx"), py::arg("tiling_data") = py::none());
 }

@@ -3,11 +3,14 @@
 # Blade megakernel AllReduce + GEMM chain, mirroring
 # mega_triton_kernel/test/ops/test_allreduce.py:
 #
-#   x (symm) --make_allreduce--> out --make_linear(--> gemm_out
+#   x (regular GM) --make_allreduce--> out --make_linear--> gemm_out
 #
-# The allreduce output feeds a GEMM inside ONE megakernel launch; ordering
-# comes from the tilegraph edges (allreduce -> linear) driving the AICPU
-# readiness scheduler, so the structural check asserts those tile edges.
+# The allreduce pushes x through symmetric stage/sync workspaces
+# (putmem_signal + ADD counting flags, vendor-style epoch protocol), so
+# x itself needs no symmetric placement. Its output feeds a GEMM inside
+# ONE megakernel launch; ordering comes from the tilegraph edges
+# (allreduce -> linear) driving the AICPU readiness scheduler, so the
+# structural check asserts those tile edges.
 #
 #
 # Prerequisites: shmem package
@@ -22,7 +25,7 @@ import torch.distributed as dist
 import shmem as ash
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-from triton_dist.test.ascend.conftest import run_dist_test
+from triton_dist.test.ascend.api.conftest import run_dist_test
 
 g_ash_size = 1024 * 1024 * 1024
 hidden_size = 5120
@@ -56,14 +59,27 @@ def _worker(rank, world_size):
 
     # Same shapes as the GPU test: [1, hidden] x [intermediate, hidden].
     torch.manual_seed(rank * 1000 + 42)
-    x = ash.aclshmem_create_tensor([1, hidden_size], dtype=torch.bfloat16, device_id=rank)
+    # x is a REGULAR tensor: the kernel pushes it with putmem_signal,
+    # whose source needs no symmetric placement.
+    x = torch.rand(1, hidden_size, dtype=torch.bfloat16, device=f"npu:{rank}")
     out = torch.zeros(1, hidden_size, dtype=torch.bfloat16, device=f"npu:{rank}")
+    # Symmetric workspaces: every card holds every rank's copy (stage)
+    # and the ADD counters + per-tile epochs (sync). One-time zeroing
+    # mirrors the vendor harness's flag-area memset: the counters are
+    # monotonic ADDs and must start from a known 0.
+    stage = ash.aclshmem_create_tensor(
+        [1, world_size * hidden_size], dtype=torch.bfloat16, device_id=rank)
+    tilecnt = (hidden_size + BLOCK_SIZE - 1) // BLOCK_SIZE
+    sync = ash.aclshmem_create_tensor(
+        [(world_size + tilecnt) * 16], dtype=torch.int32, device_id=rank)
+    sync.zero_()
+    torch.npu.synchronize()   # counters must read 0 before the first launch
     gemm_weight = torch.rand(intermediate_size, hidden_size, dtype=torch.bfloat16,
                              device=f"npu:{rank}")
     gemm_out = torch.empty(1, intermediate_size, dtype=torch.bfloat16, device=f"npu:{rank}")
 
     builder = ModelBuilder(rank=rank, world_size=world_size)
-    builder.make_allreduce(x, out, block_size=BLOCK_SIZE)
+    builder.make_allreduce(x, out, stage, sync, block_size=BLOCK_SIZE)
     builder.make_linear(out, gemm_weight, gemm_out)
     # The megakernel entry is a single ctxData address: both ranks hash the
     # same cache key (no rank-value specialization bucket to separate them),
@@ -93,12 +109,15 @@ def _worker(rank, world_size):
     mega_outs = []
     for it in range(NUM_ITERS):
         x.copy_(inputs[it])
-        torch.npu.synchronize()   # this rank's x writes are in HBM
-        dist.barrier()            # ... now every rank's are; safe to launch
+        torch.npu.synchronize()   # this rank's x writes are in HBM; the
+                                  # in-kernel flag protocol covers the
+                                  # cross-rank readiness, so no launch
+                                  # barrier is needed
         builder.run(device_id=rank)
         torch.npu.synchronize()
-        dist.barrier()            # serialize iterations: no rank starts it+1
-                                  # writes while a slower rank still reads it
+        dist.barrier()            # serialize rounds: no rank starts it+1
+                                  # pushes while a slower rank still reads
+                                  # the stage windows
         mega_outs.append(gemm_out.clone())
 
     # Reference: HCCL all_reduce + F.linear, per iteration.
@@ -115,7 +134,8 @@ def _worker(rank, world_size):
           f"([1,{hidden_size}] -> [1,{intermediate_size}] bf16 x {world_size} ranks, "
           f"{NUM_ITERS} iters)")
 
-    ash.aclshmem_free_tensor(x)
+    ash.aclshmem_free_tensor(stage)
+    ash.aclshmem_free_tensor(sync)
     _ = ash.aclshmem_finalize()
 
 

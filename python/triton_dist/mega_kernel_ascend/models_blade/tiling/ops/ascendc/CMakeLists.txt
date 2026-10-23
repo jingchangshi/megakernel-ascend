@@ -36,6 +36,8 @@ set(_ascendc_tiling_ops
     rms_norm_dynamic_mxfp8
     rms_norm_rope_scatter
     moe_finalize_routing_v2
+    all_gather
+    all_reduce
     # Cube/mix ops: matmul family (cube) + fused/attention (mix)
     matmul_mxfp8
     matmulA5

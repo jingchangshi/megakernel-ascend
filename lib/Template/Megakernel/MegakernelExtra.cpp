@@ -292,6 +292,35 @@ _mlir_ciface_dtile_ascendc_moe_finalize_routing_v2(uint64_t ios_addr,
                                  static_cast<uint16_t>(tile_cnt));
 }
 
+extern __aicore__ void all_gather_kernel_impl(__gm__ uint8_t *ios,
+                                              __gm__ uint8_t *args,
+                                              uint16_t tileI, uint16_t tileCnt);
+extern __aicore__ void allreduce_kernel_impl(__gm__ uint8_t *ios,
+                                             __gm__ uint8_t *args,
+                                             uint16_t tileI, uint16_t tileCnt);
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_all_gather(uint64_t ios_addr,
+                                      uint64_t args_addr,
+                                      int32_t tile_id,
+                                      int32_t tile_cnt) {
+    all_gather_kernel_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+                           reinterpret_cast<__gm__ uint8_t*>(args_addr),
+                           static_cast<uint16_t>(tile_id),
+                           static_cast<uint16_t>(tile_cnt));
+}
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_ascendc_all_reduce(uint64_t ios_addr,
+                                      uint64_t args_addr,
+                                      int32_t tile_id,
+                                      int32_t tile_cnt) {
+    allreduce_kernel_impl(reinterpret_cast<__gm__ uint8_t*>(ios_addr),
+                          reinterpret_cast<__gm__ uint8_t*>(args_addr),
+                          static_cast<uint16_t>(tile_id),
+                          static_cast<uint16_t>(tile_cnt));
+}
+
 #endif  // vector ops
 
 #if defined(__DAV_CUBE__)

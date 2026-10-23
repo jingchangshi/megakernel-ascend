@@ -184,6 +184,8 @@ _OP_KERNEL_TYPE = {
     "ascendc_matmul_rope": _BLADE_KERNEL_TYPE["mix"],
     "ascendc_kv_quant_sparse_flash_attention": _BLADE_KERNEL_TYPE["mix"],
     "ascendc_quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
+    "ascendc_all_gather": _BLADE_KERNEL_TYPE["aiv"],
+    "ascendc_all_reduce": _BLADE_KERNEL_TYPE["aiv"],
 }
 
 
@@ -261,6 +263,10 @@ class ModelBuilder:
         self._compiled_tiling: Optional[Dict[int, tuple]] = None
         self._compiled_intended_block_dim: Optional[int] = None
         self._dump_dir: Optional[str] = None
+        # peer_mem is written in-place; the graph only tracks output producers.
+        self._all_gather_peer_keys: Set[int] = set()
+        # Symmetric comm workspaces: same no-ordering story as peer_mem.
+        self._comm_workspace_keys: Set[int] = set()
 
     # ------------------------------------------------------------------ helpers
     def declare_tensor(
@@ -1251,6 +1257,16 @@ class ModelBuilder:
             extra_params={"rank": rank, "world_size": world_size},
         )
 
+    def _claim_comm_workspace(self, buf: torch.Tensor, what: str) -> None:
+        """Reject a symmetric workspace already used by another collective."""
+        key = int(buf.data_ptr())
+        if key in self._comm_workspace_keys:
+            raise ValueError(
+                f"{what} cannot be reused by another collective in this "
+                f"graph; a faster rank can overwrite it while a slower "
+                f"rank is still using it. Pass a distinct buffer.")
+        self._comm_workspace_keys.add(key)
+
     def make_select_v2(
         self,
         cond: torch.Tensor,
@@ -2036,6 +2052,135 @@ class ModelBuilder:
             tiling=tiling,
             tiling_fields={"TILE_ROWS": int(tiling_data.perCoreElements)},
             tiling_options=tiling_options, configs=configs)
+
+    def make_ascendc_all_gather(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        shmem_buf: torch.Tensor,
+        rank: Optional[int] = None,
+        rank_size: Optional[int] = None,
+        layer_id: int = 0,
+        op_name: str = "ascendc_all_gather",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route all_gather (all_gather_kernel_impl bitcode
+        entry): y = concat of every rank's x along dim 1, token-major
+        (y[t, r*n + j] = rank r's x[t, j]).
+
+        shmem_buf is the caller-allocated symmetric staging workspace.
+        The kernel stages x's bytes at the buffer base and keeps its sync
+        flags at byte offset 99 MiB (vendor AG_MB_SIZE layout), so the
+        buffer must be at least 100 MiB and x itself at most 99 MiB --
+        a larger x overruns the flag area and the flag waits can hang.
+        shmem_buf's dtype is irrelevant (byte-level staging); x and y must
+        share one dtype and, with shmem_buf, be contiguous (the kernel
+        counts bytes off x and copies linearly). The same shmem_buf cannot
+        be reused by another collective in this graph. One tile
+        per rank (tilecnt = rank_size), tile i gathers rank i. The ios
+        slot 1 (allgather_ranks) is a vendor ABI shape-carrier the kernel
+        never reads; it is allocated here.
+        """
+        del layer_id
+        if rank is None:
+            rank = self._rank
+        if rank_size is None:
+            rank_size = self._world_size
+        assert x.ndim == 2 and y.ndim == 2
+        assert y.shape[0] == x.shape[0]
+        assert y.shape[1] == x.shape[1] * rank_size
+        assert x.dtype == y.dtype, (
+            f"all_gather requires matching x/y dtypes, got {x.dtype} vs "
+            f"{y.dtype}: the kernel computes byte counts off x and copies "
+            f"linearly, so a dtype mismatch overruns or scrambles y")
+        assert x.is_contiguous() and y.is_contiguous() and \
+            shmem_buf.is_contiguous(), (
+                "all_gather requires contiguous x, y and shmem_buf: the "
+                "kernel copies bytes linearly")
+        assert shmem_buf.numel() * shmem_buf.element_size() >= \
+            100 * 1024 * 1024, (
+                "all_gather shmem_buf needs >= 100 MiB: the kernel stages "
+                "one rank's data at the base and keeps sync flags at the "
+                "99 MiB offset (vendor AG_MB_SIZE layout)")
+        assert x.numel() * x.element_size() <= 99 * 1024 * 1024, (
+            "all_gather x must be <= 99 MiB: the kernel stages x at the "
+            "shmem_buf base, so a larger x overruns the sync flags at the "
+            "99 MiB offset and the flag waits can hang")
+        _assert_same_npu("ascendc_all_gather", [x, y, shmem_buf])
+        self._claim_comm_workspace(shmem_buf, "all_gather shmem_buf")
+        allgather_ranks = torch.empty(
+            rank_size, dtype=torch.bfloat16, device=x.device)
+        attrs = {"rank": int(rank), "rank_size": int(rank_size)}
+        # Make-time ext call for early validation only: the contract has no
+        # TILE_ROWS member to pin (the tile axis is the rank index).
+        self._ascendc_tiling(
+            "all_gather", [x, allgather_ranks], [y], attrs=attrs)
+        return self._register_op(
+            "ascendc_all_gather", [[x, allgather_ranks], [y, shmem_buf]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
+
+    def make_ascendc_all_reduce(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        stage_shmem: torch.Tensor,
+        sync_shmem: torch.Tensor,
+        rank: Optional[int] = None,
+        rank_size: Optional[int] = None,
+        layer_id: int = 0,
+        op_name: str = "ascendc_all_reduce",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route all_reduce (allreduce_kernel_impl bitcode entry,
+        A5 oneshot): y = sum of every rank's x, bf16 only (the vendor
+        kernel instantiates allreduce_one<bfloat16_t>).
+
+        stage_shmem is the caller-allocated symmetric staging buffer (one
+        full x copy; shape/dtype like x). sync_shmem is the symmetric
+        flag/epoch area ([>= 256] int32 = vendor 2 * kMaxRank *
+        kFlagStride; rank_size is capped at kMaxRank = 8). One tile per
+        chunk (tilecnt = rank_size), tile i reduces its row-split slice.
+        Neither workspace can be reused by another collective in this
+        graph.
+        """
+        del layer_id
+        if rank is None:
+            rank = self._rank
+        if rank_size is None:
+            rank_size = self._world_size
+        assert x.ndim == 2 and y.shape == x.shape
+        assert x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16
+        assert stage_shmem.shape == x.shape and \
+            stage_shmem.dtype == torch.bfloat16
+        assert sync_shmem.dtype == torch.int32 and sync_shmem.numel() >= 256
+        assert 1 <= rank_size <= 8, (
+            "all_reduce rank_size must be in [1, 8]: the sync flag layout "
+            "is sized for the vendor kMaxRank=8")
+        assert 0 <= rank < rank_size, (
+            f"all_reduce rank {rank} out of range [0, {rank_size})")
+        assert x.is_contiguous() and y.is_contiguous() and \
+            stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), (
+                "all_reduce requires contiguous x, y, stage_shmem and "
+                "sync_shmem: the kernel stages and signals linearly")
+        _assert_same_npu(
+            "ascendc_all_reduce", [x, y, stage_shmem, sync_shmem])
+        self._claim_comm_workspace(stage_shmem, "all_reduce stage_shmem")
+        self._claim_comm_workspace(sync_shmem, "all_reduce sync_shmem")
+        attrs = {"rank": int(rank), "rank_size": int(rank_size)}
+        # Make-time ext call for early validation only: the contract has no
+        # TILE_ROWS member to pin (the tile axis is the chunk index).
+        self._ascendc_tiling("all_reduce", [x], [y], attrs=attrs)
+        return self._register_op(
+            "ascendc_all_reduce", [[x], [y, stage_shmem, sync_shmem]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
 
     def make_ascendc_layer_norm_v4_a5(
         self,
@@ -4091,13 +4236,28 @@ class ModelBuilder:
     def make_barrier_all_intra_node(self, *args, **kwargs):
         return self._unsupported("barrier_all_intra_node")
 
-    def make_allreduce(self, input, output, layer_id: int = 0,
-                       block_size: int = 1024) -> int:
-        """Sum ``input`` across all ranks into ``output`` (pull variant).
+    def make_allreduce(self, input, output, stage_shmem, sync_shmem,
+                       layer_id: int = 0, block_size: int = 1024) -> int:
+        """Sum ``input`` across all ranks into ``output`` (parallel-push
+        variant with the vendor-style flag/epoch protocol; every tile
+        pushes its own window, so no designated pusher core).
 
-        ``input`` must be a symmetric-memory tensor (``aclshmem_create_tensor``);
-        ``output`` is a regular local tensor. Same shape and dtype (bfloat16 --
-        the kernel casts io to ``tl.bfloat16``) on every rank.
+        ``input`` is any regular local bf16 tensor -- ``putmem_signal``
+        pushes each tile's window to every card, so no symmetric
+        placement is required. ``stage_shmem`` is a symmetric bf16 tensor
+        of at least ``world_size * numel(input)`` elements: every card
+        ends up holding every rank's copy (the price of a remote-free
+        reduce). ``sync_shmem`` is a symmetric int32 flag area of at
+        least ``(world_size + tilecnt) * 16`` words, where
+        ``tilecnt = ceil(numel / TILE_N)``: the head slots are per-rank
+        ADD counters (never reset; value after round k is k * tilecnt)
+        and the tail slots are per-tile generation epochs. Rounds must
+        be serialized by the caller (host barrier between run() calls),
+        as the vendor harness does. ``sync_shmem`` must be zeroed before
+        the first launch on every rank: the kernel derives each round's
+        wait target from the persisted epochs, so garbage lets the wait
+        pass early (reading a half-written stage) or hang forever --
+        zero at allocation and synchronize before any rank's first run.
         """
         del layer_id
         assert input.shape == output.shape, f"allreduce io shape mismatch: {input.shape} vs {output.shape}"
@@ -4106,9 +4266,29 @@ class ModelBuilder:
             f"vendor all_reduce uses bfloat16), got input={input.dtype} "
             f"output={output.dtype}")
         assert self._world_size >= 1
+        n = input.numel()
+        tilecnt = (n + int(block_size) - 1) // int(block_size)
+        assert stage_shmem.dtype == torch.bfloat16, (
+            f"stage_shmem must be bf16, got {stage_shmem.dtype}")
+        assert stage_shmem.numel() >= self._world_size * n, (
+            f"stage_shmem needs >= world_size * numel = "
+            f"{self._world_size * n} elements, got {stage_shmem.numel()}")
+        assert sync_shmem.dtype == torch.int32, (
+            f"sync_shmem must be int32, got {sync_shmem.dtype}")
+        assert sync_shmem.numel() >= (self._world_size + tilecnt) * 16, (
+            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
+            f"{(self._world_size + tilecnt) * 16} words, "
+            f"got {sync_shmem.numel()}")
+        assert input.is_contiguous() and output.is_contiguous() and \
+            stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), \
+            "allreduce requires contiguous input, output, stage_shmem and sync_shmem"
+        _assert_same_npu(
+            "allreduce", [input, output, stage_shmem, sync_shmem])
+        self._claim_comm_workspace(stage_shmem, "allreduce stage_shmem")
+        self._claim_comm_workspace(sync_shmem, "allreduce sync_shmem")
         return self._register_op(
             "allreduce",
-            [[input], [output]],
+            [[input, stage_shmem, sync_shmem], [output]],
             tiling_fields={"TILE_N": int(block_size)},
             extra_params={"world_size": self._world_size},
         )
