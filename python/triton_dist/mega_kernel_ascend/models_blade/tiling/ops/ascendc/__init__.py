@@ -48,6 +48,8 @@ from . import ascendc_grouped_matmul_gateup_swiglu_w4a8
 from . import ascendc_matmul_rope
 from . import ascendc_kv_quant_sparse_flash_attention as ascendc_kvfa
 from . import ascendc_quant_lightning_indexer
+from . import ascendc_all_gather
+from . import ascendc_all_reduce
 
 # Catalog contract (tiling/catalog.py): every plugin module discovered by
 # ops.discover_modules must export TILING_SPECS as a tuple. This package is
@@ -84,6 +86,8 @@ TILING_SPECS = (
     + ascendc_matmul_rope.TILING_SPECS
     + ascendc_kvfa.TILING_SPECS
     + ascendc_quant_lightning_indexer.TILING_SPECS
+    + ascendc_all_gather.TILING_SPECS
+    + ascendc_all_reduce.TILING_SPECS
 )
 
 __all__ = ["load_op_tiling_ext", "make_ctx", "TILING_SPECS"]

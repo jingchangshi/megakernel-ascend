@@ -97,8 +97,13 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Map a tile id to its flattened column window."""
-        del role, index
+        """x and the output use the tile's flattened column window (the
+        tile pushes exactly that slice of x and writes the same slice of
+        y); the symmetric stage/sync media are whole-tensor (every tile
+        of every rank reads and cross-rank pushes write them)."""
+        if role == "input" and index != 0:
+            del resolved, tile_id
+            return TileFootprint.whole(tensor)
         n = int(resolved.runtime.args["N"])
         tile_n = int(resolved.runtime.args["TILE_N"])
         shape = tuple(int(x) for x in tensor.shape)

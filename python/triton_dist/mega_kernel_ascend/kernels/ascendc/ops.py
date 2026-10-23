@@ -18,6 +18,8 @@ from .device import (
     abs,
     add,
     add_rms_norm,
+    all_gather,
+    all_reduce,
     dynamic_mx_quant,
     dynamic_quant_v2,
     gather_v2,
@@ -178,6 +180,20 @@ def ascendc_moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt):
     with al.scope(core_mode="vector"):
         moe_finalize_routing_v2(ios.to(tl.uint64), args.to(tl.uint64),
                                 tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_all_gather_compute(ios, args, tileid, tilecnt):
+    """Dispatch rank tileid's gather to the AscendC all_gather_kernel_impl."""
+    with al.scope(core_mode="vector"):
+        all_gather(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_all_reduce_compute(ios, args, tileid, tilecnt):
+    """Dispatch chunk tileid's oneshot reduce to the AscendC allreduce_kernel_impl."""
+    with al.scope(core_mode="vector"):
+        all_reduce(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
 
 
 @triton.jit

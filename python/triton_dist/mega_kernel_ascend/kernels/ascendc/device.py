@@ -20,6 +20,8 @@ CORE_TYPE = {
     "dtile_ascendc_abs": "vector",
     "dtile_ascendc_add": "vector",
     "dtile_ascendc_add_rms_norm": "vector",
+    "dtile_ascendc_all_gather": "vector",
+    "dtile_ascendc_all_reduce": "vector",
     "dtile_ascendc_dynamic_mx_quant": "vector",
     "dtile_ascendc_dynamic_quant_v2": "vector",
     "dtile_ascendc_gather_v2": "vector",
@@ -149,6 +151,8 @@ moe_init_routing_v3 = _extern_op("dtile_ascendc_moe_init_routing_v3")
 rms_norm_dynamic_mxfp8 = _extern_op("dtile_ascendc_rms_norm_dynamic_mxfp8")
 rms_norm_rope_scatter = _extern_op("dtile_ascendc_rms_norm_rope_scatter")
 moe_finalize_routing_v2 = _extern_op("dtile_ascendc_moe_finalize_routing_v2")
+all_gather = _extern_op("dtile_ascendc_all_gather")
+all_reduce = _extern_op("dtile_ascendc_all_reduce")
 
 
 matmul_mxfp8 = _extern_op("dtile_ascendc_matmul_mxfp8")
@@ -183,6 +187,8 @@ __all__ = [
     "rms_norm_dynamic_mxfp8",
     "rms_norm_rope_scatter",
     "moe_finalize_routing_v2",
+    "all_gather",
+    "all_reduce",
     "matmul_mxfp8",
     "matmulA5",
     "matmul_lmheadA5",

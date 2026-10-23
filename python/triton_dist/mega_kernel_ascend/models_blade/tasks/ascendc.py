@@ -26,6 +26,8 @@ from ...kernels.ascendc import (
     ascendc_scatter_update_compute,
     ascendc_swiglu_forward_2d_compute,
     ascendc_swiglu_group_quant_compute,
+    ascendc_all_gather_compute,
+    ascendc_all_reduce_compute,
 )
 
 
@@ -76,6 +78,10 @@ _WAVE1_OPS = (
     ("ascendc_moe_finalize_routing_v2", "moe_finalize_routing_v2",
      ascendc_moe_finalize_routing_v2_compute,
      "ascendc_moe_finalize_routing_v2.rows"),
+    ("ascendc_all_gather", "all_gather", ascendc_all_gather_compute,
+     "ascendc_all_gather.rows"),
+    ("ascendc_all_reduce", "all_reduce", ascendc_all_reduce_compute,
+     "ascendc_all_reduce.rows"),
 )
 
 for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS:

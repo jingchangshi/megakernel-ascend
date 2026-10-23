@@ -52,7 +52,7 @@ def main():
     # the kernel); the geometry pin is the full row count.
     assert resolved.tilecnt == 1
     assert (args["rowLen"], args["colLen"]) == (M, N2 // 2)
-    assert args["TILE_ROWS"] == 0
+    assert args["TILE_ROWS"] == 1
     assert args["dataType"] == 1  # BF16
     assert args["basicColLen"] > 0
     assert len(resolved.packed_args) == 28

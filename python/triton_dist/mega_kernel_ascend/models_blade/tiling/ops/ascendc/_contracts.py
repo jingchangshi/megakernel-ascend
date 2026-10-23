@@ -469,3 +469,37 @@ def ascendc_quant_lightning_indexer_contract() -> TilingContract:
 ascendc_matmul_lmheadA5_contract = ascendc_matmulA5_contract
 ascendc_matmulA5_f32_bf16_contract = ascendc_matmulA5_contract
 ascendc_matmulA5_fp8_transB_contract = ascendc_matmulA5_contract
+
+
+def ascendc_all_gather_contract() -> TilingContract:
+    """all_gather_kernel_impl ABI: AllGatherTilingData (4 x uint32, 16 B).
+
+    Field order matches the vendor header (all_gather/register/op_host/
+    allgather_tiling.h); len = BYTES of one rank's data. The tile axis is
+    the rank index (tilecnt = rankSize), so TILE_ROWS is a scheduling
+    geometry field but not a packed member.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("len", "rank", "rankSize", "numTokens"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+
+def ascendc_all_reduce_contract() -> TilingContract:
+    """allreduce_kernel_impl (A5 oneshot) ABI: AllReduceTilingData
+    (4 x uint32, 16 B).
+
+    A5 branch only: the A3 header variant drops rowSize (12 B); the ext
+    and the device bitcode must both bake ENABLE_PLATFORM_A5. len counts
+    ELEMENTS (bf16-only kernel). The tile axis is the chunk index
+    (tilecnt = rankSize), so TILE_ROWS is a scheduling geometry field but
+    not a packed member.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("len", "rowSize", "rank", "rankSize"),
+        ),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
