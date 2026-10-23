@@ -67,6 +67,8 @@ set(_ascendc_vec_ops
     rms_norm_dynamic_mxfp8
     rms_norm_rope_scatter
     moe_finalize_routing_v2
+    all_gather
+    all_reduce
 )
 set(_ascendc_cube_ops
     matmulA5
