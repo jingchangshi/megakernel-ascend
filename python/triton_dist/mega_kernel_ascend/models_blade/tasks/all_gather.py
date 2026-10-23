@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Blade registration for multi-rank UDMA all_gather."""
+"""Blade registration for column-concat all_gather over symmetric memory."""
 
 import torch
 
@@ -23,9 +23,8 @@ def codegen_all_gather(task: OpTask) -> str:
         "\nall_gather_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
-        f"RANK={int(extra['rank'])}, WORLD_SIZE={int(extra['world_size'])}, "
-        f"DATA_DTYPE={_data_dtype(local)}, "
-        f"ELEM_BYTES={local.element_size()})\n"
+        f"WORLD_SIZE={int(extra['world_size'])}, "
+        f"DATA_DTYPE={_data_dtype(local)})\n"
     )
 
 
@@ -35,5 +34,5 @@ registry.register_op(
     codegen_func=codegen_all_gather,
     wire_op_name="all_gather",
     tiling_spec_key="all_gather.rows",
-    io_policy=OpIOPolicy(external=True, weight_input_indices=frozenset({1})),
+    io_policy=OpIOPolicy(external=True),
 )
