@@ -48,7 +48,8 @@ zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_
 registry.register_op(op_type="add", compute=add_compute,
                      codegen_func=codegen_add, wire_op_name="Add",
                      tiling_spec_key="add.rows",
-                     io_policy=OpIOPolicy(external=True))
+                     io_policy=OpIOPolicy(external=True),
+                     compiler_options={"num_stages": 1})
 
 registry.register_op(op_type="add_1d", compute=add_1d_compute,
                      codegen_func=codegen_add_1d, wire_op_name="Add",
