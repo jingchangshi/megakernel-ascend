@@ -1,23 +1,29 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+"""UDMA allgather-gemm with triton_dist autotune.
+
+Sibling of ``allgather-gemm-udma.py``. The kernel is unchanged; this
+entry point searches GEMM tiles, comm tiles, and buffer_num.
+"""
+
+import json
+import math
 import os
-import torch_npu
+
+import shmem as ash
 import torch
+import torch_npu  # noqa: F401
 import torch.distributed as dist
 import triton
 import triton.language as tl
 import triton_dist.language as dl
+import triton_dist.tune
 from triton.backends.ascend.driver import NPUUtils
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
-from triton_dist.language.extra.ascend.algorithm import (
-    gemm_swizzle2d_Nz,
-)
-
-import shmem as ash
+from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d_Nz
 
 g_ash_size = 8 * 1024 * 1024 * 1024
-g_malloc_size = 8 * 1024 * 1024
 
 
 def _get_ash_ip_port():
@@ -28,12 +34,39 @@ def _get_ash_ip_port():
 
 G_IP_PORT = _get_ash_ip_port()
 
-# ANSI color codes
 GREEN = "\033[92m"
 RED = "\033[91m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
-CYAN = "\033[96m"
+
+TUNE_CONFIG_SPACE = [
+    {
+        "BLOCK_SIZE_M": bm,
+        "BLOCK_SIZE_N": bn,
+        "BLOCK_SIZE_K": bk,
+        "COMM_BLOCK_SIZE_M": cm,
+        "COMM_BLOCK_SIZE_K": bk,
+        "buffer_num": bn_buf,
+        "pvalue": 4,
+    }
+    for bm in [64, 128]
+    for bn in [128, 256]
+    for bk in [128, 256]
+    for cm in [16, 20, 32]
+    for bn_buf in [2, 4]
+]
+TUNE_SPACE_VERSION = "allgather-gemm-udma-autotune-v1"
+
+# Tutorial defaults from allgather-gemm-udma.py (M=N=K=4096).
+_TUTORIAL_CONFIG = {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 256,
+    "BLOCK_SIZE_K": 256,
+    "COMM_BLOCK_SIZE_M": 20,
+    "COMM_BLOCK_SIZE_K": 256,
+    "buffer_num": 2,
+    "pvalue": 4,
+}
 
 
 @triton.jit
@@ -259,6 +292,76 @@ def allgather_gemm(
     )
 
 
+def _autotune_key(A, B, C, peer_mem, rank, rank_size):
+    return (TUNE_SPACE_VERSION, tuple(A.shape), tuple(B.shape), rank_size)
+
+
+def _prune(config, A, B, *args, **kwargs):
+    M, K = A.shape
+    N = B.shape[1]
+    bm = config["BLOCK_SIZE_M"]
+    bn = config["BLOCK_SIZE_N"]
+    bk = config["BLOCK_SIZE_K"]
+    cm = config["COMM_BLOCK_SIZE_M"]
+    ck = config["COMM_BLOCK_SIZE_K"]
+    bn_buf = config["buffer_num"]
+    pv = config["pvalue"]
+    # Keep the tutorial's working 128x256x256 / comm 20x256 tile.
+    if config == _TUTORIAL_CONFIG:
+        return True
+    num_loops_m = math.ceil(M / (bm * pv))
+    if bn_buf > num_loops_m:
+        return False
+    if cm > bm * pv or ck > bk:
+        return False
+    if bm > M or bn > N or bk > K:
+        return False
+    # Ascend950 vector UB is 2031616 bits. BiShengIR double-buffers the tile
+    # (hivm.multi_buffer = 2).
+    ub_bytes = 2031616 // 8
+    if cm * ck * A.element_size() * 2 > ub_bytes:
+        return False
+    return True
+
+
+@triton_dist.tune.autotune(
+    config_space=TUNE_CONFIG_SPACE,
+    key_fn=_autotune_key,
+    prune_fn=_prune,
+)
+def _function_autotuned_allgather_gemm(
+    A,
+    B,
+    C,
+    peer_mem,
+    rank,
+    rank_size,
+    buffer_num=2,
+    pvalue=4,
+    BLOCK_SIZE_M=128,
+    BLOCK_SIZE_N=256,
+    BLOCK_SIZE_K=256,
+    COMM_BLOCK_SIZE_M=20,
+    COMM_BLOCK_SIZE_K=256,
+):
+    dist.barrier()
+    allgather_gemm(
+        A,
+        B,
+        C,
+        peer_mem,
+        rank,
+        rank_size,
+        buffer_num,
+        pvalue,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        BLOCK_SIZE_K,
+        COMM_BLOCK_SIZE_M,
+        COMM_BLOCK_SIZE_K,
+    )
+
+
 def torch_allgather_gemm(A_local, B, world_size):
     """
     torch allgather gemm using torch.distributed.all_gather
@@ -334,17 +437,19 @@ def shmem_init(pe, world_size):
         raise ValueError("[ERROR] aclshmem_init failed")
 
 
-def run_test_case(M, N, K, pe, world_size, dtype):
-    buffer_num = 2
-    BLOCK_SIZE_M = min(128, M)
-    BLOCK_SIZE_N = min(256, N)
-    BLOCK_SIZE_K = min(256, K)
-    COMM_BLOCK_SIZE_M = 20
-    COMM_BLOCK_SIZE_K = BLOCK_SIZE_K
-    pvalue = 4
-    # Calculate peer_mem size based on world_size
-    peer_mem_size = (
-        BLOCK_SIZE_M * pvalue * world_size * buffer_num * max(K, BLOCK_SIZE_K)
+def _peer_mem_elems(config, world_size, K):
+    return (
+        config["BLOCK_SIZE_M"]
+        * config["pvalue"]
+        * world_size
+        * config["buffer_num"]
+        * max(K, config["BLOCK_SIZE_K"])
+    )
+
+
+def run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest):
+    peer_mem_size = max(
+        _peer_mem_elems(config, world_size, K) for config in TUNE_CONFIG_SPACE
     )
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
@@ -359,40 +464,85 @@ def run_test_case(M, N, K, pe, world_size, dtype):
 
     # Compute golden reference using torch.distributed.all_gather
     C_golden = torch_allgather_gemm(A_local, B, world_size)
-    allgather_gemm(
+    _function_autotuned_allgather_gemm(
         A_local,
         B,
         C,
         peer_mem,
         pe,
         world_size,
-        buffer_num,
-        pvalue,
-        BLOCK_SIZE_M,
-        BLOCK_SIZE_N,
-        BLOCK_SIZE_K,
-        COMM_BLOCK_SIZE_M,
-        COMM_BLOCK_SIZE_K,
+        autotune=True,
+        autotune_pg=process_group,
     )
-    # Run the distributed kernel with local A
+    torch.npu.synchronize()
     allgather_gemm_check_accuracy(C_golden, C, pe, world_size, M, K, N)
+
+    key = _autotune_key(A_local, B, C, peer_mem, pe, world_size)
+    best = _function_autotuned_allgather_gemm.best_configs.get(key)
+    if pe == 0 and best is not None:
+        record = {
+            "M": M,
+            "K": K,
+            "N": N,
+            "BLOCK_SIZE_M": best["BLOCK_SIZE_M"],
+            "BLOCK_SIZE_N": best["BLOCK_SIZE_N"],
+            "BLOCK_SIZE_K": best["BLOCK_SIZE_K"],
+            "COMM_BLOCK_SIZE_M": best["COMM_BLOCK_SIZE_M"],
+            "COMM_BLOCK_SIZE_K": best["COMM_BLOCK_SIZE_K"],
+            "buffer_num": best["buffer_num"],
+            "pvalue": best["pvalue"],
+        }
+        manifest.append(record)
+        print(f"  [TUNE] {record}", flush=True)
+
     ash.aclshmem_free_tensor(peer_mem)
     dist.barrier()
+
+
+def run_test_distributed():
+    pe = dist.get_rank()
+    world_size = dist.get_world_size()
+    process_group = dist.new_group(ranks=list(range(world_size)))
+    dtype = torch.float16
+    test_cases = [(4096, 4096, 4096)]
+    manifest_path = os.environ.get(
+        "ALLGATHER_GEMM_MANIFEST",
+        "allgather_gemm_udma_autotune_manifest.json",
+    )
+    manifest = []
+
+    shmem_init(pe, world_size)
+    if pe == 0:
+        print(
+            f"{BOLD}[START]{RESET} Autotune allgather-gemm UDMA "
+            f"({len(test_cases)} cases) on world_size={world_size}...",
+            flush=True,
+        )
+    try:
+        for case_idx, (M, N, K) in enumerate(test_cases):
+            dist.barrier()
+            if pe == 0:
+                print(
+                    f"\n{BOLD}Test Case {case_idx + 1}/{len(test_cases)}:{RESET} "
+                    f"M={M}, N={N}, K={K}",
+                    flush=True,
+                )
+            run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest)
+        if pe == 0 and manifest_path:
+            with open(manifest_path, "w") as file:
+                json.dump({"configs": manifest}, file, indent=2)
+            print(f"[MANIFEST] wrote {manifest_path}")
+    finally:
+        _ = ash.aclshmem_finalize()
 
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_pe)
     dist.init_process_group(backend="hccl", rank=local_pe)
-    dtype = torch.float16
     world_size = dist.get_world_size()
-    buffer_num = 2
-    # Read test cases from CSV
-    shmem_init(local_pe, world_size)
-    ncore = NPUUtils().get_aicore_num()
-    M, N, K = [4096, 4096, 4096]
-    run_test_case(M, N, K, local_pe, world_size, dtype)
-
-    _ = ash.aclshmem_finalize()
+    print(f"[INFO] Rank {local_pe} of {world_size} initialized")
+    dist.barrier()
+    run_test_distributed()
     if local_pe == 0:
-        print(f"[INFO] Test passed successfully for {world_size} ranks!")
+        print(f"\n{GREEN}[SUCCESS]{RESET} Allgather-gemm UDMA autotune verified.")
