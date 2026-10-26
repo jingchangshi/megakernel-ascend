@@ -14,14 +14,19 @@ from typing import Dict, List, Mapping, Union
 
 from .registry import registry
 from .task_base import OpTask
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..models_blade.exports import PrebuiltCall
 
 # op_id (Graph node index) -> OpTask, the blade counterpart of the task list
 # ``mega_triton_kernel.core.code_generator.generate_code`` walks.
 OpTable = Mapping[int, OpTask]
 
 _DISPATCH_PLACEHOLDER = "{dispatch_code}"
+_SYNC_PLACEHOLDER = "{post_dispatch_sync}"
 
-_MEGA_KERNEL_TEMPLATE = '''
+_MEGA_KERNEL_TEMPLATE = """
 import triton
 import triton_dist
 import triton.language as tl
@@ -96,7 +101,7 @@ def kernel(ctxData):
 
                 # === notify wrapper for A3 ===
                 # lctx.release_tile(scoreboard, tile_id)
-                tl.debug_barrier()
+                {post_dispatch_sync}
 
                 al.set_cond(last_cond + 1)
                 last_cond = last_cond + 1
@@ -104,7 +109,7 @@ def kernel(ctxData):
     # === 5. Quit ===
     lctx.set_lastInfo(ctx.opcontext_ref(0).addr())
     lctx.quit()
-'''
+"""
 
 
 def _placeholder_indent(template: str, placeholder: str = _DISPATCH_PLACEHOLDER) -> str:
@@ -168,8 +173,32 @@ def _dispatch_guard(ids: List[int]) -> str:
     return " | ".join(f"(op_id == {op_id})" for op_id in ids)
 
 
-def _generate_dispatch_code(op_table: Dict[int, OpTask]) -> str:
+def _generate_post_dispatch_sync(
+    op_table: OpTable, exported_calls: Mapping[int, PrebuiltCall] | None
+) -> str:
+    # Drain every task's local pipelines;
+    pipe_all = "tl.debug_barrier()"
+    # if we have at least one mix op, then we need to join cube and vec
+    # before fetching next task
+    mixed_ids = [op_id for op_id in sorted(op_table)
+                 if exported_calls and op_id in exported_calls
+                 and exported_calls[op_id].function.mode == "mix"]
+    if not mixed_ids:
+        return pipe_all
+    return f"""{pipe_all}
+if {_dispatch_guard(mixed_ids)}:
+    with al.scope(core_mode="vector"):
+        al.sync_block_set("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+        al.sync_block_wait("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+    with al.scope(core_mode="cube"):
+        al.sync_block_wait("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+        al.sync_block_set("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)"""
+
+
+def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
     """Merge nodes with identical branch bodies, then bound AST depth.
+
+    ``exported_calls`` maps op IDs to PrebuiltCall objects, emitted as external calls.
 
     op_id is the graph node index, so one op type used N times yields N
     branches -- and Triton reprocesses every branch, identical or not. When
@@ -189,7 +218,15 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask]) -> str:
     """
     groups: Dict[str, List[int]] = {}
     for op_id in sorted(op_table):
-        body = _generate_for_each_task(op_table[op_id])
+        task = op_table[op_id]
+        if exported_calls is not None and op_id in exported_calls:
+            call = exported_calls[op_id]
+            body = (
+                f"dl.ascend.extern_call_prebuilt_ta(_export_{call.function.symbol}, "
+                f"[ios, args, tileid, tilecnt], bind_sub_block={call.bind_sub_block})"
+            )
+        else:
+            body = _generate_for_each_task(task)
         groups.setdefault(body, []).append(op_id)
     parts = sorted(groups.items(), key=lambda item: item[1][0])
     contiguous = all(ids[-1] - ids[0] + 1 == len(ids) for _, ids in parts)
@@ -213,17 +250,21 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask]) -> str:
     return textwrap.indent(emit(parts), indent)
 
 
-def make_mega_kernel_src(op_table: Union[OpTable, list]) -> str:
+def make_mega_kernel_src(op_table: Union[OpTable, list], *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
     """Generate megakernel source from ``op_id`` (Graph node index) -> OpTask.
-
-    Compute symbols come from ``kernels import *``; only dispatch is filled in.
     """
     table = _normalize_op_table(op_table)
     indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
     # Replace the whole placeholder line so multi-line dispatch keeps one indent source.
-    return _MEGA_KERNEL_TEMPLATE.replace(
+    source = _MEGA_KERNEL_TEMPLATE.replace(
         f"{indent}{_DISPATCH_PLACEHOLDER}",
-        _generate_dispatch_code(table),
+        _generate_dispatch_code(table, exported_calls),
+        1,
+    )
+    indent = _placeholder_indent(source, _SYNC_PLACEHOLDER)
+    return source.replace(
+        f"{indent}{_SYNC_PLACEHOLDER}",
+        textwrap.indent(_generate_post_dispatch_sync(table, exported_calls), indent),
         1,
     )
 
@@ -231,6 +272,6 @@ def make_mega_kernel_src(op_table: Union[OpTable, list]) -> str:
 class CodeGenerator:
     """Builds Blade megakernel Triton source from a compute op table."""
 
-    def generate_code(self, op_table: Union[OpTable, list]) -> str:
+    def generate_code(self, op_table: Union[OpTable, list], *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
         """Generate megakernel source from registered compute mapping."""
-        return make_mega_kernel_src(op_table)
+        return make_mega_kernel_src(op_table, exported_calls=exported_calls)

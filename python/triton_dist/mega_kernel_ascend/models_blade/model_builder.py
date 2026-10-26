@@ -3,8 +3,10 @@
 # Blade ModelBuilder: make_* → compile() → run() without scoreboard tasks.
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace as _dataclass_replace
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 import logging
 import math
 import os
@@ -55,6 +57,9 @@ from .tiling.selector import (
     default_intended_block_dim, generate_candidates, normalize_configs,
     resolve_request, resolve_selection,
 )
+
+if TYPE_CHECKING:
+    from .exports import PrebuiltCall
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -5607,7 +5612,15 @@ class ModelBuilder:
         _LOGGER.info("compacted dispatch ids: %d ops -> %d distinct branches",
                      len(permutation), len(ordered))
 
-    def compile(self) -> str:
+    def export_ops(self, manifest, *, options=None):
+        """
+        Resolve op_tables, and write a CMake export manifest for them"""
+        from .exports import write_manifest
+        self._compact_dispatch_ids()
+        self._finalize_plan()
+        return write_manifest(self._op_table, manifest, options=options)
+
+    def compile(self, *, export_dir=None) -> str:
         """Generate + compile ONE megakernel; returns the generated source.
 
         Returning the source matches the scoreboard builder's call sites, which
@@ -5618,45 +5631,20 @@ class ModelBuilder:
         # them: it relabels ids, and every id consumer below runs after it.
         self._compact_dispatch_ids()
         self._finalize_plan()
-        # 1. Generate + compile ONE megakernel
+        export_dir = export_dir or os.environ.get("TRITON_ASCEND_EXPORT_DIR")
+        exported_calls = {}
+        if export_dir:
+            from .exports import load_exported_calls
+            exported_calls = load_exported_calls(self._op_table, export_dir)
+
         # OpTask also carries consumer-entry cache maintenance ranges.
-        self._dsl_src = self._code_generator.generate_code(self._op_table)
-        with tempfile.NamedTemporaryFile(suffix='.py', delete=False) as tmp:
-            tmp.write(self._dsl_src.encode('utf-8'))
-            tmp_path = tmp.name
-
-        try:
-            module_name = os.path.basename(tmp_path)[:-3]
-            spec = importlib.util.spec_from_file_location(module_name, tmp_path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-
-            # Computes already arrive via ``kernels import *``; bind them again
-            # from the registry so a compute registered outside that package
-            # still resolves.
-            for task in self._op_table.values():
-                compute = registry.get_compute(task.op_type)
-                setattr(module, compute.__name__, compute)
-
-            kernel = module.kernel
-            sig = {"ctxData": "i64"}
-            compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
-            compiled = triton.compile(ASTSource(fn=kernel, signature=sig),
-                                      target=mega_target(),
-                                      options=compile_options)
-        finally:
-            # The generated DSL is already returned as a string and lives on in
-            # ``self._dsl_src``; the file existed only so importlib could load
-            # it.  Keeping it means every compile leaves a .py in the temp dir,
-            # including the failing ones.  BLADE_KEEP_GENERATED_SRC=1 keeps it
-            # when a traceback needs to point at real line numbers.
-            if os.environ.get("BLADE_KEEP_GENERATED_SRC") == "1":
-                print(f"[DEBUG] generated megakernel source: {tmp_path}")
-            else:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+        self._dsl_src = self._code_generator.generate_code(self._op_table, exported_calls=exported_calls)
+        compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
+        if export_dir:
+            compile_options["mk_export_dir"] = str(export_dir)
+        with self._load_kernel_module(self._dsl_src, exported_calls) as module:
+            compiled = triton.compile(ASTSource(fn=module.kernel, signature={"ctxData": "i64"}),
+                                      target=mega_target(), options=compile_options)
 
         o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
         print(f"[DEBUG] megakernel .o: {o_path}")
@@ -5674,10 +5662,54 @@ class ModelBuilder:
                 "cores this kernel actually uses.",
                 self._mix_mode, self._compiled_mix_mode)
         self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
+        self._compiled_op_kernel_types = {
+            op_id: _BLADE_KERNEL_TYPE[call.function.mode]
+            for op_id, call in exported_calls.items()
+        }
         self._compiled_tiling = self._tiling_signature()
         self._compiled_cache_refresh = self._cache_refresh_signature()
         self._compiled_intended_block_dim = self._intended_block_dim
         return self._dsl_src
+
+    @contextmanager
+    def _load_kernel_module(self, source: str,
+                            exported_calls: Mapping[int, PrebuiltCall]) -> Iterator[ModuleType]:
+        """Load and bind the generated module; keep its source until compilation finishes."""
+        with tempfile.NamedTemporaryFile(suffix='.py', delete=False) as tmp:
+            tmp.write(source.encode('utf-8'))
+            tmp_path = tmp.name
+
+        try:
+            module_name = os.path.basename(tmp_path)[:-3]
+            spec = importlib.util.spec_from_file_location(module_name, tmp_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.__dict__.update({
+                f"_export_{call.function.symbol}": module.tl.constexpr(call.function)
+                for call in exported_calls.values()
+            })
+
+            # Computes already arrive via ``kernels import *``; bind them again
+            # from the registry so a compute registered outside that package
+            # still resolves.
+            for task in self._op_table.values():
+                compute = registry.get_compute(task.op_type)
+                setattr(module, compute.__name__, compute)
+
+            yield module
+        finally:
+            # The generated DSL is already returned as a string and lives on in
+            # ``self._dsl_src``; the file existed only so importlib could load
+            # it.  Keeping it means every compile leaves a .py in the temp dir,
+            # including the failing ones.  BLADE_KEEP_GENERATED_SRC=1 keeps it
+            # when a traceback needs to point at real line numbers.
+            if os.environ.get("BLADE_KEEP_GENERATED_SRC") == "1":
+                print(f"[DEBUG] generated megakernel source: {tmp_path}")
+            else:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def _tiling_signature(self) -> Dict[int, tuple]:
         """Compile signature: only values embedded in generated source."""
@@ -5812,7 +5844,8 @@ class ModelBuilder:
         # op_id == Graph node index == OpGraph op.id, so a list indexed by
         # sorted op_id lines up with bind_op_handles' op_kernel_types[op.id].
         op_kernel_types = [
-            _OP_KERNEL_TYPE.get(self._op_table[op_id].op_type, self._blade_kernel_type)
+            self._compiled_op_kernel_types.get(
+                op_id, _OP_KERNEL_TYPE.get(self._op_table[op_id].op_type, self._blade_kernel_type))
             for op_id in sorted(self._op_table)
         ]
         assert len(op_kernel_types) == len(self._graph._nodes)

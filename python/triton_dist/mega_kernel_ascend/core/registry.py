@@ -8,8 +8,8 @@
 # Registration lives next to each ``codegen_<op>`` in ``models_blade/tasks``.
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable, Dict, FrozenSet, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, FrozenSet, List, Optional
 
 
 @dataclass(frozen=True)
@@ -54,6 +54,7 @@ class OpSpec:
     wire_op_name: Optional[str] = None
     opgraph_omit_attrs: bool = True   # skip exporting this op's attrs to OpGraph
     opgraph_omit_deps: bool = True    # skip exporting its dependency edges
+    compiler_options: Dict[str, Any] = field(default_factory=dict)  # Default compiler options for this op.
 
 
 class Registry:
@@ -66,7 +67,8 @@ class Registry:
     def register_op(self, op_type: str, compute: Callable, codegen_func: Callable,
                     wire_op_name: Optional[str] = None, opgraph_omit_attrs: bool = True,
                     opgraph_omit_deps: bool = True, tiling_spec_key: str = "",
-                    io_policy: Optional[OpIOPolicy] = None) -> OpSpec:
+                    io_policy: Optional[OpIOPolicy] = None,
+                    compiler_options: Optional[Dict[str, Any]] = None) -> OpSpec:
         if op_type in self._op_mapping:
             raise ValueError(f"duplicate blade op registration for op_type={op_type!r}")
         if not isinstance(tiling_spec_key, str) or not tiling_spec_key:
@@ -76,7 +78,8 @@ class Registry:
                       wire_op_name=wire_op_name, opgraph_omit_attrs=opgraph_omit_attrs,
                       opgraph_omit_deps=opgraph_omit_deps,
                       tiling_spec_key=tiling_spec_key,
-                      io_policy=io_policy or OpIOPolicy())
+                      io_policy=io_policy or OpIOPolicy(),
+                      compiler_options=dict(compiler_options or {}))
 
         self._computes[op_type] = compute
         self._codegens[op_type] = codegen_func
