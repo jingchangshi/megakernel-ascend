@@ -60,6 +60,22 @@ from .tiling.selector import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _same_tensor_view(source, target) -> bool:
+    """Require matching coordinates before intersecting footprints of aliased tensors."""
+    if source is target:
+        return True
+    if tuple(source.shape) != tuple(target.shape) or source.dtype != target.dtype:
+        return False
+    source_stride = getattr(source, "stride", None)
+    target_stride = getattr(target, "stride", None)
+    if callable(source_stride):
+        source_stride = source_stride()
+    if callable(target_stride):
+        target_stride = target_stride()
+    return (source_stride is not None and target_stride is not None
+            and tuple(source_stride) == tuple(target_stride))
+
+
 def _assert_same_npu(op_name: str, tensors: Sequence[torch.Tensor]) -> None:
     """Reject host pointers and cross-device tensor registration."""
     devices = tuple(tensor.device for tensor in tensors)
@@ -124,6 +140,7 @@ _OP_KERNEL_TYPE = {
     "add_1d": _BLADE_KERNEL_TYPE["aiv"],
     "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
     "layer_norm_v4": _BLADE_KERNEL_TYPE["aiv"],
+    # Model adapters execute only in vector scope, including in a mixed graph.
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
@@ -286,6 +303,7 @@ class ModelBuilder:
         # id(tensor) -> declaration metadata.
         self._declared: Dict[int, Tuple[str, int, int]] = {}
         self._compiled_tiling: Optional[Dict[int, tuple]] = None
+        self._compiled_cache_refresh: Optional[Dict[int, tuple]] = None
         self._compiled_intended_block_dim: Optional[int] = None
         self._dump_dir: Optional[str] = None
         # peer_mem is written in-place; the graph only tracks output producers.
@@ -400,6 +418,20 @@ class ModelBuilder:
     ) -> None:
         for tensor, name, pool, addr in plan:
             self.declare_tensor(tensor, name, pool_hint=pool, external_addr=addr)
+
+    def set_task_cache_refresh(self, op_id: int, ranges: Sequence[Tuple[int, int]]) -> None:
+        """Refresh IO ranges before this task's compute, on its executing core.
+
+        ``op_id`` is the stable registration ID returned by make_*(), even
+        after compile() compacts dispatch IDs. Each range is an IO slot
+        (inputs followed by outputs) and a byte count on a contiguous tensor.
+        This configures cache visibility; existing graph dependencies still
+        control producer completion and storage reuse.
+        """
+        ordered = self._registration_ordered_ids()
+        if type(op_id) is not int or not 0 <= op_id < len(ordered):
+            raise ValueError(f"cache refresh registration ID out of range: {op_id!r}")
+        self._op_table[ordered[op_id]].set_cache_refresh(ranges)
 
     def _register_op(
         self,
@@ -815,16 +847,15 @@ class ModelBuilder:
     def tile_dependency_gap(self) -> Optional[str]:
         """Which producer/consumer pairs got no tile edges, and why.
 
-        ``_pair_edges()`` drops a pair when one side has no tileid decode for the
-        shared tensor, or when the pair would exceed ``MAX_TILE_EDGE_PAIRS``.
-        Both cases turn a real dependency into "no edge", which is the shape a
-        satisfied dependency also has -- so the omission has to be reported
-        somewhere a caller can see, not only in the debug SVG.
+        ``_pair_edges()`` conservatively connects tiles with unknown footprints.
+        Row-window intersections always use an interval scan. Actual edge
+        counts above TILE_EDGE_WARNING_THRESHOLD warn without dropping edges.
 
         Rebuilds the tile graph so the answer reflects the current model, and
         returns rather than prints so it can be asserted without a device.
-        ``run()`` warns on this today and refuses once
-        ``BLADE_TILING_DISPATCH_READY=1`` says the runtime consumes the graph.
+        Legacy unmodelled diagnostics, if supplied by another graph builder,
+        are returned as text; core pair construction never returns a partial
+        graph because a warning threshold was exceeded.
         """
         if not self._tiling:
             return None
@@ -837,8 +868,7 @@ class ModelBuilder:
             "edges, so nothing distinguishes them from pairs that are genuinely "
             "independent:\n"
             f"{rows}\n"
-            "    Raise MAX_TILE_EDGE_PAIRS, give the tiling spec a tile_footprint, "
-            "or accept that these pairs carry no ordering.")
+            "    Check footprint modeling and graph/runtime dependency support.")
 
     def _decide_from_selection_source(
         self, op_type, tiling_spec, contract, user_tiling, locator,
@@ -4698,13 +4728,9 @@ class ModelBuilder:
         has ``OpTask`` plus a ResolvedTiling -- so the nodes are expanded from
         ``tilecnt`` here, in the same wire format (``TileGraph.h``).
 
-        Edges come from slice intersection: for each tensor an op reads that
-        another op wrote, a consumer tile depends on exactly the producer tiles
-        whose written slice its read slice overlaps.  Both slices are derived
-        from the strategies' own tileid decode, so the graph cannot disagree
-        with the tiling it describes.  Nothing executes on them yet -- the
-        megakernel's ``wait_deps`` wrapper is still commented out -- so this is
-        the representation only.
+        Known compatible footprints use exact slice intersections. Unknown
+        footprints or incompatible alias coordinates retain conservative
+        dependencies. Large edge counts warn without dropping dependencies.
         """
         from triton_dist.mega_triton_kernel.core.tile_graph import TileGraph, TileNode
 
@@ -4717,20 +4743,17 @@ class ModelBuilder:
                                       output_index=0))
         return TileGraph(nodes=nodes, edges=self._tile_edges(node_id))
 
-    # A producer/consumer pair costs one intersection per tile pair.  Past this
-    # the graph stops being something a reader or a wire format can hold -- two
-    # 1024-tile ops alone would be a million edges -- so the pair is skipped and
-    # the omission is reported rather than silently truncated mid-pair.
-    MAX_TILE_EDGE_PAIRS = 400_000
+    # Warn once per op pair when actual edges exceed this count; keep all edges.
+    TILE_EDGE_WARNING_THRESHOLD = 40_000_000
 
     def _tile_footprint(self, op_id, tile_id, tensor, *, role, index):
         """Which slice of ``tensor`` this op's tile touches, or None if unknown.
 
-        None is NOT conservative: _pair_edges drops every tile edge for the
-        op pair sharing this tensor and records the omission (surfaced via
-        tile_dependency_gap()). Specs must therefore return a sound window
+        None denotes unknown coverage; _pair_edges retains conservative
+        producer-consumer edges for it. Specs should return a sound window
         (over-approximation is fine -- overlaps() clamps to the tensor shape)
         or whole-tensor for data-dependent accesses like gather tables.
+        Large edge counts only warn; no dependencies are omitted.
         """
         tiling_spec = self._tiling_specs.get(op_id)
         resolved = self._tiling.get(op_id)
@@ -4763,44 +4786,90 @@ class ModelBuilder:
                 src_op, out_idx = src
                 edges.extend(self._pair_edges(node_id, src_op, out_idx,
                                               op_id, in_idx, tensor,
-                                              EdgeOrigin, TileEdge))
+                                              EdgeOrigin, TileEdge,
+                                              source_tensor=self._graph._nodes[src_op].io_tensors[1][out_idx]))
             for out_idx, tensor in enumerate(outputs):
                 producer[_tensor_key(tensor)] = (op_id, out_idx)
         return edges
 
     def _pair_edges(self, node_id, src_op, out_idx, dst_op, in_idx, tensor,
-                    EdgeOrigin, TileEdge):
+                    EdgeOrigin, TileEdge, *, source_tensor=None):
+        """Intersect compatible view ranges; conservatively order unknown or reshaped accesses."""
         src_tiles = self._tiling[src_op].tilecnt if src_op in self._tiling else 0
         dst_tiles = self._tiling[dst_op].tilecnt if dst_op in self._tiling else 0
         if not src_tiles or not dst_tiles:
             return []
-        if src_tiles * dst_tiles > self.MAX_TILE_EDGE_PAIRS:
-            self._tile_edge_skipped.append(
-                f"op {src_op} -> op {dst_op} ({src_tiles}x{dst_tiles} tile pairs)")
-            return []
         shape = tuple(int(s) for s in tensor.shape)
-        writes = [self._tile_footprint(src_op, t, tensor, role="output", index=out_idx)
-                  for t in range(src_tiles)]
+        # A reshape can share the full buffer while changing its coordinates.
+        # Do not decode the consumer's view as the producer's registered layout.
+        # Until footprints can be compared in byte coordinates, order all source
+        # tiles for such aliases rather than silently dropping required edges.
+        same_view = source_tensor is None or _same_tensor_view(source_tensor, tensor)
+        writes = ([self._tile_footprint(src_op, t, tensor, role="output", index=out_idx)
+                   for t in range(src_tiles)] if same_view else [None] * src_tiles)
         reads = [self._tile_footprint(dst_op, t, tensor, role="input", index=in_idx)
                  for t in range(dst_tiles)]
-        if any(x is None for x in writes) or any(x is None for x in reads):
-            # One side has no tile-id decode for this tensor. A shape-mismatched split
-            # returns None rather than naming the wrong rows.  The honest edge
-            # set is then every pair, which is the same as saying nothing at
-            # all, so record the omission instead of emitting a fully connected
-            # blob that would read as knowledge.  tile_dependency_gap() surfaces
-            # what was recorded here.
-            self._tile_edge_skipped.append(
-                f"op {src_op} -> op {dst_op}: no tileid decode for the shared "
-                f"tensor, dependency not modelled")
-            return []
+
+        # Always scan compatible row windows, regardless of candidate-pair count.
+        # Other layouts retain nested-loop footprint checks below. Both paths count
+        # actual edges and warn once without truncating the dependency graph.
+        def interval(footprint):
+            if not shape or footprint is None or len(footprint.start_indices) != len(shape):
+                return None
+            for dim in range(1, len(shape)):
+                if (footprint.start_indices[dim] != 0 or
+                        footprint.sizes[dim] < shape[dim]):
+                    return None
+            raw_start = int(footprint.start_indices[0])
+            start = max(0, raw_start)
+            end = min(shape[0], raw_start + max(0, int(footprint.sizes[0])))
+            return (start, end) if start < end else None
+
+        source_ranges = [interval(footprint) for footprint in writes]
+        target_ranges = [interval(footprint) for footprint in reads]
+        if all(value is not None for value in source_ranges + target_ranges):
+            ordered_sources = sorted(enumerate(source_ranges), key=lambda item: item[1][0])
+            ordered_targets = sorted(enumerate(target_ranges), key=lambda item: item[1][0])
+            edges = []
+            first_source = 0
+            for dst_tile, (dst_start, dst_end) in ordered_targets:
+                while (first_source < len(ordered_sources) and
+                       ordered_sources[first_source][1][1] <= dst_start):
+                    first_source += 1
+                source_index = first_source
+                while (source_index < len(ordered_sources) and
+                       ordered_sources[source_index][1][0] < dst_end):
+                    src_tile, (src_start, src_end) = ordered_sources[source_index]
+                    if src_end > dst_start:
+                        if len(edges) == self.TILE_EDGE_WARNING_THRESHOLD:
+                            _LOGGER.warning(
+                                "tile dependency edge count exceeds %s: op %s -> op %s; "
+                                "continuing without dropping dependencies",
+                                self.TILE_EDGE_WARNING_THRESHOLD, src_op, dst_op)
+                        edges.append(TileEdge(
+                            src=node_id[(src_op, src_tile)],
+                            dst=node_id[(dst_op, dst_tile)],
+                            origin=EdgeOrigin.Exact))
+                    source_index += 1
+            return edges
+
         edges = []
         for dst_tile, read in enumerate(reads):
             for src_tile, write in enumerate(writes):
-                if read.overlaps(write, shape):
+                # None describes an unknown access, not an independent tile.
+                # Treat it as the whole shared tensor and retain the ordering.
+                # Other tile pairs still use their known ranges for precision.
+                unknown = read is None or write is None
+                if unknown or read.overlaps(write, shape):
+                    if len(edges) == self.TILE_EDGE_WARNING_THRESHOLD:
+                        _LOGGER.warning(
+                            "tile dependency edge count exceeds %s: op %s -> op %s; "
+                            "continuing without dropping dependencies",
+                            self.TILE_EDGE_WARNING_THRESHOLD, src_op, dst_op)
                     edges.append(TileEdge(src=node_id[(src_op, src_tile)],
                                           dst=node_id[(dst_op, dst_tile)],
-                                          origin=EdgeOrigin.Exact))
+                                          origin=(EdgeOrigin.Conservative if unknown
+                                                  else EdgeOrigin.Exact)))
         return edges
 
     def _op_labels(self) -> Dict[int, str]:
@@ -4864,11 +4933,12 @@ class ModelBuilder:
         """
         if len(self._graph._nodes) < 2:
             return
-        bodies: Dict[str, List[int]] = {}
+        bodies: Dict[Tuple[str, tuple], List[int]] = {}
         for op_id in sorted(self._op_table):
             task = self._op_table[op_id]
             body = registry.get_codegen(task.op_type)(task).strip()
-            bodies.setdefault(body, []).append(op_id)
+            # Cache maintenance is part of the emitted branch body too.
+            bodies.setdefault((body, task.cache_refresh_ranges), []).append(op_id)
         ordered = sorted(bodies.values(), key=lambda ids: ids[0])
         if all(ids == list(range(ids[0], ids[0] + len(ids))) for ids in ordered):
             return  # already contiguous: nothing to relabel
@@ -4907,7 +4977,7 @@ class ModelBuilder:
         self._compact_dispatch_ids()
         self._finalize_plan()
         # 1. Generate + compile ONE megakernel
-        # Each OpTask carries only the InnerBlock its codegen_<op> injects.
+        # OpTask also carries consumer-entry cache maintenance ranges.
         self._dsl_src = self._code_generator.generate_code(self._op_table)
         with tempfile.NamedTemporaryFile(suffix='.py', delete=False) as tmp:
             tmp.write(self._dsl_src.encode('utf-8'))
@@ -4963,6 +5033,7 @@ class ModelBuilder:
                 self._mix_mode, self._compiled_mix_mode)
         self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
         self._compiled_tiling = self._tiling_signature()
+        self._compiled_cache_refresh = self._cache_refresh_signature()
         self._compiled_intended_block_dim = self._intended_block_dim
         return self._dsl_src
 
@@ -4977,6 +5048,9 @@ class ModelBuilder:
             )
         return signature
 
+    def _cache_refresh_signature(self) -> Dict[int, tuple]:
+        return {op_id: task.cache_refresh_ranges for op_id, task in self._op_table.items()}
+
     def _dispatch_signature(self) -> Dict[int, tuple]:
         """Runtime dispatch identity, intentionally separate from compilation."""
         return {
@@ -4990,9 +5064,11 @@ class ModelBuilder:
         }
 
     def _check_compiled_tiling_is_current(self) -> None:
-        """Reject a binary whose baked-in InnerBlock no longer matches _tiling."""
+        """Reject a binary whose InnerBlock or cache maintenance policy changed."""
         if self._compiled_tiling is None:
             raise RuntimeError("call compile() before run()")
+        if self._compiled_cache_refresh != self._cache_refresh_signature():
+            raise RuntimeError("cache refresh policy changed after compile(); call compile() again")
         current = self._tiling_signature()
         if self._compiled_tiling != current:
             stale = sorted(
@@ -5023,6 +5099,7 @@ class ModelBuilder:
         return [bytes(self._tiling[op_id].packed_args) for op_id in op_ids]
 
     def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0):
+        """Launch the compiled graph; BLADE_DUMP_GRAPH_SVG=1 also renders dump SVGs."""
         self._check_compiled_tiling_is_current()
         intended = self._compiled_intended_block_dim
         if intended is None:
@@ -5041,8 +5118,7 @@ class ModelBuilder:
         megakernel_o_path = getattr(self, '_megakernel_o_path', None)
 
         # Dump OpGraph bytes to a temp file (PR101 wire format), plus the tile
-        # view.  Both get an SVG sibling: this is the state the launch actually
-        # ran with, and it is the only chance to capture it.
+        # view, capturing the state used for this launch.
         # One directory per builder, rewritten on every run: mkstemp per call
         # left four files behind each time, including on a launch that raised.
         # A stable path is also easier to keep open while iterating.
@@ -5050,18 +5126,21 @@ class ModelBuilder:
             self._dump_dir = tempfile.mkdtemp(prefix="blade_megakernel_")
         graph_path = os.path.join(self._dump_dir, "model_opgraph.bin")
         tile_path = os.path.join(self._dump_dir, "model_tilegraph.bin")
-        self.save_opgraph(graph_path)
-        self.save_tilegraph(tile_path)
-        from ..dev_tools.graph_svg import svg_path_for
-        print(f"[DEBUG] opgraph .bin: {graph_path} (svg: {svg_path_for(graph_path)})")
-        print(f"[DEBUG] tilegraph .bin: {tile_path} (svg: {svg_path_for(tile_path)})")
+        # SVG rendering can delay large-model launches; enable it explicitly
+        # when inspecting graph dumps.
+        dump_svg = os.environ.get("BLADE_DUMP_GRAPH_SVG") == "1"
+        self.save_opgraph(graph_path, svg=dump_svg)
+        self.save_tilegraph(tile_path, svg=dump_svg)
+        print(f"[DEBUG] opgraph .bin: {graph_path}")
+        print(f"[DEBUG] tilegraph .bin: {tile_path}")
+        if dump_svg:
+            from ..dev_tools.graph_svg import svg_path_for
+            print(f"[DEBUG] opgraph .svg: {svg_path_for(graph_path)}")
+            print(f"[DEBUG] tilegraph .svg: {svg_path_for(tile_path)}")
 
-        # Missing tile edges look exactly like satisfied dependencies, so they
-        # cannot stay in the SVG only.  Nothing enforces tile ordering yet
-        # (code_generator.py keeps wait_deps/release_tile commented out), so a
-        # hard refusal today would block every model for a gap that changes
-        # nothing.  It becomes an error under the same flag that declares the
-        # runtime consumes the graph.
+        # Retain the legacy diagnostic guard for graph builders that report
+        # unmodelled entries. Core pair construction warns on large edge counts
+        # but never truncates the dependency graph.
         dep_gap = self.tile_dependency_gap()
         if dep_gap:
             if os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
@@ -5104,7 +5183,7 @@ class ModelBuilder:
 
         Blade holds no symmetric/nvshmem allocations of its own, so this used to
         be a no-op.  What it does own is the temp directory holding the OpGraph
-        and TileGraph bytes plus their SVGs; the runtime has read them by the
+        and TileGraph bytes plus optional SVGs; the runtime has read them by the
         time launchMegakernel returns, and leaving them behind means a long
         running service or a repeated benchmark accumulates one directory per
         builder.  ``BLADE_KEEP_GRAPH_DUMPS=1`` keeps them for inspection -- the
