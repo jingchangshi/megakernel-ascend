@@ -3703,7 +3703,9 @@ class ModelBuilder:
         Inputs/outputs (must match the Ascend op ports):
           ``x``       — ``[M, 2*N]`` bf16, each row split into ``[gate | up]``
           ``y``       — ``[M, N]``, FP8-E4M3 bytes (any 1-byte dtype)
-          ``y_scale`` — uint8 FP8-E8M0 scale bits, so a byte ``b`` means the
+          ``y_scale`` — FP8-E8M0 scale bits (``torch.float8_e8m0fnu``; any
+                        1-byte dtype such as ``uint8`` also works since the
+                        kernel writes raw bytes), so a byte ``b`` means the
                         group scale ``2 ** (b - 127)``. Logical layout is
                         ``[M, ceil(N/32)]`` row-major; the Ascend schema
                         spells it ``[M, 4, 2]`` -- any shape with matching
@@ -3713,9 +3715,14 @@ class ModelBuilder:
                         the C++ kernel's ``outputOrigin=false`` instantiation)
           ``weight``  — optional ``[M]`` fp32 per-row (topk) multiplier
 
-        Each 32-element group is scaled by the power of two
-        ``2 ** ceil(log2(amax / 448))`` (biased E8M0 byte) before the
-        saturating round-to-nearest-even E4M3 cast.
+        The quantization first rounds the fp32 SwiGLU result (after the
+        optional weight) to bf16 -- ``y_origin`` is that value -- and each
+        32-element group then quantizes from it: the E8M0 scale byte is the
+        group's maximum bf16 exponent field minus 8 (i.e.
+        ``floor(log2(amax)) - 8 + 127``), with byte 0 for all-zero/subnormal
+        groups and 255 for non-finite groups. The scaled product is rounded
+        through bf16 again, saturates at +/-448 (NaN passes through), and
+        casts to E4M3.
         """
         del layer_id
         if quant_mode != 1:

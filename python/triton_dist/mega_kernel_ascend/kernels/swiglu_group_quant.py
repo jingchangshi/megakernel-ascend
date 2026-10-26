@@ -26,11 +26,14 @@ def swiglu_group_quant_compute(
     """Fused SwiGLU + microscaling group quant (Ascend ops::swiglu_group_quant).
 
     x rows hold ``[gate | up]`` halves, so x is ``[M, 2*N]`` while y / y_origin
-    are ``[M, N]``. Each 32-column group quantizes with the power-of-two scale
-    ``2 ** e8m0`` where ``e8m0 = biased-ceil-log2(amax / 448)``; y stores the
-    round-to-nearest-even E4M3 bytes and y_scale stores the raw E8M0 scale
-    bytes (value ``2 ** (byte - 127)``). y_origin stores the pre-quant SwiGLU
-    result in bf16.
+    are ``[M, N]``. The quantization rounds the fp32 SwiGLU result to
+    bf16 FIRST; y_origin is that bf16 value, and every 32-column group then
+    quantizes from it: the E8M0 scale byte is the group's maximum bf16
+    exponent field minus 8 (``floor(log2(amax)) - 8``, biased), with byte 0
+    for all-zero/subnormal groups and 255 for non-finite groups. The scaled
+    product is rounded through bf16 again, saturates at +/-448 (NaN passes
+    through), and casts to E4M3. y_scale stores the raw E8M0 bytes (value
+    ``2 ** (byte - 127)``).
     """
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
@@ -81,23 +84,34 @@ def swiglu_group_quant_compute(
                     tl.store(origin_ptr + rows[:, None] * N + cols[None, :],
                              y.to(tl.bfloat16), mask=mask)
 
-                y_grp = tl.reshape(tl.abs(y), [BLOCK_M * G, 32])
-                amax = tl.max(y_grp, axis=1)
-                amax = tl.reshape(amax, [BLOCK_M, G])
+                # Round the fp32 SwiGLU result to bf16 first, then
+                # quantize from the bf16 value.
+                value = y.to(tl.bfloat16)
 
-                sf = tl.maximum(amax, 1e-4) * (1.0 / 448.0)
-                sfb = sf.to(tl.int32, bitcast=True)
-                e8m0 = ((sfb >> 23) & 0xFF) + ((sfb & 0x7FFFFF) != 0).to(tl.int32)
-                inv = tl.exp2((127 - e8m0).to(tl.float32))
+                vbits = value.to(tl.uint16, bitcast=True).to(tl.int32)
+                exponents = (vbits >> 7) & 255
+                exp_grp = tl.max(tl.reshape(exponents, [BLOCK_M * G, 32]), axis=1)
+                exp_grp = tl.reshape(exp_grp, [BLOCK_M, G])
+                scale = tl.where(exp_grp == 255, 255,
+                                 tl.maximum(exp_grp - 8, 0))
+                inverse_bits = tl.where(
+                    exp_grp == 0, 0,
+                    tl.where(exp_grp == 255, 0x7FC00000, (254 - scale) << 23))
+                inverse = inverse_bits.to(tl.int32).to(tl.float32, bitcast=True)
 
                 inv_2d = tl.reshape(
-                    tl.expand_dims(inv, 2) + tl.zeros([1, 1, 32], dtype=tl.float32),
+                    tl.expand_dims(inverse, 2) + tl.zeros([1, 1, 32], dtype=tl.float32),
                     [BLOCK_M, BLOCK_N])
-
-                q = (y * inv_2d).to(tl.float8e4nv)
+                scaled = (value.to(tl.float32) * inv_2d).to(tl.bfloat16).to(tl.float32)
+                # Reference satfinite cast: clamp finite values to the E4M3
+                # range, preserve NaN groups.
+                clipped = tl.where(scaled == scaled,
+                                   tl.minimum(tl.maximum(scaled, -448.0), 448.0),
+                                   scaled)
+                q = clipped.to(tl.float8e4nv)
                 tl.store(y_ptr + rows[:, None] * N + cols[None, :], q, mask=mask)
 
                 gcols = col // 32 + tl.arange(0, G)
                 smask = row_mask[:, None] & (gcols < scale_col)[None, :]
                 tl.store(scale_ptr + rows[:, None] * scale_col + gcols[None, :],
-                         e8m0.to(tl.uint8), mask=smask)
+                         scale.to(tl.uint8), mask=smask)
