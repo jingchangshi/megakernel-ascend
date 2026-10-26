@@ -521,7 +521,12 @@ class OpTilingSpec(Protocol):
         role: str,
         index: int,
     ) -> Optional[TileFootprint]:
-        """Describe the tensor slice touched by one runtime tile."""
+        """Describe one tile's access; None requires conservative dependencies.
+
+        Return None when the range cannot be determined from static tiling and
+        the supplied tensor view. The graph treats this as whole-tensor access,
+        never as an absent dependency.
+        """
         ...
 
 

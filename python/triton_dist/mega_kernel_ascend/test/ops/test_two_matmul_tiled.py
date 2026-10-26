@@ -167,10 +167,10 @@ def check_tilegraph(builder: ModelBuilder) -> None:
     asserting: an exact edge missing from the conservative set would mean one of
     the two decodes tileid differently, and that is the failure this catches.
 
-    Blade will not grow the conservative form to match.  TileEdge is per tile
-    pair with no interval encoding, so all-pairs for two 1024-tile ops is a
-    million edges; where a footprint genuinely cannot be derived the pair is
-    recorded as unmodelled instead (see ModelBuilder._tile_edge_skipped).
+    Known footprints retain exact intersections. Unknown footprints and aliased
+    layouts conservatively order all relevant producer tiles. Sparse row
+    windows always use an interval scan; other layouts retain full footprint
+    checks. Large actual edge counts warn without dropping dependencies.
     """
     with open(_REFERENCE_TILEGRAPH, "rb") as handle:
         reference = handle.read()
