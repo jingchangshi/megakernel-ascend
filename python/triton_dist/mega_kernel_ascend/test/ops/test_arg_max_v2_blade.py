@@ -21,7 +21,7 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     assert "BLOCK_N=256" in src
     assert "BLOCK_M=4" in src
     assert "VOCAB_SIZE=" not in src
-    assert "if op_id == 2:" in src
+    assert "(op_id >= 0) & (op_id < 4):" in src
 
     for resolved in builder.tiling_table().values():
         assert resolved.inner_block == {"BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N}

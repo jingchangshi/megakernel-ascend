@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import textwrap
-from typing import Dict, Mapping, Union
+from typing import Dict, List, Mapping, Union
 
 from .registry import registry
 from .task_base import OpTask
@@ -138,19 +138,63 @@ def _generate_for_each_task(task: OpTask) -> str:
     return code
 
 
-def _generate_dispatch_code(op_table: Dict[int, OpTask]) -> str:
-    """Emit if/elif op_id branches; indent follows the ``{dispatch_code}`` line.
+def _dispatch_guard(ids: List[int]) -> str:
+    """One condition covering every op_id of a merged group (ids ascending).
 
-    Each branch body is whatever the op's ``codegen_<op>`` returned -- this
-    module only reindents it under its ``op_id`` condition.
+    Contiguous groups (the builder's compaction guarantees them) collapse to
+    a single range test; foreign tables fall back to an or-chain. Bitwise
+    joins follow the kernel style for runtime-scalar conditions.
     """
-    lines: list[str] = []
-    for i, op_id in enumerate(sorted(op_table)):
-        kw = "if" if i == 0 else "elif"
-        lines.append(f"{kw} op_id == {op_id}:")
-        lines.append(textwrap.indent(_generate_for_each_task(op_table[op_id]), "    "))
+    if len(ids) == 1:
+        return f"op_id == {ids[0]}"
+    if ids[-1] - ids[0] + 1 == len(ids):
+        return f"(op_id >= {ids[0]}) & (op_id < {ids[-1] + 1})"
+    return " | ".join(f"(op_id == {op_id})" for op_id in ids)
+
+
+def _generate_dispatch_code(op_table: Dict[int, OpTask]) -> str:
+    """Merge nodes with identical branch bodies, then bound AST depth.
+
+    op_id is the graph node index, so one op type used N times yields N
+    branches -- and Triton reprocesses every branch, identical or not. When
+    ``codegen_<op>`` emits byte-identical bodies (same compute call plus the
+    same baked constexpr), those nodes share a single branch: per-node
+    geometry still flows through ios/args at dispatch time, so sharing is
+    behaviour-preserving. Bodies that embed per-node values never compare
+    equal and simply stay separate.
+
+    ModelBuilder._compact_dispatch_ids relabels ids so each group is one
+    contiguous range; there the bisection below is plain middle-splitting
+    (groups are disjoint ranges, so any split between groups routes every
+    id to the partition holding its body). Tables with a non-contiguous
+    group skip the bisection and emit flat or-guards, which is correct for
+    any input. Python represents ``elif`` as a nested If node, so both paths
+    bound the chain length.
+    """
+    groups: Dict[str, List[int]] = {}
+    for op_id in sorted(op_table):
+        body = _generate_for_each_task(op_table[op_id])
+        groups.setdefault(body, []).append(op_id)
+    parts = sorted(groups.items(), key=lambda item: item[1][0])
+    contiguous = all(ids[-1] - ids[0] + 1 == len(ids) for _, ids in parts)
+
+    def emit(entries):
+        if contiguous and len(entries) > 4:
+            middle = len(entries) // 2
+            bound = entries[middle][1][0]
+            return (f"if op_id < {bound}:\n"
+                    + textwrap.indent(emit(entries[:middle]), "    ")
+                    + "\nelse:\n"
+                    + textwrap.indent(emit(entries[middle:]), "    "))
+        lines = []
+        for i, (body, ids) in enumerate(entries):
+            kw = "if" if i == 0 else "elif"
+            lines.append(f"{kw} {_dispatch_guard(ids)}:")
+            lines.append(textwrap.indent(body, "    "))
+        return "\n".join(lines)
+
     indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
-    return textwrap.indent("\n".join(lines), indent)
+    return textwrap.indent(emit(parts), indent)
 
 
 def make_mega_kernel_src(op_table: Union[OpTable, list]) -> str:
