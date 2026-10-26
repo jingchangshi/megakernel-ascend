@@ -47,6 +47,15 @@ set(_ascendc_tiling_ops
     matmul_rope
     kv_quant_sparse_flash_attention
     quant_lightning_indexer
+    # MTP op set: the index bundle registers index+index_3d in one glue
+    # section; concat_D registers concat_d_2d (the MTP wiring).
+    equal
+    zeros_like
+    select_v2
+    concat_D
+    index
+    arg_max_v2
+    scatter_update_scalar
 )
 
 # Platform define DERIVED, not configured: the tiling ABI must match the

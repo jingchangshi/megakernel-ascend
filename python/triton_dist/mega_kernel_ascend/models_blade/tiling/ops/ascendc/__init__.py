@@ -50,6 +50,14 @@ from . import ascendc_kv_quant_sparse_flash_attention as ascendc_kvfa
 from . import ascendc_quant_lightning_indexer
 from . import ascendc_all_gather
 from . import ascendc_all_reduce
+from . import ascendc_equal
+from . import ascendc_zeros_like
+from . import ascendc_select_v2
+from . import ascendc_concat_d
+from . import ascendc_index
+from . import ascendc_index_3d
+from . import ascendc_arg_max_v2
+from . import ascendc_scatter_update_scalar
 
 # Catalog contract (tiling/catalog.py): every plugin module discovered by
 # ops.discover_modules must export TILING_SPECS as a tuple. This package is
@@ -88,6 +96,14 @@ TILING_SPECS = (
     + ascendc_quant_lightning_indexer.TILING_SPECS
     + ascendc_all_gather.TILING_SPECS
     + ascendc_all_reduce.TILING_SPECS
+    + ascendc_equal.TILING_SPECS
+    + ascendc_zeros_like.TILING_SPECS
+    + ascendc_select_v2.TILING_SPECS
+    + ascendc_concat_d.TILING_SPECS
+    + ascendc_index.TILING_SPECS
+    + ascendc_index_3d.TILING_SPECS
+    + ascendc_arg_max_v2.TILING_SPECS
+    + ascendc_scatter_update_scalar.TILING_SPECS
 )
 
 __all__ = ["load_op_tiling_ext", "make_ctx", "TILING_SPECS"]
