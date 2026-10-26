@@ -285,11 +285,14 @@ def rms_norm_rope_scatter_compute(
 
 @triton.jit
 def indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
-    """IO: position, Q, K, compact cache, Qout, Kout; tile = token window.
+    """Interleaved BF16 RoPE: head=128, rotary prefix=64, compact cache=64.
 
-    Heads are BF16[128], with interleaved RoPE on [0:64] and NoPE on [64:128].
-    Runtime int32 ABI: M,QH,KH,QS,KS,CS,QOS,KOS,P,TILE_ROWS (element strides).
+    ABI: M,QH,KH,QS,KS,CS,QOS,KOS,P,TILE_ROWS (int32 element strides).
+    Load contiguous ranges and rearrange pairs on chip. Repeated cache
+    indices and XOR partner addresses lower to SIMT indirect loads, which
+    faulted in the A5 mixed megakernel reproducer.
     """
+    tl.static_assert(BLOCK_N == 128)
     with al.scope(core_mode="vector"):
         ap = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(ap + 0)
@@ -309,41 +312,41 @@ def indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
         cache_ptr = tl.load(ip + 3).to(tl.pointer_type(tl.bfloat16))
         qo_ptr = tl.load(ip + 4).to(tl.pointer_type(tl.bfloat16))
         ko_ptr = tl.load(ip + 5).to(tl.pointer_type(tl.bfloat16))
-        cols = tl.arange(0, BLOCK_N)
-        rotary = cols < 64
-        row_start = tileid.to(tl.int64) * TILE_ROWS
-        row_end = tl.minimum(row_start + TILE_ROWS, M)
-        for row in tl.range(row_start, row_end):
+        pairs = tl.arange(0, 32)
+        cols = tl.arange(0, 64)
+        start = tileid.to(tl.int64) * TILE_ROWS
+        end = tl.minimum(start + TILE_ROWS, M)
+        for row in tl.range(start, end):
             position = tl.load(pos_ptr + row)
             valid = (position >= 0) & (position < P)
-            cos = tl.load(cache_ptr + position * CS + cols // 2,
-                          mask=rotary & valid, other=0).to(tl.float32)
-            sin = tl.load(cache_ptr + position * CS + 32 + cols // 2,
-                          mask=rotary & valid, other=0).to(tl.float32)
-            signed_sin = tl.where(cols % 2 == 0, -sin, sin)
-            # Separate Q/K loops avoid scalar pointer selects in TritonToUnstructure.
+            cos = tl.load(cache_ptr + position * CS + pairs,
+                          mask=valid, other=0).to(tl.float32)
+            sin = tl.load(cache_ptr + position * CS + 32 + pairs,
+                          mask=valid, other=0).to(tl.float32)
             for head in tl.range(0, QH):
                 h = head.to(tl.int64)
                 offset = row * QS + h * 128
                 raw = tl.load(q_ptr + offset + cols, mask=valid, other=0)
-                partner = tl.load(q_ptr + offset + (cols ^ 1),
-                                  mask=rotary & valid, other=0).to(tl.float32)
-                x = raw.to(tl.float32)
-                rotated = x * cos + partner * signed_sin
-                result = tl.where(rotary, rotated.to(tl.bfloat16), raw)
-                tl.store(qo_ptr + row * QOS + h * 128 + cols,
-                         result, mask=valid)
+                nope = tl.load(q_ptr + offset + 64 + cols, mask=valid, other=0)
+                even, odd = tl.split(tl.reshape(raw.to(tl.float32), (32, 2)))
+                out_even = even * cos - odd * sin
+                out_odd = odd * cos + even * sin
+                result = tl.reshape(tl.join(out_even, out_odd), (64,)).to(tl.bfloat16)
+                out_offset = row * QOS + h * 128
+                tl.store(qo_ptr + out_offset + cols, result, mask=valid)
+                tl.store(qo_ptr + out_offset + 64 + cols, nope, mask=valid)
             for head in tl.range(0, KH):
                 h = head.to(tl.int64)
                 offset = row * KS + h * 128
                 raw = tl.load(k_ptr + offset + cols, mask=valid, other=0)
-                partner = tl.load(k_ptr + offset + (cols ^ 1),
-                                  mask=rotary & valid, other=0).to(tl.float32)
-                x = raw.to(tl.float32)
-                rotated = x * cos + partner * signed_sin
-                result = tl.where(rotary, rotated.to(tl.bfloat16), raw)
-                tl.store(ko_ptr + row * KOS + h * 128 + cols,
-                         result, mask=valid)
+                nope = tl.load(k_ptr + offset + 64 + cols, mask=valid, other=0)
+                even, odd = tl.split(tl.reshape(raw.to(tl.float32), (32, 2)))
+                out_even = even * cos - odd * sin
+                out_odd = odd * cos + even * sin
+                result = tl.reshape(tl.join(out_even, out_odd), (64,)).to(tl.bfloat16)
+                out_offset = row * KOS + h * 128
+                tl.store(ko_ptr + out_offset + cols, result, mask=valid)
+                tl.store(ko_ptr + out_offset + 64 + cols, nope, mask=valid)
 
 
 @triton.jit
