@@ -1,10 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import os
+import traceback
+
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "dist: mark distributed Ascend tests")
@@ -33,7 +34,10 @@ def _worker_wrapper(rank, world_size, backend, fn, args, error_queue):
         dist.barrier()
         fn(rank, world_size, *args)
     except Exception as e:
-        error_queue.put((rank, e))
+        # Tracebacks are process-local: render to text here, inside the
+        # failing worker, or the stack is lost across the queue.
+        error_queue.put((rank, f"{type(e).__name__}: {e}\n"
+                               f"{traceback.format_exc()}"))
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
