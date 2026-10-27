@@ -2,7 +2,7 @@
 #
 # Blade megakernel test: two chained matmuls via make_matmul (no user dispatch).
 # OpGraph must match the checked-in golden **byte-for-byte** (no canonicalize).
-# op_id == Graph node index (0, 1); compile() emits if/elif -> matmul_compute.
+# Both graph nodes share one generated matmul_compute dispatch body.
 #
 # Numerical torch.matmul checks are intentionally not here yet: tile dependency
 # waits are not wired into the generated kernel. Restore assert_close once the
@@ -117,9 +117,8 @@ def check_opgraph(builder: ModelBuilder, platform: str) -> int:
 
 def check_codegen(src: str) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "if op_id == 0:" in src
-    assert "elif op_id == 1:" in src
-    assert src.count("matmul_compute(") == 2
+    assert "if (op_id >= 0) & (op_id < 2):" in src
+    assert src.count("matmul_compute(") == 1
 
 
 def check_runtime_bindings(builder: ModelBuilder) -> None:
