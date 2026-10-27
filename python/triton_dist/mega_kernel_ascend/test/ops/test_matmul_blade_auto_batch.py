@@ -82,7 +82,13 @@ def main() -> None:
         runs.append((index, name, m, k, n, output, expected))
 
     src = builder.compile()
-    assert src.count("matmul_compute(") == len(CASES)
+    # Nodes with identical compile-time blocks share one dispatch body.
+    inner_blocks = {
+        tuple(resolved.inner_block[key]
+              for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))
+        for resolved in builder.tiling_table().values()
+    }
+    assert src.count("matmul_compute(") == len(inner_blocks)
 
     graph = build_opgraph_from_graph(builder._graph)
     for tensor in graph.tensors:
