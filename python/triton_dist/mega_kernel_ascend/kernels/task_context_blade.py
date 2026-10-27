@@ -148,7 +148,7 @@ class Scoreboard:
 
     @triton.jit
     def set_block_id(self, val):
-        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.BLOCK_ID_OFFSET, tl.cast(val, tl.uint16))
+        tl.store((self.v_ref.to(tl.uint64) + self.BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16)), tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_core_id(self):
@@ -156,7 +156,7 @@ class Scoreboard:
 
     @triton.jit
     def set_core_id(self, val):
-        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.CORE_ID_OFFSET, tl.cast(val, tl.uint16))
+        tl.store((self.v_ref.to(tl.uint64) + self.CORE_ID_OFFSET).to(tl.pointer_type(tl.uint16)), tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_sub_block_id(self):
@@ -164,7 +164,7 @@ class Scoreboard:
 
     @triton.jit
     def set_sub_block_id(self, val):
-        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.SUB_BLOCK_ID_OFFSET, tl.cast(val, tl.uint16))
+        tl.store((self.v_ref.to(tl.uint64) + self.SUB_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16)), tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_global_block_id(self):
@@ -172,7 +172,7 @@ class Scoreboard:
 
     @triton.jit
     def set_global_block_id(self, val):
-        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.GLOBAL_BLOCK_ID_OFFSET, tl.cast(val, tl.uint16))
+        tl.store((self.v_ref.to(tl.uint64) + self.GLOBAL_BLOCK_ID_OFFSET).to(tl.pointer_type(tl.uint16)), tl.cast(val, tl.uint16))
 
     @triton.jit
     def get_status(self):
@@ -223,7 +223,7 @@ class Scoreboard:
 
     @triton.jit
     def set_lastInfo(self, val):
-        dl.ascend.st_io(self.v_ref.to(tl.uint64) + self.LAST_INFO_OFFSET, tl.cast(val, tl.uint64))
+        tl.store((self.v_ref.to(tl.uint64) + self.LAST_INFO_OFFSET).to(tl.pointer_type(tl.uint64)), tl.cast(val, tl.uint64))
         dl.ascend.dcci(self.v_ref + self.LAST_INFO_OFFSET, SINGLE_CACHE_LINE, CACHELINE_OUT)
 
 @tl.core._aggregate
