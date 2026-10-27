@@ -15,6 +15,7 @@ from .index_3d import index_3d_compute
 from .shared_for_add import shared_for_add_compute
 from .equal import equal_scalar_1d_compute
 from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
+from .dynamic_quant_v2 import dynamic_quant_v2_compute
 from .gather_v2 import gather_v2_compute
 from .grouped_matmul_w4a8_swiglu_quant import grouped_matmul_w4a8_swiglu_quant_compute
 from .matmul import (matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute,
@@ -70,7 +71,7 @@ __all__ = [
     # OP_SLOT: concat_D
     # OP_SLOT: cumsum
     "dynamic_mx_quant_rows_compute",
-    # OP_SLOT: dynamic_quant_v2
+    "dynamic_quant_v2_compute",
     "gather_v2_compute",
     "grouped_matmul_w4a8_compute",
     "grouped_matmul_w4a8_swiglu_quant_compute",
