@@ -146,7 +146,7 @@ _OP_KERNEL_TYPE = {
     "cumsum": _BLADE_KERNEL_TYPE["aiv"],
     "dynamic_mx_quant": _BLADE_KERNEL_TYPE["aiv"],
     "dynamic_mx_quant_3d": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: dynamic_quant_v2
+    "dynamic_quant_v2": _BLADE_KERNEL_TYPE["aiv"],
     "gather_v2": _BLADE_KERNEL_TYPE["aiv"],
     "grouped_matmul_w4a8": _BLADE_KERNEL_TYPE["mix"],
     "grouped_matmul_w4a8_swiglu_quant": _BLADE_KERNEL_TYPE["mix"],
@@ -1326,6 +1326,47 @@ class ModelBuilder:
         return self._register_op(
             "select_v2",
             [[cond, true_val, false_val], [output]],
+            tiling=tiling,
+            tiling_fields={
+                "TILE_ROWS": TILE_ROWS,
+                "BLOCK_M": BLOCK_M,
+                "BLOCK_N": BLOCK_N,
+            },
+            tiling_options=tiling_options,
+            configs=configs,
+        )
+
+    def make_dynamic_quant_v2(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        scale: torch.Tensor,
+        offset: torch.Tensor,
+        *,
+        is_symmetrical: bool = False,
+        tiling: Optional[TilingRequest] = None,
+        TILE_ROWS: Optional[int] = None,
+        BLOCK_M: Optional[int] = None,
+        BLOCK_N: Optional[int] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Register BF16 [M, N] to FP8 E4M3FN row quantization.
+
+        All three outputs are required, including FP32 offset in symmetric
+        mode. y has shape [M, N]; scale and offset have shape [M].
+        This call registers an operation and validates its metadata on the CPU;
+        it does not run quantization. Blade NPU execution is validated separately
+        in milestone 5.
+        TILE_ROWS controls how many complete rows are assigned to a Blade tile;
+        BLOCK_N controls the column chunk size used within each row.
+        """
+        if type(is_symmetrical) not in (bool, int) or is_symmetrical not in (0, 1):
+            raise ValueError("is_symmetrical must be bool or integer 0/1")
+        return self._register_op(
+            "dynamic_quant_v2",
+            [[x], [y, scale, offset]],
+            extra_params={"is_symmetrical": bool(is_symmetrical)},
             tiling=tiling,
             tiling_fields={
                 "TILE_ROWS": TILE_ROWS,
