@@ -942,7 +942,7 @@ class CMakeBuild(build_ext):
         # from its top-level bin, so search the known locations rather than
         # assuming one. Missing tools are a hard error, since silently
         # skipping the copy only defers the failure to runtime.
-        for tool_name in ("triton-mlir-opt", "triton-opt"):
+        for tool_name in ("triton-opt", ):
             candidates = [
                 os.path.join(
                     cmake_dir,
