@@ -2,6 +2,7 @@ import os
 import sysconfig
 import hashlib
 import subprocess
+import tempfile
 from pathlib import Path
 
 from triton.backends.driver import DriverBase
@@ -26,8 +27,6 @@ def _build_npu_ext(obj_name, src_path, defines=None):
     cxx = _get_cxx()
     asc = _get_ascend_path()
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
-    src_dir = os.path.dirname(src_path)
-    so_path = os.path.join(src_dir, f"{obj_name}{suffix}")
 
     if hasattr(sysconfig, "get_default_scheme"):
         scheme = sysconfig.get_default_scheme()
@@ -62,12 +61,16 @@ def _build_npu_ext(obj_name, src_path, defines=None):
         "-lruntime",
         "-lascendcl",
     ]
-    cc_cmd += ["-std=c++17", "-shared", "-fPIC", "-o", so_path]
-
-    result = subprocess.run(cc_cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"Failed to compile {src_path}, error: {result.stderr}, cmd={cc_cmd}")
-    return so_path
+    # Ranks can miss the same cache entry concurrently. Never link into the
+    # source directory: another rank could still be rewriting that ELF while
+    # it is being read or loaded. Publish only a completed, private build.
+    with tempfile.TemporaryDirectory(prefix="megakernel_driver_") as build_dir:
+        so_path = os.path.join(build_dir, f"{obj_name}{suffix}")
+        cc_cmd += ["-std=c++17", "-shared", "-fPIC", "-o", so_path]
+        result = subprocess.run(cc_cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to compile {src_path}, error: {result.stderr}, cmd={cc_cmd}")
+        return Path(so_path).read_bytes()
 
 
 class MegaKernelUtils:
@@ -100,15 +103,22 @@ class MegaKernelUtils:
             defines.append("ENABLE_PLATFORM_A3")
 
         src = _src_path.read_text()
-        key = hashlib.sha256((src + str(defines)).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256((src + str(defines)).encode("utf-8"))
+        # Rebuild when the compiler invocation or publication protocol changes.
+        digest.update(Path(__file__).read_bytes())
+        # Callback wire layouts live in headers; changing one must rebuild the
+        # host extension even if driver.cpp itself is unchanged.
+        for header in sorted(_include_dir.rglob("*.h")):
+            digest.update(str(header.relative_to(_include_dir)).encode("utf-8"))
+            digest.update(header.read_bytes())
+        key = digest.hexdigest()
         cache = get_cache_manager(key)
         suffix = sysconfig.get_config_var("EXT_SUFFIX")
         cache_path = cache.get_file(f"megakernel_driver{suffix}")
 
         if cache_path is None or not os.path.exists(cache_path):
-            so = _build_npu_ext("megakernel_driver", str(_src_path), defines=defines)
-            with open(so, "rb") as f:
-                cache_path = cache.put(f.read(), f"megakernel_driver{suffix}", binary=True)
+            binary = _build_npu_ext("megakernel_driver", str(_src_path), defines=defines)
+            cache_path = cache.put(binary, f"megakernel_driver{suffix}", binary=True)
 
         spec = importlib.util.spec_from_file_location("megakernel_driver", cache_path)
         mod = importlib.util.module_from_spec(spec)
@@ -124,11 +134,17 @@ class MegaKernelLauncher:
 
     def __call__(self, device_id, block_dim, aicpu_block_dim,
                  object_path, graph_path, callback_path, kernel_type=2,
-                 tilegraph_path="", tiling_data=(), op_kernel_types=()):
-        self.launch(device_id, block_dim, aicpu_block_dim,
+                 tilegraph_path="", tiling_data=(), op_kernel_types=(),
+                 num_experts=0, skip_steps=0, moe_experts_per_tile=1,
+                 inactive_expert_groups=(), skip_pre_dispatch_ops=()):
+        result = self.launch(device_id, block_dim, aicpu_block_dim,
                     object_path, graph_path, tilegraph_path,
                     callback_path, kernel_type, tiling_data,
-                    list(op_kernel_types))
+                    list(op_kernel_types), num_experts, skip_steps,
+                    moe_experts_per_tile, list(inactive_expert_groups),
+                    list(skip_pre_dispatch_ops))
+        if result:
+            raise RuntimeError(f"MegaKernel launch failed with status {result}")
 
 
 class MegaKernelDriver(DriverBase):

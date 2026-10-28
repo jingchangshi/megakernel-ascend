@@ -314,6 +314,8 @@ class ModelBuilder:
         # relabelled so codegen-identical ops are contiguous. Signature/plan
         # iteration keeps registration order through _op_original_order.
         self._op_original_order: Optional[List[int]] = None
+        self._inactive_experts_enabled: bool = False
+        self._inactive_expert_groups: List[Tuple[int, int, int]] = []
 
     # ------------------------------------------------------------------ helpers
     def declare_tensor(
@@ -4741,7 +4743,25 @@ class ModelBuilder:
                 node_id[(op_id, tile_id)] = len(nodes)
                 nodes.append(TileNode(id=len(nodes), op_id=op_id, tile_id=tile_id,
                                       output_index=0))
-        return TileGraph(nodes=nodes, edges=self._tile_edges(node_id))
+        graph = TileGraph(nodes=nodes, edges=self._tile_edges(node_id))
+        if self._inactive_experts_enabled:
+            from .inactive_experts import build_inactive_tilegraph
+            graph = build_inactive_tilegraph(self, graph)
+        return graph
+
+    def register_inactive_expert_group(self, producer, up, down):
+        """Declare init-routing -> native expert-lane chain for skip callback."""
+        self._inactive_expert_groups.append((int(producer), int(up), int(down)))
+
+    def configure_inactive_expert_dispatch(self, enabled=True):
+        """Select the callback graph before compilation and storage planning."""
+        if getattr(self, "_compiled_intended_block_dim", None) is not None:
+            raise RuntimeError("configure inactive expert dispatch before compile()")
+        self._inactive_experts_enabled = bool(enabled)
+        if enabled:
+            from .inactive_experts import callback_metadata
+            return callback_metadata(self)
+        return {}
 
     # Warn once per op pair when actual edges exceed this count; keep all edges.
     TILE_EDGE_WARNING_THRESHOLD = 40_000_000
@@ -4931,6 +4951,11 @@ class ModelBuilder:
         registered after a compacting compile() are folded in by composing
         permutations.
         """
+        # SkipInactiveCtx addresses down as up + skipSteps. Its registered
+        # chains must keep capture order and adjacent stage IDs; grouping ops
+        # by generated body would break both the ABI and storage's DAG proof.
+        if self._inactive_experts_enabled and self._inactive_expert_groups:
+            return
         if len(self._graph._nodes) < 2:
             return
         bodies: Dict[Tuple[str, tuple], List[int]] = {}
@@ -5098,9 +5123,19 @@ class ModelBuilder:
                 f"op id; graph ids={expected_ids}, tiling ids={op_ids}")
         return [bytes(self._tiling[op_id].packed_args) for op_id in op_ids]
 
-    def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0):
+    def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
+            *, num_experts=0, skip_steps=0, moe_experts_per_tile=1,
+            inactive_expert_groups=()):
         """Launch the compiled graph; BLADE_DUMP_GRAPH_SVG=1 also renders dump SVGs."""
         self._check_compiled_tiling_is_current()
+        registered = tuple(self._inactive_expert_groups)
+        if self._inactive_experts_enabled:
+            if tuple(inactive_expert_groups) != registered:
+                raise ValueError("launch expert groups differ from the compiled callback graph")
+            if os.path.basename(callback_path or "") != "libskip_inactive_callback.so":
+                raise ValueError("compiled skip graph requires libskip_inactive_callback.so")
+        elif inactive_expert_groups:
+            raise ValueError("configure inactive expert dispatch before compile()")
         intended = self._compiled_intended_block_dim
         if intended is None:
             raise RuntimeError("compiled launch metadata is missing intended_block_dim; call compile() again")
@@ -5165,6 +5200,7 @@ class ModelBuilder:
         ]
         assert len(op_kernel_types) == len(self._graph._nodes)
         print(f"[INFO] per-op kernel types: {op_kernel_types}")
+        from .inactive_experts import skip_pre_dispatch_ops
         launcher(
             device_id=device_id,
             block_dim=block_dim,
@@ -5176,6 +5212,12 @@ class ModelBuilder:
             tiling_data=tiling_data,
             kernel_type=self._blade_kernel_type,
             op_kernel_types=op_kernel_types,
+            num_experts=num_experts,
+            skip_steps=skip_steps,
+            moe_experts_per_tile=moe_experts_per_tile,
+            inactive_expert_groups=inactive_expert_groups,
+            skip_pre_dispatch_ops=(skip_pre_dispatch_ops(self._tilegraph(), inactive_expert_groups)
+                                   if inactive_expert_groups else ()),
         )
 
     def finalize(self) -> None:
