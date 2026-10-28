@@ -6,6 +6,7 @@
 #include "launch_plan.h"
 #include "cb_ctx.h"
 #include "print_callback.h"
+#include "skip_inactive_callback.h"
 #include "utils.h"
 
 #include "runtime/runtime/kernel.h"
@@ -16,6 +17,7 @@
 
 #include "securec.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -779,7 +781,8 @@ static BuiltCbCtxData buildCbCtxData(
     const triton_dist::OpGraph &g,
     const std::vector<triton_dist::TileNode> &nodes,
     const std::vector<triton_dist::TileEdge> &edges,
-    const std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges) {
+    const std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges,
+    const std::unordered_set<uint32_t> &skipPreDispatchOps = {}) {
 
     const uint32_t nodeCount = static_cast<uint32_t>(nodes.size());
     BuiltCbCtxData storage;
@@ -857,7 +860,7 @@ static BuiltCbCtxData buildCbCtxData(
         auto &info = storage.counterSyncInfoBuf[i];
         info.depCount = 0;
         info.myCount = 0;
-        info.skipPreDispatch = 0;
+        info.skipPreDispatch = skipPreDispatchOps.count(nodes[i].opId) != 0;
         info.nextTileSkipPreDispatch = 0;
         info.depListOffset = depListBaseOffset +
             depListCursor * static_cast<uint32_t>(sizeof(uint32_t));
@@ -884,6 +887,10 @@ static BuiltCbCtxData buildCbCtxData(
             }
         }
         for (uint32_t post : tileToPostTiles[i]) {
+            if (skipPreDispatchOps.count(nodes[post].opId)) {
+                info.nextTileSkipPreDispatch = 1;
+                continue;
+            }
             if (info.depCount >= COUNTER_DEP_MAX_NUM) {
                 throw std::runtime_error(
                     "tile " + std::to_string(i) + " has more than " +
@@ -932,11 +939,134 @@ static Ctx makeCbCtxView(BuiltCbCtxData &storage) {
 // buildLaunchPlanBase: bypass LaunchPlanner, calls the above functions
 // ════════════════════════════════════════════════════════════════════════════
 
-template <class Ctx = triton_dist::CbCtxBase>
+static void prepareInactiveExperts(
+    triton_dist::callbacks::SkipInactiveCtx &ctx, const triton_dist::OpGraph &graph,
+    const std::vector<triton_dist::OpHandle> &handles,
+    const std::vector<std::array<uint32_t, 3>> &groups,
+    const std::unordered_set<uint32_t> &skipOps,
+    std::vector<uint64_t> &active, std::vector<uint32_t> &producers) {
+    if ((groups.empty() && (ctx.numExperts || ctx.skipSteps || ctx.expertsPerTile != 1)) ||
+        (!groups.empty() && (!ctx.numExperts || !ctx.expertsPerTile ||
+                            ctx.expertsPerTile > ctx.numExperts))) {
+        throw std::runtime_error("skip callback metadata does not describe captured expert groups");
+    }
+    std::unordered_set<uint32_t> occupied;
+    auto successors = [&](uint32_t op, uint32_t lane) {
+        const auto &tile = ctx.tiles[ctx.ops[op].baseIndex + lane];
+        std::vector<uint32_t> result;
+        if (tile.count) result.assign(ctx.edges + tile.offset, ctx.edges + tile.offset + tile.count);
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    for (const auto &group : groups) {
+        const auto producer = group[0], up = group[1], down = group[2];
+        if (!(producer < up && up < down && down < ctx.opCount) || down - up != ctx.skipSteps ||
+            !ctx.ops[producer].totalTiles || !occupied.insert(producer).second) {
+            throw std::runtime_error("invalid or overlapping inactive expert group");
+        }
+        const bool fused = ctx.opTypeIs(up, "tiled_grouped_matmul_gateup_swiglu_w4a8");
+        if ((!ctx.opTypeIs(producer, "moe_init_routing_v3") &&
+             !ctx.opTypeIs(producer, "moe_init_routing") &&
+             !ctx.opTypeIs(producer, "ascendc_moe_init_routing_v3")) ||
+            (fused ? down != up + 1 : (down != up + 2 ||
+                (!ctx.opTypeIs(up, "tiled_grouped_matmul_down_w4a8") &&
+                 !ctx.opTypeIs(up, "tiled_grouped_matmul_gateup_w4a8")))) ||
+            !ctx.opTypeIs(down, "tiled_grouped_matmul_down_w4a8")) {
+            throw std::runtime_error("unsupported native expert chain for skip callback");
+        }
+        if (!fused && !ctx.opTypeIs(up + 1, "ascendc_swiglu_group_quant"))
+            throw std::runtime_error("skip callback requires native expert-lane SwiGLU");
+        const auto &upOp = graph.ops[up];
+        const auto &downOp = graph.ops[down];
+        const auto &initOp = graph.ops[producer];
+        if (upOp.inputs.size() < 7 || downOp.inputs.size() < 7 || initOp.outputs.size() < 2 ||
+            upOp.inputs[0] != initOp.outputs[0] || upOp.inputs[3] != initOp.outputs[1] ||
+            downOp.inputs[2] != upOp.inputs[2] || downOp.inputs[5] != upOp.inputs[5] ||
+            !handles[up].io[5]) {
+            throw std::runtime_error("skip callback routing/GMM tensor bindings do not match");
+        }
+        // Check logical tensor ids, not recyclable addresses from earlier layers.
+        bool foundSort = false;
+        for (uint32_t op = 0; op < producer; ++op) {
+            const auto &sort = graph.ops[op];
+            if ((ctx.opTypeIs(op, "moe_sort_expertidx_and_token_count") ||
+                 ctx.opTypeIs(op, "ascendc_moe_sort_expertidx_and_token_count")) &&
+                sort.outputs.size() >= 4 &&
+                sort.outputs[2] == upOp.inputs[2] && sort.outputs[3] == upOp.inputs[5]) {
+                foundSort = true;
+            }
+        }
+        if (!foundSort) throw std::runtime_error("skip callback compact active list has no sort/count producer");
+        auto descriptor = [&](int tensorId) -> const triton_dist::TensorDesc & {
+            for (const auto &tensor : graph.tensors) {
+                if (tensor.id == tensorId) return tensor.desc;
+            }
+            throw std::runtime_error("skip callback tensor descriptor is missing");
+        };
+        const auto &weight = descriptor(upOp.inputs[1]);
+        const auto &compact = descriptor(upOp.inputs[5]);
+        if (weight.shape.empty() || weight.shape[0] != ctx.numExperts ||
+            compact.dtype != triton_dist::DType::I32 || compact.shape.size() != 1 ||
+            compact.shape[0] < static_cast<int64_t>(ctx.numExperts) + 1) {
+            throw std::runtime_error("skip callback expert count/compact-list descriptor mismatch");
+        }
+        for (uint32_t op = up; op <= down; ++op) {
+            if (!occupied.insert(op).second || ctx.ops[op].totalTiles != ctx.expertsPerTile ||
+                !skipOps.count(op)) {
+                throw std::runtime_error("skip callback requires uniform expert lanes and skipPreDispatch");
+            }
+            if (op > up) {
+                const auto &prev = graph.ops[op - 1];
+                const auto &next = graph.ops[op];
+                const size_t output = fused && op == down ? 1 : 0;
+                if (prev.outputs.size() <= output || next.inputs.empty() ||
+                    prev.outputs[output] != next.inputs[0]) {
+                    throw std::runtime_error("skip callback expert chain IO mismatch");
+                }
+            }
+        }
+        std::vector<uint32_t> upTiles;
+        for (uint32_t lane = 0; lane < ctx.expertsPerTile; ++lane) {
+            if (ctx.scoreboard[ctx.ops[up].baseIndex + lane] !=
+                static_cast<int32_t>(ctx.ops[producer].totalTiles))
+                throw std::runtime_error("up lanes must depend only on init-routing completion");
+            upTiles.push_back(ctx.ops[up].baseIndex + lane);
+        }
+        for (uint32_t tile = 0; tile < ctx.ops[producer].totalTiles; ++tile) {
+            if (successors(producer, tile) != upTiles)
+                throw std::runtime_error("skip callback init-routing fanout must contain only up lanes");
+        }
+        for (uint32_t op = up; op < down; ++op) {
+            for (uint32_t lane = 0; lane < ctx.expertsPerTile; ++lane) {
+                if (successors(op, lane) != std::vector<uint32_t>{ctx.ops[op + 1].baseIndex + lane})
+                    throw std::runtime_error("skip callback requires matching-lane expert dependencies");
+                if (ctx.scoreboard[ctx.ops[op + 1].baseIndex + lane] != 1)
+                    throw std::runtime_error("expert lane has additional unsatisfied dependencies");
+            }
+        }
+        const auto terminalFanout = successors(down, 0);
+        for (auto target : terminalFanout) {
+            if (!skipOps.count(ctx.tiles[target].opId))
+                throw std::runtime_error("inactive lane consumer must skip device counter polling");
+        }
+        for (uint32_t lane = 1; lane < ctx.expertsPerTile; ++lane) {
+            if (successors(down, lane) != terminalFanout)
+                throw std::runtime_error("inactive completion requires uniform down-lane fanout");
+        }
+        active[up] = reinterpret_cast<uint64_t>(handles[up].io[5]);
+        producers[producer] = up;
+    }
+}
+
 static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
                                     const std::string &tilegraph_path,
                                     int kernel_type = 2,
-                                    const std::vector<int> &op_kernel_types = {}) {
+                                    const std::vector<int> &op_kernel_types = {},
+                                    const std::string &callback_path = "libprint_callback.so",
+                                    uint32_t num_experts = 0, uint32_t skip_steps = 0,
+                                    uint32_t expert_lanes = 1,
+                                    const std::vector<std::array<uint32_t, 3>> &expert_groups = {},
+                                    const std::vector<uint32_t> &skip_pre_dispatch_ops = {}) {
     PlanData plan;
 
     plan.opHandles.resize(graph.ops.size());
@@ -975,11 +1105,33 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
         buildTileGraphEdges(graph, opTileRanges, edges);
     }
 
-    BuiltCbCtxData cbData = buildCbCtxData(graph, nodes, edges, opTileRanges);
-
-    Ctx ctx = makeCbCtxView<Ctx>(cbData);
-
-    plan.serializedCbCtx.blob = ctx.serialize();
+    const auto callback = callback_path.substr(callback_path.find_last_of("/\\") + 1);
+    const bool skip = callback == "libskip_inactive_callback.so";
+    if (!skip && (num_experts || skip_steps || expert_lanes != 1 ||
+                  !expert_groups.empty() || !skip_pre_dispatch_ops.empty())) {
+        throw std::runtime_error("expert metadata requires libskip_inactive_callback.so");
+    }
+    std::unordered_set<uint32_t> skipOps(skip_pre_dispatch_ops.begin(), skip_pre_dispatch_ops.end());
+    for (auto op : skipOps) {
+        if (op >= graph.ops.size()) throw std::runtime_error("invalid skipPreDispatch op id");
+    }
+    BuiltCbCtxData cbData = buildCbCtxData(graph, nodes, edges, opTileRanges, skipOps);
+    if (skip) {
+        auto ctx = makeCbCtxView<triton_dist::callbacks::SkipInactiveCtx>(cbData);
+        ctx.numExperts = num_experts;
+        ctx.skipSteps = skip_steps;
+        ctx.expertsPerTile = expert_lanes;
+        std::vector<uint64_t> active(graph.ops.size(), 0);
+        std::vector<uint32_t> producers(graph.ops.size(), UINT32_MAX);
+        prepareInactiveExperts(ctx, graph, plan.opHandles, expert_groups, skipOps, active, producers);
+        ctx.activeExpertAddrs = active.data();
+        ctx.gmmByProducer = producers.data();
+        plan.serializedCbCtx.blob = ctx.serialize();
+    } else if (callback == "libdefault_callback.so") {
+        plan.serializedCbCtx.blob = makeCbCtxView<>(cbData).serialize();
+    } else {
+        plan.serializedCbCtx.blob = makeCbCtxView<triton_dist::callbacks::PrintCtx>(cbData).serialize();
+    }
 
     return plan;
 }
@@ -993,7 +1145,10 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
                    std::string tilegraph_path,
                    std::string callback_path, int kernel_type,
                    const std::vector<std::string> &tiling_data,
-                   std::vector<int> op_kernel_types) {
+                   std::vector<int> op_kernel_types,
+                   uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
+                   const std::vector<std::array<uint32_t, 3>> &expert_groups,
+                   const std::vector<uint32_t> &skip_pre_dispatch_ops) {
     int ret;
     if ((ret = aclrtSetDevice(device_id))) {
         printf("aclrtSetDevice failed: 0x%x\n", ret);
@@ -1014,8 +1169,8 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
     }
 
     // 2. Build plan manually
-    auto plan = buildLaunchPlanBase<triton_dist::callbacks::PrintCtx>(
-        graph, tilegraph_path, kernel_type, op_kernel_types);
+    auto plan = buildLaunchPlanBase(graph, tilegraph_path, kernel_type, op_kernel_types,
+        callback_path, num_experts, skip_steps, expert_lanes, expert_groups, skip_pre_dispatch_ops);
 
     // 3. Get device
     int32_t devId;
@@ -1072,25 +1227,34 @@ PYBIND11_MODULE(megakernel_driver, m) {
           py::arg("tilegraph_path") = std::string(),
           py::arg("callback_path"), py::arg("kernel_type") = 2,
           py::arg("tiling_data") = std::vector<std::string>(),
-          py::arg("op_kernel_types") = std::vector<int>{});
+          py::arg("op_kernel_types") = std::vector<int>{},
+          py::arg("num_experts") = 0, py::arg("skip_steps") = 0,
+          py::arg("moe_experts_per_tile") = 1,
+          py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
+          py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{});
 
     // Host-only launch-plan validation entrypoint.
     m.def("build_plan_simulated", [](const std::string &graph_path,
                                       const std::string &object_path,
                                       const std::string &tilegraph_path,
-                                      int kernel_type) {
+                                      int kernel_type, const std::string &callback_path,
+                                      uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
+                                      const std::vector<std::array<uint32_t, 3>> &expert_groups,
+                                      const std::vector<uint32_t> &skip_ops) {
         triton_dist::OpGraph graph;
         std::string err;
         if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err))
             throw std::runtime_error("load_opgraph failed: " + err);
-        auto plan = buildLaunchPlanBase<triton_dist::callbacks::PrintCtx>(
-            graph, tilegraph_path, kernel_type);
+        auto plan = buildLaunchPlanBase(graph, tilegraph_path, kernel_type, {},
+            callback_path, num_experts, skip_steps, expert_lanes, expert_groups, skip_ops);
         py::dict out;
         out["op_count"] = graph.ops.size();
         out["tensor_count"] = graph.tensors.size();
         out["handle_count"] = plan.opHandles.size();
         out["tile_io_count"] = plan.tileOpIoByOp.size();
         out["serialized_cbctx_bytes"] = plan.serializedCbCtx.size();
+        out["serialized_cbctx"] = py::bytes(
+            reinterpret_cast<const char *>(plan.serializedCbCtx.data()), plan.serializedCbCtx.size());
         out["kernel_names"] = py::make_tuple([&]() {
             py::list names;
             for (const auto &h : plan.opHandles) names.append(h.kernelName);
@@ -1098,5 +1262,10 @@ PYBIND11_MODULE(megakernel_driver, m) {
         }());
         return out;
     }, py::arg("graph_path"), py::arg("object_path") = std::string(),
-       py::arg("tilegraph_path") = std::string(), py::arg("kernel_type") = 2);
+       py::arg("tilegraph_path") = std::string(), py::arg("kernel_type") = 2,
+       py::arg("callback_path") = "libprint_callback.so",
+       py::arg("num_experts") = 0, py::arg("skip_steps") = 0,
+       py::arg("moe_experts_per_tile") = 1,
+       py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
+       py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{});
 }
