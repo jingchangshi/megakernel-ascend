@@ -14,6 +14,11 @@ from .allgather import (
     AllGatherContext,
 )
 
+from .allreduce import (
+    AllReduceContext,
+    allreduce,
+)
+
 __all__ = [
     "SpUlyssesOAll2AllGemmKernel",
     "all_to_all_single_2d",
@@ -22,4 +27,6 @@ __all__ = [
     "allgather",
     "create_allgather_context",
     "AllGatherContext",
+    "allreduce",
+    "AllReduceContext",
 ]
