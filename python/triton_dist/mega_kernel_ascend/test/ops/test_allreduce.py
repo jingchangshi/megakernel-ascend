@@ -5,17 +5,18 @@
 #
 #   x (regular GM) --make_allreduce--> out --make_linear--> gemm_out
 #
-# The allreduce pushes x through symmetric stage/sync workspaces
+# The allreduce publishes x through symmetric stage/sync workspaces
 # (putmem_signal + ADD counting flags, vendor-style epoch protocol), so
 # x itself needs no symmetric placement. Its output feeds a GEMM inside
 # ONE megakernel launch; ordering comes from the tilegraph edges
 # (allreduce -> linear) driving the AICPU readiness scheduler, so the
-# structural check asserts those tile edges.
+# structural check asserts publish -> reduce -> linear tile edges.
 #
 #
 # Prerequisites: shmem package
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_allreduce
+# CONDITION: ASCEND
 
 import os
 import pytest
@@ -28,8 +29,9 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 from triton_dist.test.ascend.api.conftest import run_dist_test
 
 g_ash_size = 1024 * 1024 * 1024
+# Oversubscribed execution is covered separately by test_allreduce_progress.
 hidden_size = 5120
-intermediate_size = 25600
+intermediate_size = 256
 BLOCK_SIZE = 1024
 WORLD_SIZE = int(os.environ.get("ALLREDUCE_WORLD_SIZE", "2"))
 NUM_ITERS = int(os.environ.get("ALLREDUCE_ITERS", "3"))
@@ -57,7 +59,7 @@ def _init_aclshmem(rank, world_size):
 def _worker(rank, world_size):
     _init_aclshmem(rank, world_size)
 
-    # Same shapes as the GPU test: [1, hidden] x [intermediate, hidden].
+    # [1, hidden] x [intermediate, hidden].
     torch.manual_seed(rank * 1000 + 42)
     # x is a REGULAR tensor: the kernel pushes it with putmem_signal,
     # whose source needs no symmetric placement.
@@ -79,8 +81,8 @@ def _worker(rank, world_size):
     gemm_out = torch.empty(1, intermediate_size, dtype=torch.bfloat16, device=f"npu:{rank}")
 
     builder = ModelBuilder(rank=rank, world_size=world_size)
-    builder.make_allreduce(x, out, stage, sync, block_size=BLOCK_SIZE)
-    builder.make_linear(out, gemm_weight, gemm_out)
+    reduce_id = builder.make_allreduce(x, out, stage, sync, block_size=BLOCK_SIZE)
+    linear_id = builder.make_linear(out, gemm_weight, gemm_out)
     # The megakernel entry is a single ctxData address: both ranks hash the
     # same cache key (no rank-value specialization bucket to separate them),
     # so rank 0 compiles alone and the rest barrier in and hit the cache.
@@ -90,7 +92,8 @@ def _worker(rank, world_size):
     if rank == 0:
         dist.barrier()
     # Codegen sanity before touching the device.
-    assert "if op_id == 0:" in src and "elif op_id == 1:" in src
+    assert "allreduce_publish_compute(ios, args, tileid, tilecnt, " in src
+    assert f"elif op_id == {reduce_id}:" in src
     assert "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=256, " \
            f"WORLD_SIZE={world_size})" in src
     assert "BLOCK_SIZE_M=" in src and "BLOCK_SIZE_N=" in src and "BLOCK_SIZE_K=" in src
@@ -98,8 +101,13 @@ def _worker(rank, world_size):
     # Structural check BEFORE launching: the allreduce -> linear tile edges
     # must exist -- they are what the AICPU readiness scheduler orders on.
     tg = builder._tilegraph()
-    ar_tiles = {n.id for n in tg.nodes if n.op_id == 0}
-    lin_tiles = {n.id for n in tg.nodes if n.op_id == 1}
+    pub_tiles = {n.id for n in tg.nodes if n.op_id == reduce_id - 1}
+    ar_tiles = {n.id for n in tg.nodes if n.op_id == reduce_id}
+    lin_tiles = {n.id for n in tg.nodes if n.op_id == linear_id}
+    assert len(pub_tiles) == 1
+    assert len(ar_tiles) == tilecnt
+    assert all(any(e.src in pub_tiles and e.dst == tile for e in tg.edges)
+               for tile in ar_tiles), "every reduction tile must wait for publication"
     assert any(e.src in ar_tiles and e.dst in lin_tiles for e in tg.edges), (
         f"expected allreduce->linear tile edges, got "
         f"{[(e.src, e.dst) for e in tg.edges]}")
@@ -118,15 +126,21 @@ def _worker(rank, world_size):
         dist.barrier()            # serialize rounds: no rank starts it+1
                                   # pushes while a slower rank still reads
                                   # the stage windows
-        mega_outs.append(gemm_out.clone())
+        mega_outs.append((out.clone(), gemm_out.clone()))
 
     # Reference: HCCL all_reduce + F.linear, per iteration.
     for it in range(NUM_ITERS):
         ref = inputs[it].clone()
         dist.all_reduce(ref)
+        reduced, projected = mega_outs[it]
+        # Check the reduction itself so GEMM tolerance cannot hide a bad tail.
+        torch.testing.assert_close(
+            reduced.float().cpu(), ref.float().cpu(),
+            atol=3e-2, rtol=3e-2,
+            msg=f"rank {rank} iter {it}: allreduce mismatch")
         ref_out = torch.nn.functional.linear(ref, gemm_weight)
         torch.testing.assert_close(
-            mega_outs[it].float().cpu(), ref_out.float().cpu(),
+            projected.float().cpu(), ref_out.float().cpu(),
             atol=3e-2, rtol=3e-2,
             msg=f"rank {rank} iter {it}: allreduce+linear mismatch")
 
