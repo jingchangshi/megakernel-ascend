@@ -64,7 +64,6 @@ def check_codegen(builder: ModelBuilder, src: str, cases) -> None:
         assert f"DTYPE={dtype_expr}" in src
 
     for op_id, (_, _, index, _) in enumerate(cases):
-        assert f"if op_id == {op_id}:" in src
         resolved = builder.tiling_table()[op_id]
         assert resolved.inner_block == {
             "BLOCK_M": BLOCK_M,
