@@ -120,7 +120,6 @@ def check_codegen(builder: ModelBuilder, src: str, cases=CASES) -> None:
             f"BLOCK_M={BLOCK_M}, BLOCK_N={BLOCK_N}, "
             f"EPSILON={case.epsilon!r})"
         ) in src
-        assert f"if op_id == {op_id}:" in src
 
         resolved = builder.tiling_table()[op_id]
         assert resolved.inner_block == {

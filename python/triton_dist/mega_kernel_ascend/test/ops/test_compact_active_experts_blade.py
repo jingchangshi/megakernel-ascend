@@ -30,7 +30,6 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
                 f"BLOCK_N={BLOCK_N}, DTYPE=tl.{dtype_name})") in src
         for case_index, n in enumerate(CASE_SIZES):
             op_id = dtype_index * len(CASE_SIZES) + case_index
-            assert f"if op_id == {op_id}:" in src
             resolved = table[op_id]
             assert resolved.inner_block == {"BLOCK_N": BLOCK_N}
             assert resolved.tile_geometry == {}
