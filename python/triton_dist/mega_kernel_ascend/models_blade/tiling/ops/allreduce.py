@@ -97,11 +97,8 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """x and the output use the tile's flattened column window (the
-        tile pushes exactly that slice of x and writes the same slice of
-        y); the symmetric stage/sync media are whole-tensor (every tile
-        of every rank reads and cross-rank pushes write them)."""
-        if role == "input" and index != 0:
+        """Stage/sync inputs are whole-tensor; output uses the tile window."""
+        if role == "input":
             del resolved, tile_id
             return TileFootprint.whole(tensor)
         n = int(resolved.runtime.args["N"])
@@ -129,4 +126,47 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
 
 
 ALLREDUCE_1D = AllReduce1DSpec()
-TILING_SPECS = (ALLREDUCE_1D,)
+
+
+@dataclass(frozen=True)
+class AllReducePublish1DSpec(AllReduce1DSpec):
+    """One non-waiting publisher supplies all reduction windows."""
+
+    key = "allreduce_publish.1d"
+    contract = TilingContract(
+        packed_layout=PackedLayout(fields=("N", "TILE_N")),
+        tile_geometry_fields=frozenset({"TILE_N"}),
+    )
+    fixed_inner_block = MappingProxyType({})
+
+    def _numel(self, problem):
+        return int(problem.inputs[0].numel())
+
+    def resolve(self, problem, selection):
+        n = self._numel(problem)
+        tile_n = int(selection.tile_geometry["TILE_N"])
+        if n <= 0 or tile_n <= 0:
+            raise ValueError("allreduce publisher needs positive N and TILE_N")
+        return RuntimeTiling(args={"N": n, "TILE_N": tile_n}, tilecnt=1)
+
+    def estimate_resources(self, problem, inner_block):
+        del problem, inner_block
+        # The wrapper submits scalar-address transfers without local vector
+        # arrays. The shared SHMEM runtime owns its transfer buffers.
+        return ResourceEstimate(engine=self.engine, ub_bytes=0,
+                                aiv_parallelism_limit=1)
+
+    def estimate_work(self, problem, selection, runtime):
+        del runtime
+        n = self._numel(problem)
+        tile_n = int(selection.tile_geometry["TILE_N"])
+        executed = cdiv(n, tile_n) * tile_n
+        return WorkEstimate(n, executed, executed, executed - n)
+
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        del resolved, tile_id, role, index
+        return TileFootprint.whole(tensor)
+
+
+ALLREDUCE_PUBLISH_1D = AllReducePublish1DSpec()
+TILING_SPECS = (ALLREDUCE_1D, ALLREDUCE_PUBLISH_1D)
