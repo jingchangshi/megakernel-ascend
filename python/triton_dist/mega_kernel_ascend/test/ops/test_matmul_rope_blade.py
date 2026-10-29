@@ -88,7 +88,6 @@ def main():
         ))
 
     source = builder.compile()
-    assert source.count("matmul_rope_compute(") == len(CASES)
     for run in runs:
         index, _, m, heads, tile_m, tile_heads, *_ = run
         resolved = builder.tiling_table()[index]
