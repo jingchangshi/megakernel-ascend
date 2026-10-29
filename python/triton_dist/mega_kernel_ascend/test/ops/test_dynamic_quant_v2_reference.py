@@ -3,7 +3,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Standalone CPU tests; no Triton, Blade, ACLNN, or NPU hardware needed.
 
-Includes 12 reference tests and 13 direct input/reporting/runner checks.
+Includes 13 reference tests and 13 direct input/reporting/runner checks.
 
 Run: python -u \
     python/triton_dist/mega_kernel_ascend/test/ops/test_dynamic_quant_v2_reference.py -v
@@ -168,8 +168,31 @@ class DynamicQuantV2ReferenceTests(unittest.TestCase):
         self.assertTrue((y.view(torch.uint8) == 126).all().item())
         y, scale, offset = dynamic_quant_v2_reference(x, True)
         self.assertEqual(y.view(torch.uint8)[:, 0].tolist(), [0, 126, 254, 126])
-        self.assert_exact(scale, torch.tensor([1., 7 / 448, 7 / 448, (2**30) / 448]))
+        self.assert_exact(scale, torch.tensor([0., 7 / 448, 7 / 448, (2**30) / 448]))
         self.assert_exact(offset, torch.zeros(4))
+
+    def test_symmetric_zero_scale_and_small_nonzero_rows(self):
+        # Zero rows must report the mathematical scale without dividing by
+        # it. Include signed zeros and a small row to catch epsilon clamping
+        # or a fallback that changes legitimate nonzero scales.
+        small = 7 * 2**-20
+        x = torch.tensor([
+            [0., 0., 0.],
+            [-0., 0., -0.],
+            [-small, 0., small],
+            [-448., 0., 448.],
+        ], dtype=torch.bfloat16)
+        y, scale, offset = dynamic_quant_v2_reference(x, True)
+        self.assert_exact(scale, torch.tensor([0., 0., 2**-26, 1.]))
+        self.assert_exact(offset, torch.zeros(4))
+        self.assertEqual(y.view(torch.uint8).tolist(), [
+            [0x00, 0x00, 0x00],
+            [0x80, 0x00, 0x80],
+            [0xFE, 0x00, 0x7E],
+            [0xFE, 0x00, 0x7E],
+        ])
+        self.assertTrue(torch.isfinite(y.float()).all().item())
+        self.assert_exact(y.float() * scale[:, None], x.float())
 
     def test_source_examples_and_tail_shapes(self):
         for shape in SOURCE_EXAMPLE_SHAPES + ((1, 1), (3, 7), (19, 513), (2, 4097)):

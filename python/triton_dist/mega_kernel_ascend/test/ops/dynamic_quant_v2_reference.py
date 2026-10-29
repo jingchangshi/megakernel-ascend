@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""CPU-only correctness oracle for the GitCode Megakernel BF16-to-FP8 contract.
+"""CPU-only correctness oracle for the documented BF16-to-FP8 contract.
 
 This module imports only PyTorch, so it can also be imported directly from this
 directory without loading Triton, Blade, or an NPU runtime.
@@ -67,9 +67,11 @@ def dynamic_quant_v2_reference(x, is_symmetrical=False):
     values = x.float()
     if is_symmetrical:
         absmax = values.abs().amax(dim=1)
-        scale = torch.where(absmax == 0, 1.0, absmax * (1.0 / 448.0))
+        scale = absmax * (1.0 / 448.0)
         offset = torch.zeros_like(scale)
-        quantized = values / scale[:, None]
+        # Report scale=0 for zero rows, but avoid 0/0 during conversion.
+        divisor = torch.where(absmax == 0, 1.0, scale)
+        quantized = values / divisor[:, None]
     else:
         xmax = values.amax(dim=1)
         xmin = values.amin(dim=1)

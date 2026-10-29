@@ -62,15 +62,18 @@ def _dynamic_quant_v2_fp8_row(
             row_min = tl.minimum(row_min, tl.min(tl.where(col < N, values, float("inf")), 0))
     if IS_SYMMETRICAL:
         # Keep zero centered and fit the largest magnitude within +/-448.
-        # An all-zero row uses scale=1 to avoid division by zero.
-        scale = tl.where(absmax == 0, 1.0, absmax * (1.0 / SYMMETRIC_SCALE_DIVISOR))
+        # Report the mathematical scale, including zero for all-zero rows.
+        # Only the internal divisor uses a fallback to avoid 0/0.
+        scale = absmax * (1.0 / SYMMETRIC_SCALE_DIVISOR)
+        quant_scale = tl.where(absmax == 0, 1.0, scale)
         offset = tl.full((), 0.0, tl.float32)
     else:
         # Map the row's endpoints to -448 and +448, a span of 896.
-        # A constant row has no range, so it also uses scale=1.
+        # A constant row has no range, so it uses scale=1.
         constant = row_max == row_min
         scale = tl.where(constant, 1.0, (row_max - row_min) * (1.0 / ASYMMETRIC_SCALE_DIVISOR))
         offset = FP8_MAX - _dynamic_quant_v2_divide(row_max, scale)
+        quant_scale = scale
     tl.store(scale_ptr + row, scale)
     tl.store(offset_ptr + row, offset)
     # Second pass: revisit the same column chunks, apply the row's scale and
@@ -78,7 +81,7 @@ def _dynamic_quant_v2_fp8_row(
     for start in tl.range(0, N, BLOCK_N):
         col = start + cols
         values = tl.load(x_ptr + base + col, col < N, other=0).to(tl.float32)
-        quantized = _dynamic_quant_v2_divide(values, scale)
+        quantized = _dynamic_quant_v2_divide(values, quant_scale)
         if not IS_SYMMETRICAL:
             # Set constant rows to 448 explicitly: division plus offset can
             # lose this result through cancellation for large input values.
