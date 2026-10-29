@@ -43,7 +43,7 @@ def _codegen(compute):
     """Branch body: one dispatch line; geometry is runtime-only."""
     def codegen(task: OpTask) -> str:
         del task
-        return f"\n{compute.__name__}(ios, args, tileid, tilecnt)\n"
+        return f"\nascendc.{compute.__name__}(ios, args, tileid, tilecnt)\n"
     return codegen
 
 

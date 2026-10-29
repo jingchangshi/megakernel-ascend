@@ -156,6 +156,7 @@ _OP_KERNEL_TYPE = {
     "abs": _BLADE_KERNEL_TYPE["aiv"],
     "all_gather": _BLADE_KERNEL_TYPE["aiv"],
     "allreduce": _BLADE_KERNEL_TYPE["aiv"],
+    "allreduce_publish": _BLADE_KERNEL_TYPE["aiv"],
     "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
     "batchmatmul": _BLADE_KERNEL_TYPE["mix"],
     "compact_active_experts": _BLADE_KERNEL_TYPE["aiv"],
@@ -313,7 +314,7 @@ class ModelBuilder:
         # peer_mem is written in-place; the graph only tracks output producers.
         self._all_gather_peer_keys: Set[int] = set()
         # Symmetric comm workspaces: same no-ordering story as peer_mem.
-        self._comm_workspace_keys: Set[int] = set()
+        self._comm_workspace_ranges: List[Tuple[Any, int, int]] = []
         # Dispatch-id compaction (compile-time, re-runnable): op ids
         # relabelled so codegen-identical ops are contiguous. Signature/plan
         # iteration keeps registration order through _op_original_order.
@@ -1332,14 +1333,15 @@ class ModelBuilder:
         )
 
     def _claim_comm_workspace(self, buf: torch.Tensor, what: str) -> None:
-        """Reject a symmetric workspace already used by another collective."""
-        key = int(buf.data_ptr())
-        if key in self._comm_workspace_keys:
-            raise ValueError(
-                f"{what} cannot be reused by another collective in this "
-                f"graph; a faster rank can overwrite it while a slower "
-                f"rank is still using it. Pass a distinct buffer.")
-        self._comm_workspace_keys.add(key)
+        """Reject overlapping views of a collective's symmetric workspace."""
+        start = int(buf.data_ptr())
+        end = start + int(buf.numel()) * int(buf.element_size())
+        for device, claimed_start, claimed_end in self._comm_workspace_ranges:
+            if device == buf.device and max(start, claimed_start) < min(end, claimed_end):
+                raise ValueError(
+                    f"{what} overlaps a workspace already used by a collective "
+                    "in this graph. Pass a distinct, non-overlapping buffer.")
+        self._comm_workspace_ranges.append((buf.device, start, end))
 
     def make_select_v2(
         self,
@@ -4844,9 +4846,11 @@ class ModelBuilder:
 
     def make_allreduce(self, input, output, stage_shmem, sync_shmem,
                        layer_id: int = 0, block_size: int = 1024) -> int:
-        """Sum ``input`` across all ranks into ``output`` (parallel-push
-        variant with the vendor-style flag/epoch protocol; every tile
-        pushes its own window, so no designated pusher core).
+        """Sum ``input`` across all ranks into ``output``.
+
+        A single non-waiting publish task sends every window before local
+        reduction tiles become ready. This avoids waiting for work that
+        is still queued behind occupied cores.
 
         ``input`` is any regular local bf16 tensor -- ``putmem_signal``
         pushes each tile's window to every card, so no symmetric
@@ -4864,6 +4868,8 @@ class ModelBuilder:
         wait target from the persisted epochs, so garbage lets the wait
         pass early (reading a half-written stage) or hang forever --
         zero at allocation and synchronize before any rank's first run.
+        At most 768 reduction tiles fit the publisher's successor list;
+        increase ``block_size`` for larger tensors.
         """
         del layer_id
         assert input.shape == output.shape, f"allreduce io shape mismatch: {input.shape} vs {output.shape}"
@@ -4873,7 +4879,16 @@ class ModelBuilder:
             f"output={output.dtype}")
         assert self._world_size >= 1
         n = input.numel()
-        tilecnt = (n + int(block_size) - 1) // int(block_size)
+        block_size = int(block_size)
+        if n <= 0 or block_size <= 0 or block_size % 256:
+            raise ValueError("allreduce needs nonempty input and block_size a positive multiple of 256")
+        tilecnt = (n + block_size - 1) // block_size
+        # Shared stage/sync tensors yield one dependency per reduction tile.
+        # driver.cpp limits each successor list to COUNTER_DEP_MAX_NUM=768.
+        if tilecnt > 768:
+            raise ValueError(
+                "allreduce supports at most 768 reduction tiles; "
+                "increase block_size to reduce the tile count")
         assert stage_shmem.dtype == torch.bfloat16, (
             f"stage_shmem must be bf16, got {stage_shmem.dtype}")
         assert stage_shmem.numel() >= self._world_size * n, (
@@ -4892,10 +4907,16 @@ class ModelBuilder:
             "allreduce", [input, output, stage_shmem, sync_shmem])
         self._claim_comm_workspace(stage_shmem, "allreduce stage_shmem")
         self._claim_comm_workspace(sync_shmem, "allreduce sync_shmem")
+        self._register_op(
+            "allreduce_publish",
+            [[input], [stage_shmem, sync_shmem]],
+            tiling_fields={"TILE_N": block_size},
+            extra_params={"world_size": self._world_size},
+        )
         return self._register_op(
             "allreduce",
-            [[input, stage_shmem, sync_shmem], [output]],
-            tiling_fields={"TILE_N": int(block_size)},
+            [[stage_shmem, sync_shmem], [output]],
+            tiling_fields={"TILE_N": block_size},
             extra_params={"world_size": self._world_size},
         )
 
@@ -5014,15 +5035,20 @@ class ModelBuilder:
         for op_id in self._registration_ordered_ids():
             node = self._graph._nodes[op_id]
             inputs, outputs = node.io_tensors
+            # A tile completes all its outputs together. Count each producer /
+            # consumer tile pair once, even when they share multiple tensors.
+            dependencies = {}
             for in_idx, tensor in enumerate(inputs):
                 src = producer.get(_tensor_key(tensor))
                 if src is None:
                     continue
                 src_op, out_idx = src
-                edges.extend(self._pair_edges(node_id, src_op, out_idx,
-                                              op_id, in_idx, tensor,
-                                              EdgeOrigin, TileEdge,
-                                              source_tensor=self._graph._nodes[src_op].io_tensors[1][out_idx]))
+                for edge in self._pair_edges(
+                        node_id, src_op, out_idx, op_id, in_idx, tensor,
+                        EdgeOrigin, TileEdge,
+                        source_tensor=self._graph._nodes[src_op].io_tensors[1][out_idx]):
+                    dependencies.setdefault((edge.src, edge.dst), edge)
+            edges.extend(dependencies.values())
             for out_idx, tensor in enumerate(outputs):
                 producer[_tensor_key(tensor)] = (op_id, out_idx)
         return edges
