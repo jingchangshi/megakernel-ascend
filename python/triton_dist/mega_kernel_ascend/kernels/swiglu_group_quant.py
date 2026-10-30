@@ -22,6 +22,7 @@ def swiglu_group_quant_compute(
     HAS_CLAMP: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     WRITE_ORIGIN: tl.constexpr,
+    HAS_GROUPS: tl.constexpr,
 ):
     """Fused SwiGLU + microscaling group quant (Ascend ops::swiglu_group_quant).
 
@@ -34,17 +35,37 @@ def swiglu_group_quant_compute(
     product is rounded through bf16 again, saturates at +/-448 (NaN passes
     through), and casts to E4M3. y_scale stores the raw E8M0 bytes (value
     ``2 ** (byte - 127)``).
+
+    ``HAS_GROUPS`` selects the grouped (expert-lane) entry used by the MoE
+    layer instead of the dense row window:
+
+    * ios layout becomes ``[x, group_list, expert_depend]`` in and
+      ``[y, y_scale, y_origin, expert]`` out (no per-row weight);
+    * one dispatched tile is one expert lane: rows come from the int64
+      cumulative ``group_list`` (``[group_list[t-1], group_list[t])`` in
+      K-major expanded order), so the tile count equals the number of
+      experts and the dense ``TILE_ROWS`` window is unused;
+    * ``expert_depend`` is the producer's per-expert ready mask. Cross-op
+      ordering is owned by the tile graph, so the lane always computes;
+      ``expert[lane] = 1`` publishes this stage's per-expert completion
+      flag for the downstream grouped matmul (AscendC expert-ready
+      handshake).
     """
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
         N = tl.load(arg_ptr + 1)
+        # Dense: row window. Grouped: number of expert lanes (unused here,
+        # the lane set is the dispatch tile range).
         TILE_ROWS = tl.load(arg_ptr + 2)
         scale_col = (N + 31) // 32
 
         base = ios.to(tl.uint64)
         x_ptr = tl.load(base.to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        if HAS_WEIGHT:
+        if HAS_GROUPS:
+            group_ptr = tl.load((base + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.int64))
+            y_off = 24
+        elif HAS_WEIGHT:
             w_ptr = tl.load((base + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.float32))
             y_off = 16
         else:
@@ -53,14 +74,30 @@ def swiglu_group_quant_compute(
         scale_ptr = tl.load((base + y_off + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.uint8))
         if WRITE_ORIGIN:
             origin_ptr = tl.load((base + y_off + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+        if HAS_GROUPS:
+            expert_ptr = tl.load((base + y_off + 24).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.int64))
 
         G: tl.constexpr = BLOCK_N // 32
         cols2d = tl.arange(0, BLOCK_N)
 
-        row_start = tileid * TILE_ROWS
-        for row in tl.range(0, TILE_ROWS, BLOCK_M):
-            rows = row_start + row + tl.arange(0, BLOCK_M)
-            row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
+        if HAS_GROUPS:
+            lane = tileid
+            prev = tl.load(group_ptr + tl.maximum(lane - 1, 0)).to(tl.int32)
+            row_lo = tl.maximum(tl.where(lane > 0, prev, 0), 0)
+            row_hi = tl.minimum(tl.load(group_ptr + lane).to(tl.int32), M)
+            span = tl.maximum(row_hi - row_lo, 0)
+        else:
+            row_start = tileid * TILE_ROWS
+            row_lo = row_start
+            row_hi = tl.minimum(row_start + TILE_ROWS, M)
+            span = TILE_ROWS
+
+        for row in tl.range(0, span, BLOCK_M):
+            rows = row_lo + row + tl.arange(0, BLOCK_M)
+            if HAS_GROUPS:
+                row_mask = rows < row_hi
+            else:
+                row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
             if HAS_WEIGHT:
                 w = tl.load(w_ptr + rows, mask=row_mask, other=0.0)
             for col in tl.range(0, N, BLOCK_N):
@@ -115,3 +152,11 @@ def swiglu_group_quant_compute(
                 smask = row_mask[:, None] & (gcols < scale_col)[None, :]
                 tl.store(scale_ptr + rows[:, None] * scale_col + gcols[None, :],
                          scale.to(tl.uint8), mask=smask)
+
+        if HAS_GROUPS:
+            # Publish this expert lane's completion flag for the downstream
+            # grouped matmul (AscendC expert-ready handshake). One-lane
+            # one-hot store: single computed-address stores are fragile on
+            # the AIGC backend.
+            tl.store(expert_ptr + lane + tl.arange(0, 1),
+                     tl.full((1,), 1, tl.int64))
