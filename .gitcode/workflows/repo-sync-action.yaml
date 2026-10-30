@@ -1,0 +1,22 @@
+name: td_smoke # action上显示的名字
+
+on:
+  pull_request_target: # PR 打开 / 更新时自动触发
+    branches: [master]
+  pull_request_comment: # PR 下评论关键词 → 手动重新触发
+    types: [created]
+    comments: ['td-smoke-yellow','td-smoke-a5'] # 关键词可按需自定义
+    branches: [master]
+
+permissions:
+  repository: read
+  pr: write # 回写 PR 标签的必要权限
+  id-token: write # OIDC 免密换证的必要权限
+
+jobs:
+  sync:
+    name: 同步结果
+    runs-on: ["codearts-hosted", "ubuntu-latest", "x64", "small"]
+    steps:
+      - name: 同步结果
+        uses: openlibing/pr-sync-action@v1.0.1
