@@ -43,7 +43,7 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert ("swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_M=8, BLOCK_N={block_n}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-            "HAS_WEIGHT=0, WRITE_ORIGIN=1)") in src
+            "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)") in src
     assert "if op_id == 0:" in src
 
     assert 0 < tile_rows <= M
