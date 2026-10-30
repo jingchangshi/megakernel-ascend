@@ -3763,6 +3763,9 @@ class ModelBuilder:
         y_scale: torch.Tensor,
         y_origin: torch.Tensor,
         weight: Optional[torch.Tensor] = None,
+        group_list: Optional[torch.Tensor] = None,
+        expert_depend: Optional[torch.Tensor] = None,
+        expert: Optional[torch.Tensor] = None,
         clamp_limit: float = 0.0,
         quant_mode: int = 1,
         write_origin: bool = True,
@@ -3785,12 +3788,30 @@ class ModelBuilder:
                         kernel writes raw bytes), so a byte ``b`` means the
                         group scale ``2 ** (b - 127)``. Logical layout is
                         ``[M, ceil(N/32)]`` row-major; the Ascend schema
-                        spells it ``[M, 4, 2]`` -- any shape with matching
-                        ``numel`` works because the kernel writes flat
+                        spells it ``[M, 4, 2]``. The multi-dim row stride
+                        must be exactly ``ceil(N/32)`` elements (a flat
+                        buffer must hold exactly ``M * ceil(N/32)`` bytes)
+                        because the kernel writes flat with that stride
           ``y_origin``— ``[M, N]`` bf16, the pre-quant SwiGLU result
                         (left untouched when ``write_origin=False``, matching
                         the C++ kernel's ``outputOrigin=false`` instantiation)
           ``weight``  — optional ``[M]`` fp32 per-row (topk) multiplier
+                        (dense entry only)
+          ``group_list`` — optional int64[G] cumulative expert row
+                        boundaries (``[group_list[t-1], group_list[t])``
+                        rows for lane ``t``, K-major expanded order).
+                        Supplying it selects the GROUPED expert-lane entry
+                        the MoE layer uses: one dispatched tile per lane,
+                        inputs become ``[x, group_list, expert_depend]``,
+                        outputs gain ``expert`` (per-expert ready flags),
+                        and ``TILE_ROWS``/``weight`` do not apply.
+          ``expert_depend`` — int64[G] producer ready mask (required with
+                        ``group_list``). Cross-op ordering is owned by the
+                        tile graph, so it never gates the lane compute.
+          ``expert``  — int64[G] per-expert completion flags written by
+                        the lane (``expert[t] = 1``) for the downstream
+                        grouped matmul (AscendC expert-ready handshake;
+                        the blockrt model ABI uses int64 here)
 
         The quantization first rounds the fp32 SwiGLU result (after the
         optional weight) to bf16 -- ``y_origin`` is that value -- and each
@@ -3810,7 +3831,29 @@ class ModelBuilder:
         m, half = int(x.shape[0]), int(x.shape[1]) // 2
         assert x.dtype == torch.bfloat16 and y_origin.dtype == torch.bfloat16
         assert y.shape == (m, half) and y_origin.shape == (m, half)
-        assert y_scale.numel() == m * ((half + 31) // 32)
+        # The kernel writes one E8M0 byte per 32-column group with a
+        # FIXED flat row stride of ceil(N/32), so the buffer's per-row
+        # element count must equal it exactly (a flat buffer must hold
+        # exactly m * ceil(N/32)). A looser length bound would let the
+        # AscendC pair layout pass when N % 64 is in [1, 32] even though
+        # its row stride 2*ceil(N/64) is wider, silently mis-placing every
+        # scale row after the first.
+        scale_col = (half + 31) // 32
+        if y_scale.ndim >= 2:
+            assert int(y_scale.shape[0]) == m, (
+                f"y_scale must have {m} rows, got {tuple(y_scale.shape)}")
+            per_row = 1
+            for dim in tuple(y_scale.shape)[1:]:
+                per_row *= int(dim)
+            if per_row != scale_col:
+                raise ValueError(
+                    f"y_scale row stride {per_row} != ceil(N/32)="
+                    f"{scale_col}; the kernel writes the scale bytes with "
+                    f"that fixed flat row stride")
+        else:
+            assert y_scale.numel() == m * scale_col, (
+                f"y_scale needs exactly {m * scale_col} E8M0 bytes, got "
+                f"{y_scale.numel()}")
         assert weight is None or (
             weight.shape == (m,) and weight.dtype == torch.float32)
         if BLOCK_N is not None and BLOCK_N % 32 != 0:
@@ -3820,6 +3863,45 @@ class ModelBuilder:
         if not math.isfinite(clamp_limit):
             raise ValueError(
                 f"clamp_limit must be finite, got {clamp_limit!r}")
+        if group_list is not None:
+            # Grouped (expert-lane) entry mirroring the AscendC route:
+            # inputs [x, group_list, expert_depend] -> outputs
+            # [y, y_scale, y_origin, expert]; one tile per lane.
+            if weight is not None:
+                raise ValueError(
+                    "swiglu_group_quant grouped entry has no per-row weight")
+            if expert_depend is None or expert is None:
+                raise ValueError(
+                    "swiglu_group_quant grouped entry needs expert_depend "
+                    "(producer ready mask) and expert (ready output)")
+            if TILE_ROWS is not None:
+                raise ValueError(
+                    "swiglu_group_quant grouped entry schedules one tile per "
+                    "expert lane; TILE_ROWS does not apply")
+            if group_list.ndim != 1 or group_list.dtype != torch.int64:
+                raise ValueError("group_list must be a 1-D int64 tensor")
+            lanes = int(group_list.numel())
+            if lanes <= 0:
+                raise ValueError("group_list must not be empty")
+            for name, flag in (("expert_depend", expert_depend),
+                               ("expert", expert)):
+                if flag.dtype != torch.int64 or tuple(flag.shape) != (lanes,):
+                    raise ValueError(
+                        f"{name} must be int64[{lanes}], got "
+                        f"{flag.dtype}{tuple(flag.shape)}")
+            return self._register_op(
+                "swiglu_group_quant_grouped",
+                [[x, group_list, expert_depend],
+                 [y, y_scale, y_origin, expert]],
+                wire_op_name=op_name,
+                tiling=tiling,
+                tiling_fields={"BLOCK_N": BLOCK_N},
+                tiling_options=tiling_options,
+                configs=configs,
+                extra_params={"clamp_limit": float(clamp_limit),
+                              "quant_mode": int(quant_mode),
+                              "write_origin": bool(write_origin)},
+            )
         inputs = [x] if weight is None else [x, weight]
         return self._register_op(
             "swiglu_group_quant",

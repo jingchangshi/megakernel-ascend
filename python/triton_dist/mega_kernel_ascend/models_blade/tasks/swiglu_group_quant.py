@@ -20,7 +20,24 @@ def codegen_swiglu_group_quant(task: OpTask) -> str:
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"CLAMP_LIMIT={clamp_limit!r}, "
         f"HAS_CLAMP={has_clamp}, HAS_WEIGHT={has_weight}, "
-        f"WRITE_ORIGIN={write_origin})\n"
+        f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=0)\n"
+    )
+    return code
+
+
+def codegen_swiglu_group_quant_grouped(task: OpTask) -> str:
+    """Grouped (expert-lane) entry: same compute, group_list lane window
+    plus the per-expert ready flag output; no per-row weight."""
+    clamp_limit = float(task.extra_params.get("clamp_limit", 0.0))
+    has_clamp = 1 if clamp_limit > 0.0 else 0
+    write_origin = 1 if task.extra_params.get("write_origin", True) else 0
+    code = (
+        f"\nswiglu_group_quant_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M={task.inner_block['BLOCK_M']}, "
+        f"BLOCK_N={task.inner_block['BLOCK_N']}, "
+        f"CLAMP_LIMIT={clamp_limit!r}, "
+        f"HAS_CLAMP={has_clamp}, HAS_WEIGHT=0, "
+        f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=1)\n"
     )
     return code
 
@@ -33,4 +50,16 @@ registry.register_op(
     tiling_spec_key="swiglu_group_quant.rows",
     # external=True binds every io to its real caller address, so
     # weight_input_indices is never consulted (no Persistent pool here).
+    io_policy=OpIOPolicy(external=True))
+
+# Grouped (expert-lane) entry for the MoE layer: ios gains the int64
+# group_list + int32 expert_depend inputs and the int32 expert ready
+# output; one dispatched tile per expert lane (tilecnt = number of
+# experts). Same Ascend op name, so the wire stays swiglu_group_quant.
+registry.register_op(
+    op_type="swiglu_group_quant_grouped",
+    compute=swiglu_group_quant_compute,
+    codegen_func=codegen_swiglu_group_quant_grouped,
+    wire_op_name="swiglu_group_quant",
+    tiling_spec_key="swiglu_group_quant.grouped",
     io_policy=OpIOPolicy(external=True))

@@ -150,7 +150,7 @@ def case_basic():
     src = run_case("basic", x, TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
     assert ("swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
             "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-            "HAS_WEIGHT=0, WRITE_ORIGIN=1)") in src
+            "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)") in src
     assert "if op_id == 0:" in src
     builder = ModelBuilder()
     builder.make_swiglu_group_quant(
@@ -175,7 +175,7 @@ def case_weight_clamp():
                     TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
     assert ("swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
             "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=7.5, HAS_CLAMP=1, "
-            "HAS_WEIGHT=1, WRITE_ORIGIN=1)") in src2
+            "HAS_WEIGHT=1, WRITE_ORIGIN=1, HAS_GROUPS=0)") in src2
 
 
 def case_unaligned():
