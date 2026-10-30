@@ -6,12 +6,17 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from ..types import (
+    PackedLayout,
     ResourceEstimate,
+    RuntimeTiling,
+    TileFootprint,
+    TilingContract,
     WorkEstimate,
     cdiv,
 )
 from ._base import RowTilingSpec
 from ._contracts import row_contract
+from ._selection import fixed_selection, merge_geometry
 
 
 ROW_REDUCE_V1 = row_contract()
@@ -87,5 +92,132 @@ class SwigluGroupQuantSpec(RowTilingSpec):
         )
 
 
+# Grouped (expert-lane) ABI: no runtime tile geometry -- one dispatched
+# tile is one expert lane, so the tile count is the group_list length.
+GROUPED_V1 = TilingContract(
+    packed_layout=PackedLayout(
+        fields=("M", "N", "GROUPS"),
+    ),
+    # Same compiled column block; it must stay a multiple of the
+    # 32-element microscaling group.
+    inner_block_fields=frozenset({"BLOCK_M", "BLOCK_N"}),
+    tile_geometry_fields=frozenset(),
+)
+
+
+@dataclass(frozen=True)
+class SwigluGroupQuantGroupedSpec:
+    """Expert-lane scheduling for the grouped swiglu_group_quant entry.
+
+    The MoE layer gathers routed rows in expert order, hands over the
+    int64 cumulative ``group_list`` and the producer's ``expert_depend``
+    ready mask, and expects the op to publish ``expert[lane] = 1`` after
+    the lane's rows are quantized. Lane ``t`` covers the rows
+    ``[group_list[t-1], group_list[t])`` (lane 0 starts at 0), so the tile
+    count is the number of experts and the row window rides the tensor.
+    """
+
+    key = "swiglu_group_quant.grouped"
+    policy_version = "v1"
+    contract = GROUPED_V1
+    engine = "aiv"
+    buffer_depths = MappingProxyType({"ub": 2})
+    default_configs = ()
+    fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 256})
+
+    def _shape(self, problem):
+        """Return (rows, columns, expert lanes) from the op's tensors."""
+        y = problem.outputs[0]
+        if len(y.shape) < 2:
+            raise ValueError(
+                f"{self.key} expects a 2-D output, got {tuple(y.shape)}")
+        groups = problem.inputs[1]
+        lanes = int(groups.numel())
+        if lanes <= 0:
+            raise ValueError(
+                f"{self.key} needs a non-empty group_list, got {lanes} lanes")
+        return int(y.shape[0]), int(y.shape[-1]), lanes
+
+    def baseline(self, problem, request):
+        """Fixed InnerBlock with no geometry pins (lanes come from args)."""
+        return fixed_selection(
+            request, self.contract, self.fixed_inner_block, {})
+
+    def generate_inner_blocks(self, problem, request):
+        """The compiled InnerBlock is fixed by the spec."""
+        return (self.baseline(problem, request).inner_block,)
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        """No runtime geometry exists: the lane set is the dispatch range."""
+        del problem, inner_block
+        return merge_geometry(request, self.contract, ({},))
+
+    def resolve(self, problem, selection):
+        """Pack M/N/lane count; one tile per expert lane."""
+        m, n, lanes = self._shape(problem)
+        if dict(selection.tile_geometry):
+            raise ValueError(
+                f"{self.key} has no runtime geometry fields, got "
+                f"{dict(selection.tile_geometry)}")
+        if dict(selection.inner_block) != dict(self.fixed_inner_block):
+            raise ValueError(
+                f"{self.key} fixes InnerBlock {dict(self.fixed_inner_block)}, "
+                f"got {dict(selection.inner_block)}")
+        return RuntimeTiling(
+            args={"M": m, "N": n, "GROUPS": lanes}, tilecnt=lanes)
+
+    def estimate_resources(self, problem, inner_block):
+        """Same resident UB model as the dense row window."""
+        rows = int(inner_block["BLOCK_M"])
+        cols = int(inner_block["BLOCK_N"])
+        depth = int(self.buffer_depths["ub"])
+        cells = rows * cols
+        groups = (cells + 31) // 32
+        converted_inputs = cells * 2 * 4
+        fp32_intermediates = cells * (4 + 2)
+        cell_metadata = cells * 1
+        column_state = groups * (4 + 4 + 4)
+        pipelined = (
+            converted_inputs + fp32_intermediates
+            + cell_metadata + column_state
+        )
+        reduction_state = rows * 2 * 4
+        row_metadata = rows * (8 + 1)
+        return ResourceEstimate(
+            engine=self.engine,
+            ub_bytes=pipelined * depth + reduction_state + row_metadata,
+            aiv_parallelism_limit=(
+                problem.hardware.aiv_count if problem.hardware else None),
+        )
+
+    def estimate_work(self, problem, selection, runtime):
+        """Round each lane up to BLOCK_M rows and each row to BLOCK_N cols."""
+        del runtime
+        m, n, lanes = self._shape(problem)
+        block_m = int(selection.inner_block["BLOCK_M"])
+        block_n = int(selection.inner_block["BLOCK_N"])
+        # Every lane masks its tail up to a full BLOCK_M row block.
+        span_bound = m + lanes * (block_m - 1)
+        executed_rows = cdiv(span_bound, block_m) * block_m
+        executed_cols = cdiv(n, block_n) * block_n
+        executed = executed_rows * executed_cols
+        return WorkEstimate(
+            logical_work=m * n,
+            executed_work=executed,
+            # Same semantics as the dense spec: rows covered by one tile
+            # times the trailing column width (lanes split M as evenly as
+            # the cumulative boundaries allow).
+            tile_volume=cdiv(m, lanes) * n,
+            padding=executed - m * n,
+        )
+
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input",
+                       index=0):
+        """Lanes are dynamic expert row ranges: each tile owns everything."""
+        del resolved, tile_id, role, index
+        return TileFootprint.whole(tensor)
+
+
 SWIGLU_GROUP_QUANT = SwigluGroupQuantSpec()
-TILING_SPECS = (SWIGLU_GROUP_QUANT,)
+SWIGLU_GROUP_QUANT_GROUPED = SwigluGroupQuantGroupedSpec()
+TILING_SPECS = (SWIGLU_GROUP_QUANT, SWIGLU_GROUP_QUANT_GROUPED)
