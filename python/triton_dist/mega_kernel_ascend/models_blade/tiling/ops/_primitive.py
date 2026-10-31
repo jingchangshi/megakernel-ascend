@@ -56,9 +56,18 @@ def overlap(a, b):
 
 
 def tensors(inputs, outputs, *, inplace=None):
+    """Validate real tensors and symbolic ports exposing the same storage API."""
     values = (*inputs, *outputs)
-    if any(not isinstance(t, torch.Tensor) for t in values):
-        raise TypeError("all operator ports must be tensors")
+    attributes = ("shape", "dtype", "device")
+    methods = ("numel", "element_size", "is_contiguous", "data_ptr")
+    if any(
+        not isinstance(t, torch.Tensor) and not (
+            all(hasattr(t, name) for name in attributes)
+            and all(callable(getattr(t, name, None)) for name in methods)
+        )
+        for t in values
+    ):
+        raise TypeError("all operator ports must be tensors or tensor descriptors")
     if any(not t.is_contiguous() or t.numel() == 0 for t in values):
         raise ValueError("operator tensors must be nonempty and contiguous")
     if len({t.device for t in values}) != 1:

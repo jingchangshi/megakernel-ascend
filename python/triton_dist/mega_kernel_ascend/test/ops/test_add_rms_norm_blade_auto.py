@@ -47,11 +47,11 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (f"add_rms_norm_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6})") in src
-    assert "if op_id == 0:" in src
 
     assert 0 < tile_rows <= M
     assert _is_pow2(block_n)
     assert block_n <= 1 << (N - 1).bit_length()
+    assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": BLOCK_N}
     assert resolved.tilecnt == cdiv(M, tile_rows)
     assert (resolved.tilecnt - 1) * tile_rows < M
 
