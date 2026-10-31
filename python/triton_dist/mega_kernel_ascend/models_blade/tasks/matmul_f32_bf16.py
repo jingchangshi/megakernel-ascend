@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Registration and codegen for the FP32-input/BF16-output matmul."""
+"""Registration and codegen for the BF16-input/FP32-output router matmul."""
 
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask

@@ -16,7 +16,7 @@ def matmul_f32_bf16_compute(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    """Compute ``A[M,K] @ B[K,N]`` with FP32 inputs and BF16 output."""
+    """Compute BF16 ``A[M,K] @ B[N,K].T`` with FP32 output."""
     with al.scope(core_mode="cube"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
@@ -28,13 +28,13 @@ def matmul_f32_bf16_compute(
 
         a_ptr = tl.load(
             ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-        ).to(tl.pointer_type(tl.float32))
+        ).to(tl.pointer_type(tl.bfloat16))
         b_ptr = tl.load(
             (ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))
-        ).to(tl.pointer_type(tl.float32))
+        ).to(tl.pointer_type(tl.bfloat16))
         out_ptr = tl.load(
             (ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))
-        ).to(tl.pointer_type(tl.bfloat16))
+        ).to(tl.pointer_type(tl.float32))
 
         pid_m = tileid // NUM_TILES_N
         pid_n = tileid % NUM_TILES_N
@@ -55,14 +55,14 @@ def matmul_f32_bf16_compute(
                         other=0.0,
                     )
                     b = tl.load(
-                        b_ptr + offs_k[:, None] * N + offs_n[None, :],
-                        mask=k_mask[:, None] & n_mask[None, :],
+                        b_ptr + offs_n[:, None] * K + offs_k[None, :],
+                        mask=n_mask[:, None] & k_mask[None, :],
                         other=0.0,
-                    )
+                    ).T
                     accumulator += tl.dot(a, b, out_dtype=tl.float32)
                 out_offsets = offs_m[:, None] * N + offs_n[None, :]
                 tl.store(
                     out_ptr + out_offsets,
-                    accumulator.to(tl.bfloat16),
+                    accumulator,
                     mask=m_mask[:, None] & n_mask[None, :],
                 )

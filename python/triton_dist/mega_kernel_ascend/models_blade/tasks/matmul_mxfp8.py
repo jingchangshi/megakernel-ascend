@@ -13,7 +13,9 @@ matmul_mxfp8_compute(ios, args, tileid, tilecnt,
                      BLOCK_SIZE_M={task.inner_block["BLOCK_SIZE_M"]},
                      BLOCK_SIZE_N={task.inner_block["BLOCK_SIZE_N"]},
                      BLOCK_SIZE_K={task.inner_block["BLOCK_SIZE_K"]},
-                     WEIGHT_NK={weight_nk})
+                     WEIGHT_NK={weight_nk},
+                     WEIGHT_NZ={len(task.io_tensors[0][1].shape) == 4},
+                     OUTPUT_BF16={weight_nk})
 """
 
 
