@@ -136,6 +136,22 @@ torchrun --standalone --nproc_per_node=2 \
   python/triton_dist/test/ascend/allgather-gemm.py --mode=perf --case=full
 ```
 
+Dispatch GMM UDMA 的 `dispatch-gmm-udma.py` 复用只有一个示例的交付算子，
+测试36组 random 路由组合，覆盖空桶、尾块和超过 INT32 的地址偏移。
+仅 GMM 输出使用 `rtol=atol=1e-3`，公开输入布局和计数列表要求完全相同。
+`verify` 对双方各执行一次；`perf` / `both` 对双方均默认预热10次、计时30次，
+可用 `ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS` 覆盖。
+计时包含路由求逆、计数和偏移交换、pack、UDMA、公开布局恢复、GMM及计数列表回传，
+每轮取各 rank 最大 Event 耗时。输入构造和容量分配不计时。
+交付示例只运行一轮正确性检查；更换输入和复用工作区的多轮验证
+由专门测试脚本负责。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 ASH_MASTER_PORT=9598 \
+torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=29798 \
+  python/triton_dist/test/ascend/dispatch-gmm-udma.py --mode=both --case=full
+```
+
 ## 脚本总览
 
 下表列出当前算子入口。`prof.py` 是公共辅助模块。
@@ -163,3 +179,4 @@ torchrun --standalone --nproc_per_node=2 \
 | `reverse-all2all.py` | MTE Reverse All-to-All | 内置序列长度和头数扫描 |
 | `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`；保留 `SKIP (OOM)` |
 | `transpose-all2all.py` | MTE Transpose All-to-All | 内置序列长度和头数扫描 |
+| `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36组 random case；完整流程 max-rank Event；BF16输出容差1e-3 |
