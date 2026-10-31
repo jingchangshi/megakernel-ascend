@@ -32,7 +32,7 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import (
 DEVICE_ID = 0
 
 
-def _tensors(*, x_dtype=torch.bfloat16, device="cpu", random=False):
+def _tensors(*, x_dtype=torch.float32, device="cpu", random=False):
     """Return the tail-shaped tensors used by host and NPU auto checks."""
     # Keep the numerical case deliberately small.  The kernel still exercises
     # both engines, while the complete matrices can be printed below when a
@@ -128,14 +128,14 @@ def test_generic_entry_matches_wrapper_and_rejects_wrong_dtype():
     assert generic._op_table[generic_id].inner_block == (
         wrapper._op_table[wrapper_id].inner_block)
 
-    bad = _tensors(x_dtype=torch.float32)
+    bad = _tensors(x_dtype=torch.bfloat16)
     rejected = _builder()
     try:
         rejected.make_op("matmul_rope", bad[:4], bad[4:])
     except ValueError as exc:
-        assert "X must have dtype bfloat16" in str(exc)
+        assert "X must have dtype float32" in str(exc)
     else:
-        raise AssertionError("generic make_op accepted an FP32 X tensor")
+        raise AssertionError("generic make_op accepted a BF16 X tensor")
 
 
 def _torch_reference(x, weight, sin, cos):
@@ -150,16 +150,16 @@ def _torch_reference(x, weight, sin, cos):
         q_c = x[:, base:base + qc].float()
         q_r = x[:, base + qc:base + head_stride]
         result[:, head, :qn] = torch.matmul(
-            q_c, weight[head].float()).to(torch.bfloat16)
+            q_c.to(torch.bfloat16).float(), weight[head].float()).to(torch.bfloat16)
 
         even = q_r[:, 0::2].float()
         odd = q_r[:, 1::2].float()
         half = qr // 2
-        result[:, head, qn:qn + half] = (
+        result[:, head, qn::2] = (
             even * cos[:, :half].float()
             - odd * sin[:, :half].float()
         ).to(torch.bfloat16)
-        result[:, head, qn + half:] = (
+        result[:, head, qn + 1::2] = (
             odd * cos[:, half:].float()
             + even * sin[:, half:].float()
         ).to(torch.bfloat16)

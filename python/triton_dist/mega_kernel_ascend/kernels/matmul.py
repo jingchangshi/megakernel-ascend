@@ -203,8 +203,8 @@ def matmul_lmhead_compute(
                 k_mask = offs_k < K
                 a = tl.load(a_ptr + offs_m[:, None] * K + offs_k[None, :],
                             mask=m_mask[:, None] & k_mask[None, :], other=0.0)
-                b = tl.load(b_ptr + offs_k[:, None] * N + offs_n[None, :],
-                            mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+                b = tl.load(b_ptr + offs_n[:, None] * K + offs_k[None, :],
+                            mask=n_mask[:, None] & k_mask[None, :], other=0.0).T
                 accumulator += tl.dot(a, b)
             tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
             out_offsets = offs_m[:, None] * N + offs_n[None, :]

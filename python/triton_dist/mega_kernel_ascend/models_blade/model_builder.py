@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace as _dataclass_replace
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import logging
 import math
 import os
@@ -78,7 +78,16 @@ def _same_tensor_view(source, target) -> bool:
 
 def _assert_same_npu(op_name: str, tensors: Sequence[torch.Tensor]) -> None:
     """Reject host pointers and cross-device tensor registration."""
-    devices = tuple(tensor.device for tensor in tensors)
+    # Shape-only graph construction uses metadata tensors with synthetic
+    # addresses. Vendor host tiling consumes only shape/dtype through
+    # OpTilingContext; no device pointer is registered or launched here. A
+    # graph may legitimately mix those metadata operands with caller-owned
+    # persistent NPU weights, so validate only the real tensors in that case.
+    real_tensors = [tensor for tensor in tensors
+                    if not getattr(tensor, "_shape_only", False)]
+    if not real_tensors:
+        return
+    devices = tuple(tensor.device for tensor in real_tensors)
     expected = devices[0]
     assert expected.type == "npu", (
         f"{op_name} requires all tensors on one NPU, got {devices}")
@@ -140,7 +149,6 @@ _OP_KERNEL_TYPE = {
     "add_1d": _BLADE_KERNEL_TYPE["aiv"],
     "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
     "layer_norm_v4": _BLADE_KERNEL_TYPE["aiv"],
-    # Model adapters execute only in vector scope, including in a mixed graph.
     "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
     "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
     "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
@@ -240,7 +248,9 @@ class ModelBuilder:
     """Registers ops via make_*; compile() builds op_id -> compute dispatch.
 
     Constructor accepts the same keyword args as the scoreboard builder; blade
-    ignores scheduling/profiling flags that do not apply here.
+    ignores scheduling/profiling flags that do not apply here.  ``tensor_allocator``
+    is an optional graph-capture hook for private ABI tensors created by a
+    make_* method; it is intentionally unset for standalone NPU tests.
     """
 
     def __init__(
@@ -261,6 +271,7 @@ class ModelBuilder:
         intended_block_dim: Optional[int] = None,
         mix_mode: Optional[str] = None,
         tiling_plan: Optional[str] = None,
+        tensor_allocator: Optional[Callable[..., torch.Tensor]] = None,
     ):
         del local_world_size
         del enable_profiling, enable_dep_opt, enable_runtime_scheduler
@@ -270,6 +281,10 @@ class ModelBuilder:
         self._world_size = int(world_size)
         self.num_warps = num_warps
         self._auto_declare = auto_declare
+        # Optional graph-time allocator.  The default preserves standalone
+        # operator behavior; model builders can provide ``tensor``/a context
+        # allocator so hidden ABI workspaces remain metadata-only.
+        self._tensor_allocator = tensor_allocator
         self._platform = platform
         hardware = self._configure_tiling(
             autotune=autotune, prune=prune,
@@ -323,6 +338,19 @@ class ModelBuilder:
         self._inactive_expert_groups: List[Tuple[int, int, int]] = []
 
     # ------------------------------------------------------------------ helpers
+    def _allocate_tensor(
+        self, shape, dtype: torch.dtype, device=None, *, name: str = ""
+    ) -> torch.Tensor:
+        """Allocate an internal ABI tensor through the active graph policy.
+
+        Operators use this for private workspace and placeholder tensors.  A
+        model graph passes a ShapeTensor allocator, while standalone tests
+        leave the hook unset and receive the historical real NPU allocation.
+        """
+        if self._tensor_allocator is not None:
+            return self._tensor_allocator(tuple(shape), dtype, name=name)
+        return torch.empty(tuple(shape), dtype=dtype, device=device)
+
     def declare_tensor(
         self,
         tensor: torch.Tensor,
@@ -1208,6 +1236,15 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """Register any catalog-backed op through the common build path."""
+        if op_type == "matmul_rope" and len(inputs) == 4:
+            x, weight = inputs[0], inputs[1]
+            workspace = self._allocate_tensor(
+                (int(x.shape[0]), int(weight.shape[0]) * int(weight.shape[1])),
+                torch.bfloat16,
+                getattr(x, "device", None),
+                name="matmul_rope.qc_workspace",
+            )
+            inputs = tuple(inputs) + (workspace,)
         return self._register_op(
             op_type,
             [list(inputs), list(outputs)],
@@ -1564,16 +1601,28 @@ class ModelBuilder:
             raise ValueError("indexer_rope position must be int64")
         if any(t.dtype != torch.bfloat16 for t in tensors[1:]):
             raise ValueError("indexer_rope Q/K/cache/outputs must be bfloat16")
-        if any(t.device != query.device for t in tensors):
-            raise ValueError("indexer_rope tensors must share one device")
-        if query.device.type != "npu":
-            raise ValueError("indexer_rope tensors must be on NPU")
-        # Conservative storage-level rejection also catches offset aliases.
-        inputs = {t.untyped_storage().data_ptr() for t in tensors[:4]}
-        qstore = query_out.untyped_storage().data_ptr()
-        kstore = key_out.untyped_storage().data_ptr()
-        if qstore in inputs or kstore in inputs or qstore == kstore:
-            raise ValueError("indexer_rope requires separate output storage")
+        shape_only = all(getattr(t, "_shape_only", False) for t in tensors)
+        if any(getattr(t, "_shape_only", False) for t in tensors) and not shape_only:
+            raise ValueError("indexer_rope cannot mix ShapeTensor and real tensors")
+        if shape_only:
+            # ShapeTensor has no storage object, but its synthetic pointer is
+            # stable across metadata views. Preserve the no-alias contract
+            # without requiring a real NPU allocation during graph capture.
+            inputs = {t.data_ptr() for t in tensors[:4]}
+            if (query_out.data_ptr() in inputs or key_out.data_ptr() in inputs
+                    or query_out.data_ptr() == key_out.data_ptr()):
+                raise ValueError("indexer_rope requires separate output storage")
+        else:
+            if any(t.device != query.device for t in tensors):
+                raise ValueError("indexer_rope tensors must share one device")
+            if query.device.type != "npu":
+                raise ValueError("indexer_rope tensors must be on NPU")
+            # Conservative storage-level rejection also catches offset aliases.
+            inputs = {t.untyped_storage().data_ptr() for t in tensors[:4]}
+            qstore = query_out.untyped_storage().data_ptr()
+            kstore = key_out.untyped_storage().data_ptr()
+            if qstore in inputs or kstore in inputs or qstore == kstore:
+                raise ValueError("indexer_rope requires separate output storage")
         return self._register_op(
             "indexer_rope", [[position, query, key, cos_sin_cache], [query_out, key_out]],
             tiling=tiling, tiling_fields={"TILE_ROWS": TILE_ROWS, "BLOCK_N": BLOCK_N},
@@ -1883,6 +1932,8 @@ class ModelBuilder:
         sparse_indices: torch.Tensor,
         workspace: torch.Tensor,
         *,
+        qk_workspace: Optional[torch.Tensor] = None,
+        score_workspace: Optional[torch.Tensor] = None,
         sparse_count: int = 2048,
         sparse_mode: int = 3,
         key_layout: str = "BSND",
@@ -1897,28 +1948,31 @@ class ModelBuilder:
 
         ``workspace`` stores one FP32 score for every logical ``(B,S1,S2)``
         position. ``key_layout`` accepts contiguous ``BSND`` or paged
-        ``PA_BSND``. A private per-row GM QK buffer is appended to IOS and kept
-        alive by the registered task. TopK reads a separate padded FP32 score
-        buffer. Generic make_op callers supply these as the third and fourth
-        outputs; their shapes come from the tiling spec.
+        ``PA_BSND``. ``qk_workspace`` and ``score_workspace`` may be supplied
+        by a graph adapter; when omitted, they are allocated for ordinary
+        real-NPU calls. A private per-row GM QK buffer is appended to IOS and
+        kept alive by the registered task. TopK reads a separate padded FP32
+        score buffer. Their shapes come from the tiling spec.
         """
         from .tiling.ops.quant_lightning_indexer import QUANT_LIGHTNING_INDEXER
 
+        if qk_workspace is None:
+            qk_workspace = self._allocate_tensor(
+                QUANT_LIGHTNING_INDEXER.qk_workspace_shape(query),
+                dtype=torch.int32 if query.dtype == torch.int8 else torch.float32,
+                device=query.device, name="quant_lightning_indexer.qk_workspace",
+            )
+        if score_workspace is None:
+            score_workspace = self._allocate_tensor(
+                QUANT_LIGHTNING_INDEXER.score_workspace_shape(workspace),
+                dtype=torch.float32,
+                device=query.device, name="quant_lightning_indexer.score_workspace",
+            )
         _assert_same_npu("quant_lightning_indexer", (
             query, key, weights, query_dequant_scale, key_dequant_scale,
             actual_seq_lengths_query, actual_seq_lengths_key, block_table,
-            sparse_indices, workspace,
+            sparse_indices, workspace, qk_workspace, score_workspace,
         ))
-        qk_workspace = torch.empty(
-            QUANT_LIGHTNING_INDEXER.qk_workspace_shape(query),
-            dtype=torch.int32 if query.dtype == torch.int8 else torch.float32,
-            device=query.device,
-        )
-        score_workspace = torch.empty(
-            QUANT_LIGHTNING_INDEXER.score_workspace_shape(workspace),
-            dtype=torch.float32,
-            device=query.device,
-        )
         # The spec validates both this wrapper and the generic make_op path.
         return self._register_op(
             "quant_lightning_indexer",
@@ -2173,6 +2227,7 @@ class ModelBuilder:
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
+        rank_carrier: Optional[torch.Tensor] = None,
     ) -> int:
         """AscendC-route all_gather (all_gather_kernel_impl bitcode
         entry): y = concat of every rank's x along dim 1, token-major
@@ -2189,7 +2244,8 @@ class ModelBuilder:
         be reused by another collective in this graph. One tile
         per rank (tilecnt = rank_size), tile i gathers rank i. The ios
         slot 1 (allgather_ranks) is a vendor ABI shape-carrier the kernel
-        never reads; it is allocated here.
+        never reads; callers may provide it for metadata-only graph capture,
+        otherwise it is allocated here for a real NPU call.
         """
         del layer_id
         if rank is None:
@@ -2216,10 +2272,18 @@ class ModelBuilder:
             "all_gather x must be <= 99 MiB: the kernel stages x at the "
             "shmem_buf base, so a larger x overruns the sync flags at the "
             "99 MiB offset and the flag waits can hang")
-        _assert_same_npu("ascendc_all_gather", [x, y, shmem_buf])
+        if rank_carrier is None:
+            rank_carrier = self._allocate_tensor(
+                (rank_size,), torch.bfloat16, x.device,
+                name="all_gather.rank_carrier")
+        elif rank_carrier.shape != (rank_size,) or rank_carrier.dtype != torch.bfloat16:
+            raise ValueError(
+                "all_gather rank_carrier must be BF16 with shape "
+                f"({rank_size},)"
+            )
+        _assert_same_npu("ascendc_all_gather", [x, y, shmem_buf, rank_carrier])
         self._claim_comm_workspace(shmem_buf, "all_gather shmem_buf")
-        allgather_ranks = torch.empty(
-            rank_size, dtype=torch.bfloat16, device=x.device)
+        allgather_ranks = rank_carrier
         attrs = {"rank": int(rank), "rank_size": int(rank_size)}
         # Make-time ext call for early validation only: the contract has no
         # TILE_ROWS member to pin (the tile axis is the rank index).
@@ -3277,14 +3341,13 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Register FP32 A[M,K] @ FP32 B[K,N] -> BF16 C[M,N]."""
+        """Register BF16 A[M,K] @ BF16 B[N,K].T -> FP32 C[M,N]."""
         del layer_id
         assert a.ndim == b.ndim == output.ndim == 2
-        assert a.dtype == torch.float32
-        assert b.dtype == torch.float32
-        assert output.dtype == torch.bfloat16
-        assert a.shape[1] == b.shape[0]
-        assert output.shape == (a.shape[0], b.shape[1])
+        assert a.dtype == b.dtype == torch.bfloat16
+        assert output.dtype == torch.float32
+        assert a.shape[1] == b.shape[1]
+        assert output.shape == (a.shape[0], b.shape[0])
         assert a.is_contiguous() and b.is_contiguous() and output.is_contiguous()
         _assert_same_npu("matmul_f32_bf16", (a, b, output))
         return self._register_op(
@@ -4085,8 +4148,10 @@ class ModelBuilder:
         assert data.ndim == 2 and updates.ndim == 2
         assert indices.ndim == 2 and indices.shape == (updates.shape[0], 1)
         assert updates.shape[1] == data.shape[1]
-        assert indices.dtype == torch.int32
-        assert data.dtype == updates.dtype == torch.bfloat16
+        assert indices.dtype in (torch.int32, torch.int64)
+        assert data.dtype == updates.dtype
+        assert data.dtype in (torch.float16, torch.bfloat16, torch.float32,
+                              torch.float8_e4m3fn, torch.int8, torch.uint8)
         assert data.is_contiguous() and indices.is_contiguous() and updates.is_contiguous()
         assert data.device == indices.device == updates.device, (
             f"data, indices and updates must be on the same device, "
@@ -4120,6 +4185,11 @@ class ModelBuilder:
         BLOCK_H: Optional[int] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
+        skip1_placeholder: Optional[torch.Tensor] = None,
+        skip2_placeholder: Optional[torch.Tensor] = None,
+        bias_placeholder: Optional[torch.Tensor] = None,
+        scales_placeholder: Optional[torch.Tensor] = None,
+        expert_placeholder: Optional[torch.Tensor] = None,
     ) -> int:
         """Register MoE finalize routing matching Ascend `moe_finalize_routing_v2`.
 
@@ -4234,18 +4304,39 @@ class ModelBuilder:
 
         device = expanded_x.device
         dtype = expanded_x.dtype
-        skip1_t = skip1 if skip1 is not None else torch.empty(1, hidden, dtype=dtype, device=device)
-        skip2_t = skip2 if skip2 is not None else torch.empty(1, hidden, dtype=dtype, device=device)
-        bias_t = bias if bias is not None else torch.empty(1, hidden, dtype=dtype, device=device)
+        skip1_t = (
+            skip1 if skip1 is not None else
+            skip1_placeholder if skip1_placeholder is not None else
+            self._allocate_tensor((1, hidden), dtype, device,
+                                  name="moe_finalize.skip1")
+        )
+        skip2_t = (
+            skip2 if skip2 is not None else
+            skip2_placeholder if skip2_placeholder is not None else
+            self._allocate_tensor((1, hidden), dtype, device,
+                                  name="moe_finalize.skip2")
+        )
+        bias_t = (
+            bias if bias is not None else
+            bias_placeholder if bias_placeholder is not None else
+            self._allocate_tensor((1, hidden), dtype, device,
+                                  name="moe_finalize.bias")
+        )
         scales_t = (
             scales
             if scales is not None
-            else torch.empty(num_tokens, 1, dtype=torch.float32, device=device)
+            else scales_placeholder
+            if scales_placeholder is not None
+            else self._allocate_tensor((num_tokens, 1), torch.float32, device,
+                                       name="moe_finalize.scales")
         )
         expert_t = (
             expert_for_source_row
             if expert_for_source_row is not None
-            else torch.empty(num_tokens, 1, dtype=torch.int32, device=device)
+            else expert_placeholder
+            if expert_placeholder is not None
+            else self._allocate_tensor((num_tokens, 1), torch.int32, device,
+                                       name="moe_finalize.expert")
         )
         return self._register_op(
             "moe_finalize_routing_v2",
@@ -4413,25 +4504,21 @@ class ModelBuilder:
         assert len({tensor.device for tensor in tensors}) == 1
 
         sparse_count = int(sparse_indices.shape[-1])
-        selected_k = torch.empty(
+        selected_k = self._allocate_tensor(
             (batch, q_seq, sparse_count, 576),
-            dtype=query.dtype,
-            device=query.device,
+            query.dtype, query.device, name="kv_sparse.selected_k",
         )
-        selected_v = torch.empty(
+        selected_v = self._allocate_tensor(
             (batch, q_seq, sparse_count, 512),
-            dtype=query.dtype,
-            device=query.device,
+            query.dtype, query.device, name="kv_sparse.selected_v",
         )
-        scores = torch.empty(
+        scores = self._allocate_tensor(
             (batch, q_seq, heads, sparse_count),
-            dtype=torch.float32,
-            device=query.device,
+            torch.float32, query.device, name="kv_sparse.scores",
         )
-        probabilities = torch.empty(
+        probabilities = self._allocate_tensor(
             (batch, q_seq, heads, sparse_count),
-            dtype=query.dtype,
-            device=query.device,
+            query.dtype, query.device, name="kv_sparse.probabilities",
         )
         # Graph nodes retain tensor objects; this explicit list also makes the
         # workspace lifetime obvious while the builder exists.
@@ -4523,7 +4610,11 @@ class ModelBuilder:
             assert block_table is not None
             assert block_table.ndim == 2 and block_table.shape[0] == batch
             assert block_table.shape[1] > 0
-            assert key.shape[0] == batch * block_table.shape[1]
+            # PA_BSND callers may retain a capacity-sized physical cache while
+            # block_table exposes only the active logical prefix.  Tiling uses
+            # block_table for the logical KV capacity; retaining extra physical
+            # blocks avoids a cache copy during graph capture.
+            assert key.shape[0] >= batch * block_table.shape[1]
         assert block_table is not None and block_table.dtype == torch.int32
         assert key_dtype in ("int8", "float8_e4m3fn", "hifloat8")
         if key_dtype == "hifloat8":
@@ -4573,16 +4664,20 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """LM head matmul: ``output = a @ b`` with ``b`` layout ``[H, V/ranks]``.
+        """LM head matmul: ``A[M,K] @ B[N,K].T -> output[M,N]``.
 
         Matches Ascend ``ops::matmul_lmhead(normOutput, lmHeadWeight)``.
         """
         del layer_id
-        M = a.shape[0]
-        N = b.shape[1]
         assert a.ndim == 2 and b.ndim == 2 and output.ndim == 2
-        assert a.shape[1] == b.shape[0]
+        M = a.shape[0]
+        N = b.shape[0]
+        K = b.shape[1]
+        assert a.shape[1] == K
         assert output.shape == (M, N)
+        assert a.dtype == b.dtype == output.dtype == torch.bfloat16
+        assert a.is_contiguous() and b.is_contiguous() and output.is_contiguous()
+        _assert_same_npu("matmul_lmhead", (a, b, output))
         return self._register_op(
             "matmul_lmhead",
             [[a, b], [output]],
@@ -4615,16 +4710,23 @@ class ModelBuilder:
     ) -> int:
         """Register ``Y = matmul_qc(X_qc, W) || rope(X_qr)``.
 
-        Shapes follow the Ascend-C operator exactly: X is BF16
+        Shapes follow the Ascend-C operator exactly: X is FP32
         ``[M, H*(K+R)]``, W is ``[H, K, N]``, Sin/Cos are ``[M, R]``,
-        and Y is ``[M, H, N+R]``.  X is converted to BF16 by the producer;
-        the Cube matmul consumes it directly.
+        and Y is ``[M, H, N+R]``. Vector casts Qc into a BF16 workspace
+        before Cube reads it; Qr remains FP32 until its interleaved BF16
+        output store.
         The operator tiling spec owns semantic validation so this wrapper and
         the generic :meth:`make_op` entry accept and reject the same tensors.
         """
+        workspace = self._allocate_tensor(
+            (int(x.shape[0]), int(weight.shape[0]) * int(weight.shape[1])),
+            torch.bfloat16,
+            x.device,
+            name="matmul_rope.qc_workspace",
+        )
         return self._register_op(
             "matmul_rope",
-            [[x, weight, sin, cos], [output]],
+            [[x, weight, sin, cos, workspace], [output]],
             wire_op_name="matmul_rope",
             tiling=tiling,
             tiling_fields={
@@ -4774,6 +4876,7 @@ class ModelBuilder:
         k: int,
         bias: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
+        prepared: Optional[Sequence[torch.Tensor]] = None,
         group_count: int = 1,
         k_group: int = 1,
         group_select_mode: int = 0,
@@ -4800,8 +4903,9 @@ class ModelBuilder:
         group/expert IDs. Same-dtype out holds unbiased scores before
         selected-score renormalization/scaling: [T,E] for all, [T,K] for selected.
         out_flag defaults to whether out is supplied; False leaves it untouched.
-        Each tile prepares FP32 padded logits
-        and optional bias for its own token rows, then performs selection.
+        Each tile prepares FP32 padded logits and optional bias for its own token
+        rows, then performs selection. ``prepared`` may be supplied by a graph
+        adapter; otherwise these scratch tensors are allocated on the NPU.
         Scratch buffers are hidden outputs owned by those same rows; no
         cross-tile preparation dependency. Bias scratch is replicated per
         token to avoid sharing a producer across tiles. Returns one op_id.
@@ -4826,23 +4930,38 @@ class ModelBuilder:
             out_flag=out_flag,
             hash_flag=hash_flag,
         )
-        _assert_same_npu(
-            "moe_gating_topk",
-            [tensor for tensor in (input, bias, y, expert_idx, out) if tensor is not None],
-        )
         groups = attrs["group_count"]
         stride = (input.shape[1] // groups + 127) // 128 * 128
-        prepared = [
-            torch.empty(
-                (input.shape[0], groups, stride),
-                dtype=torch.float32,
-                device=input.device,
-            )
-        ]
-        if bias is not None:
-            prepared.append(
-                torch.empty((input.shape[0], groups, stride), dtype=torch.float32, device=input.device)
-            )
+        expected_prepared = 1 + (bias is not None)
+        if prepared is None:
+            prepared = [
+                self._allocate_tensor(
+                    (input.shape[0], groups, stride),
+                    torch.float32, input.device, name="moe_gating_topk.logits",
+                )
+            ]
+            if bias is not None:
+                prepared.append(
+                    self._allocate_tensor(
+                        (input.shape[0], groups, stride), torch.float32,
+                        input.device, name="moe_gating_topk.bias")
+                )
+        else:
+            prepared = list(prepared)
+            if len(prepared) != expected_prepared:
+                raise ValueError(
+                    f"moe_gating_topk requires {expected_prepared} prepared workspace tensors"
+                )
+            expected_shape = (input.shape[0], groups, stride)
+            if any(t.shape != expected_shape or t.dtype != torch.float32 for t in prepared):
+                raise ValueError(
+                    "moe_gating_topk prepared workspace must be FP32 with "
+                    f"shape {expected_shape}"
+                )
+        _assert_same_npu(
+            "moe_gating_topk",
+            [tensor for tensor in (input, bias, y, expert_idx, out, *prepared) if tensor is not None],
+        )
         attrs = dict(layer_id=layer_id, group_stride=stride, **attrs)
         inputs = [input] + ([] if bias is None else [bias])
         outputs = [y, expert_idx] + ([out] if attrs["out_mode"] else [])
@@ -4915,7 +5034,8 @@ class ModelBuilder:
                 raise ValueError("single-compute routing only accepts moe_init_routing configs")
             configs = configs.get("moe_init_routing")
         width = routing_sort_width(row_idx.numel())
-        ordered = torch.empty((6, width), dtype=torch.int32, device=input.device)
+        ordered = self._allocate_tensor(
+            (6, width), torch.int32, input.device, name="moe_init_routing.ordered")
         return self._register_op(
             "moe_init_routing",
             [[input, row_idx, expert_idx], [expanded_x, expanded_row_idx, expanded_expert_idx, ordered]],

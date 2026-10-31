@@ -22,7 +22,8 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     resolved = builder.tiling_table()[0]
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert ("scatter_update_compute(ios, args, tileid, tilecnt, "
-            "BLOCK_M=8, BLOCK_N=128)") in src
+            "BLOCK_M=8, BLOCK_N=128, DATA_DTYPE=tl.bfloat16, "
+            "INDEX_DTYPE=tl.int32)") in src
     assert "if op_id == 0:" in src
     assert resolved.inner_block == {"BLOCK_M": 8, "BLOCK_N": 128}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
