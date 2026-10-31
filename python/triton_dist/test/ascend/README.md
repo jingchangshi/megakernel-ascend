@@ -134,6 +134,25 @@ torchrun --standalone --nproc_per_node=2 \
   python/triton_dist/test/ascend/allgather-gemm.py --mode=perf --case=full
 ```
 
+Dispatch GMM UDMA (`dispatch-gmm-udma.py`) loads the standalone tutorial with
+one example and tests 36 random-routing combinations, including empty buckets,
+tail dimensions and offsets beyond INT32. Only the GMM output uses
+`rtol=atol=1e-3`; public layouts and count lists must match exactly.
+`verify` executes both recipes once. `perf` and `both` default to 10 warmup
+and 30 timed rounds for **each** recipe; override with
+`ASCEND_PROFILE_WARMUP` / `ASCEND_PROFILE_ITERS`. Each timed recipe includes
+routing inversion, count/offset exchange, pack, UDMA, layout restoration,
+GMM and host count-list conversion. Reported times use the maximum rank
+for each round. Input generation and capacity allocation are outside timing.
+The tutorial runs one correctness invocation; repeated changed-input tests
+belong to the test diagnostics rather than its command-line interface.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 ASH_MASTER_PORT=9598 \
+torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=29798 \
+  python/triton_dist/test/ascend/dispatch-gmm-udma.py --mode=both --case=full
+```
+
 ## Script Overview
 
 The table lists the current operator entry points. `prof.py` is a shared helper and not an operator entry point.
@@ -161,3 +180,4 @@ The table lists the current operator entry points. `prof.py` is a shared helper 
 | `reverse-all2all.py` | MTE Reverse All-to-All | Built-in sequence-length/head-count sweep |
 | `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`; retains `SKIP (OOM)` |
 | `transpose-all2all.py` | MTE Transpose All-to-All | Built-in sequence-length/head-count sweep |
+| `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36 random cases; full-recipe max-rank Event timing; BF16 output tolerance 1e-3 |
