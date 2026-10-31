@@ -88,5 +88,20 @@ class MegaKernelBackend(AscendBackend):
                            )
         return options
 
-    # def add_stages(self, stages, options, language)
+    def add_stages(self, stages, options, language):
+        super().add_stages(stages, options, language)
+        if "ttadapter" not in stages:  # pure-SIMT path skips ttadapter
+            return
+        orig = stages["ttadapter"]
+
+        def ttadapter_megakernel(src, metadata):
+            result = orig(src, metadata)
+            # This triton-ascend has no explicit AutoBlockify off switch:
+            # TRITON_ALL_BLOCKS_PARALLEL is deprecated and ignored
+            # (_is_auto_map_parallel_blocks_enabled is hardcoded True), and
+            # auto_blockify_size only applies when that env var is set.
+            metadata["has_auto_blockify_blacklist_op"] = True
+            return result
+
+        stages["ttadapter"] = ttadapter_megakernel
 
