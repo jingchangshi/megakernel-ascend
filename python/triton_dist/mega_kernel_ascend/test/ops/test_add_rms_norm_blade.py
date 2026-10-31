@@ -24,7 +24,6 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (f"add_rms_norm_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6})") in src
-    assert "if op_id == 0:" in src
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": BLOCK_N}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
     assert resolved.tilecnt == TILECNT

@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Analytical auto-tiling smoke for FP32-input/BF16-output matmul."""
+"""Analytical auto-tiling smoke for BF16-input/FP32-output NK matmul."""
 
 import torch
 from triton import cdiv
@@ -20,10 +20,10 @@ def main() -> None:
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
     torch.manual_seed(20260930)
-    a = torch.randn((M, K), dtype=torch.float32, device=device)
-    b = torch.randn((K, N), dtype=torch.float32, device=device)
-    expected = (a @ b).to(torch.bfloat16)
-    output = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+    a = torch.randn((M, K), dtype=torch.bfloat16, device=device)
+    b = torch.randn((N, K), dtype=torch.bfloat16, device=device)
+    expected = a.float() @ b.float().T
+    output = torch.empty((M, N), dtype=torch.float32, device=device)
 
     builder = ModelBuilder(
         platform="950",

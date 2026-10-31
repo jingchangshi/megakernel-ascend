@@ -56,18 +56,20 @@ MATMUL_ROPE_V1 = matmul_rope_contract()
 
 def _shapes(problem: TilingProblem) -> tuple[int, int, int, int, int]:
     """Validate the Ascend-C ABI and return M, heads, matmul N/K, and rope K."""
-    if len(problem.inputs) != 4 or len(problem.outputs) != 1:
+    if len(problem.inputs) not in (4, 5) or len(problem.outputs) != 1:
         raise ValueError("matmul_rope expects X, W, Sin, Cos and one output Y")
-    x, weight, sin, cos = problem.inputs
+    x, weight, sin, cos = problem.inputs[:4]
     output = problem.outputs[0]
     if x.ndim != 2 or weight.ndim != 3 or sin.ndim != 2 or cos.ndim != 2:
         raise ValueError(
-            "matmul_rope expects BF16 X[M,H*(K+R)], W[H,K,N], "
+            "matmul_rope expects FP32 X[M,H*(K+R)], W[H,K,N], "
             "Sin[M,R], and Cos[M,R]")
     tensors = (
         ("X", x), ("weight", weight), ("sin", sin),
         ("cos", cos), ("output", output),
     )
+    if len(problem.inputs) == 5:
+        tensors = tensors + (("workspace", problem.inputs[4]),)
     for name, tensor in tensors:
         contiguous = getattr(tensor, "is_contiguous", None)
         if callable(contiguous):
@@ -92,7 +94,7 @@ def _shapes(problem: TilingProblem) -> tuple[int, int, int, int, int]:
                 f"same device; got {details}")
 
     expected_dtypes = (
-        ("X", x, "bfloat16"),
+        ("X", x, "float32"),
         ("weight", weight, "bfloat16"),
         ("sin", sin, "bfloat16"),
         ("cos", cos, "bfloat16"),
@@ -106,6 +108,20 @@ def _shapes(problem: TilingProblem) -> tuple[int, int, int, int, int]:
         if actual != expected:
             raise ValueError(
                 f"matmul_rope {name} must have dtype {expected}, got {dtype}")
+    if len(problem.inputs) == 5:
+        workspace = problem.inputs[4]
+        if tuple(int(value) for value in workspace.shape) != (
+            int(x.shape[0]), int(weight.shape[0]) * int(weight.shape[1])
+        ):
+            raise ValueError(
+                "matmul_rope workspace must have shape "
+                f"({int(x.shape[0])}, {int(weight.shape[0]) * int(weight.shape[1])})"
+            )
+        workspace_dtype = getattr(workspace, "dtype", None)
+        if workspace_dtype is not None and str(workspace_dtype).rsplit(".", 1)[-1] != "bfloat16":
+            raise ValueError(
+                f"matmul_rope workspace must have dtype bfloat16, got {workspace_dtype}"
+            )
     m = int(x.shape[0])
     heads, matmul_k, matmul_n = (int(value) for value in weight.shape)
     rope_k = int(sin.shape[1])
@@ -132,7 +148,7 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
     """Tile complete head outputs over token and head windows."""
 
     key = "matmul_rope.token_heads"
-    policy_version = "v4"
+    policy_version = "v5"
     contract = MATMUL_ROPE_V1
     engine = "aic"
     buffer_depths = MappingProxyType({
@@ -143,7 +159,8 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
     )
     fixed_inner_block = MappingProxyType({
         "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": 64,
+        # Match the Ascend-C Cube base width; N tails remain masked.
+        "BLOCK_SIZE_N": 128,
         "BLOCK_SIZE_K": 64,
         "BLOCK_ROPE": 64,
     })
@@ -226,7 +243,9 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
         l0a = bm * bk * 2
         l0b = bk * bn * 2
         rope_width = block_rope
-        ub = bm * rope_width * (4 * 4 + 2)
+        # CastX and RoPE run sequentially. CastX holds FP32 input and BF16
+        # output blocks; the GM workspace does not occupy UB in its entirety.
+        ub = max(bm * bk * (4 + 2), bm * rope_width * (4 * 4 + 2))
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=ub * self.buffer_depths["ub"],
@@ -253,14 +272,14 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
         padded_n = cdiv(matmul_n, block_n) * block_n
         padded_k = cdiv(matmul_k, block_k) * block_k
         padded_rope = cdiv(rope_k, block_rope) * block_rope
-        logical = m * heads * (matmul_n * matmul_k + rope_k)
+        logical = m * heads * (matmul_n * matmul_k + matmul_k + rope_k)
         executed = padded_m * padded_heads * (
-            padded_n * padded_k + padded_rope)
+            padded_n * padded_k + padded_k + padded_rope)
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
             tile_volume=rows_per_tile * tile_heads * (
-                padded_n * padded_k + padded_rope),
+                padded_n * padded_k + padded_k + padded_rope),
             padding=executed - logical,
         )
 
@@ -290,6 +309,11 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
             return TileFootprint(
                 (head_start, 0, 0),
                 (tile_heads, shape[1], shape[2]),
+            )
+        if index == 4 and len(shape) == 2:
+            return TileFootprint(
+                (token_start, head_start * int(resolved.runtime.args["MATMUL_K"])),
+                (tile_m, tile_heads * int(resolved.runtime.args["MATMUL_K"])),
             )
         if index in (2, 3) and len(shape) == 2:
             return TileFootprint((token_start, 0), (tile_m, shape[1]))

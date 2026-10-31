@@ -21,7 +21,7 @@ class AddRMSNormSpec(RowTilingSpec):
     """Row-reduce scheduling and resident UB model for add_rms_norm."""
 
     key = "add_rms_norm.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ROW_REDUCE_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -44,7 +44,10 @@ class AddRMSNormSpec(RowTilingSpec):
             converted_inputs + fp32_intermediates
             + cell_metadata + column_state
         )
-        reduction_state = rows * 2 * 4
+        # partial_sq persists across column blocks; it is not part of the
+        # double-buffered input/output working set. The final row sum and
+        # rstd are FP32 row vectors.
+        reduction_state = cells * 4 + rows * 2 * 4
         row_metadata = rows * (8 + 1)
         return ResourceEstimate(
             engine=self.engine,

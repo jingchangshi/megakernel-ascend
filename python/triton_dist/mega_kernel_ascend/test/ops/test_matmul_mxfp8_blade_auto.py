@@ -48,7 +48,7 @@ def main() -> None:
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
     a, weight, a_scale, weight_scale, expected = _inputs(device)
-    output = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+    output = torch.empty((M, N), dtype=torch.float32, device=device)
     builder = ModelBuilder(
         platform="950",
         tiling_options=TilingOptions(prune=True),

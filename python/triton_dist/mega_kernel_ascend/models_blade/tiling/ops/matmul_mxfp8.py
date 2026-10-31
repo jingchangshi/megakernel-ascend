@@ -12,7 +12,6 @@ from .matmul import MatmulMNSpec, _matmul_shapes
 MXFP8_GROUP_SIZE = 32
 _MXFP8_DATA_DTYPE = "float8_e4m3fn"
 _MXFP8_SCALE_DTYPES = frozenset({"int8", "uint8"})
-_MXFP8_OUTPUT_DTYPE = "bfloat16"
 MATMUL_MXFP8_MN_KN_V1 = matmul_contract()
 MATMUL_MXFP8_MN_NK_V1 = matmul_contract()
 
@@ -34,6 +33,7 @@ class MatmulMxfp8Spec(MatmulMNSpec):
     """MN decomposition for E4M3 matrices with per-32 E8M0 scales."""
 
     scale_group_size: int = MXFP8_GROUP_SIZE
+    output_dtype: str = "float32"
 
     def _validate_problem(self, problem):
         """Validate data, scale and output shapes and return logical M/N/K."""
@@ -84,9 +84,9 @@ class MatmulMxfp8Spec(MatmulMNSpec):
                 raise TypeError(
                     f"{self.key} requires int8, uint8, or float8_e8m0 "
                     f"{name}, got {scale.dtype}")
-        if _dtype_name(output) != _MXFP8_OUTPUT_DTYPE:
+        if _dtype_name(output) != self.output_dtype:
             raise TypeError(
-                f"{self.key} requires BF16 output, got {output.dtype}")
+                f"{self.key} requires {self.output_dtype} output, got {output.dtype}")
         for name, tensor in (
             ("A", a), ("AScale", a_scale),
             ("BScale", b_scale), ("output", output),
@@ -210,6 +210,7 @@ MATMUL_MXFP8_COLMAJOR = MatmulMxfp8Spec(
     weight_layout="nk",
     fixed_inner_block=_MXFP8_INNER_BLOCK,
     default_configs=_MXFP8_DEFAULT_GEOMETRY,
+    output_dtype="bfloat16",
 )
 
 TILING_SPECS = (MATMUL_MXFP8, MATMUL_MXFP8_COLMAJOR)

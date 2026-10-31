@@ -31,18 +31,18 @@ def reference(x, weight, sin, cos, qc, qr):
     head_stride = qc + qr
     for head in range(heads):
         base = head * head_stride
-        # X is already BF16; the kernel consumes it directly in Cube.
+        # The AscendC path casts FP32 X to BF16 before the Cube product.
         q_c = x[:, base:base + qc].float()
         q_r = x[:, base + qc:base + head_stride]
         result[:, head, :qn] = torch.matmul(
-            q_c, weight[head].float()).to(torch.bfloat16)
+            q_c.to(torch.bfloat16).float(), weight[head].float()).to(torch.bfloat16)
         even = q_r[:, 0::2].float()
         odd = q_r[:, 1::2].float()
-        result[:, head, qn:qn + qr // 2] = (
+        result[:, head, qn::2] = (
             even * cos[:, :qr // 2].float()
             - odd * sin[:, :qr // 2].float()
         ).to(torch.bfloat16)
-        result[:, head, qn + qr // 2:] = (
+        result[:, head, qn + 1::2] = (
             odd * cos[:, qr // 2:].float()
             + even * sin[:, qr // 2:].float()
         ).to(torch.bfloat16)
@@ -63,7 +63,7 @@ def main():
     for index, case in enumerate(CASES):
         name, m, heads, qc, qn, qr, tile_m, tile_heads = case
         x = torch.randn(
-            (m, heads * (qc + qr)), dtype=torch.bfloat16, device=device)
+            (m, heads * (qc + qr)), dtype=torch.float32, device=device)
         weight = torch.randn(
             (heads, qc, qn), dtype=torch.bfloat16, device=device)
         sin = torch.randn((m, qr), dtype=torch.bfloat16, device=device)

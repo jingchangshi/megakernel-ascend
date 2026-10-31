@@ -50,35 +50,30 @@ def add_rms_norm_compute(
         x_out_ptr = tl.load((ios.to(tl.uint64) + 32).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
         rstd_out_ptr = tl.load((ios.to(tl.uint64) + 40).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.float32))
 
-        avg_factor = 1.0 / N
-
         row_start = tileid * TILE_ROWS
         row_end = tl.minimum(row_start + TILE_ROWS, M)
 
         for row_base in tl.range(row_start, row_end, BLOCK_M):
             row_offs = row_base + tl.arange(0, BLOCK_M)
-            row_mask = row_offs < row_end
+            row_mask = (tileid < tilecnt) & (row_offs < row_end)
 
-            sum_sq = tl.zeros([BLOCK_M], dtype=tl.float32)
+            partial_sq = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
 
+            # Accumulate column blocks lane-wise before reducing each row.
+            # Keep two vector passes without a per-lane loop.
             for col in tl.range(0, N, BLOCK_N):
                 col_offs = col + tl.arange(0, BLOCK_N)
                 col_mask = col_offs < N
-
                 mask = row_mask[:, None] & col_mask[None, :]
                 offs = row_offs[:, None] * N + col_offs[None, :]
-
                 x1 = tl.load(x1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
                 x2 = tl.load(x2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-
                 x_fp32 = x1 + x2
-
                 tl.store(x_out_ptr + offs, x_fp32.to(tl.bfloat16), mask=mask)
+                partial_sq += x_fp32 * x_fp32
 
-                sq = x_fp32 * x_fp32 * avg_factor
-                sum_sq += tl.sum(sq, axis=1)
-
-            rstd = 1.0 / tl.sqrt(sum_sq + EPSILON)
+            sum_sq = tl.sum(partial_sq, axis=1)
+            rstd = 1.0 / tl.sqrt(sum_sq * (1.0 / N) + EPSILON)
 
             tl.store(rstd_out_ptr + row_offs, rstd, mask=row_mask)
 

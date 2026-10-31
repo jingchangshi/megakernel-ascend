@@ -10,7 +10,8 @@ import torch
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
-M, K, N = 128, 256, 256
+# Non-square weights expose accidental [K,N] validation in the wrapper.
+M, K, N = 2, 256, 512
 BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 128, 128, 64
 TILE_N = 128
 
@@ -43,7 +44,7 @@ def main():
     print(f"Testing matmul_lmhead: M={M}, K={K}, N={N}")
 
     a = torch.randn(M, K, dtype=dtype, device="npu")
-    b = torch.randn(K, N, dtype=dtype, device="npu")
+    b = torch.randn(N, K, dtype=dtype, device="npu")
     output = torch.empty(M, N, dtype=dtype, device="npu")
 
     builder = ModelBuilder()
@@ -61,7 +62,7 @@ def main():
     builder.run(device_id=device_id)
     print("run: success")
 
-    output_ref = torch.matmul(a, b)
+    output_ref = torch.matmul(a, b.T)
     torch.testing.assert_close(output_ref, output, atol=0, rtol=0)
     print(f"[PASS] lmhead precision check passed ({M}x{K}) @ ({K}x{N})")
 

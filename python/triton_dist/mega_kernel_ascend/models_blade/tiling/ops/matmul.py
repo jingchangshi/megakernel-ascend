@@ -37,12 +37,17 @@ def _matmul_shapes(
     if len(problem.inputs) < 2:
         raise ValueError(f"{name} expects two input tensors")
     a, b = problem.inputs[0], problem.inputs[1]
-    if a.ndim != 2 or b.ndim != 2:
+    if a.ndim != 2 or (b.ndim != 2 and not (
+            b.ndim == 4 and weight_layout == "kn" and name.startswith("matmul_mxfp8"))):
         raise ValueError(
             f"{name} expects rank-2 inputs, "
             f"got a{tuple(a.shape)} b{tuple(b.shape)}")
     m, k = int(a.shape[0]), int(a.shape[1])
-    if weight_layout == "kn":
+    if weight_layout == "kn" and b.ndim == 4:
+        if tuple(int(x) for x in b.shape[-2:]) != (16, 32):
+            raise ValueError(f"{name} expects NZ weight tail [16, 32], got {tuple(b.shape)}")
+        n, k = int(b.shape[0]) * 32, int(b.shape[1]) * 16
+    elif weight_layout == "kn":
         if int(b.shape[0]) != k:
             raise ValueError(
                 f"{name} expects weight [K, N] with K={k}, got b{tuple(b.shape)}")
@@ -270,7 +275,7 @@ class MatmulNSpec(MatmulMNSpec):
 
 @dataclass(frozen=True)
 class MatmulF32Bf16Spec(MatmulMNSpec):
-    """MN matmul with FP32 inputs and BF16 output."""
+    """MN matmul with BF16 inputs and FP32 output."""
 
     def _validate_problem(self, problem):
         """Validate the dtype contract before deriving runtime values."""
@@ -289,9 +294,9 @@ class MatmulF32Bf16Spec(MatmulMNSpec):
         if tuple(int(x) for x in output.shape) != (m, n):
             raise ValueError(
                 f"{self.key} expects output {(m, n)}, got {tuple(output.shape)}")
-        expected = (("A", problem.inputs[0], "float32"),
-                    ("B", problem.inputs[1], "float32"),
-                    ("output", output, "bfloat16"))
+        expected = (("A", problem.inputs[0], "bfloat16"),
+                    ("B", problem.inputs[1], "bfloat16"),
+                    ("output", output, "float32"))
         for name, tensor, dtype in expected:
             actual = str(getattr(tensor, "dtype", "")).lower()
             if dtype not in actual:
@@ -307,12 +312,12 @@ class MatmulF32Bf16Spec(MatmulMNSpec):
         return super().resolve(problem, selection)
 
     def estimate_resources(self, problem, inner_block):
-        """Account for FP32 A/B buffers and BF16 output accumulation."""
+        """Account for BF16 A/B buffers and FP32 accumulation."""
         bm = int(inner_block["BLOCK_SIZE_M"])
         bn = int(inner_block["BLOCK_SIZE_N"])
         bk = int(inner_block["BLOCK_SIZE_K"])
-        a_bytes = bm * bk * 4
-        b_bytes = bk * bn * 4
+        a_bytes = bm * bk * 2
+        b_bytes = bk * bn * 2
         return ResourceEstimate(
             engine=self.engine,
             l1_bytes=(a_bytes + b_bytes) * self.buffer_depths["l1"],
@@ -336,7 +341,7 @@ MATMUL_MN = MatmulMNSpec(
 MATMUL_F32_BF16 = MatmulF32Bf16Spec(
     key="matmul.f32_bf16.kn",
     contract=matmul_contract(),
-    weight_layout="kn",
+    weight_layout="nk",
     fixed_inner_block={
         "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64,
     },
@@ -373,7 +378,7 @@ MATMUL_MN_NK_FC2 = MatmulMNSpec(
 MATMUL_N = MatmulNSpec(
     key="matmul.n.kn",
     contract=MATMUL_N_V1,
-    weight_layout="kn",
+    weight_layout="nk",
     fixed_inner_block={
         "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64,
     },

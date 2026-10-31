@@ -10,6 +10,7 @@ import triton.language.extra.cann.extension as al
 def scatter_update_compute(
     ios, args, tileid, tilecnt,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    DATA_DTYPE: tl.constexpr, INDEX_DTYPE: tl.constexpr,
 ):
     """Write complete update rows to the unique target rows in ``data``."""
     with al.scope(core_mode="vector"):
@@ -19,9 +20,10 @@ def scatter_update_compute(
         TILE_ROWS = tl.load(arg_ptr + 2)
 
         # IO order: [data, indices, updates, data (in-place output)].
-        data_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        indices_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.int32))
-        updates_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+        data_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(DATA_DTYPE))
+        indices_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(INDEX_DTYPE))
+        updates_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(DATA_DTYPE))
+        update_zero = tl.full((), 0, DATA_DTYPE)
 
         row_start = tileid * TILE_ROWS
         row_end = tl.minimum(row_start + TILE_ROWS, K)
@@ -33,6 +35,6 @@ def scatter_update_compute(
                 cols = col + tl.arange(0, BLOCK_N)
                 mask = row_mask[:, None] & (cols[None, :] < N)
                 values = tl.load(updates_ptr + rows[:, None] * N + cols[None, :],
-                                 mask=mask, other=0)
+                                 mask=mask, other=update_zero)
                 tl.store(data_ptr + target_rows[:, None] * N + cols[None, :],
                          values, mask=mask)

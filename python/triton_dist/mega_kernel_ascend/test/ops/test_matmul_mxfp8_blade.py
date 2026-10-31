@@ -30,7 +30,7 @@ def _inputs(device):
     weight_factor = torch.exp2(
         weight_scale_cpu.float() - 127).repeat_interleave(32, 1).T
     expected = ((a_cpu.float() * a_factor[:, :K]) @
-                (weight_cpu.float() * weight_factor[:K])).to(torch.bfloat16)
+                (weight_cpu.float() * weight_factor[:K]))
     return (
         a_cpu.to(device),
         weight_cpu.to(device),
@@ -60,7 +60,7 @@ def main() -> None:
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
     a, weight, a_scale, weight_scale, expected = _inputs(device)
-    output = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+    output = torch.empty((M, N), dtype=torch.float32, device=device)
 
     builder = ModelBuilder(platform="950")
     builder.make_matmul_mxfp8(

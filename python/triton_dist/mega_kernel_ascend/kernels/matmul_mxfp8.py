@@ -16,6 +16,8 @@ def matmul_mxfp8_compute(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     WEIGHT_NK: tl.constexpr,
+    WEIGHT_NZ: tl.constexpr,
+    OUTPUT_BF16: tl.constexpr,
 ):
     """Compute one outer MN tile from a contiguous KN or NK weight."""
     tl.static_assert(BLOCK_SIZE_K % 64 == 0,
@@ -36,7 +38,10 @@ def matmul_mxfp8_compute(
         # above 127 keep their bit pattern regardless of public dtype.
         a_scale_ptr = tl.load(io_ptr + 2).to(tl.pointer_type(tl.uint8))
         weight_scale_ptr = tl.load(io_ptr + 3).to(tl.pointer_type(tl.uint8))
-        out_ptr = tl.load(io_ptr + 4).to(tl.pointer_type(tl.bfloat16))
+        if OUTPUT_BF16:
+            out_ptr = tl.load(io_ptr + 4).to(tl.pointer_type(tl.bfloat16))
+        else:
+            out_ptr = tl.load(io_ptr + 4).to(tl.pointer_type(tl.float32))
 
         SCALE_GROUP_SIZE: tl.constexpr = 32
         SCALE_BLOCK_K: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_SIZE
@@ -72,7 +77,25 @@ def matmul_mxfp8_compute(
                         + scale_k[None, :],
                         mask=m_mask[:, None] & scale_k_mask[None, :],
                         other=127)
-                    if WEIGHT_NK:
+                    if WEIGHT_NZ:
+                        n_block = offs_n // 32
+                        n_lane = offs_n % 32
+                        k_block = offs_k // 16
+                        k_lane = offs_k % 16
+                        nz_stride_k = 16 * 32
+                        nz_stride_n = (K // 16) * nz_stride_k
+                        weight_offsets = (
+                            n_block[None, :] * nz_stride_n
+                            + k_block[:, None] * nz_stride_k
+                            + k_lane[:, None] * 32
+                            + n_lane[None, :]
+                        )
+                        weight = tl.load(
+                            weight_ptr + weight_offsets,
+                            mask=n_mask[None, :] & k_mask[:, None],
+                            other=0.0)
+                        b = weight
+                    elif WEIGHT_NK:
                         weight = tl.load(
                             weight_ptr + offs_n[:, None] * K
                             + offs_k[None, :],
@@ -97,5 +120,6 @@ def matmul_mxfp8_compute(
 
 
                 out_offsets = offs_m[:, None] * N + offs_n[None, :]
-                tl.store(out_ptr + out_offsets, accumulator.to(tl.bfloat16),
+                result = accumulator.to(tl.bfloat16) if OUTPUT_BF16 else accumulator
+                tl.store(out_ptr + out_offsets, result,
                          mask=m_mask[:, None] & n_mask[None, :])
