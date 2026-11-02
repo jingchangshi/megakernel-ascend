@@ -162,7 +162,7 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=297
 | `allgather.py` | 基于 UDMA 和 notify/wait 同步机制的 AllGather 纯通信算子 | 108 个矩阵 case，以及 9 个边界 case |
 | `allgather-gemm.py` | 基于 MTE 的 AllGather 与 GEMM 融合算子 | 单个固定 shape |
 | `allgather-gemm-udma.py` | 基于 UDMA 的 AllGather 与 GEMM 融合算子 | 从同目录 `allgather-gemm-udma.csv`读取并遍历M/K/N组合 |
-| `alltoallv-gmm-udma.py` | 基于UDMA的AllToAll与GEMM 融合算子 | 读取 `alltoallv-gmm-udma-case.csv`，也可用 `TRITON_M/K/N` 指定 shape |
+| `alltoallv-gmm-udma.py` | 基于 UDMA 的 AllToAllV 与 GEMM 融合算子 | 读取 `gmm-alltoallv-cases.csv` 固定 300 组；FP16，topk=1/2/8，每卡专家数=8/40/160；统一索引重排 reference |
 | `alltoallv-gmm.py` | 基于MTE的AllToAll与GEMM 融合算子 | 通过 `TRITON_M/K/N` 配置单个 shape；单独报告首次预热耗时 |
 | `gemm-allreduce-oneshot-notify.py` | 采用 MTE 和 notify/wait 同步机制的 GEMM 与 AllReduce 融合算子 | 单个固定 shape；重置 `C` 和 `signal_mem` |
 | `gemm-allreduce-oneshot.py` | 基于 MTE 的 GEMM 与 one-shot AllReduce 融合算子 | 单个固定 shape；`prepare=C.zero_` |
@@ -177,6 +177,7 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=297
 | `reverse-a2a-norm-matmul.py` | 基于 UDMA 的 Reverse A2A、RMSNorm 与 MatMul 融合算子 | 单输入版本；`FUSED_RUN_BENCH=1` 开启 shape 扫描 |
 | `reverse-all2all-udma.py` | UDMA Reverse All-to-All | 抽样前有 45 × 11 组 shape 组合 |
 | `reverse-all2all.py` | MTE Reverse All-to-All | 内置序列长度和头数扫描 |
+| `sp_ulysses_qkv_gemm_all2all.py` | Ulysses QKV GEMM 与 All2All 融合算子 | BF16/FP16；独立 `--hidden-dim K`、`--out-features N`、全局 `--seq-len S_total`、`--head-dim D`、`--gqa G`（batch size 为 1） |
 | `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`；保留 `SKIP (OOM)` |
 | `transpose-all2all.py` | MTE Transpose All-to-All | 内置序列长度和头数扫描 |
 | `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36组 random case；完整流程 max-rank Event；BF16输出容差1e-3 |

@@ -31,7 +31,7 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 
 from triton_dist.language.extra import libshmem_device
@@ -234,7 +234,7 @@ class SpUlyssesOAll2AllGemmKernel:
 
     @staticmethod
     def _validate_world_size(world_size):
-        core_count = NPUUtils().get_aicore_num()
+        core_count = driver.active.utils.get_aicore_num()
         if core_count <= 0:
             raise RuntimeError(f"Invalid AI core count: {core_count}")
         # Each target rank needs its own program in the launch grid.
