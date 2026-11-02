@@ -27,6 +27,7 @@ def codegen_moe_gating_topk(task: OpTask) -> str:
         f"OUT_MODE={params['out_mode']!r}, "
         f"RENORM={params['renorm']!r}, "
         f"SCALE={params['routed_scaling_factor']!r}, "
+        f"ROUND_BF16_IO={params.get('round_bf16_io', False)!r}, "
         f"TOP_K={params['k']!r})"
     )
 

@@ -68,6 +68,7 @@ def _gating_write_all_scores(
     NORM_TYPE: tl.constexpr,
     DTYPE: tl.constexpr,
     BLOCK_E: tl.constexpr,
+    ROUND_BF16_IO: tl.constexpr,
 ):
     # This pointwise pass has no reductions or group-boundary stores. Flatten
     # [T,E] so each GM write starts at a full block offset, even for E/G=9.
@@ -75,6 +76,8 @@ def _gating_write_all_scores(
         offsets = output_tile * BLOCK_E + tl.arange(0, BLOCK_E)
         valid = offsets < elements
         values = tl.load(x + offsets, valid, other=0.0).to(tl.float32)
+        if ROUND_BF16_IO:
+            values = values.to(tl.bfloat16).to(tl.float32)
         scores = _gating_activation(values, NORM_TYPE)
         tl.store(out + offsets, scores.to(DTYPE), valid)
 
@@ -102,6 +105,7 @@ def moe_gating_topk_compute(
     BLOCK_K: tl.constexpr,
     BLOCK_G: tl.constexpr,
     GROUP_STRIDE: tl.constexpr,
+    ROUND_BF16_IO: tl.constexpr = False,
 ):
     with al.scope(core_mode="vector"):
         p = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
@@ -138,6 +142,8 @@ def moe_gating_topk_compute(
                     prep_values = tl.load(
                         raw_x + row * E + prep_group * group_width + prep_local, prep_valid, other=0.0
                     ).to(tl.float32)
+                    if ROUND_BF16_IO:
+                        prep_values = prep_values.to(tl.bfloat16).to(tl.float32)
                     prep_values = tl.where(prep_local.to(tl.float32) < group_width.to(tl.float32), prep_values, 0.0)
                     tl.store(x + (row * GROUP_COUNT + prep_group) * GROUP_STRIDE + prep_local, prep_values)
             if HAS_BIAS:
@@ -288,9 +294,12 @@ def moe_gating_topk_compute(
                 tl.store(norm_out + row * TOP_K + slots, selected, slots < TOP_K)
             if NORM_TYPE != 0 or RENORM != 0:
                 selected = selected / (tl.sum(selected, axis=0) + EPS)
+            weights = selected * SCALE
+            if ROUND_BF16_IO:
+                weights = weights.to(tl.bfloat16).to(tl.float32)
             tl.store(
                 y + row * TOP_K + slots,
-                (selected * SCALE).to(OUTPUT_DTYPE),
+                weights.to(OUTPUT_DTYPE),
                 slots < TOP_K,
             )
             tl.store(indices + row * TOP_K + slots, selected_ids.to(tl.int32), slots < TOP_K)
@@ -304,4 +313,5 @@ def moe_gating_topk_compute(
                 NORM_TYPE,
                 INPUT_DTYPE,
                 BLOCK_E,
+                ROUND_BF16_IO,
             )

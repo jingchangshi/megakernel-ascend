@@ -4,14 +4,16 @@
 Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_moe_init_routing_blade_auto
 """
 
-from pathlib import Path
 import struct
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import torch
 
+from triton_dist.mega_kernel_ascend.models_blade.inactive_experts import build_inactive_tilegraph, callback_metadata
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -19,10 +21,16 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     TilingRequest,
 )
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.moe_init_routing import MOE_INIT_ROUTING
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.moe_init_routing_v3 import (
+    MOE_INIT_ROUTING_V3,
+    validate_quantized_routing as validate,
+)
+from triton_dist.mega_kernel_ascend.models_blade.tiling.types import TilingProblem
 from triton_dist.mega_kernel_ascend.test.ops.test_moe_init_routing_blade import (
     make_case,
     register_case,
 )
+from triton_dist.mega_triton_kernel.core.tile_graph import TileEdge, TileGraph, TileNode
 
 OPERATOR = "moe_init_routing"
 SAMPLE = "routing_partition"
@@ -161,7 +169,7 @@ class AutoTilingTests(unittest.TestCase):
         from triton_dist.mega_kernel_ascend.core.registry import registry
 
         routing = {name for name in registry.supported_ops() if name.startswith("moe_init_routing")}
-        self.assertEqual(routing, {"moe_init_routing"})
+        self.assertEqual(routing, {"moe_init_routing", "moe_init_routing_v3"})
         self.assertEqual(MOE_INIT_ROUTING.policy_version, "routing-hybrid-reduction-sort-v8")
 
     @patch(NPU_GUARD)
@@ -295,6 +303,190 @@ class AutoTilingTests(unittest.TestCase):
             register_case(builder, self.inputs, self.outputs, self.attrs)
         self.assertFalse(builder._op_table)
         self.assertFalse(builder._declared)
+
+
+def _quantized_callback_fixture():
+    kinds = ["ascendc_moe_sort_expertidx_and_token_count", "ascendc_moe_init_routing_v3",
+             "ascendc_grouped_matmul_gateup_swiglu", "ascendc_grouped_matmul_down", "finalize"]
+    tasks = {i: NS(op_type=k, io_tensors=([NS(shape=(64, 64)), NS(shape=(256,))], []))
+             for i, k in enumerate(kinds)}
+    builder = NS(_op_table=tasks, _tiling={i: NS(tilecnt=1) for i in tasks},
+                 _inactive_expert_groups=[(1, 2, 3)])
+    graph = TileGraph([TileNode(i, i, 0, 0) for i in tasks],
+                      [TileEdge(i, i + 1) for i in range(4)])
+    return builder, graph
+
+
+def _quantized_problem():
+    return TilingProblem("moe_init_routing_v3",
+        [torch.empty(8, 6144, dtype=torch.bfloat16), torch.empty(8, 8, dtype=torch.int32),
+         torch.empty(64, dtype=torch.int32), torch.empty(640, dtype=torch.int32)],
+        [torch.empty(64, 6144, dtype=torch.float8_e4m3fn), torch.empty(64, 96, 2, dtype=torch.uint8)],
+        None, 24, {})
+
+
+class QuantizedRoutingTests(unittest.TestCase):
+    def test_default_script_runs_comparisons_and_propagates_failure(self):
+        from triton_dist.mega_kernel_ascend.test.ops import test_moe_init_routing_blade as module
+
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(module.sys, "argv", [module.__file__, "--device", "1"]), \
+                 patch.dict(module.os.environ, {"DEVICE_ID": "9"}), \
+                 patch.object(module.subprocess, "run") as legacy, \
+                 patch.object(module.tempfile, "mkdtemp", return_value=root), \
+                 patch.object(module, "run_quantized_routing") as compare:
+                module.main()
+                self.assertEqual(legacy.call_count, len(module.CASES))
+                self.assertEqual(module.os.environ["DEVICE_ID"], "1")
+                self.assertEqual(compare.call_count, len(module.QUANTIZED_CASES) * 2)
+                self.assertEqual({call.args[:2] for call in compare.call_args_list},
+                                 {(case, mode) for case in module.QUANTIZED_CASES for mode in ("baseline", "prune")})
+                compare.side_effect = RuntimeError("comparison failed")
+                for directory in Path(root).iterdir():
+                    directory.rmdir()
+                with self.assertRaisesRegex(RuntimeError, "comparison failed"):
+                    module.main()
+
+    def test_tiling_full_input_dependencies_and_complete_output_coverage(self):
+        p, spec = _quantized_problem(), MOE_INIT_ROUTING_V3
+        selection = spec.baseline(p, TilingRequest())
+        runtime = spec.resolve(p, selection)
+        assert runtime.args["K"] == 8 and runtime.args["T"] * runtime.args["K"] == 64
+        resolved = NS(runtime=runtime)
+        covered = []
+        for tile in range(runtime.tilecnt):
+            footprint = spec.tile_footprint(resolved, tile, p.outputs[0], role="output")
+            assert footprint.sizes == tuple(p.outputs[0].shape)
+            rows = (64 + runtime.tilecnt - 1) // runtime.tilecnt
+            covered.extend(range(tile * rows, min((tile + 1) * rows, 64)))
+            assert spec.tile_footprint(resolved, tile, p.inputs[0]).sizes == tuple(p.inputs[0].shape)
+        assert covered == list(range(64))
+
+    def test_quantized_output_contract_rejects_float_output_and_short_workspace(self):
+        p = _quantized_problem()
+        validate(*p.inputs, *p.outputs)
+        with self.assertRaisesRegex(ValueError, "FP8"):
+            validate(*p.inputs, p.outputs[0].bfloat16(), p.outputs[1])
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            validate(*p.inputs[:3], p.inputs[3][:128], *p.outputs)
+
+    def test_quantized_workspace_uses_32_byte_segments(self):
+        for routes in [36, 40]:
+            with self.subTest(routes=routes):
+                x = torch.empty(routes // 4, 64, dtype=torch.bfloat16)
+                ids = torch.empty(routes // 4, 4, dtype=torch.int32)
+                inverse = torch.empty(routes, dtype=torch.int32)
+                y = torch.empty(routes, 64, dtype=torch.float8_e4m3fn)
+                scale = torch.empty(routes, 1, 2, dtype=torch.uint8)
+                # Both route counts need 40 INT32 slots per segment, then metadata.
+                order = torch.empty(2 * 40 + 257, dtype=torch.int32)
+                validate(x, ids, inverse, order, y, scale)
+                with self.assertRaisesRegex(ValueError, "workspace"):
+                    validate(x, ids, inverse, order[:-1], y, scale)
+                if routes == 36:
+                    with self.assertRaisesRegex(ValueError, "workspace"):
+                        validate(x, ids, inverse, order[:2 * 36 + 257], y, scale)
+
+    def test_quantized_ports_check_byte_overlap(self):
+        for alias in ['input_output', 'input_scale', 'output_scale', 'disjoint']:
+            with self.subTest(alias=alias):
+                # All views are contiguous and have valid shapes/dtypes; only storage
+                # overlap distinguishes the three invalid cases from the valid one.
+                raw = torch.empty(512, dtype=torch.uint8)
+                x = raw[:256].view(torch.bfloat16).reshape(2, 64)
+                y_offset = 64 if alias == "input_output" else 256
+                y = raw[y_offset:y_offset + 128].view(torch.float8_e4m3fn).reshape(2, 64)
+                scale_offset = {"input_scale": 16, "output_scale": 288}.get(alias, 400)
+                scale = raw[scale_offset:scale_offset + 4].reshape(2, 1, 2)
+                ids, inverse = torch.zeros(2, 1, dtype=torch.int32), torch.arange(2, dtype=torch.int32)
+                order = torch.empty(520, dtype=torch.int32)
+                if alias == "disjoint":
+                    validate(x, ids, inverse, order, y, scale)
+                else:
+                    with self.assertRaisesRegex(ValueError, "overlaps"):
+                        validate(x, ids, inverse, order, y, scale)
+
+    def test_quantized_nonfinite_arithmetic_preserves_invalid_blocks(self):
+        """Run the production arithmetic on CPU; not an Ascend lowering test."""
+        import ast
+
+        source = Path(__file__).resolve().parents[2] / "kernels/moe_init_routing_v3.py"
+        tree = ast.parse(source.read_text())
+        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_routing_quantized")
+        loop = next(n for n in ast.walk(function) if isinstance(n, ast.For) and n.target.id == "start")
+        begin = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign) and n.targets[0].id == "exponent")
+        end = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign) and n.targets[0].id == "quantized")
+
+        class Value(torch.Tensor):
+            def to(self, dtype, *, bitcast=False):
+                return self.view(dtype) if bitcast else super().to(dtype)
+
+        values = torch.ones(256, dtype=torch.bfloat16)
+        values[:32] = 0
+        values[32:64] = torch.tensor([1] * 32, dtype=torch.uint16).view(torch.bfloat16)
+        # With block maximum 1, inverse=256: exercise below/at/above the
+        # first FP8 midpoint and a tie rounding to an even nonzero encoding.
+        values[192:199] = torch.tensor([1., 2**-19, 2**-18, 3*2**-19,
+                                        3*2**-18, -3*2**-19, -3*2**-18]).bfloat16()
+        values[224:256] = torch.tensor([1], dtype=torch.int16).bitwise_left_shift(7).view(torch.bfloat16)[0]
+        values[96], values[128], values[160] = float("inf"), -float("inf"), float("nan")
+        tl = NS(uint16=torch.uint16, int32=torch.int32, bfloat16=torch.bfloat16,
+                float32=torch.float32, float8e4nv=torch.float8_e4m3fn,
+                where=torch.where, reshape=torch.reshape, abs=torch.abs,
+                max=lambda x, axis: x.max(dim=axis).values,
+                # Model the clamp using maxnum/minnum semantics.
+                maximum=lambda x, y: torch.fmax(x, torch.as_tensor(y, dtype=x.dtype)),
+                minimum=lambda x, y: torch.fmin(x, torch.as_tensor(y, dtype=x.dtype)))
+        namespace = dict(tl=tl, values=values.as_subclass(Value), BLOCK_H=256)
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                if isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "constexpr":
+                    namespace[node.targets[0].id] = ast.literal_eval(node.value.args[0])
+        exec(compile(ast.Module(body=loop.body[begin:end + 1], type_ignores=[]), str(source), "exec"), namespace)
+        out = namespace["quantized"].float().reshape(8, 32)
+        assert bool((namespace["scale_byte"][3:6] == 255).all())
+        payload = namespace["quantized"].view(torch.uint8).reshape(8, 32)
+        assert bool((payload[3:6] == 0).all())  # +0, not NaN or negative zero.
+        assert bool((out[:2] == 0).all())
+        assert bool((namespace["scale_byte"][:2] == 0).all())
+        torch.testing.assert_close(out[6, :7], torch.tensor([256., 0., 0., 2**-9, 2**-8, -2**-9, -2**-8]), atol=0, rtol=0)
+        # scale=0 alone must NOT zero a block with a nonzero exponent.
+        assert int(namespace["scale_byte"][7]) == 0
+        assert bool((out[7] == 2).all())
+        assert bool((out[2] == 256).all())
+        assert bool(torch.isfinite(out[:3]).all())
+
+    def test_builder_registers_quantized_kernel_and_refreshes_permutation(self):
+        from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+        class HostNPU(torch.Tensor):
+            @property
+            def device(self):
+                return torch.device("npu:0")
+        p = _quantized_problem()
+        args = [v.as_subclass(HostNPU) for v in (*p.inputs, *p.outputs)]
+        b = ModelBuilder(auto_declare=False)
+        self.addCleanup(b.finalize)
+        op = b.make_moe_init_routing_v3(*args)
+        task = b._op_table[op]
+        assert task.op_type == "moe_init_routing_v3"
+        from triton_dist.mega_kernel_ascend.models_blade.model_builder import _OP_KERNEL_TYPE
+        assert _OP_KERNEL_TYPE[task.op_type] == 1
+        assert dict(b.tiling_table()[op].inner_block) == {"BLOCK_H": 256}
+        assert "quantized" not in task.extra_params
+        assert task.cache_refresh_ranges == ((3, args[3].numel() * 4),)
+        assert "moe_init_routing_v3_compute(" in b._code_generator.generate_code(b._op_table)
+        assert b.tiling_table()[op].runtime.args["T"] == 8
+
+    def test_quantized_producer_keeps_native_callback_edges(self):
+        builder, graph = _quantized_callback_fixture()
+        reference = build_inactive_tilegraph(builder, graph)
+        metadata = callback_metadata(builder)
+        builder._op_table[1].op_type = "moe_init_routing_v3"
+        assert callback_metadata(builder) == metadata
+        assert build_inactive_tilegraph(builder, graph).edges == reference.edges
+        builder._op_table[1].op_type = "moe_init_routing"
+        with self.assertRaisesRegex(ValueError, "quantized"):
+            callback_metadata(builder)
 
 
 if __name__ == "__main__":
