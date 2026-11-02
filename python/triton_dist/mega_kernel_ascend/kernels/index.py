@@ -21,7 +21,7 @@ def index_compute(
     """
     ios = [x, indices, y(, y_before)]; args = int32 [M, N, TILE_ROWS, D].
 
-    y[m, :] = x[indices[m], :] for x[D, N]. On the INT32 path (ADD_ONE),
+    y[m, :] = x[indices[m], :] for x[D, N]. On an integer dual-output path (ADD_ONE),
     y_before receives that row and y receives it plus one, as in the Ascend C
     kernel. A negative index wraps by D when SUPPORT_NEGATIVE is set; an index
     still outside [0, D) leaves its output rows unwritten.

@@ -144,7 +144,11 @@ class MegaKernelLauncher:
                     moe_experts_per_tile, list(inactive_expert_groups),
                     list(skip_pre_dispatch_ops))
         if result:
-            raise RuntimeError(f"MegaKernel launch failed with status {result}")
+            raise RuntimeError(
+                f"MegaKernel launch failed on device {device_id}: status={result}, "
+                f"object={object_path}, graph={graph_path}"
+            )
+
 
 
 class MegaKernelDriver(DriverBase):
