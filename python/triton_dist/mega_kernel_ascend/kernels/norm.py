@@ -188,7 +188,7 @@ def rms_norm_rope_scatter_compute(
 
         row_block = tileid // 2
         is_rope = tileid % 2
-        row_start = row_block * TILE_ROWS
+        row_start = row_block.to(tl.int64) * TILE_ROWS
         row_end = tl.minimum(row_start + TILE_ROWS, ROW)
 
         if is_rope == 0:
@@ -199,14 +199,18 @@ def rms_norm_rope_scatter_compute(
             for row in tl.range(row_start, row_end):
                 # A scalar slot, so every write below is a contiguous run at
                 # a computed base rather than a vector of base addresses.
-                slot = tl.load(index_ptr + row).to(tl.int32)
+                slot = tl.load(index_ptr + row)
                 x_row = x_ptr + row * width
 
                 sum_sq = tl.zeros([BLOCK_N], dtype=tl.float32)
                 for col in tl.range(0, RMS_HEAD, BLOCK_N):
                     cols = col + tl.arange(0, BLOCK_N)
                     mask = cols < RMS_HEAD
-                    x = tl.load(x_row + cols, mask=mask, other=0.0)
+                    x = (
+                        tl.load(x_row + cols, mask=mask, other=0.0)
+                        .to(tl.bfloat16)
+                        .to(tl.float32)
+                    )
                     sum_sq += x * x
 
                 # Ascend C takes sqrt then divides; mirror that rather than
@@ -220,15 +224,23 @@ def rms_norm_rope_scatter_compute(
                 for col in tl.range(0, RMS_HEAD, BLOCK_N):
                     cols = col + tl.arange(0, BLOCK_N)
                     mask = cols < RMS_HEAD
-                    x = tl.load(x_row + cols, mask=mask, other=0.0)
-                    gamma = tl.load(gamma_ptr + cols, mask=mask,
-                                    other=0.0).to(tl.float32)
-                    y = (x / denom) * gamma
+                    x = (
+                        tl.load(x_row + cols, mask=mask, other=0.0)
+                        .to(tl.bfloat16)
+                        .to(tl.float32)
+                    )
+                    gamma = tl.load(gamma_ptr + cols, mask=mask, other=0.0).to(
+                        tl.float32
+                    )
+                    y = ((x / denom) * gamma).to(tl.bfloat16).to(tl.float32)
 
                     # One scale per column block, clamped exactly like the
                     # per-tile quantizer so an all-zero tile stays finite.
                     amax = tl.maximum(tl.max(tl.abs(y)), 1e-4)
-                    scale = amax / 448.0
+                    # FP32-rounded 1/448 (FP8 E4M3 maximum finite value). Multiply
+                    # by the reciprocal to match AscendC Muls rounding, not division.
+                    alpha = tl.full((), 0.0022321429569274187, tl.float32)
+                    scale = amax * alpha
                     tl.store(kv_row + cols,
                              (y / scale).to(tl.float8e4nv), mask=mask)
                     scales = tl.where(tile_offs == col // BLOCK_N,
@@ -246,13 +258,18 @@ def rms_norm_rope_scatter_compute(
             span_mask = offs < ROPE_HEAD
             mask = half_offs < half
             for row in tl.range(row_start, row_end):
-                slot = tl.load(index_ptr + row).to(tl.int32)
+                slot = tl.load(index_ptr + row)
 
                 # Read the interleaved rope span contiguously and split the
                 # pairs apart, rather than gathering every other element: a
                 # strided lane index spans twice the block it is sized for.
-                span = tl.load(x_ptr + row * width + RMS_HEAD + offs,
-                               mask=span_mask, other=0.0)
+                span = (
+                    tl.load(
+                        x_ptr + row * width + RMS_HEAD + offs, mask=span_mask, other=0.0
+                    )
+                    .to(tl.bfloat16)
+                    .to(tl.float32)
+                )
                 even, odd = tl.split(tl.reshape(span, (HALF_R, 2)))
 
                 # Half-width lanes from here on, so no load reaches past the
@@ -272,10 +289,10 @@ def rms_norm_rope_scatter_compute(
                 out_lo = (even * cos_lo - odd * sin_lo).to(tl.bfloat16)
                 out_hi = (odd * cos_hi + even * sin_hi).to(tl.bfloat16)
 
-                # The rotated halves land de-interleaved in the cache row.
+                # Match SplitHalfToInterleavedBf16 in the AscendC reference.
+                rotated = tl.reshape(tl.join(out_lo, out_hi), (BLOCK_R,))
                 kr_row = kr_ptr + slot * kr_pitch
-                tl.store(kr_row + half_offs, out_lo, mask=mask)
-                tl.store(kr_row + half + half_offs, out_hi, mask=mask)
+                tl.store(kr_row + offs, rotated, mask=span_mask)
 
 
 @triton.jit

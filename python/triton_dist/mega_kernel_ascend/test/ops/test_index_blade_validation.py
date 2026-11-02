@@ -36,7 +36,7 @@ def tensors(dtype="bfloat16", index_dtype="int32"):
     x = TensorMetadata((2, 1), dtype, 1000)
     ids = TensorMetadata((2,), index_dtype, 2000)
     outputs = [TensorMetadata((2, 1), dtype, 3000)]
-    if dtype in ("int32", "float32"):
+    if dtype in ("int32", "int64", "float32"):
         outputs.append(TensorMetadata((2, 1), dtype, 4000))
     return x, ids, outputs
 
@@ -53,7 +53,14 @@ class IndexValidationTests(unittest.TestCase):
         for arg in (*fn.args.args, *fn.args.kwonlyargs):
             arg.annotation = None
         namespace = {"torch": SimpleNamespace(bfloat16="bfloat16", int32="int32", int64="int64")}
-        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
+        overlap = next(
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_assert_no_io_overlap"
+        )
+        overlap.returns = None
+        for arg in (*overlap.args.args, *overlap.args.kwonlyargs):
+            arg.annotation = None
+        exec(compile(ast.Module(body=[overlap, fn], type_ignores=[]), str(path), "exec"), namespace)
         cls.wrapper = staticmethod(namespace["make_index"])
 
     def call(self, x, ids, outputs, **kwargs):
@@ -61,7 +68,7 @@ class IndexValidationTests(unittest.TestCase):
         return self.wrapper(recorder, x, ids, *outputs, **kwargs)
 
     def test_valid_dtype_paths_and_adjacent_output_views(self):
-        for dtype in ("bfloat16", "int32"):
+        for dtype in ("bfloat16", "int32", "int64"):
             for index_dtype in ("int32", "int64"):
                 x, ids, outputs = tensors(dtype, index_dtype)
                 # Adjacent regions in one allocation must remain valid.
@@ -103,7 +110,7 @@ class IndexValidationTests(unittest.TestCase):
             self.wrapper(recorder, x, ids, *outputs)
 
     def test_input_and_output_overlaps_rejected(self):
-        for dtype in ("bfloat16", "int32"):
+        for dtype in ("bfloat16", "int32", "int64"):
             for target in ("x", "indices", "output"):
                 if dtype == "bfloat16" and target == "output":
                     continue
