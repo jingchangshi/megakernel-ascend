@@ -10,7 +10,6 @@
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_equal_blade_1d_auto
 # CONDITION: ASCEND
 
-import os
 import struct
 
 import torch
@@ -47,8 +46,7 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     assert resolved.inner_block == {"BLOCK_N": 256}
     tiles = cdiv(N, block_size)
     assert resolved.tilecnt == tiles
-    assert struct.unpack("<4i", resolved.packed_args) == (
-        SCALAR, N, block_size, tiles)
+    assert struct.unpack("<q3i", resolved.packed_args) == (SCALAR, N, block_size, tiles)
     decision = builder.tiling_report()[0]
     assert decision.origin == "provisional"
     assert decision.candidate_count > 1

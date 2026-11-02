@@ -22,6 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -44,6 +46,16 @@ struct tagRegBaseAddr {
 };
 tagRegBaseAddr regBaseAddrArray[kMaxDeviceNum];
 
+// Keep the image and the host stub alive until binary unregistration succeeds.
+struct RegisteredKernel {
+    std::vector<char> image;
+    std::string stubName;
+    size_t stub = 0;
+    void *binary = nullptr;
+    int type = -1;
+    bool ready = false;
+};
+
 struct DevEnv {
     aclrtStream aicStream = nullptr;
     std::unordered_set<std::string> cbMap;
@@ -54,6 +66,8 @@ struct DevEnv {
     aclrtEvent evPrevLaunch = nullptr;
 
     void *aicHdl = nullptr;
+    std::unique_ptr<RegisteredKernel> kernel;
+    void *syncBlockLock = nullptr;
     void *aicCtx = nullptr;
     void *aicLocal = nullptr;
     void *cbData = nullptr;
@@ -76,6 +90,11 @@ struct DevEnv {
 
 static DevEnv g_devEnv[kMaxDeviceNum];
 static void *g_aicCopyBuf = nullptr;
+// The staging buffer and per-device runtime state are shared between launches.
+static std::mutex g_launchMutex;
+static uint64_t g_kernelSerial = 0;
+static bool g_failedDevice[kMaxDeviceNum] = {};
+using StreamAbortFn = int (*)(aclrtStream);
 
 // ABI guards: these layouts must stay in lockstep with the aicpu runtime
 // (libaicpu_manager.so / libprint_callback.so) and with the Triton mirrors in
@@ -208,42 +227,75 @@ int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs
 // Custom functions
 // ════════════════════════════════════════════════════════════════════════════
 
-static int mega_register_kernel(void **hdl, const char *object_path, int kernel_type) {
+static int mega_register_kernel(DevEnv &env, const char *object_path, int kernel_type) {
     std::ifstream file(object_path, std::ios::binary | std::ios::ate);
     if (!file) {
         printf("cannot load custom kernel .o: %s\n", object_path);
         return -1;
     }
-    auto size = file.tellg();
+    const auto size = file.tellg();
+    if (size <= 0) {
+        printf("empty or unreadable custom kernel: %s\n", object_path);
+        return -1;
+    }
+    std::vector<char> image(static_cast<size_t>(size));
     file.seekg(0);
-    std::vector<char> buf(size);
-    file.read(buf.data(), size);
+    if (!file.read(image.data(), static_cast<std::streamsize>(image.size()))) {
+        printf("cannot read custom kernel: %s\n", object_path);
+        return -1;
+    }
+    // Compare content as well as type: callers may replace a file in place.
+    if (env.kernel && env.kernel->ready && env.kernel->type == kernel_type &&
+        env.kernel->image == image) {
+        return 0;
+    }
 
-    uint32_t magic = (kernel_type == 1) ? RT_DEV_BINARY_MAGIC_ELF_AIVEC : RT_DEV_BINARY_MAGIC_ELF;
-    rtDevBinary_t binary{.magic = magic, .version = 0,
-        .data = buf.data(), .length = (uint64_t)size};
-    void *devbinHandle = nullptr;
-    int ret = rtDevBinaryRegister(&binary, &devbinHandle);
+    // Allocate the next stub before freeing the previous one, so two successive
+    // registrations cannot accidentally share the same host stub address.
+    auto next = std::make_unique<RegisteredKernel>();
+    next->image = std::move(image);
+    next->type = kernel_type;
+    next->stubName = "kernel_mega_" + std::to_string(++g_kernelSerial);
+    if (env.kernel && env.kernel->binary) {
+        const int ret = rtDevBinaryUnRegister(env.kernel->binary);
+        if (ret) {
+            printf("rtDevBinaryUnRegister failed %d\n", ret);
+            return ret;  // Keep the old image and stub alive; do not launch.
+        }
+    }
+    env.aicHdl = nullptr;
+    env.kernel = std::move(next);
+    auto &kernel = *env.kernel;
+    rtDevBinary_t binary{};
+    binary.magic = (kernel_type == 1) ? RT_DEV_BINARY_MAGIC_ELF_AIVEC : RT_DEV_BINARY_MAGIC_ELF;
+    binary.version = 0;
+    binary.data = kernel.image.data();
+    binary.length = kernel.image.size();
+    int ret = rtDevBinaryRegister(&binary, &kernel.binary);
     if (ret) {
         printf("rtDevBinaryRegister failed %d\n", ret);
         return ret;
     }
-    static size_t func_stub = 0;
-    ret = rtFunctionRegister(devbinHandle, &func_stub, "kernel_mega", "kernel", 0);
+    ret = rtFunctionRegister(kernel.binary, &kernel.stub, kernel.stubName.c_str(), "kernel", 0);
     if (ret) {
         printf("rtFunctionRegister failed %d\n", ret);
+        // Keep this partially registered binary owned by env. A later retry
+        // unregisters it before replacing its image/stub.
         return ret;
     }
-    *hdl = &func_stub;
+    kernel.ready = true;
+    env.aicHdl = &kernel.stub;
+    printf("[mega_register_kernel] devId=%u type=%d stub=%s object=%s\n",
+           env.devId, kernel_type, kernel.stubName.c_str(), object_path);
     return 0;
 }
 
 static int mega_launch_aicore(const DevEnv &env, uint32_t blockDim) {
-    static void *syncBlockLock = nullptr;
-    if (!syncBlockLock)
-        aclrtMalloc(&syncBlockLock, sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST);
+    void *syncBlockLock = env.syncBlockLock;
     int64_t lockInitVal = 0;
-    aclrtMemcpy(syncBlockLock, sizeof(int64_t), &lockInitVal, sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE);
+    const int ret = aclrtMemcpy(syncBlockLock, sizeof(int64_t), &lockInitVal,
+                               sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE);
+    if (ret) return ret;
     printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
     struct {
         void *syncBlockLock;
@@ -342,22 +394,52 @@ static void init_aic_ctx(AicCtx *ctx, const DevEnv &env, size_t opLen, uint32_t 
 static int mega_init_device(uint32_t devId, const char *object_path, int kernel_type) {
     MK_ASSERT(devId < get_device_count());
     auto &env = g_devEnv[devId];
-    if (env.inited) return 0;
+    if (env.inited) {
+        // The preceding callback stream was synchronized before launch returned.
+        // Also finish all AIC work before replacing a binary or shared buffers.
+        const int ret = aclrtSynchronizeStream(env.aicStream);
+        if (ret) return ret;
+        return mega_register_kernel(env, object_path, kernel_type);
+    }
 
-    if (mega_register_kernel(&env.aicHdl, object_path, kernel_type)) return -1;
-
+    // Retain one device reference for the lifetime of these cached resources.
+    // Each launch separately balances its own SetDevice/ResetDevice pair.
+    // Do not release this reference while env still owns streams and pointers.
+    const int retainRet = aclrtSetDevice(devId);
+    if (retainRet) return retainRet;
     env.devId = devId;
-    MK_ASSERT(0 == aclrtCreateStream(&env.aicStream));
-    MK_ASSERT(0 == aclrtMalloc(&env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
-    MK_ASSERT(0 == rtGetDeviceInfo(devId, RT_MODULE_TYPE_AICORE, INFO_TYPE_CORE_NUM, &env.aicDim));
-    MK_ASSERT(0 == rtGetDeviceInfo(devId, RT_MODULE_TYPE_VECTOR_CORE, INFO_TYPE_CORE_NUM, &env.aivDim));
+
+    const auto failInit = [&](int error) {
+        if (env.ev) aclrtDestroyEvent(env.ev);
+        if (env.syncBlockLock) aclrtFree(env.syncBlockLock);
+        if (env.cbData) aclrtFree(env.cbData);
+        if (env.aicLocal) aclrtFree(env.aicLocal);
+        if (env.aicCtx) aclrtFree(env.aicCtx);
+        if (env.aicStream) aclrtDestroyStream(env.aicStream);
+        env = DevEnv{};
+        aclrtResetDevice(devId);  // Balance only the failed persistent retain.
+        return error;
+    };
+    int ret = aclrtCreateStream(&env.aicStream);
+    if (ret) return failInit(ret);
+    ret = aclrtMalloc(&env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST);
+    if (ret) return failInit(ret);
+    ret = rtGetDeviceInfo(devId, RT_MODULE_TYPE_AICORE, INFO_TYPE_CORE_NUM, &env.aicDim);
+    if (ret) return failInit(ret);
+    ret = rtGetDeviceInfo(devId, RT_MODULE_TYPE_VECTOR_CORE, INFO_TYPE_CORE_NUM, &env.aivDim);
+    if (ret) return failInit(ret);
     printf("[mega_init_device] devId=%u aicDim=%ld aivDim=%ld\n", devId, env.aicDim, env.aivDim);
-    MK_ASSERT(0 == aclrtMalloc(&env.aicLocal, (env.aicDim + env.aivDim) * sizeof(AicLocal), ACL_MEM_MALLOC_HUGE_FIRST));
-    MK_ASSERT(0 == aclrtMalloc(&env.cbData, MEGA_DEFAULT_CB_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
+    ret = aclrtMalloc(&env.aicLocal, (env.aicDim + env.aivDim) * sizeof(AicLocal), ACL_MEM_MALLOC_HUGE_FIRST);
+    if (ret) return failInit(ret);
+    ret = aclrtMalloc(&env.cbData, MEGA_DEFAULT_CB_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST);
+    if (ret) return failInit(ret);
     env.cbDataCapacity = MEGA_DEFAULT_CB_CTX_SIZE;
-    MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.ev, ACL_EVENT_SYNC));
+    ret = aclrtCreateEventExWithFlag(&env.ev, ACL_EVENT_SYNC);
+    if (ret) return failInit(ret);
+    ret = aclrtMalloc(&env.syncBlockLock, sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST);
+    if (ret) return failInit(ret);
     env.inited = true;
-    return 0;
+    return mega_register_kernel(env, object_path, kernel_type);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -380,14 +462,23 @@ static int setup_cb_data(DevEnv &env, void *cbData, size_t cbDataSize) {
         printf("[setup_cb_data] scoreboard offset=%llu size=%llu\n",
             env.cbDependScoreBoardOffset, env.cbDependScoreBoardSize);
         if (cbDataSize > env.cbDataCapacity) {
-            MK_ASSERT(0 == aclrtSynchronizeEvent(env.evPrevLaunch));
-            aclrtFree(env.cbData);
-            MK_ASSERT(0 == aclrtMalloc(&env.cbData, cbDataSize, ACL_MEM_MALLOC_HUGE_FIRST));
+            // mega_init_device has synchronized the preceding launch. Allocate
+            // first so allocation failure cannot invalidate the existing buffer.
+            void *newCbData = nullptr;
+            int ret = aclrtMalloc(&newCbData, cbDataSize, ACL_MEM_MALLOC_HUGE_FIRST);
+            if (ret) return ret;
+            ret = aclrtFree(env.cbData);
+            if (ret) {
+                aclrtFree(newCbData);
+                return ret;
+            }
+            env.cbData = newCbData;
             printf("[setup_cb_data] Reallocated cbData to %zu bytes\n", cbDataSize);
             env.cbDataCapacity = cbDataSize;
         }
-        MK_ASSERT(0 == aclrtMemcpyAsync(env.cbData, cbDataSize, cbData, cbDataSize,
-                                        ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        const int ret = aclrtMemcpyAsync(env.cbData, env.cbDataCapacity, cbData, cbDataSize,
+                                        ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream);
+        if (ret) return ret;
         env.cbDataCopied = true;
     }
 
@@ -404,7 +495,8 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
                         bool refreshCtx) {
     if ((!env.ctxCopied) || refreshCtx) {
         if (!g_aicCopyBuf) {
-            aclrtMallocHost(&g_aicCopyBuf, MEGA_MAX_AIC_CTX_SIZE);
+            const int ret = aclrtMallocHost(&g_aicCopyBuf, MEGA_MAX_AIC_CTX_SIZE);
+            if (ret) return ret;
         }
         AicCtx *ctx = static_cast<AicCtx *>(g_aicCopyBuf);
         init_aic_ctx(ctx, env, opLen, blockDim, cbSoName);
@@ -417,8 +509,9 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
 
         const size_t copyBytes = static_cast<size_t>(args_start -
             reinterpret_cast<char *>(ctx)) + env.tilingTableBytes;
-        MK_ASSERT(0 == aclrtMemcpyAsync(env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ctx,
-            copyBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        ret = aclrtMemcpyAsync(env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ctx,
+            copyBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream);
+        if (ret) return ret;
         env.ctxCopied = true;
     } else {
         const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
@@ -523,7 +616,8 @@ static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, 
     if (ret != 0) return ret;
     ret = setup_or_update_ctx(env, oh, opLen, blockDim, cbSoName, tiling_data, refreshCtx);
     if (ret != 0) return ret;
-    MK_ASSERT(0 == aclrtRecordEvent(env.ev, env.aicStream));
+    ret = aclrtRecordEvent(env.ev, env.aicStream);
+    if (ret) return ret;
     if (env.cbMap.find(cb) == env.cbMap.end()) {
         ret = load_and_launch_callback(env, cb, cbSoName, aicpuStream);
         if (ret != 0) return ret;
@@ -588,6 +682,12 @@ static int launch_kernels_and_finish(DevEnv &env, int32_t devId, uint32_t blockD
     if ((ret = mega_launch_aicore(env, blockDim))) {
         printf("mega launch aicore error\n");
         return ret;
+    }
+    // Explicit fault injection for the partial-launch cleanup regression.
+    const char *inject = std::getenv("TRITON_DIST_TEST_FAIL_AICPU_LAUNCH");
+    if (inject && std::strcmp(inject, "1") == 0) {
+        printf("[test] injected AICPU launch failure after AICore submission\n");
+        return -1;
     }
     if ((ret = mega_launch_aicpu(env, aicpuBlockDim, aicpuStream, cbData, flags, kernel_type))) {
         printf("mega launch aicpu error\n");
@@ -1140,6 +1240,60 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
 // launch
 // ════════════════════════════════════════════════════════════════════════════
 
+
+// Per-call stream/reference cleanup. The launch plan must outlive this scope.
+struct LaunchScope {
+    int deviceId;
+    aclrtStream stream = nullptr;
+    bool deviceAcquired = false;
+    aclrtStream aicStream = nullptr;
+    StreamAbortFn abortStream = nullptr;
+    bool launchPending = false;
+    bool streamCompleted = false;
+
+    int close() {
+        int firstError = 0;
+        if (launchPending) {
+            // AICore can be polling for an AICPU handshake forever. Waiting is
+            // not cancellation: stop BOTH mutually dependent streams first.
+            g_failedDevice[deviceId] = true;
+            const int aicError = abortStream(aicStream);
+            const int cpuError = abortStream(stream);
+            fprintf(stderr, "partial launch aborted: aic=%d aicpu=%d; restart process\n",
+                    aicError, cpuError);
+            launchPending = false;
+            if (aicError || cpuError) {
+                // Do not unwind/free host buffers still potentially in use.
+                fprintf(stderr, "cannot confirm device tasks stopped; terminating process\n");
+                std::abort();
+            }
+            // Synchronizing an aborted stream reports STREAM_ABORT; do not
+            // mistake it for another cleanup failure or wait on it again.
+        } else if (stream && !streamCompleted) {
+            firstError = aclrtSynchronizeStream(stream);
+            if (firstError) fprintf(stderr, "cleanup synchronize failed: %d\n", firstError);
+        }
+        if (stream) {
+            const int ret = aclrtDestroyStream(stream);
+            if (ret) fprintf(stderr, "aclrtDestroyStream failed: %d\n", ret);
+            if (!firstError) firstError = ret;
+            stream = nullptr;
+        }
+        if (deviceAcquired) {
+            const int ret = aclrtResetDevice(deviceId);
+            if (ret) fprintf(stderr, "aclrtResetDevice failed: %d\n", ret);
+            if (!firstError) firstError = ret;
+            deviceAcquired = false;
+        }
+        return firstError;
+    }
+
+    ~LaunchScope() {
+        const int ret = close();
+        if (ret) printf("launch cleanup failed: %d\n", ret);
+    }
+};
+
 static int launch(int device_id, int block_dim, int aicpu_block_dim,
                    std::string object_path, std::string graph_path,
                    std::string tilegraph_path,
@@ -1149,18 +1303,22 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
                    uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
                    const std::vector<std::array<uint32_t, 3>> &expert_groups,
                    const std::vector<uint32_t> &skip_pre_dispatch_ops) {
-    int ret;
-    if ((ret = aclrtSetDevice(device_id))) {
-        printf("aclrtSetDevice failed: 0x%x\n", ret);
-        return ret;
+    std::lock_guard<std::mutex> lock(g_launchMutex);
+    if (device_id < 0 || static_cast<uint32_t>(device_id) >= get_device_count()) {
+        printf("invalid device_id: %d\n", device_id);
+        return -1;
     }
-    aclrtStream stream = nullptr;
-    if ((ret = aclrtCreateStream(&stream))) {
-        printf("aclrtCreateStream failed: 0x%x\n", ret);
-        return ret;
+    if (g_failedDevice[device_id]) {
+        fprintf(stderr, "device launch state invalid after failure; restart process\n");
+        return -1;
     }
-
-    // 1. Load OpGraph
+    // Resolve before submitting work; older runtimes must fail safely rather
+    // than enter a partial launch without a supported cancellation mechanism.
+    auto abortStream = reinterpret_cast<StreamAbortFn>(dlsym(RTLD_DEFAULT, "aclrtStreamAbort"));
+    if (!abortStream) {
+        fprintf(stderr, "aclrtStreamAbort is required for safe launch cleanup\n");
+        return -1;
+    }
     triton_dist::OpGraph graph;
     std::string err;
     if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err)) {
@@ -1172,48 +1330,46 @@ static int launch(int device_id, int block_dim, int aicpu_block_dim,
     auto plan = buildLaunchPlanBase(graph, tilegraph_path, kernel_type, op_kernel_types,
         callback_path, num_experts, skip_steps, expert_lanes, expert_groups, skip_pre_dispatch_ops);
 
-    // 3. Get device
-    int32_t devId;
-    if ((ret = aclrtGetDevice(&devId))) {
-        printf("aclrtGetDevice failed: 0x%x\n", ret);
-        return ret;
-    }
 
-    // TODO: std::unique_lock<std::mutex> lk(g_mutex);
+    LaunchScope call{device_id};
+    int ret = aclrtSetDevice(device_id);
+    if (ret) return ret;
+    call.deviceAcquired = true;
+    ret = aclrtCreateStream(&call.stream);
+    if (ret) return ret;
 
-    // 4. Init device (custom .o registration)
-    DevEnv &env = g_devEnv[devId];
-    if ((ret = mega_init_device(devId, object_path.c_str(), kernel_type))) {
+    DevEnv &env = g_devEnv[device_id];
+    if ((ret = mega_init_device(device_id, object_path.c_str(), kernel_type))) {
         printf("mega init device failed: %d\n", ret);
         return ret;
     }
-
-    // 5. Init ctx (setup_cb_data + setup_or_update_ctx + load_and_launch_callback)
+    // Always copy this launch's graph and rebuild its complete context. Model
+    // changes can alter tile counts, dependencies, op counts and payload sizes.
     if ((ret = mega_init_ctx(env, plan.opHandles.data(), plan.opHandles.size(), block_dim,
                       callback_path, plan.serializedCbCtx.data(), plan.serializedCbCtx.size(),
-                      stream, tiling_data, true))) {
+                      call.stream, tiling_data, true))) {
+        // Host staging buffers and plan data must survive any enqueued copies.
+        aclrtSynchronizeStream(env.aicStream);
         printf("mega_init_ctx failed: %d\n", ret);
         return ret;
     }
-
-    // 6. Launch (custom aicore + aicpu + event sync)
-    if ((ret = launch_kernels_and_finish(env, devId, block_dim, aicpu_block_dim,
-                                  stream, plan.serializedCbCtx.data(), 0, kernel_type))) {
+    call.aicStream = env.aicStream;
+    call.abortStream = abortStream;
+    call.launchPending = true;
+    if ((ret = launch_kernels_and_finish(env, device_id, block_dim, aicpu_block_dim,
+                                  call.stream, plan.serializedCbCtx.data(), 0, kernel_type))) {
         printf("launch_kernels_and_finish failed: %d\n", ret);
         return ret;
     }
-
-    // 8. Cleanup
-    if ((ret = aclrtSynchronizeStream(stream))) {
-        printf("aclrtSynchronizeStream failed: 0x%x\n", ret);
-        return ret;
-    }
-    if ((ret = aclrtDestroyStream(stream))) {
-        printf("aclrtDestroyStream failed: 0x%x\n", ret);
-    }
-    if ((ret = aclrtResetDevice(device_id))) {
-        printf("aclrtResetDevice failed: 0x%x\n", ret);
-    }
+    // Join both streams before the next graph can replace any runtime state.
+    ret = aclrtSynchronizeStream(call.stream);
+    if (ret) return ret;
+    ret = aclrtSynchronizeStream(env.aicStream);
+    if (ret) return ret;
+    call.launchPending = false;
+    call.streamCompleted = true;
+    ret = call.close();
+    if (ret) return ret;
     printf("launch OK\n");
     return 0;
 }

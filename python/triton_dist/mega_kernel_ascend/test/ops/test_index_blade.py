@@ -20,9 +20,18 @@ CASES = {
     "bf16-rows": (11, 19, 6144, torch.bfloat16, torch.int32, True, 3),
     "int32-tail": (7, 19, 513, torch.int32, torch.int64, True, 5),
     "bf16-no-negative": (6, 13, 257, torch.bfloat16, torch.int64, False, 4),
+    "int64-tail": (7, 19, 513, torch.int64, torch.int64, True, 5),
+    "int64-i32-indices": (5, 11, 257, torch.int64, torch.int32, True, 3),
+    "int64-raw": (7, 19, 513, torch.int64, torch.int64, True, 5),
     "unit": (1, 1, 1, torch.int32, torch.int32, True, 8),
 }
-DEFAULT_CASES = ("bf16-rows", "int32-tail", "bf16-no-negative")
+DEFAULT_CASES = (
+    "bf16-rows",
+    "int32-tail",
+    "bf16-no-negative",
+    "int64-tail",
+    "int64-raw",
+)
 # Prefilled into every output row, so a row the kernel must skip keeps it and
 # an empty kernel cannot pass.
 STALE = 37
@@ -63,19 +72,30 @@ def assert_bitwise(actual, expected):
     assert torch.equal(actual.cpu().view(bits), expected.view(bits))
 
 
-def check_codegen(builder, src, op_id, *, m, n, d, tile_rows, dtype, index_dtype,
-                  support_negative):
+def check_codegen(
+    builder,
+    src,
+    op_id,
+    *,
+    m,
+    n,
+    d,
+    tile_rows,
+    dtype,
+    index_dtype,
+    support_negative,
+    add_one,
+):
     """Cross-check the resolved tiling against the packed ABI and the emitted call."""
     resolved = builder.tiling_table()[op_id]
     block_m = resolved.inner_block["BLOCK_M"]
     block_n = resolved.inner_block["BLOCK_N"]
-    int_path = dtype == torch.int32
     call = (
         f"index_compute(ios, args, tileid, tilecnt, BLOCK_M={block_m}, "
         f"BLOCK_N={block_n}, "
-        f"DTYPE={'tl.int32' if int_path else 'tl.bfloat16'}, "
+        f"DTYPE=tl.{str(dtype).removeprefix('torch.')}, "
         f"INDEX_DTYPE={'tl.int64' if index_dtype == torch.int64 else 'tl.int32'}, "
-        f"ADD_ONE={int(int_path)}, SUPPORT_NEGATIVE={int(support_negative)})"
+        f"ADD_ONE={int(add_one)}, SUPPORT_NEGATIVE={int(support_negative)})"
     )
     assert call in src, src
     assert resolved.tile_geometry == {"TILE_ROWS": tile_rows}
@@ -88,10 +108,14 @@ def run_case(case, *, auto=False):
     torch.manual_seed(0)
     device = "npu"
     d, m, n, dtype, index_dtype, support_negative, tile_rows = CASES[case]
-    if dtype == torch.int32:
+    if dtype in (torch.int32, torch.int64):
         x_cpu = torch.randint(-1000, 1000, (d, n), dtype=dtype)
     else:
         x_cpu = torch.randn(d, n, dtype=dtype)
+    if dtype == torch.int64:
+        x_cpu += 2**40
+        x_cpu[0, 0] = 2**63 - 1  # add-one must wrap at INT64 width
+        x_cpu[-1, -1] = -(2**63)
     indices_cpu = make_indices(d, m, index_dtype, support_negative)
     selected, valid = reference(x_cpu, indices_cpu, support_negative)
     x = x_cpu.to(device)
@@ -100,7 +124,7 @@ def run_case(case, *, auto=False):
     y_guarded, y = guarded_output(m, n, dtype, device)
     checks = [(y_guarded, selected)]
     y_before = None
-    if dtype == torch.int32:
+    if dtype in (torch.int32, torch.int64) and case != "int64-raw":
         before_guarded, y_before = guarded_output(m, n, dtype, device)
         plus_one = selected.clone()
         plus_one[valid] += 1
@@ -127,9 +151,17 @@ def run_case(case, *, auto=False):
         src = builder.compile()
         if not auto:
             check_codegen(
-                builder, src, op_id, m=m, n=n, d=d, tile_rows=tile_rows,
-                dtype=dtype, index_dtype=index_dtype,
+                builder,
+                src,
+                op_id,
+                m=m,
+                n=n,
+                d=d,
+                tile_rows=tile_rows,
+                dtype=dtype,
+                index_dtype=index_dtype,
                 support_negative=support_negative,
+                add_one=y_before is not None,
             )
         torch.npu.synchronize()
         builder.run(device_id=x.device.index)

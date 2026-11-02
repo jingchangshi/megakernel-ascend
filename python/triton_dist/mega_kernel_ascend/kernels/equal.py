@@ -2,8 +2,8 @@
 #
 # Named scalar-equality compute kernel for Blade megakernel (no scheduling).
 # Runtime values are loaded from ``args`` packed by the ``equal.1d`` tiling
-# spec: args[0]=scalar (int32), args[1]=numElement, args[2]=blockSize. Only
-# BLOCK_N stays compile-time, filled in by ``codegen_equal_scalar_1d`` in
+# spec: int64 scalar at byte 0, int32 numElement/blockSize at bytes 8/12.
+# BLOCK_N and the input dtype stay compile-time, filled in by ``codegen_equal_scalar_1d`` in
 # ``models_blade/tasks``; keep the two in sync.
 
 import triton
@@ -12,18 +12,20 @@ import triton.language.extra.cann.extension as al
 
 
 @triton.jit
-def equal_scalar_1d_compute(ios, args, tileid, tilecnt,
-                            BLOCK_N: tl.constexpr):
+def equal_scalar_1d_compute(
+    ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr, DTYPE: tl.constexpr = tl.int32
+):
     """Scalar equality (aclnnGeScalar "==" branch) over one contiguous
     BLOCK_SIZE-element block: tile i owns
     [i*BLOCK_SIZE, min((i+1)*BLOCK_SIZE, N))."""
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        SCALAR = tl.load(arg_ptr + 0)
-        N = tl.load(arg_ptr + 1)
-        BLOCK_SIZE = tl.load(arg_ptr + 2)
+        SCALAR = tl.load(args.to(tl.uint64).to(tl.pointer_type(tl.int64)))
+        N = tl.load(arg_ptr + 2)
+        BLOCK_SIZE = tl.load(arg_ptr + 3)
         x_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.int32))
+            tl.pointer_type(DTYPE)
+        )
         # Output is an INT8 0/1 mask tensor: one byte per element.
         y_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.int8))
 

@@ -60,7 +60,7 @@ class RmsNormRopeScatterSpec(RowTilingSpec):
     """
 
     key = "rms_norm_rope_scatter.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = RMS_NORM_ROPE_SCATTER_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -103,8 +103,34 @@ class RmsNormRopeScatterSpec(RowTilingSpec):
         cache = problem.outputs[0]
         if cache.ndim < 2:
             raise ValueError(
-                f"{self.key} expects a 2-D cache, got {tuple(cache.shape)}")
-        return int(cache.shape[-1]) * int(cache.element_size())
+                f"{self.key} expects a cache with packed rows, got {tuple(cache.shape)}"
+            )
+        source = problem.inputs[4]
+        allowed = {
+            "uint8": 1,
+            "int8": 1,
+            "float8_e4m3fn": 1,
+            "bfloat16": 2,
+            "float32": 4,
+        }
+        for tensor in (source, cache):
+            name = str(tensor.dtype).removeprefix("torch.")
+            if name not in allowed or tensor.element_size() != allowed[name]:
+                raise ValueError(f"{self.key} unsupported cache dtype {tensor.dtype}")
+        pitch = int(cache.shape[-1]) * int(cache.element_size())
+        if (
+            source.ndim < 2
+            or int(source.shape[-1]) * source.element_size() != pitch
+            or source.numel() * source.element_size()
+            != cache.numel() * cache.element_size()
+        ):
+            raise ValueError(
+                f"{self.key} cache aliases must have the same byte span and pitch"
+            )
+        if hasattr(source, "data_ptr") and hasattr(cache, "data_ptr"):
+            if source.data_ptr() != cache.data_ptr():
+                raise ValueError(f"{self.key} cache input/output must alias")
+        return pitch
 
     # -- resolve ------------------------------------------------------------
 
@@ -225,6 +251,8 @@ class RmsNormRopeScatterSpec(RowTilingSpec):
         start = row_block * rows
 
         if role == "output":
+            return TileFootprint.whole(tensor)
+        if index == 4:
             return TileFootprint.whole(tensor)
         if index == _CACHE_INDEX_INPUT:
             # One cache slot per source row, read by both halves.

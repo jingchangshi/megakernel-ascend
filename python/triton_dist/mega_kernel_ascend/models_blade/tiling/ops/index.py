@@ -33,7 +33,7 @@ class IndexRowsSpec(RowTilingSpec):
     """Partition output rows; each row copies the x row its index selects."""
 
     key = "index.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = INDEX_ROWS_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
@@ -60,15 +60,16 @@ class IndexRowsSpec(RowTilingSpec):
         # Normalize both explicitly, never infer a dtype from its byte width.
         x_dtype = str(x.dtype).removeprefix("torch.")
         index_dtype = str(indices.dtype).removeprefix("torch.")
-        value_sizes = {"bfloat16": 2, "int32": 4}
+        value_sizes = {"bfloat16": 2, "int32": 4, "int64": 8}
         index_sizes = {"int32": 4, "int64": 8}
         if x_dtype not in value_sizes or x_bytes != value_sizes[x_dtype]:
-            raise ValueError(f"{self.key} x must be BF16 or INT32")
+            raise ValueError(f"{self.key} x must be BF16, INT32 or INT64")
         if (index_dtype not in index_sizes
                 or int(indices.element_size()) != index_sizes[index_dtype]):
             raise ValueError(f"{self.key} indices must be int32 or int64")
-        # Only the INT32 path writes y_before, as in the C++ kernel.
-        expected = ("y", "y_before") if x_bytes == 4 else ("y",)
+        # INT64 also supports a raw single output for token/position lookup.
+        dual = x_dtype == "int32" or (x_dtype == "int64" and len(problem.outputs) == 2)
+        expected = ("y", "y_before") if dual else ("y",)
         if len(problem.outputs) != len(expected):
             raise ValueError(
                 f"{self.key} with {x_bytes}-byte x expects outputs "
@@ -100,10 +101,10 @@ class IndexRowsSpec(RowTilingSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        """Hold one x block (and x + 1 on INT32), int64 offsets, and the mask."""
+        """Hold one x block (and x + 1 for dual outputs), int64 offsets and mask."""
         cells = int(inner_block["BLOCK_M"]) * int(inner_block["BLOCK_N"])
         x_bytes = int(problem.inputs[0].element_size())
-        value_bytes = 2 * x_bytes if x_bytes == 4 else x_bytes
+        value_bytes = 2 * x_bytes if len(problem.outputs) == 2 else x_bytes
         return ResourceEstimate(
             engine=self.engine,
             # 32 bytes hold the scalar index read once per row.

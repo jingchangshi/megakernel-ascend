@@ -8,10 +8,9 @@ from ...kernels.index import index_compute
 
 def codegen_index(task: OpTask) -> str:
     x, indices = task.io_tensors[0][:2]
-    # x is INT32 or BF16, so the width alone picks the path; element_size()
-    # also works with the registry's probe tensor, which has no dtype.
-    add_one = x.element_size() == 4
-    dtype = "tl.int32" if add_one else "tl.bfloat16"
+    # The validated IO contract determines both dtype and output semantics.
+    add_one = len(task.io_tensors[1]) == 2
+    dtype = {2: "tl.bfloat16", 4: "tl.int32", 8: "tl.int64"}[x.element_size()]
     index_dtype = "tl.int64" if indices.element_size() == 8 else "tl.int32"
     support_negative = 1 if task.extra_params["support_negative"] else 0
     return (

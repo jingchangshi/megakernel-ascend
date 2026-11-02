@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Blade megakernel smoke for scalar equality (aclnnGeScalar "==" branch):
-# y[i] = (x[i] == scalar_value) ? 1 : 0. Input x is INT32; output y is INT8
+# y[i] = (x[i] == scalar_value) ? 1 : 0. Input x is INT32/INT64; output y is INT8
 # with the same shape as x, holding a 0/1 mask (one byte per element). The
 # scalar rides the runtime args data path packed by the equal.1d tiling
 # spec (scalarValue, numElement, blockSize, numCore); only BLOCK_N stays
@@ -15,7 +15,6 @@
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_equal_blade_1d
 # CONDITION: ASCEND
 
-import os
 import struct
 
 import torch
@@ -42,15 +41,24 @@ def reference_split(n: int, max_core: int) -> tuple[int, int]:
     return (n + block - 1) // block, block
 
 
-def check_codegen(builder: ModelBuilder, src: str, scalar: int, n: int,
-                  tiles: int, block: int) -> None:
+def check_codegen(
+    builder: ModelBuilder,
+    src: str,
+    scalar: int,
+    n: int,
+    tiles: int,
+    block: int,
+    dtype=torch.int32,
+) -> None:
     resolved = builder.tiling_table()[0]
-    assert (f"equal_scalar_1d_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_N={BLOCK_N})") in src
+    assert (
+        f"equal_scalar_1d_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_N={BLOCK_N}, DTYPE=tl.{str(dtype).removeprefix('torch.')})"
+    ) in src
     assert resolved.inner_block == {"BLOCK_N": BLOCK_N}
     assert resolved.tile_geometry == {"BLOCK_SIZE": block}
     assert resolved.tilecnt == tiles
-    assert struct.unpack("<4i", resolved.packed_args) == (scalar, n, block, tiles)
+    assert struct.unpack("<q3i", resolved.packed_args) == (scalar, n, block, tiles)
 
 
 def check_result(x: torch.Tensor, out: torch.Tensor, scalar: int) -> None:
@@ -71,7 +79,7 @@ def run_single(x: torch.Tensor, scalar: int,
     builder = make_builder()
     builder.make_equal_scalar_1d(x, out, scalar_value=scalar)
     src = builder.compile()
-    check_codegen(builder, src, scalar, x.numel(), tiles, block)
+    check_codegen(builder, src, scalar, x.numel(), tiles, block, x.dtype)
     builder.run(device_id=0)
     builder.finalize()
     return out
@@ -122,6 +130,16 @@ def main() -> None:
     check_result(x4, out4, -3)
     assert int(out4.sum().item()) == 1
     print("[PASS] equal scalar negative scalar=-3 over N=48")
+
+    # Same low word, different high word: a truncated INT32 load or scalar
+    # must fail. Include signed limits and a ragged vector/tile tail.
+    values = [3, 2**40 + 3, -(2**40) + 3, -(2**63), 2**63 - 1] * 155
+    x5 = torch.tensor(values, dtype=torch.int64, device="npu")
+    tiles, block = reference_split(len(values), cores)
+    for scalar in (3, 2**40 + 3, -(2**40) + 3, -(2**63), 2**63 - 1):
+        out5 = run_single(x5, scalar, tiles, block)
+        check_result(x5, out5, scalar)
+    print("[PASS] equal INT64 high words, signed limits and ragged tails")
 
 
 if __name__ == "__main__":
