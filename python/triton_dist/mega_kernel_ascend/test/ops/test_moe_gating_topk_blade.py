@@ -1,27 +1,34 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Single-compute gating NPU cases with replay, workspace and output checks.
 
-Pytest runs 15 shapes/semantics in baseline and prune modes (30 cases).
+The default script runs the legacy cases and the AscendC/TD comparison.
+Use --case ascendc_compare to run only the comparison; pytest shares its runner.
 
 Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade
 """
 
 import argparse
 import importlib.util
+import json
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 import torch
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
+from triton_dist.mega_kernel_ascend.test.ops.test_moe_init_routing_blade import _compare_run_npu_case
 
 MODULE = "triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade"
 # case: (dtype, tiling mode); avoid a full shape/dtype/mode Cartesian product.
 CASES = {
     "gating_single": ("float16", "baseline"),
+    "gating_round_all": ("float32", "baseline"),
+    "gating_round_selected": ("float32", "baseline"),
     "gating_groups": ("float32", "baseline"),
     "gating_top2": ("bfloat16", "prune"),
     "gating_tail": ("float32", "prune"),
@@ -60,6 +67,8 @@ def make_case(case, dtype, step=0):
     rand = lambda shape: (torch.randn(shape, generator=g) * 0.25).to(dtype)
     t, e, k, groups, kg, mode, norm, renorm, out_mode = {
         "gating_single": (3, 17, 3, 1, 1, 0, 1, 0, "selected"),
+        "gating_round_all": (2, 6, 3, 1, 1, 0, 1, 0, "all"),
+        "gating_round_selected": (2, 6, 3, 1, 1, 0, 1, 0, "selected"),
         "gating_groups": (2, 36, 4, 4, 2, 0, 0, 1, "all"),
         "gating_top2": (3, 40, 3, 5, 2, 1, 1, 0, "all"),
         "gating_tail": (1, 390, 7, 3, 2, 1, 0, 0, "all"),
@@ -117,9 +126,15 @@ def make_case(case, dtype, step=0):
         bias.zero_()
         winners = ([0, 1, 2], [256], [63, 128, 256])[step % 3]
         bias[winners] = 4.0
+    round_bf16_io = case.startswith("gating_round")
+    if round_bf16_io:
+        bias = None
+        x.copy_(torch.tensor([[3.007, -3.007, 1.003, -1.003, 0.501, -0.501],
+                              [-3.007, 3.007, -1.003, 1.003, -0.501, 0.501]]).roll(step, dims=-1))
+    activation_input = x.bfloat16().float() if round_bf16_io else x.float()
     # Ranking and normalization use FP32 scores, independently computed from
     # the FP64 oracle for the sqrt-softplus modes.
-    scores = x.float().sigmoid() if norm == 1 else sqrt_softplus_reference(x).float()
+    scores = activation_input.sigmoid() if norm == 1 else sqrt_softplus_reference(activation_input).float()
     choice = scores if bias is None else scores + bias
     if kg == groups:
         mask = torch.ones_like(choice, dtype=torch.bool)
@@ -136,7 +151,10 @@ def make_case(case, dtype, step=0):
     indices = choice.masked_fill(~mask, -torch.inf).argsort(dim=-1, descending=True, stable=True)[:, :k]
     selected = scores.gather(-1, indices)
     weighted = selected / (selected.sum(-1, keepdim=True) + 1e-20) if norm or renorm else selected
-    outputs = dict(y=(weighted * 2.5).to(dtype), expert_idx=indices.int())
+    weights = weighted * 2.5
+    if round_bf16_io:
+        weights = weights.bfloat16().float()
+    outputs = dict(y=weights.to(dtype), expert_idx=indices.int())
     if out_mode != "none":
         outputs["out"] = (selected if out_mode == "selected" else scores).to(dtype).clone()
     if out_mode == "disabled":
@@ -153,6 +171,7 @@ def make_case(case, dtype, step=0):
             norm_type=norm,
             renorm=renorm,
             routed_scaling_factor=2.5,
+            round_bf16_io=round_bf16_io,
             out_mode="selected" if out_mode == "selected" else "all",
             out_flag=False if out_mode == "disabled" else None,
         ),
@@ -186,6 +205,8 @@ def assert_gating_value(actual, expected, *, exact=False, strict=False):
 def check_workspace(task, cpu):
     params = task.extra_params
     x = cpu["input"]
+    if params.get("round_bf16_io", False):
+        x = x.bfloat16().float()
     t, e = x.shape
     groups, stride = params["group_count"], params["group_stride"]
     expected_x = torch.zeros((t, groups, stride), dtype=torch.float32)
@@ -288,15 +309,108 @@ def test_precision_and_replay(case, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("all", *CASES), default="all")
+    parser.add_argument("--case", choices=("all", "ascendc_compare", *CASES), default="all")
     parser.add_argument("--device", type=int, default=int(os.getenv("DEVICE_ID", "0")))
     parser.add_argument("--mode", choices=("baseline", "prune"))
     options = parser.parse_args()
     if options.case == "all":
         for case in CASES:
             subprocess.run(command(case, options.device, options.mode), check=True, timeout=1200)
-    else:
+    elif options.case != "ascendc_compare":
         run_case(options.case, device_id=options.device, mode=options.mode)
+    if options.case in ("all", "ascendc_compare"):
+        os.environ["DEVICE_ID"] = str(options.device)
+        run_ascendc_comparison(Path(tempfile.mkdtemp(prefix="gating-ascendc-")))
+
+
+def _gating_compare_inputs(step):
+    rng = torch.Generator().manual_seed(26480 + step)
+    x = torch.randn(8, 256, generator=rng)
+    bias = torch.zeros(256) if step == 0 else torch.randn(256, generator=rng) * .01
+    if step == 2:
+        x *= 8
+    return x, bias
+
+
+def _gating_compare_worker(backend, directory):
+    os.setsid()
+    root = Path(directory)
+    os.environ.update(TRITON_MEGAKERNEL="1", TRITON_ALL_BLOCKS_PARALLEL="0",
+                      TRITON_CACHE_DIR=str(root / "cache"))
+    state = dict(pid=os.getpid(), backend=backend, stage="setup", passed=False)
+    def save():
+        (root / "result.json").write_text(json.dumps(state, indent=2) + "\n")
+    save()
+    try:
+        import torch_npu  # noqa: F401
+
+        from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+        device_id = int(os.getenv("DEVICE_ID", "0"))
+        torch.npu.set_device(device_id)
+        device = f"npu:{device_id}"
+        x = torch.empty(8, 256, dtype=torch.float32, device=device)
+        bias = torch.empty(256, dtype=torch.float32, device=device)
+        scratch = torch.zeros_like(x)
+        b = ModelBuilder()
+        weights = torch.empty(8, 8, dtype=torch.float32, device=device)
+        ids = torch.empty(8, 8, dtype=torch.int32, device=device)
+        if backend == "ascendc":
+            scores = torch.empty_like(x)
+            b.make_ascendc_moe_gating_topk(x, bias, scratch, weights, ids, scores, k=8)
+        else:
+            b.make_moe_gating_topk(x, weights, ids, k=8, bias=bias, norm_type=1,
+                                  routed_scaling_factor=1.0, round_bf16_io=True)
+        state.update(stage="compile", tiling=str(b.tiling_report()))
+        save()
+        b.compile()
+        state["binary"] = b._megakernel_o_path
+        for step in range(3):
+            a, c = _gating_compare_inputs(step)
+            x.copy_(a)
+            bias.copy_(c)
+            weights.fill_(float("nan"))
+            ids.fill_(-1)
+            torch.npu.synchronize()
+            state.update(stage="run", replay=step)
+            save()
+            b.run(device_id=device_id)
+            torch.npu.synchronize()
+            result = dict(weights=weights.cpu(), ids=ids.cpu())
+            torch.save(result, root / f"replay_{step}.pt")
+            assert bool(torch.isfinite(result["weights"]).all())
+            assert bool(((result["ids"] >= 0) & (result["ids"] < 256)).all())
+            torch.testing.assert_close(x.cpu(), a, atol=0, rtol=0)
+            torch.testing.assert_close(bias.cpu(), c, atol=0, rtol=0)
+        b.finalize()
+        state.update(passed=True, stage="done")
+    finally:
+        save()
+
+
+def run_ascendc_comparison(tmp_path):
+    print(f"[GATING ARTIFACTS] {tmp_path}", flush=True)
+    for backend in ("ascendc", "td"):
+        root = tmp_path / backend
+        root.mkdir()
+        _compare_run_npu_case(_gating_compare_worker, (backend, str(root)), case="gating_bf16_rounding", mode=backend,
+                     error_path=root / "child-error.json")
+    reports = []
+    for step in range(3):
+        a, b = [torch.load(tmp_path / name / f"replay_{step}.pt", weights_only=True)
+                for name in ("ascendc", "td")]
+        reports.append(dict(replay=step, id_mismatches=int((a["ids"] != b["ids"]).sum()),
+                            weight_mismatches=int((a["weights"] != b["weights"]).sum()),
+                            max_abs=float((a["weights"] - b["weights"]).abs().max()),
+                            ascendc=a["weights"].tolist(), td=b["weights"].tolist(),
+                            ascendc_ids=a["ids"].tolist(), td_ids=b["ids"].tolist()))
+    (tmp_path / "comparison.json").write_text(json.dumps(reports, indent=2) + "\n")
+    assert all(not r["id_mismatches"] and not r["weight_mismatches"] for r in reports), (
+        f"BF16-rounded gating differs: {tmp_path / 'comparison.json'}")
+    print("[GATING PASS] IDs and BF16-rounded weights match across 3 replays", flush=True)
+
+
+def test_ascendc_comparison(tmp_path):
+    run_ascendc_comparison(tmp_path)
 
 
 if __name__ == "__main__":

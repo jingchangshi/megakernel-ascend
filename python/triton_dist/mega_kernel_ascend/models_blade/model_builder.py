@@ -192,6 +192,7 @@ _OP_KERNEL_TYPE = {
     "matmul_transpose": _BLADE_KERNEL_TYPE["aic"],
     "moe_gating_topk": _BLADE_KERNEL_TYPE["aiv"],
     "moe_init_routing": _BLADE_KERNEL_TYPE["aiv"],
+    "moe_init_routing_v3": _BLADE_KERNEL_TYPE["aiv"],
     "moe_sort_expertidx_and_token_count": _BLADE_KERNEL_TYPE["aiv"],
     "quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
     "rms_norm": _BLADE_KERNEL_TYPE["aiv"],
@@ -4918,6 +4919,7 @@ class ModelBuilder:
         out_mode: str = "all",
         out_flag: Optional[bool] = None,
         hash_flag: bool = False,
+        round_bf16_io: bool = False,
         layer_id: int = 0,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
@@ -4938,11 +4940,16 @@ class ModelBuilder:
         rows, then performs selection. ``prepared`` may be supplied by a graph
         adapter; otherwise these scratch tensors are allocated on the NPU.
         Scratch buffers are hidden outputs owned by those same rows; no
-        cross-tile preparation dependency. Bias scratch is replicated per
+        cross-tile preparation dependency. round_bf16_io additionally rounds
+        logits and selected output weights through BF16, preserving FP32 ports.
+        Activation and scaling are selected independently of this rounding option.
+        Bias scratch is replicated per
         token to avoid sharing a producer across tiles. Returns one op_id.
         """
         from .tiling.ops.moe_gating_topk import validate_gating
 
+        if not isinstance(round_bf16_io, bool):
+            raise TypeError("round_bf16_io must be bool")
         attrs = validate_gating(
             input,
             bias,
@@ -4993,7 +5000,7 @@ class ModelBuilder:
             "moe_gating_topk",
             [tensor for tensor in (input, bias, y, expert_idx, out, *prepared) if tensor is not None],
         )
-        attrs = dict(layer_id=layer_id, group_stride=stride, **attrs)
+        attrs = dict(layer_id=layer_id, group_stride=stride, round_bf16_io=round_bf16_io, **attrs)
         inputs = [input] + ([] if bias is None else [bias])
         outputs = [y, expert_idx] + ([out] if attrs["out_mode"] else [])
         return self._register_op(
@@ -5073,6 +5080,42 @@ class ModelBuilder:
             extra_params=dict(layer_id=layer_id, **attrs),
             tiling=tiling, tiling_options=tiling_options, configs=configs,
         )
+
+    def make_moe_init_routing_v3(
+        self,
+        x: torch.Tensor,
+        expert_idx: torch.Tensor,
+        expanded_row_idx: torch.Tensor,
+        sort_expert_and_token_count: torch.Tensor,
+        expanded_x: torch.Tensor,
+        expanded_scale: torch.Tensor,
+        layer_id: int = 0,
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """Gather pre-sorted BF16 routes into FP8 E4M3FN with E8M0 scales.
+
+        Ports follow make_ascendc_moe_init_routing_v3. Sort/count owns the
+        permutation and fixed 256-expert metadata. This op performs no sort;
+        H must be divisible by 64, with MX blocks of 32. Output capacity is
+        T*K rows; expertTotalCount in the workspace selects the written prefix.
+        Rows beyond that prefix are left untouched.
+        """
+        from .tiling.ops.moe_init_routing_v3 import validate_quantized_routing
+
+        inputs = [x, expert_idx, expanded_row_idx, sort_expert_and_token_count]
+        outputs = [expanded_x, expanded_scale]
+        validate_quantized_routing(*inputs, *outputs)
+        _assert_same_npu("moe_init_routing_v3", inputs + outputs)
+        op_id = self._register_op(
+            "moe_init_routing_v3", [inputs, outputs],
+            extra_params=dict(layer_id=layer_id),
+            tiling=tiling, tiling_options=tiling_options, configs=configs,
+        )
+        self.set_task_cache_refresh(op_id, [(3, sort_expert_and_token_count.numel() * 4)])
+        return op_id
+
 
     def make_barrier_all_intra_node(self, *args, **kwargs):
         return self._unsupported("barrier_all_intra_node")

@@ -1,0 +1,25 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Blade registration for pre-sorted MXFP8 routing."""
+
+from ...core.registry import OpIOPolicy, registry
+from ...core.task_base import OpTask
+from ...kernels.moe_init_routing_v3 import moe_init_routing_v3_compute
+
+
+def codegen_moe_init_routing_v3(task: OpTask) -> str:
+    return (
+        "moe_init_routing_v3_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_H={task.inner_block['BLOCK_H']!r})"
+    )
+
+
+registry.register_op(
+    op_type="moe_init_routing_v3",
+    compute=moe_init_routing_v3_compute,
+    codegen_func=codegen_moe_init_routing_v3,
+    wire_op_name="moe_init_routing_v3",
+    tiling_spec_key="moe_init_routing_v3.rows",
+    io_policy=OpIOPolicy(external=True),
+    opgraph_omit_attrs=False,
+    opgraph_omit_deps=False,
+)

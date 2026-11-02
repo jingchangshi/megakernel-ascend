@@ -4,10 +4,11 @@
 Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade_auto
 """
 
-from pathlib import Path
-import tempfile
 import struct
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -18,6 +19,8 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     TilingOptions,
     TilingRequest,
 )
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops._primitive import tensors
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.moe_gating_topk import validate_gating
 from triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade import (
     make_case,
     register_case,
@@ -101,6 +104,28 @@ class AutoTilingTests(unittest.TestCase):
                 t = inputs["input"].shape[0]
                 owners = [row for tile in range(count) for row in range(tile, t, count)]
                 self.assertEqual(sorted(owners), list(range(t)))
+
+    @patch(NPU_GUARD)
+    def test_prepared_workspace_and_allocator_keep_bf16_rounding(self, _npu_guard):
+        for supplied in (False, True):
+            with self.subTest(supplied=supplied):
+                allocations = []
+
+                def allocate(shape, dtype, *, name):
+                    value = torch.empty(shape, dtype=dtype)
+                    allocations.append(value)
+                    return value
+
+                prepared = [torch.empty((2, 4, 128)) for _ in range(2)] if supplied else None
+                builder = self.make_builder(tensor_allocator=allocate)
+                op = register_case(builder, self.inputs, self.outputs,
+                                   dict(self.attrs, round_bf16_io=True), prepared=prepared)
+                task = builder._op_table[op]
+                expected = prepared if supplied else allocations
+                self.assertEqual(len(allocations), 0 if supplied else 2)
+                self.assertTrue(all(a is b for a, b in zip(task.io_tensors[1][-2:], expected)))
+                self.assertTrue(task.extra_params["round_bf16_io"])
+                self.assertIn("ROUND_BF16_IO=True", builder._code_generator.generate_code(builder._op_table))
 
     @patch(NPU_GUARD)
     def test_explicit_inner_block(self, _npu_guard):
@@ -202,6 +227,108 @@ class AutoTilingTests(unittest.TestCase):
             (attrs["group_count"], attrs["k_group"], attrs["group_select_mode"]),
             (1, 1, 0),
         )
+
+
+class Metadata:
+    def __init__(self, shape, dtype=torch.float32):
+        self.shape, self.dtype, self.device = shape, dtype, torch.device("cpu")
+        self.ndim = len(shape)
+        self._meta = torch.empty(shape, dtype=dtype, device="meta")
+
+    def data_ptr(self):
+        raise AssertionError("metadata validation must not read a physical pointer")
+
+    def numel(self):
+        return self._meta.numel()
+
+    def element_size(self):
+        return self._meta.element_size()
+
+    def is_contiguous(self):
+        return True
+
+
+class GatingContractTests(unittest.TestCase):
+    def test_default_script_runs_comparisons_and_propagates_failure(self):
+        from triton_dist.mega_kernel_ascend.test.ops import test_moe_gating_topk_blade as module
+
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(module.sys, "argv", [module.__file__, "--device", "1"]), \
+                 patch.dict(module.os.environ, {"DEVICE_ID": "9"}), \
+                 patch.object(module.subprocess, "run") as legacy, \
+                 patch.object(module.tempfile, "mkdtemp", return_value=root), \
+                 patch.object(module, "run_ascendc_comparison") as compare:
+                module.main()
+                self.assertEqual(legacy.call_count, len(module.CASES))
+                self.assertEqual(module.os.environ["DEVICE_ID"], "1")
+                compare.assert_called_once()
+                compare.side_effect = RuntimeError("comparison failed")
+                with self.assertRaisesRegex(RuntimeError, "comparison failed"):
+                    module.main()
+
+    def test_rounded_output_modes_share_activation_reference(self):
+        for step in range(3):
+            _, inputs, all_outputs, _ = make_case("gating_round_all", torch.float32, step)
+            _, _, selected_outputs, _ = make_case("gating_round_selected", torch.float32, step)
+            selected = all_outputs["out"].gather(1, selected_outputs["expert_idx"].long())
+            torch.testing.assert_close(selected, selected_outputs["out"], atol=0, rtol=0)
+            # The regression inputs must distinguish the unrounded implementation
+            # at the same tolerance used by the device output comparisons.
+            assert not torch.allclose(all_outputs["out"], inputs["input"].sigmoid(), atol=2e-5, rtol=3e-4)
+
+    def test_metadata_and_mixed_ports_preserve_gating_contract(self):
+        for real_bias in [False, True]:
+            with self.subTest(real_bias=real_bias):
+                x, y, ids = Metadata((8, 256)), Metadata((8, 8)), Metadata((8, 8), torch.int32)
+                bias = torch.zeros(256) if real_bias else Metadata((256,))
+                attrs = validate_gating(x, bias, y, ids, k=8, norm_type=1, routed_scaling_factor=1.0)
+                assert attrs["norm_type"] == 1 and attrs["routed_scaling_factor"] == 1
+                with self.assertRaisesRegex(ValueError, "outputs"):
+                    validate_gating(x, bias, y, Metadata((8, 8)), k=8)
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    validate_gating(x, bias, y, ids, x, k=8)
+
+    def test_alias_device_and_type_checks_are_not_bypassed(self):
+        x = Metadata((64,))
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            tensors([x], [x])
+        tensors([x], [x], inplace=(x, x))
+        tensors([x], [Metadata((64,))])
+        tensors([torch.zeros(64)], [x])
+        tensors([x], [torch.zeros(64)])
+        with self.assertRaisesRegex(TypeError, "ports"):
+            tensors([SimpleNamespace(shape=(64,))], [x])
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            tensors([Metadata((0,))], [x])
+        y = Metadata((64,))
+        y.device = torch.device("meta")
+        with self.assertRaisesRegex(ValueError, "one device"):
+            tensors([x], [y])
+        physical = torch.zeros(64)
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            tensors([physical[:32]], [physical[16:48]])
+        tensors([physical[:32]], [physical[32:]])
+        view = physical[:32]
+        tensors([physical], [view], inplace=(physical, view))
+        noncontiguous = Metadata((8, 8))
+        noncontiguous.is_contiguous = lambda: False
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            tensors([noncontiguous], [x])
+
+    @patch(NPU_GUARD)
+    def test_public_rounding_option_is_explicit_and_default_stays_generic(self, _npu_guard):
+        from triton_dist.mega_kernel_ascend.models_blade import model_builder as module
+        x, y, ids = torch.zeros(8, 256), torch.empty(8, 8), torch.empty(8, 8, dtype=torch.int32)
+        b = module.ModelBuilder(auto_declare=False)
+        self.addCleanup(b.finalize)
+        b.make_moe_gating_topk(x, y, ids, k=8)
+        b.make_moe_gating_topk(x, y.clone(), ids.clone(), k=8, norm_type=1,
+                              routed_scaling_factor=1.0, round_bf16_io=True)
+        assert b._op_table[0].extra_params["round_bf16_io"] is False
+        assert b._op_table[0].extra_params["norm_type"] == 0
+        assert b._op_table[1].extra_params["round_bf16_io"] is True
+        code = b._code_generator.generate_code(b._op_table)
+        assert "ROUND_BF16_IO=True" in code and "ROUND_BF16_IO=False" in code
 
 
 if __name__ == "__main__":
