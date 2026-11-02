@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tiling plugin for the scalar-equality kernel.
 
-Runtime ABI (four packed int32 args): args[0]=scalar (data path),
-args[1]=element count, args[2]=per-tile block size, args[3]=core count.
+Runtime ABI: int64 scalar followed by int32 element count, per-tile
+block size, and core count (20 bytes).
 Tile i owns the contiguous span
 ``[i * BLOCK_SIZE, min((i + 1) * BLOCK_SIZE, N))``.
 """
@@ -25,10 +25,10 @@ from ..types import (
 from ._base import FixedInnerBlockSpec
 
 
-EQUAL_1D_V1 = TilingContract(
+EQUAL_1D_V2 = TilingContract(
     packed_layout=PackedLayout(
-        # The kernel reads packed int32 args at offsets 0..3 in this order.
-        fields=("SCALAR_VALUE", "NUM_ELEMENT", "BLOCK_SIZE", "NUM_CORE"),
+        # Keep the scalar signed and full-width even for an INT32 input.
+        fields=("SCALAR_VALUE:i64", "NUM_ELEMENT", "BLOCK_SIZE", "NUM_CORE"),
     ),
     # BLOCK_N is the compiled vector chunk width.
     inner_block_fields=frozenset({"BLOCK_N"}),
@@ -42,8 +42,8 @@ class Equal1DSpec(FixedInnerBlockSpec):
     """Contiguous per-tile blocks for flat scalar equality."""
 
     key = "equal.1d"
-    policy_version = "v1"
-    contract = EQUAL_1D_V1
+    policy_version = "v2"
+    contract = EQUAL_1D_V2
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
@@ -90,7 +90,25 @@ class Equal1DSpec(FixedInnerBlockSpec):
         if scalar is None:
             raise ValueError(
                 f"{self.key} requires semantic_attrs['scalar_value'] "
-                "(the build-time scalar attribute)")
+                "(the build-time scalar attribute)"
+            )
+        if not -(2**63) <= int(scalar) < 2**63:
+            raise ValueError("scalar_value must fit int64")
+        if len(problem.inputs) != 1 or len(problem.outputs) != 1:
+            raise ValueError("equal.1d expects one input and one output")
+        x, y = problem.inputs[0], problem.outputs[0]
+        dtype = str(x.dtype).removeprefix("torch.")
+        if (
+            dtype not in ("int32", "int64")
+            or x.element_size() != {"int32": 4, "int64": 8}[dtype]
+        ):
+            raise ValueError("equal.1d input must be INT32 or INT64")
+        if (
+            str(y.dtype).removeprefix("torch.") != "int8"
+            or y.element_size() != 1
+            or tuple(x.shape) != tuple(y.shape)
+        ):
+            raise ValueError("equal.1d output must be INT8 with the input shape")
         n = self._shape(problem)
         block_size = int(selection.tile_geometry["BLOCK_SIZE"])
         if block_size <= 0:
@@ -108,7 +126,7 @@ class Equal1DSpec(FixedInnerBlockSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        """Estimate double-buffered x/y chunks (int32 in, int8 mask out)."""
+        """Estimate double-buffered x/y chunks (integer in, int8 mask out)."""
         block_n = int(inner_block["BLOCK_N"])
         input_bytes = int(problem.inputs[0].element_size())
         ub_bytes = block_n * (input_bytes + 1) * self.buffer_depths["ub"]

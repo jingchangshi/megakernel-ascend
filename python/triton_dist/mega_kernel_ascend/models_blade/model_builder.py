@@ -1538,22 +1538,30 @@ class ModelBuilder:
     ) -> int:
         """Select x[D, N] rows into y[M, N] using indices[M] (aclnnIndex on dim 0).
 
-        ``y[m, :] = x[indices[m], :]``. x/y are BF16 or INT32; indices are int32
+        ``y[m, :] = x[indices[m], :]``. x/y are BF16, INT32 or INT64; indices are int32
         or int64. INT32 follows the Ascend C kernel: ``y_before`` (required)
         receives the selected row and ``y`` receives it plus one. BF16 writes y
-        only and takes no ``y_before``. With ``support_negative`` an index in
+        only and takes no ``y_before``. INT64 accepts either a raw single
+        output or the same original/plus-one pair as INT32. With ``support_negative`` an index in
         [-D, 0) counts from the end. An index outside the accepted range leaves
         its output rows untouched instead of raising. All tensors must be on
         NPU; outputs must not overlap inputs or each other.
         """
         assert x.ndim == 2 and indices.ndim == 1
-        assert x.dtype in (torch.bfloat16, torch.int32), (
-            f"unsupported index x dtype: {x.dtype}")
-        assert indices.dtype in (torch.int32, torch.int64), (
-            f"unsupported index indices dtype: {indices.dtype}")
+        assert x.dtype in (
+            torch.bfloat16,
+            torch.int32,
+            torch.int64,
+        ), f"unsupported index x dtype: {x.dtype}"
+        assert indices.dtype in (
+            torch.int32,
+            torch.int64,
+        ), f"unsupported index indices dtype: {indices.dtype}"
         if x.dtype == torch.int32:
             assert y_before is not None, "INT32 index writes y_before; pass it"
             outputs = [y, y_before]
+        elif x.dtype == torch.int64:
+            outputs = [y] if y_before is None else [y, y_before]
         else:
             assert y_before is None, "BF16 index writes y only"
             outputs = [y]
@@ -1700,9 +1708,9 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """Register scalar equality (aclnnGeScalar "==" branch). ``lhs`` must
-        be INT32; ``output`` must be torch.int8 holding a 0/1 mask (one byte
+        be INT32 or INT64; ``output`` must be torch.int8 holding a 0/1 mask (one byte
         per element). ``scalar_value`` rides the runtime args data path --
-        packed by the equal.1d spec (scalarValue, numElement, blockSize,
+        packed by the equal.1d spec (int64 scalarValue, int32 numElement, blockSize,
         numCore) from extra_params -- instead of being inlined by codegen.
 
         Multi-core split dispatches one tile per contiguous
@@ -1711,18 +1719,19 @@ class ModelBuilder:
         (ragged tails included)."""
         del layer_id
         assert lhs.shape == output.shape
-        assert lhs.dtype == torch.int32
+        assert lhs.dtype in (torch.int32, torch.int64)
         assert output.dtype == torch.int8
         assert lhs.is_contiguous() and output.is_contiguous()
         assert lhs.device == output.device, (
             f"lhs and output must be on the same device, "
             f"got {lhs.device} and {output.device}")
-        # scalar_value rides the int32 runtime-args data path; reject
+        # scalar_value rides the int64 runtime-args data path; reject
         # out-of-range values here instead of at struct.pack time.
-        if not -2**31 <= int(scalar_value) <= 2**31 - 1:
+        if not -(2**63) <= int(scalar_value) <= 2**63 - 1:
             raise ValueError(
-                f"scalar_value {scalar_value} does not fit the int32 runtime "
-                "args; expected [-2**31, 2**31 - 1]")
+                f"scalar_value {scalar_value} does not fit the int64 runtime "
+                "args; expected [-2**63, 2**63 - 1]"
+            )
         return self._register_op(
             "equal_scalar_1d",
             [[lhs], [output]],
@@ -3611,8 +3620,11 @@ class ModelBuilder:
         ``cache_index`` names, whose byte layout is ``[kv | kr | scales]``.
 
         The cache is updated in place, so ``kv_cache`` and ``kv_cache_update``
-        must be the same tensor: this op writes only the rows it scatters to
-        and never copies the rest forward.
+        must describe the same byte span and row pitch (views are allowed).
+        Cache storage may be byte, FP8 E4M3, BF16 or FP32, with any leading
+        slot dimensions; the last dimension is the packed row. Its regions
+        always contain FP8 KV, BF16 RoPE and FP32 scales, independent of the
+        storage descriptor. This op writes only the rows it scatters to.
         """
         del layer_id
         # codegen interpolates rms_eps into the generated source as a literal,
@@ -3631,11 +3643,30 @@ class ModelBuilder:
         assert sin.shape == cos.shape == (rows, rope_head)
         assert sin.dtype == cos.dtype == torch.bfloat16
         assert cache_index.shape == (rows,) and cache_index.dtype == torch.int64
-        assert kv_cache_update.data_ptr() == kv_cache.data_ptr(), (
-            "the kv cache is updated in place; pass the same tensor twice")
+        assert (
+            kv_cache_update.data_ptr() == kv_cache.data_ptr()
+        ), "the kv cache is updated in place; pass aliases of the same byte span"
+        assert (
+            kv_cache_update.numel() * kv_cache_update.element_size()
+            == kv_cache.numel() * kv_cache.element_size()
+        ), "cache aliases must cover the same byte span"
+        assert (
+            kv_cache.ndim >= 2
+            and kv_cache_update.ndim >= 2
+            and kv_cache.shape[-1] * kv_cache.element_size()
+            == kv_cache_update.shape[-1] * kv_cache_update.element_size()
+        ), "cache aliases must have the same byte row pitch"
+        cache_dtypes = (
+            torch.uint8,
+            torch.int8,
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+            torch.float32,
+        )
+        assert kv_cache.dtype in cache_dtypes and kv_cache_update.dtype in cache_dtypes
         # The cache row layout is the tiling contract's business; it owns the
         # pitch capacity and alignment rules that produce D_TILE.
-        assert kv_cache_update.ndim == 2
+        assert kv_cache_update.ndim >= 2
         # The kernel takes each operand's pointer from the io table and walks
         # it as a dense row-major buffer, so a strided view would be read at
         # the wrong addresses and a tensor on another device at a host one.

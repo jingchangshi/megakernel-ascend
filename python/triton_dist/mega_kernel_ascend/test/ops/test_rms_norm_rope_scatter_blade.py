@@ -80,24 +80,24 @@ def reference(x, gamma, sin, cos):
     rather than this module's pinned shape.
     """
     rows = x.shape[0]
-    xf = x.float()
+    xf = x.to(torch.bfloat16).float()
     # -- norm half: sqrt then divide, matching the Ascend C operation order.
     kv = xf[:, :KV_HEAD]
     denom = torch.sqrt((kv * kv).mean(dim=-1, keepdim=True) + RMS_EPS)
     y = (kv / denom) * gamma.float().unsqueeze(0)
-    tiled = y.view(rows, TILES, QUANT_TILE)
+    tiled = y.to(torch.bfloat16).float().view(rows, TILES, QUANT_TILE)
     amax = tiled.abs().amax(dim=-1).clamp_min(1e-4)
     scale = amax / 448.0
     quant = (tiled / scale[..., None]).view(rows, KV_HEAD)
 
-    # -- rope half: the columns arrive interleaved and leave de-interleaved.
+    # -- rope half: rotate split pairs, then interleave for the native cache ABI.
     rope = xf[:, KV_HEAD:]
     even, odd = rope[:, 0::2], rope[:, 1::2]
     half = ROPE_HEAD // 2
     cos_f, sin_f = cos.float(), sin.float()
     lo = even * cos_f[:, :half] - odd * sin_f[:, :half]
     hi = odd * cos_f[:, half:] + even * sin_f[:, half:]
-    kr = torch.cat([lo, hi], dim=-1).to(torch.bfloat16)
+    kr = torch.stack([lo, hi], dim=-1).flatten(-2).to(torch.bfloat16)
     return quant, kr, scale
 
 
@@ -119,7 +119,7 @@ def test_cpu_operands_rejected():
     torch.testing.assert_close(cache, torch.full_like(cache, POISON))
 
 
-def main():
+def run_case(storage_dtype=torch.uint8):
     test_cpu_operands_rejected()
     device_id = 0
     torch.npu.set_device(device_id)
@@ -136,12 +136,25 @@ def main():
     # Poison the cache so an empty kernel, a wrong pitch, or a missed region
     # all fail instead of reading as zeros.
     cache = torch.full((SLOTS, PITCH), POISON, dtype=torch.uint8, device="npu")
+    # Preserve the poisoned bytes while changing the descriptor. The input
+    # uses the BSND shape from the AscendC schema, the output a byte view.
+    storage = cache.view(storage_dtype).reshape(
+        8, 8, 1, PITCH // torch.empty((), dtype=storage_dtype).element_size()
+    )
     poisoned = cache.clone()
 
     builder = ModelBuilder()
-    builder.make_rms_norm_rope_scatter(x, gamma, sin, cos, cache, cache_index,
-                                       cache, rms_eps=RMS_EPS,
-                                       TILE_ROWS=TILE_ROWS)
+    builder.make_rms_norm_rope_scatter(
+        x,
+        gamma,
+        sin,
+        cos,
+        storage,
+        cache_index,
+        cache,
+        rms_eps=RMS_EPS,
+        TILE_ROWS=TILE_ROWS,
+    )
     src = builder.compile()
     check_codegen(builder, src)
 
@@ -177,9 +190,16 @@ def main():
     # The activation is read-only.
     torch.testing.assert_close(x, x_ref, atol=0, rtol=0)
 
-    print(f"[PASS] rms_norm_rope_scatter precision check passed "
-          f"({ROW} rows -> {int(touched.sum())} of {SLOTS} cache slots, "
-          f"pitch={PITCH}B)")
+    print(
+        f"[PASS] rms_norm_rope_scatter precision check passed "
+        f"({ROW} rows -> {int(touched.sum())} of {SLOTS} cache slots, "
+        f"pitch={PITCH}B, storage={storage_dtype})"
+    )
+
+
+def main():
+    for dtype in (torch.uint8, torch.float8_e4m3fn, torch.bfloat16, torch.float32):
+        run_case(dtype)
 
 
 if __name__ == "__main__":
