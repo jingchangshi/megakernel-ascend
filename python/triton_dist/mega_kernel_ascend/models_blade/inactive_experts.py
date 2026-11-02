@@ -19,8 +19,8 @@ def callback_metadata(builder):
             raise ValueError("inactive expert groups must not overlap")
         occupied.update((producer, *chain))
         tasks = builder._op_table
-        if tasks[producer].op_type != "ascendc_moe_init_routing_v3":
-            raise ValueError("skip callback requires native init-routing completion")
+        if tasks[producer].op_type not in ("ascendc_moe_init_routing_v3", "moe_init_routing_v3"):
+            raise ValueError("skip callback requires full-output quantized init-routing completion")
         expected = (("ascendc_grouped_matmul_gateup_swiglu", "ascendc_grouped_matmul_down")
                     if down - up == 1 else
                     ("ascendc_grouped_matmul_down", "ascendc_swiglu_group_quant",
