@@ -490,7 +490,7 @@ class OutputTailGuard:
 
     ``valid_rows`` is the row count written by the previous invocation, and
     every row at or beyond it is guaranteed to be zero.  Only a shrinking route
-    makes rows dirty, so a fixed route issues no clear launch after the first.
+    makes rows dirty, so a fixed route needs clearing only during output preparation.
     """
 
     capacity_rows: int
@@ -498,8 +498,19 @@ class OutputTailGuard:
 
     @classmethod
     def create(cls, capacity_rows: int) -> "OutputTailGuard":
-        """Start with the whole buffer treated as tail so the first round clears it."""
+        """Treat the initial buffer as dirty until prepare() clears its unused rows."""
         return cls(capacity_rows=capacity_rows, valid_rows=capacity_rows)
+
+    def prepare(self, output: torch.Tensor, valid_rows: int) -> None:
+        """Clear a new or shrinking output tail on the current stream.
+
+        Benchmarks call this before warmup/events. Calls with an unchanged
+        route issue no device work. Previous uses must have completed before
+        reusing the output for a different route.
+        """
+        if valid_rows < self.valid_rows:
+            output[valid_rows:].zero_()
+        self.valid_rows = valid_rows
 
 
 @triton.jit
@@ -525,9 +536,6 @@ def _gmm_alltoallv_oneshot_kernel(
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
-    capacity_rows: tl.constexpr,
-    valid_rows: tl.constexpr,
-    clear_tail: tl.constexpr,
     element_bytes: tl.constexpr,
     max_put_bytes: tl.constexpr,
     put_chunk_bytes: tl.constexpr,
@@ -542,7 +550,7 @@ def _gmm_alltoallv_oneshot_kernel(
         tile_m = tile_idx // num_n_tiles
         tile_n = tile_idx % num_n_tiles
         expert = 0
-        for index in tl.static_range(1, experts_per_rank + 1):
+        for index in range(1, experts_per_rank + 1):
             expert += tl.where(tl.load(group_tile_offsets + index) <= tile_m, 1, 0)
         expert = tl.minimum(expert, experts_per_rank - 1)
         local_tile_m = tile_m - tl.load(group_tile_offsets + expert)
@@ -568,21 +576,6 @@ def _gmm_alltoallv_oneshot_kernel(
         )
         tile_idx += num_programs
 
-    if clear_tail:
-        tail_task = program
-        tail_tasks = tl.cdiv(capacity_rows - valid_rows, block_m) * num_n_tiles
-        while tail_task < tail_tasks:
-            tile_m = tail_task // num_n_tiles
-            tile_n = tail_task % num_n_tiles
-            rows = valid_rows + tile_m * block_m + tl.arange(0, block_m)
-            columns = tile_n * block_n + tl.arange(0, block_n)
-            tl.store(
-                output + rows[:, None] * n + columns[None, :],
-                tl.zeros((block_m, block_n), dtype=output.dtype.element_ty),
-                mask=(rows[:, None] < capacity_rows) & (columns[None, :] < n),
-            )
-            tail_task += num_programs
-
     libshmem_device.barrier_all()
 
     peer_programs: tl.constexpr = world_size - 1
@@ -591,7 +584,7 @@ def _gmm_alltoallv_oneshot_kernel(
         expert_start: tl.constexpr = rank_id * experts_per_rank
         total_experts: tl.constexpr = world_size * experts_per_rank
         peer_rows = 0
-        for expert in tl.static_range(experts_per_rank):
+        for expert in range(experts_per_rank):
             global_expert = expert_start + expert
             rows = tl.load(token_counts + destination_rank * total_experts + global_expert)
             peer_rows += rows
@@ -630,7 +623,7 @@ def _gmm_alltoallv_oneshot_kernel(
             tile_m = copy_task // num_n_tiles
             tile_n = copy_task % num_n_tiles
             expert = 0
-            for index in tl.static_range(1, experts_per_rank + 1):
+            for index in range(1, experts_per_rank + 1):
                 expert += tl.where(tl.load(local_tile_offsets + index) <= tile_m, 1, 0)
             expert = tl.minimum(expert, experts_per_rank - 1)
             local_tile_m = tile_m - tl.load(local_tile_offsets + expert)
@@ -821,13 +814,12 @@ def launch_gmm_alltoallv_udma(
         raise ValueError("UDMA one-shot requires 2..aicore_num ranks")
     if workspace.shape[0] < receive_buffer.shape[0]:
         raise ValueError("one-shot workspace must hold the complete grouped result")
-    clear_tail = int(metadata.valid_rows < tail_guard.valid_rows)
+    tail_guard.prepare(output, metadata.valid_rows)
     launchers.oneshot.launch(
         (_aicore_num(), 1, 1),
         (
             rank, world_size, metadata.experts_per_rank, receive_buffer.shape[1], output.shape[1],
-            gmm_block_m, gmm_block_n, gmm_block_k, output.shape[0], metadata.valid_rows,
-            clear_tail, output.element_size(), MAX_PUT_BYTES, PUT_CHUNK_BYTES,
+            gmm_block_m, gmm_block_n, gmm_block_k, output.element_size(), MAX_PUT_BYTES, PUT_CHUNK_BYTES,
         ),
         (
             receive_buffer, weights, output, workspace, metadata.group_offsets,
@@ -836,7 +828,6 @@ def launch_gmm_alltoallv_udma(
             metadata.local_dst_offsets, metadata.local_counts,
         ),
     )
-    tail_guard.valid_rows = metadata.valid_rows
 
 
 def require_udma_device(local_rank: int) -> None:
@@ -963,6 +954,7 @@ def run() -> None:
             [world_size * m, n], dtype=torch.float16, device_id=local_rank
         )
         tail_guard = OutputTailGuard.create(world_size * m)
+        tail_guard.prepare(output, metadata.valid_rows)
         workspace = torch.empty((world_size * m, n), dtype=torch.float16).npu()
         launchers = RoundLaunchers(
             oneshot=KernelLauncher(_gmm_alltoallv_oneshot_kernel),

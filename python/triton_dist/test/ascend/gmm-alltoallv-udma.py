@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""UDMA GMM-AllToAllV cases driven by gmm-alltoallv-case.csv.
+"""UDMA GMM-AllToAllV cases from the fixed gmm-alltoallv-cases.csv table.
 
 The correctness path lives in tutorials/ascend/gmm-alltoallv-udma.py;
 this script re-uses its one-shot kernel, route helpers, fp32 golden and the
@@ -11,12 +11,14 @@ same-semantics torch_npu reference.
       python/triton_dist/test/ascend/gmm-alltoallv-udma.py
 """
 
-import csv
 import itertools
 import json
 import os
-import sys
+import csv
 from pathlib import Path
+import statistics
+import sys
+
 
 import shmem as ash
 import torch
@@ -32,21 +34,126 @@ from prof import (
     verify_enabled,
 )
 
+
+
 tut = load_tutorial("gmm-alltoallv-udma")
 
-CASE_CSV = Path(__file__).resolve().with_name("gmm-alltoallv-case.csv")
+
+def read_test_cases():
+    """Read the fixed 300-case table; M is original tokens, E is per rank.
+
+    The table covers all 139 in-range M/K/N tuples from gmm-combine, with
+    two or three routes each. Each topk and each expert count has 100 cases.
+    """
+    path = Path(__file__).with_name("gmm-alltoallv-cases.csv")
+    with path.open(newline="", encoding="utf-8") as stream:
+        return [tuple(int(row[key]) for key in
+                      ("M", "K", "N", "topk", "experts_per_rank"))
+                for row in csv.DictReader(stream)]
+
+
+def local_topk_route(m, k, ranks, experts, rank, epoch, topk):
+    generator = torch.Generator().manual_seed(20260828 + rank * 1000003 + epoch * 10007)
+    # Independent random scores choose distinct experts for each original token.
+    ids = torch.rand((m, ranks * experts), generator=generator).topk(topk, dim=1).indices.flatten()
+    x = torch.randn((m, k), generator=generator, dtype=torch.float16)
+    order = torch.argsort(ids, stable=True)
+    activations = x[order // topk]
+    counts = torch.bincount(ids, minlength=ranks * experts).to(torch.int32)
+    return activations, counts
+
+
+def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, store=None):
+    activations, counts = local_topk_route(m, k, ranks, experts, rank, epoch, topk)
+    if store is None:
+        global_counts = tutorial._exchange_counts(counts, ranks)
+    else:
+        global_counts = tutorial._exchange_counts(store, counts, epoch, rank, ranks)
+    return tutorial.RouteSample(activations.npu(), global_counts, "random", epoch)
+
+
+def packing_order(plan):
+    """Gather expert-major GMM rows into destination-major send order."""
+    segments = [torch.arange(start, start + count, dtype=torch.int64)
+                for slices in plan.payload_slices for start, count in slices]
+    order = torch.cat(segments)
+    # The current output contract keeps routes in global expert order.
+    # Incoming writer/local-expert order is exactly that same contiguous order.
+    cursor = 0
+    for destination, source, count in plan.placement:
+        if destination != cursor or source != cursor:
+            raise ValueError('reference requires contiguous incoming/output placement')
+        cursor += count
+    if cursor != sum(plan.receive_split_sizes):
+        raise ValueError('reference placement does not cover incoming rows')
+    return order
+
+
+def prepare_reference(receive_buffer, weights, output, plan):
+    """Prepare views, indices and communication buffers outside events.
+
+    GMM result allocation, send packing, HCCL and the output copy remain timed.
+    The caller provides a zero-initialized output tail, matching the fixed route.
+    """
+
+    order = packing_order(plan).to(receive_buffer.device)
+    x_list = list(receive_buffer.split(plan.gemm_sizes, dim=0))
+    weight_list = list(weights.unbind(0))
+    input_splits = list(plan.input_split_sizes)
+    receive_splits = list(plan.receive_split_sizes)
+    packed = torch.empty((sum(input_splits), output.shape[1]),
+                         dtype=output.dtype, device=output.device)
+    incoming = torch.empty((sum(receive_splits), output.shape[1]),
+                           dtype=output.dtype, device=output.device)
+    valid_output = output[:incoming.shape[0]]
+
+    def invoke():
+        local_result = torch_npu.npu_grouped_matmul(
+            x=x_list, weight=weight_list, group_type=0, split_item=2
+        )[0]
+        torch.index_select(local_result, 0, order, out=packed)
+        # All ranks participate, including ranks with empty local splits.
+        dist.all_to_all_single(incoming, packed, output_split_sizes=receive_splits,
+                               input_split_sizes=input_splits)
+        valid_output.copy_(incoming)
+        return output
+
+    return invoke
+
+
+def reference_layout(token_counts, rank, world_size, experts_per_rank):
+    """Map source-major receive rows to expert-major, then source-major rows."""
+    counts = token_counts.to(device="cpu", dtype=torch.int64)
+    begin = rank * experts_per_rank
+    local_counts = counts[:, begin:begin + experts_per_rank]
+    send_splits = counts[rank].reshape(world_size, experts_per_rank).sum(1).tolist()
+    receive_splits = local_counts.sum(1).tolist()
+    # AllToAllV concatenates source chunks; each chunk is already expert-major.
+    flat_counts = local_counts.flatten()
+    starts = flat_counts.cumsum(0) - flat_counts
+    segments = []
+    for expert in range(experts_per_rank):
+        for source in range(world_size):
+            slot = source * experts_per_rank + expert
+            start, count = int(starts[slot]), int(flat_counts[slot])
+            segments.append(torch.arange(start, start + count, dtype=torch.int64))
+    order = torch.cat(segments)
+    return send_splits, receive_splits, local_counts.sum(0).tolist(), order
+
+
+def build_receive_buffer(activations, token_counts, rank, world_size, experts_per_rank):
+    # Input rows are sorted by global expert, so each destination is contiguous.
+    send_splits, receive_splits, _, order = reference_layout(
+        token_counts, rank, world_size, experts_per_rank
+    )
+    received = torch.empty((sum(receive_splits), activations.shape[1]),
+                           dtype=activations.dtype, device=activations.device)
+    dist.all_to_all_single(received, activations, output_split_sizes=receive_splits,
+                           input_split_sizes=send_splits)
+    # Preserve the original expert-major/source-major order, including empty experts.
+    return torch.index_select(received, 0, order.to(activations.device))
+
 SEED = 20260811
-
-
-def read_test_cases(path: Path) -> list[tuple[int, int, int]]:
-    """Read the M, K, N shape table of this operator."""
-    cases = []
-    with path.open(encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            cases.append((int(row["M"]), int(row["K"]), int(row["N"])))
-    if not cases:
-        raise ValueError(f"{path} has no cases")
-    return cases
 
 
 def weight_seed(case_index: int, owner_rank: int) -> int:
@@ -89,47 +196,33 @@ def main() -> int:
     dist.init_process_group("hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    # Create the HCCL communicator before ACLSHMEM.  No HCCL collective may be
-    # submitted after ACLSHMEM UDMA begins.
+    # Create HCCL before ACLSHMEM; input preparation completes before UDMA launches.
     dist.barrier(device_ids=[local_rank])
     store = tut.host_store()
 
-    experts_per_rank = int(os.environ.get("TRITON_EXPERTS_PER_RANK", "2"))
-    sparse = tut._env_flag("TRITON_SPARSE", "1")
-    route_modes = tuple(
-        value.strip()
-        for value in os.environ.get("TRITON_ROUTE_MODES", "random").split(",")
-        if value.strip()
-    )
-    if len(route_modes) != 1:
-        raise ValueError("TRITON_ROUTE_MODES must contain exactly one mode")
-    route_mode = route_modes[0]
-    cases = select_cases(read_test_cases(CASE_CSV))
+    route_mode = "random"
+    cases = select_cases(read_test_cases())
     # The ACLSHMEM heap has to cover the largest *single* case, not the product of
     # the largest M and the largest N: those come from different rows, and their
     # product can exceed the device even when every case fits comfortably.
-    heap_case = max(cases, key=lambda case: case[0] * case[2])
-    heap_m, heap_n = heap_case[0], heap_case[2]
+    heap_case = max(cases, key=lambda case: case[0] * case[3] * case[2])
+    heap_m, heap_n = heap_case[0] * heap_case[3], heap_case[2]
 
     def generate_weights(case_index: int, owner_rank: int, k: int, n: int) -> torch.Tensor:
         torch.manual_seed(weight_seed(case_index, owner_rank))
         return torch.randn((experts_per_rank, k, n), dtype=torch.float16).npu()
 
     def build_case(case_index: int, m: int, k: int, n: int) -> dict:
-        """Build one case inside the UDMA phase, from its index alone.
-
-        The weights, the route and the fp32 golden are all reproduced from
-        ``case_index``, so this pass needs no HCCL collective while ACLSHMEM
-        UDMA is live.
-        """
+        """Prepare reproducible inputs and expert-local rows outside events."""
         gmm_block_m, gmm_block_n, gmm_block_k = tut._effective_tiles(m, k, n)
         weights = generate_weights(case_index, rank, k, n)
-        sample = tut.prepare_route(
-            m, k, world_size, experts_per_rank, rank, case_index, route_mode, store, sparse
+        sample = prepare_topk_route(
+            tut, m // topk, k, world_size, experts_per_rank, rank, case_index, topk, store
         )
-        recv = tut.build_receive_buffer(
+        recv = build_receive_buffer(
             sample.activations, sample.token_counts, rank, world_size, experts_per_rank
         )
+        torch.npu.synchronize()
         metadata = tut._build_oneshot_metadata(
             sample.token_counts, rank, world_size, experts_per_rank, gmm_block_m
         )
@@ -166,6 +259,7 @@ def main() -> int:
             "gmm_block_k": gmm_block_k,
         }
 
+    speedups: list[float] = []
     failures: list[str] = []
     skipped: list[str] = []
 
@@ -187,7 +281,7 @@ def main() -> int:
     if rank == 0:
         print(
             f"GMM_ALLTOALLV_CASES mode=udma cases={len(cases)} "
-            f"route={route_mode} sparse={int(sparse)} "
+            f"route={route_mode} reference=indexed "
             f"heap_case=m{heap_case[0]}_k{heap_case[1]}_n{heap_case[2]} "
             f"timing={'event_timing' if perf_enabled() else 'off'} "
             f"reference={'after_init' if perf_enabled() else 'off'}",
@@ -221,22 +315,27 @@ def main() -> int:
     # One pass inside the UDMA phase: reference, kernel, validation and the case
     # result line per shape.
     try:
-        for case_index, (m, k, n) in enumerate(cases):
+        for case_index, (tokens, k, n, topk, experts_per_rank) in enumerate(cases):
+            m = tokens * topk
             output = None
             actual = None
             expected = None
             ok = True
+            speedup = None
+            reference_actual = reference_invoke = run_reference = None
             if rank == 0:
-                print(f"[CASE] {case_index + 1}/{len(cases)} m={m} k={k} n={n}", flush=True)
+                print(f"[CASE] {case_index + 1}/{len(cases)} M={tokens} K={k} N={n} topk={topk} E_local={experts_per_rank} routed_rows={m}", flush=True)
             try:
                 try:
                     case = build_case(case_index, m, k, n)
                     output = ash.aclshmem_create_tensor(
                         [world_size * m, n], dtype=torch.float16, device_id=local_rank
                     )
-                    workspace = torch.empty((world_size * m, n), dtype=torch.float16).npu()
-                    baseline_buffer = torch.zeros((world_size * m, n), dtype=torch.float16).npu()
+                    workspace = torch.empty((world_size * m, n), dtype=torch.float16, device=case["recv"].device)
+                    baseline_buffer = torch.zeros((world_size * m, n), dtype=torch.float16, device=case["recv"].device)
                     tail_guard = tut.OutputTailGuard.create(world_size * m)
+                    tail_guard.prepare(output, case["metadata"].valid_rows)
+                    torch.npu.synchronize()
                     launchers = tut.RoundLaunchers(
                         oneshot=tut.KernelLauncher(tut._gmm_alltoallv_oneshot_kernel),
                     )
@@ -277,21 +376,20 @@ def main() -> int:
                     # HCCL operation (grouped matmul + result all-to-all) submitted
                     # while ACLSHMEM UDMA is live, with the default dist.barrier
                     # rounds.  Only the kernel rounds keep the TCPStore barrier.
-                    @prof(label="torch_npu_reference")
-                    def run_reference(
-                        recv=case["recv"],
-                        weights=case["weights"],
-                        baseline_plan=case["baseline_plan"],
-                        baseline_buffer=baseline_buffer,
-                    ):
-                        return tut.baseline_output(recv, weights, baseline_buffer, baseline_plan)
+                    reference_invoke = prepare_reference(
+                        case["recv"], case["weights"], baseline_buffer, case["baseline_plan"])
 
-                    if perf_enabled():
-                        run_reference()
+                    @prof(label="torch_npu_reference")
+                    def run_reference():
+                        return reference_invoke()
+
+                    if perf_enabled() or verify_enabled():
+                        reference_actual = run_reference()
                     actual = run_kernel()
                     expected = case["expected"]
                     if perf_enabled():
                         prof_report(run_reference, run_kernel, context=f"m{m}_k{k}_n{n}")
+                        speedup = run_reference.prof.mean / run_kernel.prof.mean
                     # The reference buffer is the largest tensor only one of the two
                     # measurements needs; release it before the next case allocates.
                     del case, run_reference, baseline_buffer
@@ -315,6 +413,9 @@ def main() -> int:
                         try:
                             torch.npu.synchronize()
                             tut.validate_against_torch_npu(
+                                store, f"reference_validation_{case_index}",
+                                reference_actual, expected, rank, world_size, tut.precision_rtol(k))
+                            tut.validate_against_torch_npu(
                                 store,
                                 f"cases_validation_{case_index}",
                                 actual,
@@ -326,11 +427,23 @@ def main() -> int:
                             if rank == 0:
                                 print(f"[PASS] m{m} k{k} n{n}: output matches the fp32 golden", flush=True)
                         except Exception as error:  # noqa: BLE001 - one shape must not stop the sweep
+                            ok = False
                             record_case_error(m, k, n, error)
                     elif ok:
                         skipped.append(f"m{m}_k{k}_n{n}: validation skipped, another rank failed the case")
 
+                if perf_enabled():
+                    # Aggregate only cases completed successfully on every rank,
+                    # including validation when --mode=both. Outside timing.
+                    accepted = case_fence(
+                        store, f"cases_summary_{case_index}", rank, world_size,
+                        ok and all(payload["ok"] for payload in payloads) and speedup is not None,
+                    )
+                    if rank == 0 and all(payload["ok"] for payload in accepted):
+                        speedups.append(speedup)
+
             finally:
+                reference_actual = reference_invoke = run_reference = None
                 if output is not None:
                     ash.aclshmem_free_tensor(output)
 
@@ -340,6 +453,16 @@ def main() -> int:
                 f"failed={len(failures)} skipped={len(skipped)}",
                 flush=True,
             )
+            if speedups:
+                print(
+                    f"[AVERAGE] ranks={world_size} cases={len(speedups)} "
+                    f"mean_speedup={statistics.mean(speedups):.4f} "
+                    f"geomean_speedup={statistics.geometric_mean(speedups):.4f} "
+                    "(golden_mean/kernel_mean, rank 0 timings, equal weight per shape)",
+                    flush=True,
+                )
+            else:
+                print("[AVERAGE] mean_speedup=N/A geomean_speedup=N/A (no successful timed cases)", flush=True)
     finally:
         ash.aclshmem_finalize()
         if dist.is_initialized():
