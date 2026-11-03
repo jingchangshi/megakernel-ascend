@@ -1,0 +1,163 @@
+# GLM5.2 reference contract
+
+Baseline: blockrt/models/glm_5_2 at b3d366423633c05d2530e5b39a048c6b9a566ea0.
+The reference checkout is read-only. This package expresses the same logical
+model through TD/Blade builders. Ordinary MXFP8 projections return FP32;
+trans-B projections return BF16. Packed KV records are byte records, not a
+homogeneous numerical array.
+
+Model code does not inspect backend selection. The model commit supplies the
+AscendC reference path; the separate BYPASS commit adds provider selection and
+direct TD implementations that preserve the reference tensor ABI.
+
+The executable public facades follow the reference Golden API: use
+`Glm52MegaKernel` for the target runtime and `Glm52MTPMegaKernel` for the MTP
+runtime. `Glm52GraphModel` is graph construction only and is not an executable
+replacement for either facade. Graph modules are materialized with the active
+builder during capture; callers do not construct a builder-less model and do
+not rely on runtime reflection to replace its builder.
+Provider replacement uses native TD builders and the existing tensor storage;
+it does not insert casts, weight transposes, layout conversions or publication
+copies. Defaults remain AscendC. Explicit `td` selection raises for incompatible
+calls; `auto` selects TD only when the native contract matches that call.
+
+TD integration includes dense W4A8 through batchmatmul, paged Quant Lightning
+Indexer, RMSNorm, dense SwiGLU, dense/grouped SwiGLU group quantization and MoE gating top-k. Gating's padded FP32
+scratch belongs to the captured graph rather than an eager side allocation.
+Dense quantization requires BF16 `[M, 2*N]` with `N` divisible by 64; its native
+outputs are FP8 values, packed E8M0 scales and BF16 origin values. Grouped calls
+also consume INT64 cumulative expert counts and producer-ready flags, and
+return INT64 completion flags written by the native TD kernel. The grouped
+entry schedules one tile per expert. It is used by the separate gate/up then
+SwiGLU path (`MK_GLM52_FUSED_GATEUP_SWIGLU=0`); the reference's default fused
+gate/up kernel remains a separate operator. LM head uses native `matmul_lmhead` with the original
+`[vocab, hidden]` weight, without materializing a transpose.
+
+MTP equal, INT32 zeros_like, 2-D index_rows, select, concat, argmax and scalar
+scatter can also select TD. Shape-only reshapes preserve storage. INT32 index
+returns both selected and incremented data; BF16 returns the written selection
+for both facade values. The model's index_3d selects the leading axis, whereas
+native TD index_3d gathers two axes; it remains on AscendC under `auto`.
+BF16 zeros_like also remains on AscendC rather than reinterpreting its data for
+a different TD input contract.
+
+The following calls do not satisfy the native TD contract:
+
+| Model operator | Native TD contract mismatch |
+| --- | --- |
+| matmul_mxfp8 | BF16 output versus reference FP32 output |
+| matmul_rope | BF16 input versus reference FP32 input |
+| scatter_update | BF16 data/INT32 indices versus reference FP8/FP32 caches and INT64 slots |
+| grouped_matmul_w4a8 | FP16 output versus reference BF16 output; also needs expert metadata adaptation |
+| grouped_matmul_gateup_swiglu_quant | Fused TD output lacks reference gate_up/origin/ready outputs |
+| moe_init_routing | Native floating expansion does not produce reference FP8 activations, scales and completion metadata |
+| router_projection | FP32 x FP32 -> BF16 versus reference BF16 x BF16 -> FP32 |
+| rms_norm_rope_scatter | TD quantizes FP32 directly; reference rounds to BF16 before quantization |
+| dynamic_quant_v2 | TD writes scale=1 for zero rows; Golden symmetric quantization writes amax/448, including scale=0 |
+| index_3d | Native TD gathers two indexed axes; model selects only the leading axis |
+
+These calls are deferred. Explicit TD selection raises with
+the mismatch reason; auto uses the reference path where available. This does
+not narrow INT64 positions/data for equal or index: those calls still raise,
+while INT32 equal and INT32/BF16 index are connected. E8M0
+uint8/float8 storage aliases preserve bits and are not numerical casts.
+
+TD selection also remains unavailable for kv_quant_sparse_flash_attention,
+which lacks an equivalent native TD entry.
+A similarly named kernel is insufficient when its tensor or completion
+contract differs; explicit TD selection raises instead.
+
+TD AllReduce uses the upstream publish-then-reduce ABI: local BF16 input, symmetric
+stage of `tp_size * input.numel()` elements, and zero-initialized INT32
+flags/epochs of `(tp_size + tilecnt) * 16` words. One non-waiting task publishes
+every window before dependent reduction tasks run. The adapter grows the
+1024-element window in multiples of 256 when needed to stay within the
+upstream limit of 768 reduction tiles. Every collective owns its workspaces,
+and graph replay uses the runtime's host rendezvous. TD AllGather
+requires a graph-owned symbolic input: its original producer buffer is
+allocated directly in symmetric memory. The native kernel writes
+`[tokens, tp_size * local_width]` with publication/completion barriers. There
+is no extra copy or layout node; an external input is rejected by explicit TD
+selection and stays on AscendC under `auto`.
+
+Provider availability describes an implemented ABI path, not device precision
+acceptance. Explicit TD selection must be checked with
+test_glm5_2_golden_pipeline.py before
+being used as an accepted replacement; defaults remain the reference providers.
+
+## Capture and ownership
+
+Target capture includes embedding, every requested decoder, final norm and
+vocabulary head. TP communication belongs inside this graph. MTP captures the
+entire requested recurrent chain; row selection precedes its shared head.
+
+The target cache has capacity 16 and FIFO eviction. Its key uses only batch
+size, sequence size, block count, mask type and token count, matching the
+reference Golden cache. Callback policy, static-fusion and provider selection
+belong to the facade instance rather than creating parallel graph entries. The
+default callback policy selects per captured graph; a callback override must
+resolve to that graph's selected callback. Dump mode is
+chosen when the graph is first captured, as in Golden's process-wide dump mode.
+KV length values do not cause per-token recompilation. External tensor
+addresses must remain stable on a hit: callers update the original buffers in
+place. Replacement buffers are rejected instead of silently executing stale
+bindings.
+
+RuntimeContext binds and prepares parameters once. Consumed checkpoint tensors,
+including the original combined KV-B, are released from the runtime dictionary.
+Ordinary source entries are dropped as soon as their binding is prepared;
+KV-B is dropped after both K and V derived tensors are ready.
+GraphStorage allocates symbolic intermediates only after graph capture and
+reuses a buffer only if all its old users precede the new producer in the DAG.
+Public outputs and initialized constants are retained. Dump capture additionally
+retains all intermediate allocations. Finalize scratch is shared across decoder layers.
+
+The driver currently binds external addresses rather than using blockrt's
+Session allocator. GraphStorage supplies those addresses without changing the
+logical tensor identities or inferring dependencies from reused addresses.
+This is a model-side allocator, not a claim of identical Session optimization.
+
+## Remaining acceptance
+
+Host tests verify contracts, graph ownership and provider selection. Device
+precision and memory peaks require NPU acceptance. The runtime defaults to
+automatic callback selection and `static_fusion=False`: graphs without MoE use
+`libdefault_callback.so` with the ordinary callback context; graphs with MoE use
+`libskip_inactive_callback.so` with the complete `SkipInactiveCtx`. Selection
+uses the captured expert groups, not the configured expert count or target
+layer count, and applies independently to target and MTP captures. Each captured
+MoE registers its init-routing, up and down op IDs. The framework derives the expert
+count, actual lane count and up-to-down offset (1 for fused compute, 2 for
+separate SwiGLU), builds matching-lane dependencies, and uses that same graph
+for storage planning. Skip graphs retain capture-order dispatch IDs because the
+callback addresses down as `up + skip_steps`. The driver validates the chain,
+binds compact active-list addresses, and serializes Golden's `SkipInactiveCtx`
+wire layout. Graphs without MoE use ordinary full-tile dispatch, even when the
+model config declares routed experts. Every launch rebuilds addresses and clears
+completion counts for replay.
+
+The callback is resolved under `MEGA_KERNEL_HOME`; use
+`RuntimePlan(callback="libdefault_callback.so")` to explicitly select ordinary
+full-tile dispatch. An explicit skip callback always uses the complete skip
+context, including for graphs with zero experts.
+Skip dispatch currently requires native AscendC expert-lane kernels. The TD
+grouped SwiGLU entry uses one tile per expert rather than the AscendC chain's
+expert stripes. Such a mixed chain requires an explicitly selected ordinary
+callback; the skip callback rejects it. Static launch-plan fusion remains unsupported; the fused
+gate/up+SwiGLU compute kernel is a separate feature. Driver source and callback
+headers participate in its JIT cache key, so this change rebuilds the host
+extension on first use; it does not replace the runtime's callback `.so`.
+
+MTP calls the upstream AscendC entries for equal, zeros_like, select, concat,
+index/index_3d, argmax and scalar scatter through their typed builder APIs.
+Argmax does not receive the model facade's scratch pointer. BF16 index returns
+the written output for row selection; only INT32 index has the distinct
+selected and incremented outputs. The AscendC BF16 zeros_like entry uses an
+INT32 view of the same bytes (an even element count is required), with no
+numerical conversion; this raw-word entry is not advertised as a direct TD path.
+Equal requires INT32 positions and index data must be BF16 or INT32; INT64
+positions/data are rejected rather than silently narrowed or reinterpreted.
+
+TP MoE gate/up follows the reference loader's contiguous slice of the combined
+output axis. This differs from independently slicing both halves. Validate
+rank-local effective weights before interpreting a TP numerical difference.

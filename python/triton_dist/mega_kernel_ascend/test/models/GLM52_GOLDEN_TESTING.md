@@ -1,0 +1,180 @@
+# GLM5.2 Golden 逐层验收说明
+
+`test_glm5_2_golden_pipeline.py` 只负责一条模型验收链：生成或复用 BlockRT Golden，运行当前 TD 模型，然后按 rank、按命名边界逐项比较。普通验收不在 pipeline 中注入 callback、static fusion、HCCL 或 DCCI 诊断逻辑。
+
+## 运行入口
+
+在已经激活的 Python/CANN 环境中，从 Triton 仓库根目录执行：
+
+```bash
+export MEGA_RUNTIME_HOME={PathTo}/megakernel
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py \
+  --model-path /path/to/checkpoint \
+  --golden-root {PathTo}/Golden-mega \
+  --layers 1 --tokens 8 --tp-size 1 --device-id 0 \
+  --scope boundaries
+```
+
+普通验收只需要确定四类参数：
+
+| 类别 | 参数 |
+| --- | --- |
+| 参考与输出目录 | `MEGA_RUNTIME_HOME`、`--model-path`、`--golden-root`、`--actual-dir`；参考和运行时共用同一套 megakernel |
+| 模型规模 | `--layers` 或 `--full-model`、`--tp-size`、`--device-id` |
+| 输入 | `--tokens`、`--token-id`，或显式 `--input-ids` |
+| 检查范围 | `--scope final` 或 `--scope boundaries` |
+
+`--layers N` 运行 checkpoint 前 N 层；`--full-model` 运行全部 target 层并优先于 `--layers`。TP 只支持 `1/2/4/8`，rank 使用从 `--device-id` 开始的连续设备。
+
+`MEGA_RUNTIME_HOME` 默认是 Triton 工作区同级的 `megakernel` 目录，也可以显式指定：
+
+```bash
+export MEGA_RUNTIME_HOME={PathTo}/megakernel
+```
+
+如需显式覆盖环境变量，可传 `--runtime-home PATH`；它优先于
+`MEGA_RUNTIME_HOME`，并会将同一路径传给 Golden 子进程。
+
+Golden 和 TD 读取同一套已编译 runtime，不会在测试过程中调用 `install.sh` 或切换 CANN 中的 device package。
+子进程保留已激活环境的 `PATH`、`LD_LIBRARY_PATH`、`PYTHONPATH`、临时目录和
+SHMEM 启动变量；仅传递显式选择的 runtime 目录。各 worker 在进程内选择对应的 Python 源码目录。
+
+## 真实权重与随机权重
+
+传入 `--model-path` 时加载指定 checkpoint；省略时生成固定种子的随机 checkpoint：
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tokens 9 --tp-size 4 --seed 0 --scope boundaries
+```
+
+随机模式默认沿用 GLM5.2 的模型维度，按 `--layers` 或 `--full-model` 生成目标层，
+因此显存和磁盘占用仍随模型规模增长。可以通过 `--random-config /path/to/config.json`
+指定另一套模型配置；该参数与 `--model-path` 互斥。未启用 MTP 时不生成 NextN 权重。
+
+生成器把同一份原始 ND 权重写入标准 safetensors checkpoint，Golden 和 TD 各自通过
+正式加载器读取同一目录；TP 切分、融合和设备布局转换由各自加载器负责。随机张量
+根据 `--seed` 和参数名确定，不依赖 worker 的随机数状态。Dense/shared MLP 和
+Attention 使用 MXFP8，routed experts 使用 packed FP4；E8M0 scale 写入编码字节。
+
+随机 checkpoint 保存在 `<golden-root>-random-checkpoints/<key>`，`random.json`
+记录种子、配置、生成器版本和文件哈希。相同条件复用已验证的数据；改变种子产生新数据。
+精度比较与真实权重模式相同：默认生成 Golden 后运行 TD 并比较，`--generate-only`
+才会只生成 Golden。随机权重用于验证两套实现对相同输入和参数的计算一致性。
+
+需要把指定算子切换到 TD 时使用 `--td`，可以重复传入或用逗号分隔；未指定的算子继续采用当前默认 provider：
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tokens 8 --tp-size 2 \
+  --td allreduce --td all_gather
+```
+
+`--op-backends` 仍可用于完整 JSON 路由配置；同一个算子同时通过 `--td` 和 JSON 指定时必须都选择 `td`。
+
+默认输入是 token `1` 重复 `8` 次，positions 从零连续递增。需要固定输入时使用：
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py \
+  --model-path /path/to/checkpoint \
+  --golden-root /path/to/Golden-mega \
+  --layers 4 --tokens 4 --input-ids '[1,2,3,4]' \
+  --tp-size 1 --scope boundaries
+```
+
+## 推荐测试顺序
+
+先做单卡逐层边界验收：
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 1 --tokens 8 --tp-size 1 --scope boundaries
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 2 --tokens 8 --tp-size 1 --scope boundaries
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tokens 8 --tp-size 1 --scope boundaries
+```
+
+然后使用相同层数扩大 TP：
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tokens 8 --tp-size 2 --scope boundaries
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tokens 8 --tp-size 4 --scope boundaries
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tokens 8 --tp-size 8 --scope boundaries
+```
+
+最后再跑整网：
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --full-model --tokens 8 --tp-size 8 --scope final
+```
+
+`boundaries` 要求参考 BlockRT 使用 `-p A5 -t Dump` 构建，会保存每层命名边界；`final` 只比较 `final_hidden` 和 `logits`，适合整网快速验收。逐层定位时优先使用 `boundaries`。
+
+## Golden 与 TD 的调用边界
+
+BlockRT worker 只通过公开 facade 运行：
+
+```python
+model = Glm52MegaKernel(model_args, weights, tp_size=tp, tp_rank=rank)
+logits = model.forward(info, input_ids, positions, None, None)
+```
+
+pipeline 不替换 `DAGCapture.build()` 或 `WeightLoader`，不改写 dense 前缀的
+`n_routed_experts`，不为加载器单独裁剪 `first_k_dense_replace`。
+callback、inactive-tile 调度和 static fusion 均由模型入口决定；pipeline 不覆盖它们。
+如果模型的截断前缀路径出错，应修复模型或正式加载器。
+
+MTP 先通过 `forward_mtp_phase("mtp_prefill", ...)` 填充独立的 NextN cache，
+再通过 `forward_mtp_sequence("mtp_decode", ...)` 执行每个请求一行的递归输入。
+Golden 保存同一份 token、position 和 target hidden fixture，TD 复用该输入，
+避免将主模型的误差混入 MTP 比较。`--mtp-steps 1` 对齐 Golden 的 hidden-only
+语义，只比较 prefill hidden、final hidden 和 final position；此路径不运行
+LM head/argmax，也不比较未写入的 draft token buffer。步数大于 1 时执行
+greedy draft，并额外比较生成的 token。
+
+权重加载要求双方
+正式的 `load_glm5_2_weights(..., include_mtp=True)` 接口。当前参考版本的加载器
+没有该参数，启用 `--mtp-steps` 会在通信初始化和 forward 前明确报错。
+原先 pipeline 内的层号重映射、私有量化配置调用和手工 head 切分已移除；
+应由正式 MTP 加载接口提供这些语义。
+
+## 超时与结果判断
+
+`--timeout` 是单个 worker 的最长等待时间，默认 7200 秒；`--heartbeat-seconds` 只输出存活心跳；`--launch-timeout` 是 TD 从 `regs.size()` 到 `launch OK` 的 watchdog，默认 20 秒。
+
+命令只有在顶层 `comparison.json` 的 `passed` 为 `true` 且进程退出码为 0 时才算通过。以下信息都不能单独作为通过依据：
+
+- 某个 rank 输出 `launch OK`；
+- 只生成了 Golden 文件；
+- 只有 `final_hidden` 通过；
+- 某个中间边界通过。
+
+`boundaries` 模式下，最早失败的边界是定位线索。应从该边界向前检查，直到找到第一个不一致的命名输出。
+
+## 输出与缓存
+
+默认目录结构为：
+
+```text
+Golden-mega/
+  cases/<key>/                 # 可复用的 BlockRT Golden
+    state.json
+    request.pt
+    complete.json
+    rank_0/semantic/*.pt
+  runs/<key>/<stamp>/          # 本次 TD 运行
+    td.log
+    comparison.json
+    rank_0/semantic/*.pt
+    rank_0/semantic/comparison.json
+```
+
+缓存 key 包含 checkpoint、层数、TP、输入、RoPE、参考源码和 CANN 版本信息。只有 `complete.json`、所有 rank manifest 和输出哈希都完整时才会命中。参考源码或构建产物变化后使用：
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py ... --force-golden
+```
+
+`--generate-only` 只生成或复用 Golden，不运行 TD，不能作为模型通过证据。
+
+## 失败排查边界
+
+本 pipeline 只判断模型逐层输出，不再承载独立 HCCL、DCCI、参数物理布局或 storage alias 诊断。遇到通信算子自身失败时，使用对应的 `test_ascendc_*` 或 `test_all_gather_blade.py`；遇到模型边界不一致时，使用 `--scope boundaries` 查看最早失败层和边界。
+
+如果多个 rank 没有同时进入 worker，先检查设备占用、CANN runtime 和端口；不要把通信环境诊断混入 Golden 模型验收结果。
