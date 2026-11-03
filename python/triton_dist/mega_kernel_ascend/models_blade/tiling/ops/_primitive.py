@@ -49,6 +49,11 @@ def real(value, name, *, positive=False):
 
 
 def overlap(a, b):
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        # Metadata pointers identify graph values, not device addresses.
+        # Reject direct object reuse here; distinct symbolic-view aliases
+        # belong to the model's graph/storage planner.
+        return a is b
     return a.device == b.device and max(a.data_ptr(), b.data_ptr()) < min(
         a.data_ptr() + a.numel() * a.element_size(),
         b.data_ptr() + b.numel() * b.element_size(),
@@ -56,18 +61,14 @@ def overlap(a, b):
 
 
 def tensors(inputs, outputs, *, inplace=None):
-    """Validate real tensors and symbolic ports exposing the same storage API."""
+    """Validate tensor metadata; check physical overlap only for real tensors."""
     values = (*inputs, *outputs)
-    attributes = ("shape", "dtype", "device")
-    methods = ("numel", "element_size", "is_contiguous", "data_ptr")
     if any(
-        not isinstance(t, torch.Tensor) and not (
-            all(hasattr(t, name) for name in attributes)
-            and all(callable(getattr(t, name, None)) for name in methods)
-        )
+        not all(hasattr(t, name) for name in ("shape", "dtype", "device"))
+        or not all(callable(getattr(t, name, None)) for name in ("numel", "is_contiguous"))
         for t in values
     ):
-        raise TypeError("all operator ports must be tensors or tensor descriptors")
+        raise TypeError("all operator ports must provide tensor metadata")
     if any(not t.is_contiguous() or t.numel() == 0 for t in values):
         raise ValueError("operator tensors must be nonempty and contiguous")
     if len({t.device for t in values}) != 1:
@@ -78,7 +79,9 @@ def tensors(inputs, outputs, *, inplace=None):
                 inplace is not None
                 and output is inplace[1]
                 and source is inplace[0]
-                and output.data_ptr() == source.data_ptr()
+                and (output is source or (
+                    isinstance(output, torch.Tensor) and isinstance(source, torch.Tensor)
+                    and output.data_ptr() == source.data_ptr()))
             ):
                 raise ValueError("operator output overlaps another port")
 
