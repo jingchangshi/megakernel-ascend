@@ -1,0 +1,571 @@
+"""Runtime providers for the fixed blockrt model ABI.
+
+Provider methods allocate outputs and call native builders with unchanged
+tensor storage. An incompatible layout, dtype or completion contract raises;
+provider selection must not insert conversion or publication-copy nodes.
+"""
+from functools import wraps
+import torch
+from .graph_builder import ReferenceModelBuilder, ShapeTensor, tensor
+from .context import current_context
+from ...model_builder import ModelBuilder
+
+ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
+    "gather_v2", "add_rms_norm", "matmul", "matmul_colmajor",
+    "matmul_lmhead", "matmul_mxfp8", "matmul_mxfp8_colmajor", "matmul_f32_bf16", "matmul_w4a8",
+    "silu_mul_up", "dynamic_mx_quant", "dynamic_quant_v2", "rms_norm_dynamic_mxfp8",
+    "rms_norm_rope_scatter", "rms_norm", "layer_norm_v4", "matmul_rope",
+    "matmul_transpose", "router_projection", "scatter_update", "indexer_rope",
+    "moe_gating_topk", "moe_init_routing", "moe_sort_expertidx_and_token_count",
+    "grouped_matmul_w4a8", "grouped_matmul_gateup_swiglu_quant", "swiglu_group_quant",
+    "moe_finalize_routing_v2", "quant_lightning_indexer", "kv_quant_sparse_flash_attention",
+    "add", "abs", "equal_scalar_1d", "select_v2", "concat_d", "arg_max_v2",
+    "index_rows", "index_3d", "zeros_like", "swiglu", "scatter_update_scalar", "allreduce", "all_gather",
+), "ascendc")
+
+# Keep these paths out of TD_ADAPTERS until their tensor contracts can be
+# satisfied without conversions or fabricated completion outputs.
+TD_CONTRACT_DEFERRED = {
+    "grouped_matmul_w4a8": "TD FP16 output versus reference BF16 output",
+    "grouped_matmul_gateup_swiglu_quant": "TD fused output lacks reference gate_up/origin/ready outputs",
+    "moe_init_routing": "TD expands floating activations; reference routing produces FP8, scales and expert completion metadata",
+    "dynamic_quant_v2": "TD uses scale=1 for a zero row; Golden symmetric quantization writes amax/448, including scale=0",
+    "index_3d": "TD gathers two indexed axes; the model requires selection of the leading axis only",
+}
+
+def routed(op, *, compatible=None):
+    def decorate(td_method):
+        native = getattr(ReferenceModelBuilder, "make_" + op, None)
+        @wraps(td_method)
+        def call(self, *args, **kwargs):
+            use_reference = self.provider(op) == "ascendc"
+            if (self.provider_policy[op] == "auto" and compatible is not None
+                    and not compatible(*args, **kwargs)):
+                use_reference = True
+            if use_reference:
+                if native is None:
+                    raise NotImplementedError(f"{op}: no AscendC provider registered")
+                return native(self, *args, **kwargs)
+            return td_method(self, *args, **kwargs)
+        return call
+    return decorate
+
+
+def _kv_sparse_td_compatible(
+        q, key, value, indices, table, seq_q, seq_k, scale, mode, rope_dim):
+    """Check the model ABI before selecting the TD fused attention task.
+
+    The TD task consumes a 4-D query and packed PA-BSND KV records.  GLM's
+    public model boundary is 3-D and stores those records as FP8 bytes, so
+    the adapter below reshapes the former and makes an equal-width int8 view
+    of the latter.  No conversion is allowed here.
+    """
+    try:
+        scale = float(scale)
+        mode = int(mode)
+        rope_dim = int(rope_dim)
+    except (TypeError, ValueError):
+        return False
+    if (q.ndim != 3 or key.ndim != 4 or value.ndim != 4
+            or indices.ndim != 3 or table.ndim != 2):
+        return False
+    if q.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if key.dtype not in (torch.int8, torch.float8_e4m3fn):
+        return False
+    if (value.dtype != key.dtype or key.shape[2:] != (1, 656)
+            or value.data_ptr() != key.data_ptr()):
+        return False
+    if indices.dtype != torch.int32 or table.dtype != torch.int32:
+        return False
+    if seq_q.dtype != torch.int32 or seq_k.dtype != torch.int32:
+        return False
+    if q.shape[-1] != 576 or rope_dim != 64:
+        return False
+    if q.shape[0] <= 0 or q.shape[1] <= 0 or indices.shape[:2] != (q.shape[0], 1):
+        return False
+    batches = int(seq_q.numel())
+    if batches <= 0 or q.shape[0] % batches:
+        return False
+    # The runtime keeps a capacity-sized physical cache while block_table
+    # describes only the active logical prefix for this graph.  The TD tiling
+    # uses block_table for PA_BSND capacity, so a padded physical allocation
+    # is valid as long as it contains at least the active block span.
+    if indices.shape[-1] <= 0 or key.shape[0] < batches * table.shape[1]:
+        return False
+    if key.shape[1] <= 0 or mode not in (0, 3) or scale < 0:
+        return False
+    return True
+
+
+def _swiglu_group_quant_td_compatible(x, group_list=None, expert_depend=None):
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 128:
+        return False
+    if group_list is None:
+        return expert_depend is None
+    return (group_list.ndim == 1 and group_list.dtype == torch.int64
+            and group_list.numel() > 0 and expert_depend is not None
+            and expert_depend.dtype == torch.int64
+            and expert_depend.shape == group_list.shape)
+
+
+class RuntimeProviderBuilder(ReferenceModelBuilder):
+    TD_ADAPTERS = frozenset((
+        "gather_v2", "add_rms_norm", "matmul", "matmul_colmajor",
+        "matmul_lmhead", "matmul_mxfp8", "matmul_mxfp8_colmajor",
+        "matmul_f32_bf16", "router_projection", "matmul_rope", "scatter_update", "silu_mul_up",
+        "matmul_w4a8", "quant_lightning_indexer",
+        "dynamic_mx_quant", "rms_norm_dynamic_mxfp8", "rms_norm_rope_scatter", "layer_norm_v4",
+        "matmul_transpose", "indexer_rope", "kv_quant_sparse_flash_attention",
+        "moe_sort_expertidx_and_token_count", "moe_finalize_routing_v2",
+        "add", "abs", "select_v2", "concat_d", "arg_max_v2",
+        "rms_norm", "swiglu", "moe_gating_topk", "equal_scalar_1d",
+        "index_rows", "zeros_like", "swiglu_group_quant",
+        "scatter_update_scalar", "allreduce", "all_gather",
+    ))
+
+    def __init__(self, *args, op_backends=None, world_size=1, rank=0, **kwargs):
+        super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
+        self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS)
+        self.provider_policy.update(op_backends or {})
+        unknown = set(self.provider_policy) - set(ASCENDC_DEBUG_BACKENDS)
+        if unknown:
+            raise ValueError(f"unknown model operators: {sorted(unknown)}")
+        invalid = set(self.provider_policy.values()) - {"ascendc", "td", "auto"}
+        if invalid:
+            raise ValueError(f"invalid providers: {sorted(invalid)}")
+        self.op_backends = self.provider_policy
+        self._ROUTABLE_OPS = frozenset(self.provider_policy)
+        self._shared = {}
+
+    def provider(self, op):
+        value = self.provider_policy[op]
+        if value == "auto":
+            return "td" if op in self.TD_ADAPTERS else "ascendc"
+        return value
+
+    def _backend(self, op, td_op=None, ascendc_op=None, *, td_compatible=True):
+        del td_op, ascendc_op
+        value = self.provider(op)
+        if value == "td" and (not td_compatible or op not in self.TD_ADAPTERS):
+            raise NotImplementedError(f"{op}: no compatible TD adapter for the reference ABI")
+        return value
+
+    @routed("gather_v2")
+    def make_gather_v2(self, weight, indices, output=None, **kwargs):
+        output = output if output is not None else tensor((indices.numel(), weight.shape[-1]), weight.dtype)
+        ModelBuilder.make_gather_v2(self, weight, indices, output, **kwargs)
+        return output
+
+    @routed("dynamic_mx_quant")
+    def make_dynamic_mx_quant(self, x, y=None, scale=None, **kwargs):
+        if x.dtype != torch.bfloat16:
+            raise NotImplementedError("dynamic_mx_quant TD input must be BF16")
+        y = y if y is not None else tensor(x.shape, torch.float8_e4m3fn)
+        scale = scale if scale is not None else tensor((x.shape[0], (x.shape[1]+63)//64, 2), torch.uint8)
+        ModelBuilder.make_dynamic_mx_quant(self, x, y, scale, **kwargs)
+        return y, scale
+
+    @routed("rms_norm_dynamic_mxfp8")
+    def make_rms_norm_dynamic_mxfp8(self, x, weight, eps, **kwargs):
+        y = tensor(x.shape, torch.float8_e4m3fn)
+        scale = tensor((x.shape[0], (x.shape[1]+31)//32), torch.uint8)
+        ModelBuilder.make_rms_norm_dynamic_mxfp8(self, x, weight, y, scale, epsilon=eps, **kwargs)
+        return y, scale
+
+    @routed("rms_norm")
+    def make_rms_norm(self, x, weight, eps):
+        output = tensor(x.shape, x.dtype)
+        ModelBuilder.make_rms_norm(self, x, weight, output, rms_eps=eps)
+        return output
+
+    @routed("rms_norm_rope_scatter")
+    def make_rms_norm_rope_scatter(self, x, weight, sin, cos, cache, slots, eps):
+        if cache.ndim != 4:
+            raise ValueError("model KV cache must contain packed PA_BSND records")
+        # The upstream kernel now preserves the BF16 CastX/normalization
+        # boundaries and interleaved RoPE. Keep the packed cache's original
+        # descriptor and byte pitch; the output aliases the same storage.
+        ModelBuilder.make_rms_norm_rope_scatter(
+            self, x, weight, sin, cos, cache, slots.reshape(-1), cache,
+            rms_eps=eps)
+        return cache
+
+    @routed("add_rms_norm")
+    def make_add_rms_norm(self, *args, **kwargs):
+        return ModelBuilder.make_add_rms_norm(self, *args, **kwargs)
+
+    @routed("layer_norm_v4")
+    def make_layer_norm_v4(self, x, normalized_shape, weight, bias, eps):
+        y = tensor(x.shape, x.dtype)
+        mean, rstd = (tensor((x.shape[0], 1), torch.float32) for _ in range(2))
+        ModelBuilder.make_layer_norm_v4(self, x, normalized_shape, weight, bias, y, mean, rstd, epsilon=eps)
+        return y, mean, rstd
+
+    @routed("matmul")
+    def make_matmul(self, *args, **kwargs):
+        return ModelBuilder.make_matmul(self, *args, **kwargs)
+
+    @routed("matmul_colmajor")
+    def make_matmul_colmajor(self, x, weight, output=None, **kwargs):
+        output = output if output is not None else tensor((x.shape[0], weight.shape[0]), torch.bfloat16)
+        ModelBuilder.make_matmul_colmajor(self, x, weight, output, **kwargs)
+        return output
+
+    def make_linear(self, *args, **kwargs):
+        return self.make_matmul_colmajor(*args, **kwargs)
+
+    @routed("matmul_lmhead")
+    def make_matmul_lmhead(self, x, weight, output, **kwargs):
+        return ModelBuilder.make_matmul_lmhead(self, x, weight, output, **kwargs)
+
+    @routed("matmul_mxfp8")
+    def make_matmul_mxfp8(self, x, weight, xs, ws, output, **kwargs):
+        return ModelBuilder.make_matmul_mxfp8(
+            self, x, weight, xs.reshape(x.shape[0], -1),
+            ws.reshape(output.shape[1], -1),
+            output, **kwargs)
+
+    @routed("matmul_mxfp8_colmajor")
+    def make_matmul_mxfp8_colmajor(self, x, weight, xs, ws, output, **kwargs):
+        return ModelBuilder.make_matmul_mxfp8_colmajor(self, x, weight,
+            xs.reshape(x.shape[0], -1), ws.reshape(output.shape[1], -1), output, **kwargs)
+
+    @routed("matmul_f32_bf16")
+    def make_matmul_f32_bf16(self, x, weight, output, **kwargs):
+        return ModelBuilder.make_matmul_f32_bf16(self, x, weight, output, **kwargs)
+
+    @routed("router_projection")
+    def make_router_projection(self, x, weight):
+        output = tensor((x.shape[0], weight.shape[0]), torch.float32)
+        ModelBuilder.make_matmul_f32_bf16(self, x, weight, output)
+        return output
+
+    @routed("matmul_rope")
+    def make_matmul_rope(self, x, weight, sin, cos, **kwargs):
+        output = tensor((x.shape[0], weight.shape[0], weight.shape[2] + sin.shape[1]), torch.bfloat16)
+        ModelBuilder.make_matmul_rope(self, x, weight, sin, cos, output, **kwargs)
+        return output
+
+    @routed("scatter_update")
+    def make_scatter_update(self, data, indices, updates):
+        # The reference ABI permits a scalar/flat update payload for a
+        # one-column cache (dynamic quantization returns ``scale`` as
+        # ``[rows]``), while the TD kernel contract is always row-major
+        # ``[K, N]`` with indices ``[K, 1]``.  Preserve the storage aliases and
+        # normalize only the metadata views; no copy or dtype conversion is
+        # introduced.
+        if data.ndim < 2:
+            raise ValueError("scatter_update data must have at least two dimensions")
+        width = 1
+        for extent in data.shape[2:]:
+            width *= int(extent)
+        if not data.shape[2:]:
+            width = int(data.shape[-1])
+        if width <= 0 or updates.numel() % width:
+            raise ValueError(
+                "scatter_update updates do not contain an integral number of rows: "
+                f"data={tuple(data.shape)}, updates={tuple(updates.shape)}")
+        source = data.reshape(-1, width)
+        row_indices = indices.reshape(-1, 1)
+        row_updates = updates.reshape(-1, width)
+        ModelBuilder.make_scatter_update(self, source, row_indices, row_updates)
+        return data
+
+    @routed("matmul_transpose")
+    def make_matmul_transpose(self, x, weight, **kwargs):
+        output = tensor((x.shape[0], weight.shape[0], weight.shape[-1]), x.dtype)
+        ModelBuilder.make_matmul_transpose(self, x, weight, output, **kwargs)
+        return output.reshape(x.shape[0], -1)
+
+    @routed("kv_quant_sparse_flash_attention", compatible=_kv_sparse_td_compatible)
+    def make_kv_quant_sparse_flash_attention(
+            self, q, key, value, indices, table, seq_q, seq_k, scale, mode, rope_dim):
+        if not _kv_sparse_td_compatible(
+                q, key, value, indices, table, seq_q, seq_k, scale, mode, rope_dim):
+            raise NotImplementedError(
+                "TD kv_quant_sparse_flash_attention requires BF16/FP16 "
+                "[tokens, heads, 576] query, packed 656-byte FP8/int8 PA-BSND "
+                "KV, and INT32 indices/tables/sequence lengths; got "
+                f"q={tuple(q.shape)}/{q.dtype}, key={tuple(key.shape)}/{key.dtype}, "
+                f"value={tuple(value.shape)}/{value.dtype}, "
+                f"indices={tuple(indices.shape)}/{indices.dtype}, "
+                f"table={tuple(table.shape)}/{table.dtype}, "
+                f"seq_q={tuple(seq_q.shape)}/{seq_q.dtype}, "
+                f"seq_k={tuple(seq_k.shape)}/{seq_k.dtype}")
+
+        tokens, heads, dim = map(int, q.shape)
+        batches = int(seq_q.numel())
+        q_seq = tokens // batches
+        sparse_count = int(indices.shape[-1])
+        query = q.reshape(batches, q_seq, heads, dim)
+        # FP8 E4M3 and int8 have the same one-byte storage.  The TD task's
+        # ABI uses int8 for packed records while its metadata selects E4M3;
+        # this view preserves the original cache bytes and pointer.
+        key_storage = key.view(torch.int8)
+        sparse_indices = indices.reshape(batches, q_seq, 1, sparse_count)
+        block_size = int(key.shape[1])
+        output = tensor((batches, q_seq, heads, dim - int(rope_dim)), q.dtype)
+        selected_k = tensor((batches, q_seq, sparse_count, dim), q.dtype)
+        selected_v = tensor((batches, q_seq, sparse_count, dim - int(rope_dim)), q.dtype)
+        scores = tensor((batches, q_seq, heads, sparse_count), torch.float32)
+        probabilities = tensor(scores.shape, q.dtype)
+        ModelBuilder.make_kv_quant_sparse_flash_attention(
+            self, query, key_storage, sparse_indices, seq_k,
+            selected_k, selected_v, scores, probabilities, output,
+            scale_value=float(scale), sparse_mode=int(mode),
+            key_dtype=("float8_e4m3fn"
+                       if key.dtype == torch.float8_e4m3fn else "int8"),
+            block_table=table,
+            layout_kv="PA_BSND", block_size=block_size)
+        return output.reshape(tokens, heads, dim - int(rope_dim))
+
+    @routed("silu_mul_up")
+    def make_silu_mul_up(self, x, output, **kwargs):
+        return ModelBuilder.make_silu_mul_up(self, x, output, **kwargs)
+
+    @routed("swiglu")
+    def make_swiglu(self, x, **kwargs):
+        output = tensor((*x.shape[:-1], x.shape[-1] // 2), x.dtype)
+        ModelBuilder.make_swiglu(self, x, output, **kwargs)
+        return output
+
+    @routed("swiglu_group_quant", compatible=_swiglu_group_quant_td_compatible)
+    def make_swiglu_group_quant(self, x, group_list=None, expert_depend=None):
+        if not _swiglu_group_quant_td_compatible(x, group_list, expert_depend):
+            raise NotImplementedError(
+                "TD swiglu_group_quant requires BF16 [M, 2*N] with N divisible "
+                "by 64; grouped calls also require INT64 [experts] cumulative "
+                "counts and matching INT64 producer-ready flags")
+        width = x.shape[1] // 2
+        y = tensor((x.shape[0], width), torch.float8_e4m3fn)
+        scale = tensor((x.shape[0], width // 64, 2), torch.float8_e8m0fnu)
+        origin = tensor(y.shape, torch.bfloat16)
+        ready = None if group_list is None else tensor(group_list.shape, torch.int64)
+        ModelBuilder.make_swiglu_group_quant(
+            self, x, y, scale, origin, group_list=group_list,
+            expert_depend=expert_depend, expert=ready)
+        return y, scale, origin, ready
+
+    @routed("matmul_w4a8")
+    def make_matmul_w4a8(self, x, weight, xs, ws):
+        from .tiling import grouped_w4a8_logical_shape
+        grouped_w4a8_logical_shape(x, weight)
+        if int(weight.shape[0]) != 1:
+            raise ValueError("dense W4A8 requires exactly one weight group")
+        m, k = map(int, x.shape)
+        n = int(weight.shape[2]) * 16
+        y = tensor((m, n), torch.bfloat16)
+        # Both entries consume the same Weight4BitnZ bytes. These aliases
+        # change only the batch/scale descriptors, without copying the weight.
+        ModelBuilder.make_batchmatmul(self, x.reshape(1, m, k), weight,
+            xs.reshape(1, m, -1), ws.reshape(1, n, -1), y.reshape(1, m, n))
+        return y
+
+    @routed("quant_lightning_indexer")
+    def make_quant_lightning_indexer(self, q, key, weights, qs, ks, sq, sk, table, topk, mode):
+        from ...tiling.ops.quant_lightning_indexer import QUANT_LIGHTNING_INDEXER
+        tokens, heads, dim = q.shape
+        batches = sq.numel()
+        query = q.reshape(batches, -1, heads, dim)
+        y = tensor((batches, tokens // batches, 1, int(topk)), torch.int32)
+        scores = tensor((batches, tokens // batches, table.shape[1] * key.shape[1]), torch.float32)
+        qk = tensor(QUANT_LIGHTNING_INDEXER.qk_workspace_shape(query),
+                    torch.int32 if q.dtype == torch.int8 else torch.float32)
+        padded = tensor(QUANT_LIGHTNING_INDEXER.score_workspace_shape(scores), torch.float32)
+        ModelBuilder.make_quant_lightning_indexer(
+            self,
+            query,
+            key,
+            weights.reshape(batches, -1, heads),
+            qs.reshape(batches, -1, heads),
+            ks,
+            sq,
+            sk,
+            table,
+            y,
+            scores,
+            qk_workspace=qk,
+            score_workspace=padded,
+            sparse_count=int(topk),
+            sparse_mode=int(mode),
+            key_layout="PA_BSND",
+        )
+        return y.reshape(tokens, 1, int(topk))
+
+    @routed("indexer_rope")
+    def make_indexer_rope(self, positions, query, key, cache):
+        qo, ko = tensor(query.shape, query.dtype), tensor(key.shape, key.dtype)
+        ModelBuilder.make_indexer_rope(self, positions, query, key, cache, qo, ko)
+        return qo, ko
+
+    @routed("add")
+    def make_add(self, *args, **kwargs):
+        return ModelBuilder.make_add(self, *args, **kwargs)
+
+    @routed("abs")
+    def make_abs(self, x, output, **kwargs):
+        ModelBuilder.make_abs(self, x, output, **kwargs)
+        return output
+
+    @routed("moe_sort_expertidx_and_token_count")
+    def make_moe_sort_expertidx_and_token_count(self, *args, **kwargs):
+        return ModelBuilder.make_moe_sort_expertidx_and_token_count(self, *args, **kwargs)
+
+    @routed("moe_gating_topk")
+    def make_moe_gating_topk(self, logits, bias, scratch, **kwargs):
+        from ...tiling.ops.moe_gating_topk import validate_gating
+
+        del scratch
+        kwargs.setdefault("norm_type", 1)
+        kwargs.setdefault("routed_scaling_factor", 1.0)
+        if logits.dtype != torch.float32:
+            raise ValueError("model gating logits must be FP32")
+        k = int(kwargs.pop("k", 8))
+        weights = tensor((logits.shape[0], k), logits.dtype)
+        ids = tensor(weights.shape, torch.int32)
+        scores = tensor(logits.shape, logits.dtype)
+        attrs = validate_gating(logits, bias, weights, ids, scores, k=k, **kwargs)
+        groups = attrs["group_count"]
+        stride = ((logits.shape[1] // groups + 127) // 128) * 128
+        shape = (logits.shape[0], groups, stride)
+        prepared = [tensor(shape, torch.float32)]
+        if bias is not None:
+            prepared.append(tensor(shape, torch.float32))
+        ModelBuilder.make_moe_gating_topk(
+            self,
+            logits,
+            weights,
+            ids,
+            k=k,
+            bias=bias,
+            out=scores if attrs["out_mode"] else None,
+            prepared=prepared,
+            **kwargs,
+        )
+        return weights, ids, scores
+
+    @routed("moe_finalize_routing_v2")
+    def make_moe_finalize_routing_v2(self, x, rows, ids, scales, *, skip1=None, **kwargs):
+        # Expert IDs are used only by the bias branch, which GLM does not use.
+        # TD rejects expert_for_source_row without bias; K comes from scales.
+        del ids
+        y = tensor((scales.shape[0], x.shape[1]), x.dtype)
+        ModelBuilder.make_moe_finalize_routing_v2(self, x, rows, y, skip1=skip1,
+            scales=scales, round_routed_before_skip=True,
+            skip1_placeholder=tensor((1, x.shape[1]), x.dtype),
+            skip2_placeholder=tensor((1, x.shape[1]), x.dtype),
+            bias_placeholder=tensor((1, x.shape[1]), x.dtype),
+            expert_placeholder=tensor((scales.shape[0], 1), torch.int32),
+            **kwargs)
+        return y
+
+    @routed("select_v2")
+    def make_select_v2(self, *args):
+        return ModelBuilder.make_select_v2(self, *args)
+
+    @routed("concat_d")
+    def make_concat_d(self, *args):
+        return ModelBuilder.make_concat_d(self, *args)
+
+    @routed("arg_max_v2")
+    def make_arg_max_v2(self, *args):
+        return ModelBuilder.make_arg_max_v2(self, *args)
+
+    @routed("equal_scalar_1d")
+    def make_equal_scalar_1d(self, x, output, *, scalar_value=0):
+        if x.dtype not in (torch.int32, torch.int64):
+            raise NotImplementedError("TD equal requires INT32 or INT64 values")
+        return ModelBuilder.make_equal_scalar_1d(self, x, output, scalar_value=scalar_value)
+
+    @routed("zeros_like", compatible=lambda x, output=None: x.dtype == torch.int32)
+    def make_zeros_like(self, x, output=None):
+        if x.dtype != torch.int32:
+            raise NotImplementedError(
+                "direct TD zeros_like requires INT32; BF16 is not reinterpreted as INT32")
+        output = output if output is not None else tensor(x.shape, x.dtype)
+        ModelBuilder.make_zeros_like(self, x, output)
+        return output
+
+    def _td_index_rows(self, x, indices):
+        if x.dtype not in (torch.bfloat16, torch.int32, torch.int64):
+            raise NotImplementedError("TD index data must be BF16, INT32 or INT64")
+        shape = (indices.numel(),) + tuple(x.shape[1:])
+        selected = tensor(shape, x.dtype)
+        integer = x.dtype in (torch.int32, torch.int64)
+        incremented = tensor(shape, x.dtype) if integer else selected
+        ModelBuilder.make_index(self, x, indices, incremented,
+            selected if integer else None)
+        return incremented, selected
+
+    @routed("index_rows", compatible=lambda x, indices:
+            x.ndim == 2 and x.dtype in (torch.bfloat16, torch.int32, torch.int64))
+    def make_index_rows(self, x, indices):
+        if x.ndim != 2:
+            raise NotImplementedError(
+                "direct TD index_rows requires a 2-D source; 3-D input is not flattened")
+        return self._td_index_rows(x, indices)
+
+    @routed("scatter_update_scalar")
+    def make_scatter_update_scalar(self, buffer, step, token):
+        ModelBuilder.make_scatter_update_scalar(self, buffer, token, buffer, index=step)
+        return buffer
+
+    def _symmetric(self, symbol):
+        ctx = current_context()
+        if ctx is None or not hasattr(ctx, "symmetric_allocator"):
+            raise RuntimeError("TD collective requires a runtime symmetric allocator")
+        self._shared[symbol._allocation.data_ptr()] = ctx.symmetric_allocator
+
+    @routed("allreduce")
+    def make_allreduce(self, x):
+        if self._world_size == 1:
+            return x
+        self._validate_collective(x)
+        if x.dtype != torch.bfloat16:
+            raise NotImplementedError("TD allreduce currently supports BF16 only")
+        # The upstream publisher can release at most 768 reduction tiles.
+        # Keep 1024-element windows for ordinary shapes, growing in 256-element
+        # units only when the model tensor would exceed that successor limit.
+        minimum = (x.numel() + 767) // 768
+        block_size = max(1024, ((minimum + 255) // 256) * 256)
+        tilecnt = (x.numel() + block_size - 1) // block_size
+        output = tensor(x.shape, x.dtype)
+        stage = tensor((self._world_size * x.numel(),), x.dtype)
+        sync = tensor(((self._world_size + tilecnt) * 16,), torch.int32, value=0)
+        self._symmetric(stage)
+        self._symmetric(sync)
+        # make_allreduce registers a non-waiting publisher and reductions that
+        # depend on both stage and sync. Upstream deduplicates those edges.
+        # Cached replays retain the host rendezvous and distinct workspaces.
+        ModelBuilder.make_allreduce(self, x, output, stage, sync, block_size=block_size)
+        return output
+
+    @routed("all_gather", compatible=lambda x: isinstance(x, ShapeTensor))
+    def make_all_gather(self, x):
+        if self._world_size == 1:
+            return x
+        self._validate_collective(x)
+        m, n = x.shape
+        if not isinstance(x, ShapeTensor):
+            raise NotImplementedError(
+                "direct TD all_gather requires a graph-owned input allocated in symmetric memory")
+        output = tensor((m, self._world_size*n), x.dtype)
+        self._symmetric(x)
+        # Native TD now concatenates columns and owns both publication and
+        # completion barriers. No rank-major layout bridge is needed.
+        ModelBuilder.make_all_gather(self, x, output, TILE_ROWS=int(m))
+        return output
+
+def _unavailable(op):
+    @routed(op)
+    def call(self, *args, **kwargs):
+        if op in TD_CONTRACT_DEFERRED:
+            raise NotImplementedError(f"{op}: TD integration deferred; {TD_CONTRACT_DEFERRED[op]}")
+        raise NotImplementedError(f"{op}: no TD adapter compatible with the reference contract")
+    return call
+
+for _op in set(ASCENDC_DEBUG_BACKENDS) - RuntimeProviderBuilder.TD_ADAPTERS:
+    setattr(RuntimeProviderBuilder, "make_" + _op, _unavailable(_op))
+
+__all__ = ["ASCENDC_DEBUG_BACKENDS", "RuntimeProviderBuilder"]
