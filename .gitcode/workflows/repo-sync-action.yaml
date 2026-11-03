@@ -20,3 +20,5 @@ jobs:
     steps:
       - name: 同步结果
         uses: openlibing/pr-sync-action@v1.0.1
+        with:
+          label_enabled: "true"
