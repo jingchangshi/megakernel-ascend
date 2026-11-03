@@ -1,0 +1,192 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Mixture-of-experts graph wrappers, routing and checkpoint parameter binding."""
+from __future__ import annotations
+
+import torch
+import os
+
+from .activation import SwigluGroupQuant
+from .communicator import AllReduce
+from .elementwise import Abs
+from .graph_builder import ShapeTensor, ReferenceModelBuilder, tensor
+from .linear import Linear, mlp_projection
+from .context import parameter, record
+from .overrides import layer_override, use_override
+
+
+class MoeInitRouting:
+    """Token expansion wrapper."""
+
+    def __init__(self, builder: ReferenceModelBuilder, num_experts: int = 256):
+        self.builder, self.num_experts = builder, int(num_experts)
+
+    def __call__(self, x: ShapeTensor, expert_idx: ShapeTensor):
+        """Register token expansion and return expanded routing metadata."""
+        return self.builder.make_moe_init_routing(
+            x, expert_idx, tensor((1,), torch.int32), self.num_experts)
+
+
+class MoeGating:
+    """Router projection and top-k selection wrapper."""
+
+    def __init__(self, builder: ReferenceModelBuilder, hidden_size: int,
+                 num_experts: int, topk: int = 8, *, prefix="",
+                 scoring_func="sigmoid", norm_topk_prob=True):
+        self.builder, self.hidden_size = builder, int(hidden_size)
+        self.num_experts, self.topk = int(num_experts), int(topk)
+        self.prefix = prefix
+        if scoring_func != "sigmoid" or not norm_topk_prob:
+            raise NotImplementedError(
+                "GLM Golden gating requires sigmoid with normalized top-k weights")
+        self.norm_type = 1
+        # The reference decoder uses MoeGating(dtype=BF16), not the separate
+        # GateLinear helper. Its native projection accumulates to FP32.
+        self.weight = parameter(f"{prefix}.weight", (num_experts, hidden_size), torch.bfloat16)
+        self.bias = parameter(f"{prefix}.e_score_correction_bias", (num_experts,), torch.float32)
+
+    def __call__(self, x: ShapeTensor, *, router_logits_override=None):
+        """Register router projection followed by top-k routing."""
+        logits = record(f"{self.prefix}.logits", self.builder.make_router_projection(x, self.weight))
+        logits = use_override("moe_router_logits", logits, router_logits_override)
+        result = self.builder.make_moe_gating_topk(
+            logits, self.bias, tensor(logits.shape, torch.float32), k=self.topk,
+            norm_type=self.norm_type, renorm=0, routed_scaling_factor=1.0)
+        # AscendC norm_type=1 always renormalizes, including with renorm=0.
+        # FinalizeRouting applies args.routed_scaling_factor after BF16
+        # materialization; applying it in gating as well would scale twice.
+        record(f"{self.prefix}.topk_weights", result[0])
+        record(f"{self.prefix}.expert_ids", result[1])
+        return result
+
+
+class MoeFinalizeRouting:
+    """Token combine wrapper."""
+
+    def __init__(self, builder: ReferenceModelBuilder, *, moe_scale=2.5):
+        self.builder = builder
+        self.moe_scale = moe_scale
+
+    def __call__(self, x, row_idx, expert_idx, scales, *, skip1=None):
+        """Register token combine and return restored rows."""
+        return self.builder.make_moe_finalize_routing_v2(
+            x, row_idx, expert_idx, scales, skip1=skip1, moe_scale=self.moe_scale)
+
+
+class Glm52MoESharedExpert:
+    """Shared quantized expert branch."""
+
+    def __init__(self, builder: ReferenceModelBuilder, args, *, prefix=""):
+        self.builder, self.args = builder, args
+        self.prefix = prefix
+        width = args.n_shared_experts * args.moe_intermediate_size // args.tp_size
+        self.up_proj = mlp_projection(builder, args, f"{prefix}.gate_up_proj", args.hidden_size, 2 * width)
+        self.down_proj = mlp_projection(builder, args, f"{prefix}.down_proj", width, args.hidden_size)
+
+    def __call__(self, x: ShapeTensor, *, gate_up_override=None, swiglu_override=None):
+        """Build the shared expert activation path."""
+        fused = self.up_proj(x)
+        record(f"{self.prefix}.gate_up", fused)
+        fused = use_override("moe_shared_gate_up_output", fused, gate_up_override)
+        if isinstance(self.down_proj, Linear):
+            output = self.builder.make_swiglu(fused)
+            record(f"{self.prefix}.swiglu", output)
+            output = use_override("moe_shared_swiglu_output", output, swiglu_override)
+            return record(f"{self.prefix}.output", self.down_proj(output))
+        quantized, scale, origin, _ = self.builder.make_swiglu_group_quant(fused)
+        record(f"{self.prefix}.swiglu", origin)
+        origin = use_override("moe_shared_swiglu_output", origin, swiglu_override)
+        if swiglu_override is not None:
+            quantized, scale = self.builder.make_dynamic_mx_quant(origin)
+        return record(f"{self.prefix}.output", self.down_proj(quantized, scale))
+
+
+class Glm52MoEExpert:
+    """Routed grouped expert branch."""
+
+    def __init__(self, builder: ReferenceModelBuilder, args, *, prefix=""):
+        self.builder, self.args = builder, args
+        groups = int(args.n_routed_experts)
+        hidden = int(args.hidden_size)
+        intermediate = int(args.moe_intermediate_size // args.tp_size)
+        self.prefix = prefix
+        if hidden % 64 or intermediate % 64:
+            raise ValueError(
+                "GLM5.2 grouped W4A8 metadata requires hidden and expert "
+                "dimensions aligned to the native 64-element layout")
+        self.up_proj = parameter(f"{prefix}.up_proj.weight",
+            (groups, hidden // 64, (2 * intermediate) // 16, 16, 32),
+            torch.uint8, layout="reference_w4")
+        self.up_scale = parameter(f"{prefix}.up_proj.weight_scale",
+            (groups, 2 * intermediate, (hidden + 63) // 64, 2),
+            torch.uint8, layout="mxscale")
+        self.down_proj = parameter(f"{prefix}.down_proj.weight",
+            (groups, intermediate // 64, hidden // 16, 16, 32),
+            torch.uint8, layout="reference_w4")
+        self.down_scale = parameter(f"{prefix}.down_proj.weight_scale",
+            (groups, hidden, (intermediate + 63) // 64, 2),
+            torch.uint8, layout="mxscale")
+        self.init_routing = MoeInitRouting(builder, args.n_routed_experts)
+        self.activ = SwigluGroupQuant(builder, -1, args.num_experts_per_tok)
+        self.finalize_routing = MoeFinalizeRouting(builder, moe_scale=args.routed_scaling_factor)
+        self.fuse_gateup_swiglu = os.environ.get("MK_GLM52_FUSED_GATEUP_SWIGLU", "1").strip().lower() not in {"0", "false", "off"}
+
+    def __call__(self, x: ShapeTensor, topk: ShapeTensor, expert_idx: ShapeTensor, *, skip1=None):
+        """Build routing, grouped projections, activation, and combine."""
+        expanded, row_idx, group_list, scale, active, depend = self.init_routing(x, expert_idx)
+        routing_op = len(self.builder._graph._nodes) - 1
+        row_idx = Abs(self.builder)(row_idx)
+        record(f"{self.prefix}.counts", group_list)
+        record(f"{self.prefix}.row_indices", row_idx)
+        if self.fuse_gateup_swiglu:
+            gate_up, quantized, quant_scale, origin, ready = (
+                self.builder.make_grouped_matmul_gateup_swiglu_quant(
+                    expanded, self.up_proj, group_list, scale, self.up_scale, active, depend))
+            up_op = len(self.builder._graph._nodes) - 1
+        else:
+            gate_up, ready = self.builder.make_grouped_matmul_w4a8(
+                expanded, self.up_proj, group_list, scale, self.up_scale,
+                active_experts=active, expert_depend=depend)
+            up_op = len(self.builder._graph._nodes) - 1
+            quantized, quant_scale, origin, ready = self.activ(gate_up, group_list, ready)
+        record(f"{self.prefix}.gate_up", gate_up)
+        record(f"{self.prefix}.swiglu", origin)
+        down, _ = self.builder.make_grouped_matmul_w4a8(
+            quantized, self.down_proj, group_list, quant_scale, self.down_scale,
+            active_experts=active, expert_depend=ready)
+        self.builder.register_inactive_expert_group(
+            routing_op, up_op, len(self.builder._graph._nodes) - 1)
+        record(f"{self.prefix}.down", down)
+        output = self.finalize_routing(down, row_idx, expert_idx, topk, skip1=skip1)
+        return record(f"{self.prefix}.output", output)
+
+
+class Glm52MoE:
+    """Router, routed experts, shared expert, and output reduction."""
+
+    def __init__(self, builder: ReferenceModelBuilder, args, prefix: str = ""):
+        self.builder, self.args, self.prefix = builder, args, prefix
+        self.experts = Glm52MoEExpert(builder, args, prefix=f"{prefix}.experts")
+        self.shared_experts = Glm52MoESharedExpert(builder, args, prefix=f"{prefix}.shared_experts")
+        self.gate = MoeGating(builder, args.hidden_size, args.n_routed_experts,
+                              args.num_experts_per_tok, prefix=f"{prefix}.gate",
+                              scoring_func=args.scoring_func,
+                              norm_topk_prob=args.norm_topk_prob)
+        self.all_reduce = AllReduce(builder, args.tp_size)
+
+    def __call__(self, x: ShapeTensor, *, info=None, layer_id=None):
+        """Build routed and shared branches and combine them."""
+        get = lambda name: layer_override(info, name, layer_id)
+        topk, expert_idx, _ = self.gate(x, router_logits_override=get("moe_router_logits_overrides"))
+        topk = use_override("moe_topk_weights", topk, get("moe_topk_weights_overrides"))
+        expert_idx = use_override("moe_topk_ids", expert_idx, get("moe_topk_ids_overrides"))
+        shared = self.shared_experts(x,
+            gate_up_override=get("moe_shared_gate_up_output_overrides"),
+            swiglu_override=get("moe_shared_swiglu_output_overrides"))
+        shared = use_override("moe_shared_output", shared, get("moe_shared_output_overrides"))
+        routed = get("moe_routed_output_overrides")
+        combined = self.experts(x, topk, expert_idx, skip1=shared if routed is None else None)
+        if routed is not None:
+            routed = use_override("moe_routed_output", combined, routed)
+            combined = tensor(routed.shape, routed.dtype)
+            self.builder.make_add(routed, shared, combined)
+        return record(f"{self.prefix}.output", self.all_reduce(combined))
