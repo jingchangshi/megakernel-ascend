@@ -6,7 +6,7 @@ import unittest
 from triton_dist.mega_kernel_ascend.models_blade.inactive_experts import (
     build_inactive_tilegraph, callback_metadata, skip_pre_dispatch_ops,
 )
-from triton_dist.mega_kernel_ascend.models.glm5_2.memory import _completed_ops_before_tiles
+from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.memory import _completed_ops_before_tiles
 from triton_dist.mega_triton_kernel.core.tile_graph import TileEdge, TileGraph, TileNode
 
 
