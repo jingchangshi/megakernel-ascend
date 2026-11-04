@@ -82,11 +82,12 @@ def allreduce_compute(ios, args, tileid, tilecnt,
         for col in tl.range(0, TILE_N, BLOCK_N):
             offs = n_start + col + lanes
             mask = offs < N
-            acc = tl.zeros([BLOCK_N], dtype=tl.bfloat16)
+            acc = tl.zeros([BLOCK_N], dtype=tl.float32)
             for r in range(WORLD_SIZE):
                 src = stage_ptr + r * N + n_start + col
-                acc += tl.load(src + lanes, mask=mask, other=0.0)
-            tl.store(out_ptr + offs, acc, mask=mask)
+                window = tl.load(src + lanes, mask=mask, other=0.0)
+                acc = (acc + window.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=mask)
 
         # Persist this round's generation for the next invocation. The
         # caller serializes rounds with a host barrier between launches
