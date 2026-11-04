@@ -1327,6 +1327,8 @@ class ModelBuilder:
         self,
         local: torch.Tensor,
         output: torch.Tensor,
+        stage_shmem: torch.Tensor,
+        sync_shmem: torch.Tensor,
         *,
         rank: Optional[int] = None,
         world_size: Optional[int] = None,
@@ -1339,26 +1341,75 @@ class ModelBuilder:
     ) -> int:
         """Gather every rank's local[M, N] into output[M, N * WORLD_SIZE].
 
-        ``local`` must be symmetric memory (``aclshmem_create_tensor``) on
-        multi-rank; ``output`` is a regular local tensor. Rank r's shard is
-        written to ``output[:, r * N:(r + 1) * N]``. The kernel publishes
-        with ``barrier_all``, pulls via ``dl.symm_at``, then barriers again
-        so a later write cannot overlap a slower rank's copy. world_size=1
-        is a local copy. Multi-rank stays one tile (``TILE_ROWS=M``) because
-        tile ids are not synchronized across ranks.
+        ``local`` is a regular tensor -- ``putmem_signal`` pushes each
+        tile's rows, so no symmetric placement is required. Rank r's
+        shard lands in ``output[:, r * N:(r + 1) * N]``. ``stage_shmem``
+        is symmetric of at least ``world_size * M * N`` elements (every
+        card holds every rank's copy). ``sync_shmem`` is a symmetric
+        int32 flag area of at least ``(world_size + tilecnt) * 16``
+        words after tiling is resolved (default is one tile, so
+        ``(world_size + 1) * 16``). Per-rank ADD counters plus per-tile
+        generation epochs. Multi-rank ``tilecnt`` must fit the resident
+        AIV budget: every tile waits for ``generation * tilecnt``, so
+        extra tiles never get a core and the kernel deadlocks. Zero
+        ``sync_shmem`` before the first launch; serialize rounds with a
+        host barrier between ``run()`` calls, as allreduce does.
+        world_size=1 is a local copy and does not touch the workspaces.
         """
         rank = self._rank if rank is None else int(rank)
         world_size = self._world_size if world_size is None else int(world_size)
-        assert (
-            local.is_contiguous() and output.is_contiguous()
-        ), "all_gather requires contiguous local and output"
-        assert local.device == output.device, (
-            f"local and output must be on the same device, "
-            f"got {local.device} and {output.device}"
+        if local.ndim != 2:
+            raise ValueError(f"all_gather local must be 2D, got {tuple(local.shape)}")
+        m, n = map(int, local.shape)
+        if TILE_ROWS is not None:
+            tile_rows = int(TILE_ROWS)
+            if tile_rows <= 0:
+                raise ValueError(f"TILE_ROWS must be positive, got {tile_rows}")
+        else:
+            geom = (
+                getattr(tiling, "tile_geometry", None) if tiling is not None else None
+            )
+            tile_rows = (
+                int(geom["TILE_ROWS"]) if geom and geom.get("TILE_ROWS") else None
+            )
+        # Minimum covers the default one-tile path; resolved tilecnt is
+        # checked after register().
+        min_tilecnt = 1 if tile_rows is None else (m + tile_rows - 1) // tile_rows
+        assert stage_shmem.dtype == local.dtype, (
+            f"stage_shmem dtype must match local, got {stage_shmem.dtype} vs "
+            f"{local.dtype}"
         )
-        return self._register_op(
+        assert stage_shmem.numel() >= world_size * m * n, (
+            f"stage_shmem needs >= world_size * M * N = {world_size * m * n} "
+            f"elements, got {stage_shmem.numel()}"
+        )
+        assert (
+            sync_shmem.dtype == torch.int32
+        ), f"sync_shmem must be int32, got {sync_shmem.dtype}"
+        assert sync_shmem.numel() >= (world_size + min_tilecnt) * 16, (
+            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
+            f"{(world_size + min_tilecnt) * 16} words, got {sync_shmem.numel()}"
+        )
+        assert (
+            local.is_contiguous()
+            and output.is_contiguous()
+            and stage_shmem.is_contiguous()
+            and sync_shmem.is_contiguous()
+        ), "all_gather requires contiguous local, output, stage_shmem and sync_shmem"
+        assert (
+            local.device == output.device
+            and local.device == stage_shmem.device
+            and local.device == sync_shmem.device
+        ), (
+            f"all_gather tensors must be on the same device, got "
+            f"{local.device}, {output.device}, {stage_shmem.device}, "
+            f"{sync_shmem.device}"
+        )
+        self._claim_comm_workspace(stage_shmem, "all_gather stage_shmem")
+        self._claim_comm_workspace(sync_shmem, "all_gather sync_shmem")
+        op_id = self._register_op(
             "all_gather",
-            [[local], [output]],
+            [[local, stage_shmem, sync_shmem], [output]],
             tiling=tiling,
             tiling_fields={
                 "TILE_ROWS": TILE_ROWS,
@@ -1369,6 +1420,13 @@ class ModelBuilder:
             configs=configs,
             extra_params={"rank": rank, "world_size": world_size},
         )
+        tilecnt = self.tiling_table()[op_id].tilecnt
+        assert sync_shmem.numel() >= (world_size + tilecnt) * 16, (
+            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
+            f"{(world_size + tilecnt) * 16} words for resolved "
+            f"tilecnt={tilecnt}, got {sync_shmem.numel()}"
+        )
+        return op_id
 
     def _claim_comm_workspace(self, buf: torch.Tensor, what: str) -> None:
         """Reject overlapping views of a collective's symmetric workspace."""

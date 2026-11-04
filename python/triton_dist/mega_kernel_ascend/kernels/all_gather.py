@@ -1,15 +1,33 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# Multi-rank all_gather along the last dim: local[M, N] -> output[M, N * WORLD_SIZE].
-# ``local`` is symmetric (aclshmem). After a publish barrier each rank pulls
-# remote[:, :] via dl.symm_at into output[:, r * N:(r + 1) * N], then a
-# completion barrier so later writes cannot overlap a slower rank's copy.
+# AllGather compute for Blade megakernel (parallel push + counting flags).
+#
+# Same choreography as allreduce: each tile putmem_signals its row window
+# of local[M, N] into every card's symmetric stage (slot = my rank), then
+# waits for every rank's ADD counter to reach generation * tilecnt, then
+# copies the local stage into output[M, N * WORLD_SIZE] at
+# output[:, r * N:(r + 1) * N]. No barrier_all -- cube / other AIV tiles
+# in a fused training megakernel never arrive at a world barrier.
+# Multi-rank tilecnt must fit the resident AIV budget: a waiting tile
+# holds its core, so leftover tiles never push.
+#
+# ios[0]: local -- regular [M, N] (putmem sources need no symmetric
+#         placement);
+# ios[1]: stage_shmem -- symmetric [WORLD_SIZE * M * N]: rank r's rows
+#         land at [r * M * N + ...];
+# ios[2]: sync_shmem -- symmetric int32 flags:
+#           [0 .. WORLD_SIZE * STRIDE)  per-rank window counters;
+#           [WORLD_SIZE * STRIDE ...)   per-tile generation epochs;
+# ios[3]: output -- regular [M, N * WORLD_SIZE].
+# args = int32 [M, N, TILE_ROWS]. world_size=1 is a local copy.
 
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
-import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
+
+# int32 words per flag/epoch slot (mirrors allreduce / vendor sync layout).
+SYNC_FLAG_STRIDE = tl.constexpr(16)
 
 
 @triton.jit
@@ -22,23 +40,23 @@ def all_gather_compute(
     BLOCK_N: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     DATA_DTYPE: tl.constexpr,
+    ELEM_BYTES: tl.constexpr,
 ):
-    """ios = [local, output], args = int32 [M, N, TILE_ROWS]."""
+    """ios = [local, stage, sync, output], args = int32 [M, N, TILE_ROWS]."""
     with al.scope(core_mode="vector"):
-        local_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(DATA_DTYPE)
-        )
-        out_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(DATA_DTYPE)
-        )
+        i64_ptr = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
+        local_ptr = tl.load(i64_ptr).to(tl.pointer_type(DATA_DTYPE))
+        stage_ptr = tl.load(i64_ptr + 1).to(tl.pointer_type(DATA_DTYPE))
+        sync_ptr = tl.load(i64_ptr + 2).to(tl.pointer_type(tl.int32))
+        out_ptr = tl.load(i64_ptr + 3).to(tl.pointer_type(DATA_DTYPE))
 
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
         N = tl.load(arg_ptr + 1)
         TILE_ROWS = tl.load(arg_ptr + 2)
         gathered_n = N * WORLD_SIZE
-
         row_start = tileid * TILE_ROWS
+        shard = M * N
 
         if WORLD_SIZE == 1:
             for row in tl.range(0, TILE_ROWS, BLOCK_M):
@@ -53,9 +71,38 @@ def all_gather_compute(
                     values = tl.load(local_ptr + offsets, mask=mask, other=0)
                     tl.store(out_ptr + offsets, values, mask=mask)
         else:
-            libshmem_device.barrier_all()
+            rank = libshmem_device.my_pe()
+            epoch_ptr = sync_ptr + (WORLD_SIZE + tileid) * SYNC_FLAG_STRIDE
+            generation = tl.load(epoch_ptr) + 1
+
+            # Push this tile's rows to every card (own copy included).
+            # Each +1 lands only after the window itself.
+            n_bytes = (
+                tl.maximum(tl.minimum(TILE_ROWS, M - row_start), 0) * N * ELEM_BYTES
+            )
+            src = local_ptr + row_start * N
+            dest = stage_ptr + rank * shard + row_start * N
             for pe in range(WORLD_SIZE):
-                remote = dl.symm_at(local_ptr, pe)
+                libshmem_device.putmem_signal(
+                    dest,
+                    src,
+                    n_bytes,
+                    sync_ptr + rank * SYNC_FLAG_STRIDE,
+                    1,
+                    libshmem_device.ACLSHMEM_SIGNAL_ADD,
+                    pe,
+                )
+
+            target = generation * tilecnt
+            for r in range(WORLD_SIZE):
+                libshmem_device.signal_wait_until(
+                    sync_ptr + r * SYNC_FLAG_STRIDE,
+                    libshmem_device.ACLSHMEM_CMP_GE,
+                    target,
+                )
+
+            # Copy local stage windows into column r of the gathered output.
+            for pe in range(WORLD_SIZE):
                 for row in tl.range(0, TILE_ROWS, BLOCK_M):
                     rows = row_start + row + tl.arange(0, BLOCK_M)
                     row_mask = (
@@ -64,9 +111,10 @@ def all_gather_compute(
                     for col in tl.range(0, N, BLOCK_N):
                         cols = col + tl.arange(0, BLOCK_N)
                         mask = row_mask[:, None] & (cols[None, :] < N)
-                        src_off = rows[:, None] * N + cols[None, :]
+                        src_off = pe * shard + rows[:, None] * N + cols[None, :]
                         out_cols = pe * N + cols
                         dst_off = rows[:, None] * gathered_n + out_cols[None, :]
-                        values = tl.load(remote + src_off, mask=mask, other=0)
+                        values = tl.load(stage_ptr + src_off, mask=mask, other=0)
                         tl.store(out_ptr + dst_off, values, mask=mask)
-            libshmem_device.barrier_all()
+
+            tl.store(epoch_ptr, generation)
