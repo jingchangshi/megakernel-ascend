@@ -26,6 +26,7 @@ from prof import (
     select_cases,
     verify_enabled,
 )
+from utils import init_aclshmem
 
 tut = load_tutorial("reverse-a2a-norm-matmul-2")
 
@@ -43,6 +44,7 @@ def run_single_case(
     buffer_num,
 ):
     """Run one S/H/D case with N equal to D. Returns True on accuracy pass."""
+    local_rank = int(os.environ["LOCAL_RANK"])
     N = D
     comm_block_d = max(D, triton.next_power_of_2(D))
     peer_mem = None
@@ -51,12 +53,12 @@ def run_single_case(
         S_total = S * rank_size
         peer_mem_elems = 2 * max(rank_size - 1, 1) * S * H * D
         peer_mem = ash.aclshmem_create_tensor(
-            [peer_mem_elems], dtype=torch.bfloat16, device_id=rank
+            [peer_mem_elems], dtype=torch.bfloat16, device_id=local_rank
         )
         num_blocks_s = triton.cdiv(S, comm_block_s)
         signal_elements = num_blocks_s * rank_size * tut.SIG_STRIDE
         signal_mem = ash.aclshmem_create_tensor(
-            [signal_elements], dtype=torch.int32, device_id=rank
+            [signal_elements], dtype=torch.int32, device_id=local_rank
         )
 
         torch.manual_seed(2026)
@@ -153,7 +155,7 @@ def run_single_case(
             print(
                 "CONFIG "
                 f"engine=UDMA ranks={rank_size} S={S} H={H} D={D} N={N} "
-                f"ash_heap={ash_size_mb}MiB "
+                f"ash_heap={ash_size_mb}MB "
                 f"norm_weight=[{D}] linear_weight=[{N}, {2 * D}]",
                 flush=True,
             )
@@ -210,16 +212,7 @@ def main():
         ]
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = ash_size_mb * 1024 * 1024
-    attributes.ip_port = tut.G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, rank_size, ash_size_mb * 1024 * 1024, ash.OpEngineType.UDMA)
 
     try:
         cases = select_cases(cases)

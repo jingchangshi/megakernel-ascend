@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-# OMP_NUM_THREADS=1 ASH_MASTER_PORT=29681 torchrun --standalone --nproc_per_node=4 python/triton_dist/test/ascend/alltoallv-gmm-udma.py --mode=both --case=full
+# torchrun --standalone --nproc_per_node=4 python/triton_dist/test/ascend/alltoallv-gmm-udma.py --mode=both --case=full
 
 
 
@@ -15,9 +15,9 @@ from types import SimpleNamespace
 
 import shmem as ash
 import torch
-import torch.distributed as dist
 import torch_npu
-from triton.backends.ascend.driver import NPUUtils
+import torch.distributed as dist
+from triton.runtime import driver
 
 from prof import (
     ProfRecord,
@@ -267,7 +267,7 @@ def main():
     cases = select_cases(read_test_cases())
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
     tut.require_udma_device(local_rank)
     dist.init_process_group("hccl")

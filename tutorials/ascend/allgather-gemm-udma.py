@@ -7,7 +7,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 import triton_dist.language as dl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend.algorithm import (
@@ -15,18 +15,8 @@ from triton_dist.language.extra.ascend.algorithm import (
 )
 
 import shmem as ash
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-g_ash_size = 8 * 1024 * 1024 * 1024
-g_malloc_size = 8 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 # ANSI color codes
 GREEN = "\033[92m"
@@ -126,7 +116,7 @@ def kernel_allgather_gemm(
                     tl.arange(0, COMM_BLOCK_SIZE_M)
                     + block_id_m * COMM_BLOCK_SIZE_M
                     + global_id_m * BLOCK_SIZE_M * pvalue
-                )
+                ).to(tl.int64)
                 comm_offs_k = (
                     tl.arange(0, COMM_BLOCK_SIZE_K) + block_id_k * COMM_BLOCK_SIZE_K
                 )
@@ -138,7 +128,7 @@ def kernel_allgather_gemm(
                     + rank * BLOCK_SIZE_M * pvalue
                     + block_id_m * COMM_BLOCK_SIZE_M
                     + tl.arange(0, COMM_BLOCK_SIZE_M)
-                )
+                ).to(tl.int64)
                 remote_ptrs = remote_ptr + (
                     peermem_comm_offs_m[:, None] * stride_am
                     + comm_offs_k[None, :] * stride_ak
@@ -174,7 +164,7 @@ def kernel_allgather_gemm(
                 buffer_id * buffer_row_size
                 + block_id_m * BLOCK_SIZE_M
                 + tl.arange(0, BLOCK_SIZE_M)
-            )
+            ).to(tl.int64)
             matmul_msk_am = matmul_offs_am[:, None] < (
                 buffer_id * buffer_row_size
                 + BLOCK_SIZE_M * rank_idx * pvalue
@@ -183,7 +173,9 @@ def kernel_allgather_gemm(
             offs_bn = block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
             msk_n = offs_bn[None, :] < N
             for block_id_k in range(num_k_blocks):
-                offs_k = tl.arange(0, BLOCK_SIZE_K) + block_id_k * BLOCK_SIZE_K
+                offs_k = (tl.arange(0, BLOCK_SIZE_K) + block_id_k * BLOCK_SIZE_K).to(
+                    tl.int64
+                )
                 a_ptrs = peer_mem_ptr + (
                     matmul_offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
                 )
@@ -205,7 +197,7 @@ def kernel_allgather_gemm(
                 + global_id_m * BLOCK_SIZE_M * pvalue
                 + (block_id_m % pvalue) * BLOCK_SIZE_M
                 + tl.arange(0, BLOCK_SIZE_M)
-            )
+            ).to(tl.int64)
             offs_cn = block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
             c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
             c_mask = (offs_cm[:, None] < M * (block_id_m // pvalue + 1)) & (
@@ -232,7 +224,7 @@ def allgather_gemm(
     """consume gemm"""
     M, K = A.shape
     _, N = B.shape
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     kernel_allgather_gemm[ncore, 1, 1](
         A,
         B,
@@ -318,23 +310,46 @@ def allgather_gemm_check_accuracy(C_golden, C_local, rank, rank_size, M, K, N):
         )
 
 
-def shmem_init(pe, world_size):
+def _peer_mem_elems(M, K, world_size):
+    """Return the fp16 peer staging elements one (M, N, K) case needs."""
+    return min(128, M) * 4 * world_size * 2 * max(K, min(256, K))
+
+
+def symmetric_memory_size(world_size, M, K) -> int:
+    """Return the aligned ACLSHMEM heap capacity one GEMM case needs."""
+    required = _peer_mem_elems(M, K, world_size) * 2
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def _ash_pool_bytes(required: int) -> int:
+    """Symmetric heap: ALLGATHER_GEMM_ASH_SIZE_GB override, else the requirement, page-aligned."""
+    override = os.environ.get("ALLGATHER_GEMM_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the ALLGATHER_GEMM_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
+
+def ash_pool_bytes(world_size, M, K) -> int:
+    """Symmetric heap: ALLGATHER_GEMM_ASH_SIZE_GB override, else the case requirement."""
+    return _ash_pool_bytes(symmetric_memory_size(world_size, M, K))
+
+
+def shmem_init(pe, world_size, pool_bytes):
     """Initialize SHMEM once."""
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.UDMA)
 
 
 def run_test_case(M, N, K, pe, world_size, dtype):
+    local_pe = int(os.environ["LOCAL_RANK"])
     buffer_num = 2
     BLOCK_SIZE_M = min(128, M)
     BLOCK_SIZE_N = min(256, N)
@@ -343,13 +358,11 @@ def run_test_case(M, N, K, pe, world_size, dtype):
     COMM_BLOCK_SIZE_K = BLOCK_SIZE_K
     pvalue = 4
     # Calculate peer_mem size based on world_size
-    peer_mem_size = (
-        BLOCK_SIZE_M * pvalue * world_size * buffer_num * max(K, BLOCK_SIZE_K)
-    )
+    peer_mem_size = _peer_mem_elems(M, K, world_size)
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
-        device_id=pe,
+        device_id=local_pe,
     )
 
     # Each rank creates its own local A and B tensors
@@ -382,16 +395,17 @@ def run_test_case(M, N, K, pe, world_size, dtype):
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     dtype = torch.float16
     world_size = dist.get_world_size()
     buffer_num = 2
     # Read test cases from CSV
-    shmem_init(local_pe, world_size)
-    ncore = NPUUtils().get_aicore_num()
     M, N, K = [4096, 4096, 4096]
-    run_test_case(M, N, K, local_pe, world_size, dtype)
+    shmem_init(pe, world_size, ash_pool_bytes(world_size, M, K))
+    ncore = driver.active.utils.get_aicore_num()
+    run_test_case(M, N, K, pe, world_size, dtype)
 
     _ = ash.aclshmem_finalize()
     if local_pe == 0:

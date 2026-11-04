@@ -19,22 +19,18 @@ import torch_npu
 import triton
 import triton.language as tl
 import triton_dist.language as dl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton_dist.language.extra import libshmem_device
 from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
-
-g_ash_size = int(os.environ.get("MOE_ASH_SIZE_GB", "4")) * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
 
-G_IP_PORT = _get_ash_ip_port()
 _DEFAULT_N_LIST = (
-    list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 8193))
+    list(range(2040, 2049))
+    + list(range(4088, 4097))
+    + list(range(8184, 8193))
+    + list(range(16376, 16385))
+    + list(range(32760, 32769))
 )
 N_LIST = [
     int(x)
@@ -43,13 +39,43 @@ N_LIST = [
     ).split(",")
     if x
 ]
-TOPK_LIST = [int(x) for x in os.environ.get("MOE_TOPK_LIST", "2,8").split(",") if x]
+TOPK_LIST = [int(x) for x in os.environ.get("MOE_TOPK_LIST", "8").split(",") if x]
 E_LIST = [int(x) for x in os.environ.get("MOE_NLE_LIST", "40,160").split(",") if x]
-ROUTE_MODES = [
-    x for x in os.environ.get("MOE_ROUTE_MODES", "random,hot").split(",") if x
-]
-HIDDEN_SIZE = int(os.environ.get("MOE_D", "1536"))
+ROUTE_MODES = [x for x in os.environ.get("MOE_ROUTE_MODES", "random").split(",") if x]
+HIDDEN_SIZE_LIST = [int(x) for x in os.environ.get("MOE_D", "1536").split(",") if x]
 SEED = int(os.environ.get("MOE_ROUTE_SEED", "2026"))
+
+
+def symmetric_memory_size() -> int:
+    """Return the aligned ACLSHMEM heap capacity the sweep needs.
+
+    The only symmetric allocation is the returned buffer: up to N * topk
+    rows (every routed copy of this rank's tokens) of `hidden` bf16
+    elements each.
+    """
+    rows = max(1, max(N_LIST) * max(TOPK_LIST))
+    required = rows * max(HIDDEN_SIZE_LIST) * 2
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def _ash_pool_size() -> int:
+    """Symmetric heap: MOE_ASH_SIZE_GB override, else the sweep requirement."""
+    override = os.environ.get("MOE_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size()
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the MOE_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
+
+g_ash_size = _ash_pool_size()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -122,6 +148,8 @@ def kernel_udma_combine_direct(
     COMM_BLOCK_D: tl.constexpr,
 ):
     """Send expert-major buckets directly to final returned offsets."""
+    # Widen row offsets before multiplying by D: large BF16 buffers can
+    # exceed the signed int32 element-offset range.
     actual_sub_vec_num = sub_vec_num()
     ncore = tl.num_programs(0) * actual_sub_vec_num // 2
     pid = tl.program_id(0) * actual_sub_vec_num // 2
@@ -134,14 +162,18 @@ def kernel_udma_combine_direct(
         for target_source in range(pid, R, ncore):
             if target_source != rank:
                 first_index = target_source * E
-                first_send_offset = tl.load(send_offsets_ptr + first_index)
-                first_recv_offset = tl.load(recv_offsets_ptr + first_index)
+                first_send_offset = tl.load(send_offsets_ptr + first_index).to(tl.int64)
+                first_recv_offset = tl.load(recv_offsets_ptr + first_index).to(tl.int64)
                 has_data = 0
                 for expert in range(E):
                     metadata_index = target_source * E + expert
                     count = tl.load(bucket_counts_ptr + metadata_index)
-                    send_offset = tl.load(send_offsets_ptr + metadata_index)
-                    recv_offset = tl.load(recv_offsets_ptr + metadata_index)
+                    send_offset = tl.load(send_offsets_ptr + metadata_index).to(
+                        tl.int64
+                    )
+                    recv_offset = tl.load(recv_offsets_ptr + metadata_index).to(
+                        tl.int64
+                    )
                     if count > 0:
                         first_send_offset = tl.where(
                             has_data == 0, send_offset, first_send_offset
@@ -178,8 +210,8 @@ def kernel_udma_combine_direct(
     for expert in range(E):
         metadata_index = rank * E + expert
         count = tl.load(bucket_counts_ptr + metadata_index)
-        send_offset = tl.load(send_offsets_ptr + metadata_index)
-        recv_offset = tl.load(recv_offsets_ptr + metadata_index)
+        send_offset = tl.load(send_offsets_ptr + metadata_index).to(tl.int64)
+        recv_offset = tl.load(recv_offsets_ptr + metadata_index).to(tl.int64)
         row_tiles = tl.cdiv(count, COMM_BLOCK_N)
         total_tasks = row_tiles * d_tiles
         if global_vec_id % 2 == 0:
@@ -219,7 +251,7 @@ def kernel_scatter_sum(
     block_groups_d = blocks_d // D_TILES_PER_PROGRAM
     block_n = pid // block_groups_d
     block_group_d = pid % block_groups_d
-    ns = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    ns = (block_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
     ds0 = (block_group_d * D_TILES_PER_PROGRAM) * BLOCK_D + tl.arange(0, BLOCK_D)
     ds1 = (block_group_d * D_TILES_PER_PROGRAM + 1) * BLOCK_D + tl.arange(0, BLOCK_D)
     nmask = ns < N
@@ -233,7 +265,7 @@ def kernel_scatter_sum(
             scatter_index_ptr + ns * TOPK + k,
             mask=nmask,
             other=0,
-        )
+        ).to(tl.int64)
         offs0 = idx[:, None] * D + ds0[None, :]
         offs1 = idx[:, None] * D + ds1[None, :]
         acc0 += tl.load(
@@ -285,7 +317,7 @@ def kernel_scatter_sum_tail(
     blocks_d = tl.cdiv(D - COL_START, BLOCK_D)
     block_n = pid // blocks_d
     block_d = pid % blocks_d
-    ns = ROW_START + block_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    ns = (ROW_START + block_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
     ds = COL_START + block_d * BLOCK_D + tl.arange(0, BLOCK_D)
     nmask = (ns < N) & (ns < row_end)
     dmask = ds < D
@@ -296,7 +328,7 @@ def kernel_scatter_sum_tail(
             scatter_index_ptr + ns * TOPK + k,
             mask=nmask,
             other=-1,
-        )
+        ).to(tl.int64)
         valid = nmask & (idx >= 0) & (idx < end_idx)
         safe_idx = tl.where(valid, idx, 0)
         offs = safe_idx[:, None] * D + ds[None, :]
@@ -382,7 +414,8 @@ def launch_udma_combine(
     comm_block_d,
 ):
     """Build direct metadata, exchange buckets, then scatter/sum."""
-    aicore_num = NPUUtils().get_aicore_num()
+    # Reuse the driver's utility instance instead of constructing NPUUtils.
+    aicore_num = driver.active.utils.get_aicore_num()
     # The public Combine inputs contain this rank's local send/receive splits,
     # not every remote rank's destination prefixes.  Recover the global split
     # matrix and derive all direct-address metadata inside the timed recipe.
@@ -399,7 +432,7 @@ def launch_udma_combine(
         E=experts,
         META_SIZE=triton.next_power_of_2(num_buckets),
     )
-    # shmem_device_udma documents a 256 MiB maximum per put request.  Use the
+    # shmem_device_udma documents a 256 MB maximum per put request.  Use the
     # largest whole-row chunk that stays within that limit for this D.
     udma_chunk_rows = max(1, (256 * 1024 * 1024) // (send.shape[1] * 2))
     kernel_udma_combine_direct[aicore_num, 1, 1](
@@ -541,33 +574,27 @@ def verify_all_ranks(expected, actual, rank, world_size):
 
 
 def init_shmem(rank, world_size):
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise RuntimeError(f"set_conf_store_tls failed: {ret}")
-    attr = ash.InitAttr()
-    attr.my_rank = rank
-    attr.n_ranks = world_size
-    attr.local_mem_size = g_ash_size
-    attr.ip_port = G_IP_PORT
-    attr.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attr)
-    if ret != 0:
-        raise RuntimeError(f"aclshmem_init failed: {ret}")
+    init_aclshmem(rank, world_size, g_ash_size, ash.OpEngineType.UDMA)
 
 
 def run(case_executor=None, *, case_selector=None, verify=True):
-    """Run cases with optional execution, selection, and verification policies."""
+    """Run cases, optionally delegating timing and selection to the perf script.
+
+    Standalone calls run all cases with verification enabled.
+    """
     rank = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
     init_shmem(rank, world_size)
     comm_block_n = int(os.environ.get("MOE_COMM_BLOCK_N", "64"))
     comm_block_d = int(os.environ.get("MOE_COMM_BLOCK_D", "128"))
     cases = [
-        (mode, n, topk, experts)
+        (mode, n, topk, experts, hidden_size)
         for mode in ROUTE_MODES
         for n in N_LIST
         for topk in TOPK_LIST
         for experts in E_LIST
+        for hidden_size in HIDDEN_SIZE_LIST
         if topk <= world_size * experts
     ]
     if case_selector is not None:
@@ -575,14 +602,14 @@ def run(case_executor=None, *, case_selector=None, verify=True):
     if rank == 0:
         print(
             f"{BOLD}[START]{RESET} common-input UDMA Combine: "
-            f"{len(cases)} cases, R={world_size}, D={HIDDEN_SIZE}, "
+            f"{len(cases)} cases, R={world_size}, hidden_sizes={HIDDEN_SIZE_LIST}, "
             f"mode={'perf' if case_executor else 'correctness'}, "
             f"candidate=direct_bucket_exchange_with_timed_metadata",
             flush=True,
         )
 
     try:
-        for case_id, (mode, n, topk, experts) in enumerate(cases):
+        for case_id, (mode, n, topk, experts, hidden_size) in enumerate(cases):
             dist.barrier()
             splits_cpu, splits, recv_splits, scatter_index = make_metadata(
                 n, topk, experts, rank, world_size, mode, SEED
@@ -609,15 +636,16 @@ def run(case_executor=None, *, case_selector=None, verify=True):
             # Use one deterministic stream across adjacent N values so the
             # boundary sweep changes shape, not shape and data together.
             torch.manual_seed(SEED + rank)
-            send = torch.randn((send_rows, HIDDEN_SIZE), dtype=torch.bfloat16).npu()
-            output = torch.empty((n, HIDDEN_SIZE), dtype=torch.bfloat16).npu()
+            send = torch.randn((send_rows, hidden_size), dtype=torch.bfloat16).npu()
+            output = torch.empty((n, hidden_size), dtype=torch.bfloat16).npu()
+            dist.barrier()
             peer_mem = ash.aclshmem_create_tensor(
-                [max_returned * HIDDEN_SIZE],
+                [max_returned * hidden_size],
                 dtype=torch.bfloat16,
-                device_id=rank,
+                device_id=local_pe,
             )
             # UDMA writes land directly in the final rank-major returned buffer.
-            returned = peer_mem[: end_idx * HIDDEN_SIZE].view(end_idx, HIDDEN_SIZE)
+            returned = peer_mem[: end_idx * hidden_size].view(end_idx, hidden_size)
             peer_mem.fill_(float("nan"))
             returned.fill_(float("nan"))
             output.fill_(float("nan"))
@@ -632,7 +660,7 @@ def run(case_executor=None, *, case_selector=None, verify=True):
                 )
                 print(
                     f"\nCase {case_id + 1}/{len(cases)}: mode={mode}, "
-                    f"N={n}, K={topk}, E={experts}, D={HIDDEN_SIZE}, "
+                    f"N={n}, K={topk}, E={experts}, D={hidden_size}, "
                     f"max_bucket={max_bucket}, "
                     f"{timing_boundary}",
                     flush=True,
@@ -675,7 +703,7 @@ def run(case_executor=None, *, case_selector=None, verify=True):
             case_info = {
                 "route": mode,
                 "n": n,
-                "d": HIDDEN_SIZE,
+                "d": hidden_size,
                 "topk": topk,
                 "local_experts": experts,
                 "ranks": world_size,
@@ -696,7 +724,7 @@ def run(case_executor=None, *, case_selector=None, verify=True):
             dist.barrier()
             if verify and not verify_all_ranks(golden, output, rank, world_size):
                 raise AssertionError(
-                    f"Combine failed: mode={mode}, N={n}, K={topk}, E={experts}"
+                    f"Combine failed: mode={mode}, N={n}, D={hidden_size}, K={topk}, E={experts}"
                 )
             torch.npu.synchronize()
             dist.barrier()
@@ -715,8 +743,9 @@ def run(case_executor=None, *, case_selector=None, verify=True):
 
 if __name__ == "__main__":
     local_rank = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_rank)
-    dist.init_process_group(backend="hccl", rank=local_rank)
+    dist.init_process_group(backend="hccl", rank=pe)
     print(f"[INFO] rank {local_rank}/{dist.get_world_size()} initialized", flush=True)
     dist.barrier()
     run()

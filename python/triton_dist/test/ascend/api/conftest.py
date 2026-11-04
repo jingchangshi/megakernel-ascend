@@ -1,11 +1,18 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import os
+import sys
 import traceback
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+# tutorials/ascend/utils.py (the shared aclshmem bootstrap) lives outside the
+# package tree; put it on sys.path so `from utils import init_aclshmem`
+# resolves for the api tests. Spawned workers inherit sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tutorials" / "ascend"))
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "dist: mark distributed Ascend tests")

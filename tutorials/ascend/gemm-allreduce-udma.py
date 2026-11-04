@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend.algorithm import (
@@ -23,17 +23,29 @@ from triton_dist.language.extra.ascend.algorithm import (
 )
 
 import shmem as ash
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-g_ash_size = 8 * 1024 * 1024 * 1024
+
+def _ash_pool_bytes(required: int) -> int:
+    """Symmetric heap: GEMM_ALLREDUCE_ASH_SIZE_GB override, else the requirement, page-aligned."""
+    override = os.environ.get("GEMM_ALLREDUCE_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the GEMM_ALLREDUCE_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
 MAX_UDMA_PUT_BYTES = 256 * 1024 * 1024
 BITWISE_COMPARE_CHUNK_BYTES = 64 * 1024 * 1024
 HYBRID_RSAG_MAX_K = 4096
 HYBRID_RSAG_MIN_OUTPUT_BYTES = 2 * 1024 * 1024
-G_IP_PORT = (
-    f"tcp://{os.environ.get('ASH_MASTER_ADDR', '127.0.0.1')}:"
-    f"{os.environ.get('ASH_MASTER_PORT', '8666')}"
-)
-
 # ANSI color codes
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -552,7 +564,7 @@ def gemm_allreduce(
     assert C.dtype == torch.bfloat16
     M, K = A.shape
     _, N = B.shape
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     kernel = (
         kernel_gemm_allreduce_owner_rsag
         if use_owner_rsag(M, K, N)
@@ -965,7 +977,7 @@ def peer_memory_size(M, K, N, world_size, ncore, config):
     transfer_bytes = transfer_tiles * block_m * block_n * 2
     if transfer_bytes > MAX_UDMA_PUT_BYTES:
         raise ValueError(
-            f"{collective_name(M, K, N)} transfer exceeds the 256 MiB "
+            f"{collective_name(M, K, N)} transfer exceeds the 256 MB "
             f"UDMA putmem limit: {transfer_bytes} bytes"
         )
     return total_tiles * block_m * block_n * world_size
@@ -989,20 +1001,9 @@ def check_accuracy(C_golden, C, rank, world_size, M, K, N):
         )
 
 
-def shmem_init(pe, world_size):
+def shmem_init(pe, world_size, pool_bytes):
     """Initialize SHMEM once."""
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.UDMA)
 
 
 def run_test_distributed():
@@ -1010,12 +1011,14 @@ def run_test_distributed():
     pe = dist.get_rank()
     world_size = dist.get_world_size()
     local_pe = int(os.environ["LOCAL_RANK"])
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     # Fixed configuration for the 4096 x 4096 x 4096 BF16 example.
     config = (128, 256, 256, 128, 128, 32)
     block_m, block_n, block_k, reduce_m, reduce_n, pvalue = config
     peer_mem_size = peer_memory_size(M, K, N, world_size, ncore, config)
-    shmem_init(pe, world_size)
+    # The bf16 peer arena sized above is the only symmetric allocation.
+    pool_bytes = _ash_pool_bytes(peer_mem_size * 2)
+    shmem_init(pe, world_size, pool_bytes)
     peer_mem = None
     try:
         peer_mem = ash.aclshmem_create_tensor(

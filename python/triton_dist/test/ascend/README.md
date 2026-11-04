@@ -57,7 +57,7 @@ Runner behavior:
 
 Communication addresses and ports:
 
-- The runner assigns separate `ASH_MASTER_PORT` and `G_IP_PORT` values per script, starting at port 31007 and incrementing by 7.
+- The runner assigns a fresh `ASH_MASTER_PORT` per script, starting at port 31007 and incrementing by 7.
 - Direct launches use each script's address and port defaults. Scripts that use shmem also support `ASH_MASTER_ADDR`.
 - The runner does not set `HCCL_NPU_SOCKET_PORT_RANGE`.
 

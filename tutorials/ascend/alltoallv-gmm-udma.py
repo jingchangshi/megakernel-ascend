@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 # Run from the repository root (two Ascend950 devices):
-# OMP_NUM_THREADS=1 ASH_MASTER_PORT=29681 torchrun --standalone --nproc_per_node=2 tutorials/ascend/alltoallv-gmm-udma.py
+# OMP_NUM_THREADS=1 torchrun --standalone --nproc_per_node=2 tutorials/ascend/alltoallv-gmm-udma.py
 
 """Fused AllToAllV-GMM using Ascend950 UDMA communication.
 
@@ -20,6 +20,8 @@ import warnings
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
+
 warnings.filterwarnings("ignore")
 
 import torch
@@ -27,7 +29,7 @@ import torch.distributed as dist
 import torch_npu
 import triton
 import triton.language as tl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 import triton_dist
 import triton_dist.language as dl
@@ -35,11 +37,6 @@ from triton_dist.language.extra.ascend import libaclshmem_device
 from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d
 
 import shmem as ash
-
-
-# ACLSHMEM hands out symmetric memory in 2 MiB pages and needs head-room for allocator metadata; every capacity calculation uses these two constants.
-SHMEM_PAGE_SIZE = 2 * 1024 * 1024
-SHMEM_ALLOCATOR_MARGIN = 64 * 1024 * 1024
 
 
 # Ascend 950 UDMA uses uint64 notify/wait slots. Eight elements preserve one 64-byte cache line per source rank and avoid signal false sharing.
@@ -89,12 +86,16 @@ def symmetric_memory_size(
 ) -> int:
     """Return aligned ACLSHMEM capacity for all symmetric allocations."""
     dtype_bytes = torch.tensor([], dtype=torch.float16).element_size()
-    required_bytes = (
-        buffer_count * world_size * m * k * dtype_bytes
-        + extra_bytes
-        + SHMEM_ALLOCATOR_MARGIN
-    )
-    return ((required_bytes + SHMEM_PAGE_SIZE - 1) // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+    required_bytes = buffer_count * world_size * m * k * dtype_bytes + extra_bytes
+    pool_bytes = (
+        (required_bytes + SHMEM_PAGE_SIZE - 1) // SHMEM_PAGE_SIZE
+    ) * SHMEM_PAGE_SIZE
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the swept cases"
+        )
+    return pool_bytes
 
 
 ROUTE_SEED = 20260828
@@ -410,8 +411,14 @@ def _alltoallv_gmm_single_kernel(
         accumulator = tl.zeros((block_m, block_n), dtype=tl.float32)
         for k_tile in range(tl.cdiv(k, block_k)):
             k_offsets = k_tile * block_k + tl.arange(0, block_k)
-            lhs_ptrs = ready_grouped_input + (group_start + rows[:, None]) * k + k_offsets[None, :]
-            rhs_ptrs = weights + expert * k * n + k_offsets[:, None] * n + columns[None, :]
+            lhs_ptrs = (
+                ready_grouped_input
+                + (group_start + rows[:, None]).to(tl.int64) * k
+                + k_offsets[None, :]
+            )
+            rhs_ptrs = (
+                weights + expert * k * n + k_offsets[:, None] * n + columns[None, :]
+            )
             lhs = tl.load(
                 lhs_ptrs,
                 mask=(rows[:, None] < group_end - group_start) & (k_offsets[None, :] < k),
@@ -424,7 +431,7 @@ def _alltoallv_gmm_single_kernel(
             )
             accumulator += tl.dot(lhs, rhs)
         tl.store(
-            output + (group_start + rows[:, None]) * n + columns[None, :],
+            output + (group_start + rows[:, None]).to(tl.int64) * n + columns[None, :],
             accumulator.to(output.dtype.element_ty),
             mask=(rows[:, None] < group_end - group_start) & (columns[None, :] < n),
         )
@@ -492,8 +499,8 @@ def _build_dispatch_routes(host_token_counts, rank, world_size, experts_per_rank
         host_token_counts, rank, world_size, experts_per_rank
     )
     return DispatchRoutes(
-        torch.tensor(source, dtype=torch.int32).npu(),
-        torch.tensor(direct, dtype=torch.int32).npu(),
+        torch.tensor(source, dtype=torch.int64).npu(),
+        torch.tensor(direct, dtype=torch.int64).npu(),
         host_token_counts[rank].to(dtype=torch.int32).npu(),
     )
 
@@ -605,28 +612,16 @@ def _prepare_dispatch(args, sample, rank, world_size, tiles):
 
 def shmem_init(local_rank, rank, world_size, max_elements):
     """Initialize SHMEM and allocate the reusable input/signal buffers once."""
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("aclshmem set_conf_store_tls failed")
     signal_elements = world_size * SIGNAL_STRIDE
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = symmetric_memory_size(
+    local_mem_size = symmetric_memory_size(
         1, max_elements, 1, extra_bytes=signal_elements * 8
     )
-    address = os.environ.get("ASH_MASTER_ADDR") or os.environ.get(
-        "MASTER_ADDR", "127.0.0.1"
-    )
-    port = os.environ.get("ASH_MASTER_PORT", "28980")
-    attributes.ip_port = f"tcp://{address}:{port}"
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
     if rank == 0:
         print(
-            f"SHMEM_INIT_ONCE bytes={attributes.local_mem_size} input_buffer_elements={max_elements}",
+            f"SHMEM_INIT_ONCE bytes={local_mem_size} input_buffer_elements={max_elements}",
             flush=True,
         )
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
     input_buffer = None
     try:
         input_buffer = ash.aclshmem_create_tensor(
@@ -686,7 +681,7 @@ def run():
     m, k, n = case
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
     require_udma_device(local_rank)
     dist.init_process_group("hccl")

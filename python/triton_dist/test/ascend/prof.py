@@ -43,7 +43,6 @@ import random
 from pathlib import Path
 
 import torch
-import torch_npu
 import torch.distributed as dist
 import sys
 
@@ -58,6 +57,10 @@ RESET = "\033[0m"
 
 _TUTORIAL_DIR = Path(__file__).resolve().parents[4] / "tutorials" / "ascend"
 _KERNEL_DIR = Path(__file__).resolve().parents[2] / "kernels" / "ascend"
+# tutorials/ascend/utils.py holds the shared aclshmem bootstrap; tutorial
+# scripts import it by plain name (their directory is sys.path[0] under
+# torchrun). Make that plain-name import work for tests and by-path loads too.
+sys.path.insert(0, str(_TUTORIAL_DIR))
 MODE = "both"
 CASE = "full"
 

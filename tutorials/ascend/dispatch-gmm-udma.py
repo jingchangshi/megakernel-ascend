@@ -50,8 +50,9 @@ import triton
 import triton.language as tl
 import triton_dist.language as dl
 import triton.language.extra.cann.extension as al
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton_dist.language.extra import libshmem_device as sh
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, init_aclshmem
 
 # JIT globals must be explicit constexpr objects (including Triton 3.6).
 # Host allocation uses .value; signal slots contain INT32 words, payloads BF16.
@@ -294,6 +295,7 @@ def kernel_dispatch_gmm_fused(
     WIDE: tl.constexpr = (
         R * ROUTES * K > SIGNED_INT32_MAX or R * ROUTES * N > SIGNED_INT32_MAX
     )
+    WEIGHTS_WIDE: tl.constexpr = E * N * K > SIGNED_INT32_MAX
     sub = al.sub_vec_id()
     with al.scope(core_mode="vector"):
         epoch = tl.load(epoch_state)
@@ -325,6 +327,8 @@ def kernel_dispatch_gmm_fused(
                         ):
                             rows = begin + tl.arange(0, PACK_BLOCK_ROWS)
                             tokens = tl.load(inverse + start + rows, rows < count, 0)
+                            if WIDE:
+                                tokens = tokens.to(tl.int64)
                             for kt in range(tl.cdiv(K, PACK_K)):
                                 cols = kt * PACK_K + tl.arange(0, PACK_K)
                                 mask = (rows[:, None] < count) & (cols[None, :] < K)
@@ -495,6 +499,8 @@ def kernel_dispatch_gmm_fused(
                         (wave + 1) * WAVE if (wave + 1) * WAVE < E else E,
                     ):
                         expert += tl.where(tl.load(tile_offsets + index) <= mt, 1, 0)
+                    if WEIGHTS_WIDE:
+                        expert = expert.to(tl.int64)
                     start = tl.load(expert_offsets + expert)
                     count = tl.load(expert_offsets + expert + 1) - start
                     if WIDE:
@@ -548,12 +554,12 @@ class DispatchGmmWorkspace:
         self.m, self.k, self.n = m, k, n
         self.top_k, self.experts = top_k, experts_per_rank
         self.device = torch.device("npu", torch.npu.current_device())
-        self.cores = NPUUtils().get_aicore_num()
+        self.cores = driver.active.utils.get_aicore_num()
         if not 1 <= self.ranks < self.cores:
             raise ValueError(
                 "insufficient Cube cores for fused producer/sender ownership"
             )
-        if NPUUtils().get_aivector_core_num() != 2 * self.cores:
+        if driver.active.utils.get_aivector_core_num() != 2 * self.cores:
             raise ValueError("overlapped restore requires two Vector subcores per Cube")
         self.wave = fused_wave_experts(self.ranks, self.experts, m * top_k * k * 2)
         self.closed = False
@@ -919,33 +925,20 @@ def run_test_distributed(cases, iterations=1, *, case_executor=None, verify=True
     # One heap for the whole sweep; each workspace releases its own symmetric tensors.
     # Per rank: worst-case receive payload, peer count rows and signal slots.
     # m/k/top_k/experts are local generator variables from each selected shape.
-    heap_margin_bytes = 64 * 1024 * 1024
     heap_alignment_bytes = 2 * 1024 * 1024
-    required = (
-        max(
-            ranks * m * top_k * k * BF16_ELEMENT_BYTES.value
-            + ranks * ranks * experts * COUNT_ELEMENT_BYTES.value
-            + (ranks * experts + ranks) * SIGNAL_SLOT_BYTES
-            for _, (m, k, n, top_k, experts) in selected
-        )
-        + heap_margin_bytes
+    required = max(
+        ranks * m * top_k * k * BF16_ELEMENT_BYTES.value
+        + ranks * ranks * experts * COUNT_ELEMENT_BYTES.value
+        + (ranks * experts + ranks) * SIGNAL_SLOT_BYTES
+        for _, (m, k, n, top_k, experts) in selected
     )
     heap_size = triton.cdiv(required, heap_alignment_bytes) * heap_alignment_bytes
-    attributes = ash.InitAttr()
-    attributes.my_rank, attributes.n_ranks = rank, ranks
-    attributes.local_mem_size = heap_size
-    attributes.ip_port = os.environ.get(
-        "G_IP_PORT",
-        f"tcp://{os.environ.get('ASH_MASTER_ADDR', '127.0.0.1')}:{os.environ.get('ASH_MASTER_PORT', '8666')}",
-    )
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("SHMEM TLS configuration failed")
-    status = ash.aclshmem_init(attributes)
-    if status != 0:
-        raise RuntimeError(
-            f"SHMEM UDMA initialization failed: rank={rank}, ret={status}"
+    if heap_size > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {heap_size / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the swept shapes"
         )
+    init_aclshmem(rank, ranks, heap_size, ash.OpEngineType.UDMA)
     try:
         for index, shape in selected:
             m, k, n, top_k, experts = shape

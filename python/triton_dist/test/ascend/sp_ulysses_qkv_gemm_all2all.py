@@ -15,7 +15,7 @@ for one custom shape (batch size one). K is independent of Q/K/V head counts.
 One program per AI Core.
 Core count must be divisible by ranks and at most 64 (producer wait bitset).
 Partial final waves are masked; staging reserves a full region for each wave.
-ULYSSES_SHMEM_BYTES sets the symmetric heap (default 8 GiB).
+ULYSSES_SHMEM_BYTES sets the symmetric heap (default 8 GB).
 --dtype selects bf16 (default) or fp16 for both golden and kernel.
 Both case modes print mean/geomean of per-shape golden/kernel speedups at the end.
 
@@ -25,25 +25,33 @@ Signal reset and device/rank synchronization are outside both event windows.
 No IR dumps, compilation logs or per-invocation progress are generated.
 """
 
+import shmem as ash
+import torch
+import torch.distributed as dist
+from prof import (
+    distributed_max_times,
+    load_kernel,
+    perf_enabled,
+    prof,
+    prof_report,
+    run_options,
+    select_cases,
+    verify_enabled,
+)
 import argparse
 import gc
 import os
 import statistics
 import warnings
 
+from utils import init_aclshmem
+
 warnings.filterwarnings("ignore", message=r"No device id is provided via .*", category=UserWarning)
 warnings.filterwarnings("ignore", message=r"triton\.language\.extra\.cann\.extension\.(atan2|isfinited) is deprecated.*", category=FutureWarning)
 
-import shmem as ash
-import torch
-import torch.distributed as dist
-import torch_npu  # noqa: F401
-from prof import (
-    distributed_max_times, load_kernel, perf_enabled, prof, prof_report,
-    run_options, select_cases, verify_enabled,
-)
-
 kernel = load_kernel("sp_ulysses_qkv_gemm_all2all")
+
+
 HEAD_DIM = kernel.HEAD_DIM
 QKV_GROUPS = 3
 SHMEM_BYTES = int(os.environ.get("ULYSSES_SHMEM_BYTES", 8 * 1024**3))
@@ -181,16 +189,7 @@ def main():
                  if args.seq_len is not None else select_cases(make_cases(world_size)))
         for seq_len, hidden_dim, out_features, head_dim, gqa in cases:
             kernel.workspace_sizes(world_size, seq_len, hidden_dim, head_dim, out_features, gqa)
-        if ash.set_conf_store_tls(False, '') != 0:
-            raise RuntimeError('set_conf_store_tls failed')
-        attributes = ash.InitAttr()
-        attributes.my_rank, attributes.n_ranks = rank, world_size
-        attributes.local_mem_size = SHMEM_BYTES
-        address = os.environ.get('ASH_MASTER_ADDR', os.environ.get('MASTER_ADDR', '127.0.0.1'))
-        attributes.ip_port = f"tcp://{address}:{os.environ.get('ASH_MASTER_PORT', '8666')}"
-        attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-        if ash.aclshmem_init(attributes) != 0:
-            raise RuntimeError('aclshmem_init failed')
+        init_aclshmem(rank, world_size, SHMEM_BYTES, ash.OpEngineType.UDMA)
         initialized = True
         dist.barrier()
         torch.manual_seed(42 + rank)

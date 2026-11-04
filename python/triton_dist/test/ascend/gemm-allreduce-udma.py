@@ -21,7 +21,6 @@ from pathlib import Path
 import shmem as ash
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401
 from prof import (
     load_tutorial,
     prof,
@@ -30,7 +29,7 @@ from prof import (
     select_cases,
     verify_enabled,
 )
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 
 tut = load_tutorial("gemm-allreduce-udma")
 
@@ -186,10 +185,10 @@ def _adjust_owner_rsag_configuration(M, K, N, v_core, tuned_configs):
         OWNER_RSAG_PIPELINE_MIN_K <= K <= OWNER_RSAG_MAX_K
         and output_bytes >= tut.HYBRID_RSAG_MIN_OUTPUT_BYTES
     ):
-        # For sub-32 MiB, high-K outputs, retain about four batches so the
+        # For sub-32 MB, high-K outputs, retain about four batches so the
         # asynchronous RS put for batch b can overlap GEMM batch b+1.  This
         # yields p=1/2/4 for the measured 56-512 tile range instead of the
-        # discontinuous p=1/2 fallback immediately below 32 MiB.
+        # discontinuous p=1/2 fallback immediately below 32 MB.
         pvalue = max(
             1,
             math.ceil(total_tiles / (OWNER_RSAG_PIPELINE_TARGET_BATCHES * v_core)),
@@ -283,7 +282,7 @@ def main():
     pe = dist.get_rank()
     world_size = dist.get_world_size()
     local_pe = int(os.environ["LOCAL_RANK"])
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     test_cases = read_test_cases(Path(__file__).with_name("allgather-gemm-case.csv"))
     tuned_configs = read_tuned_configs(
         Path(__file__).with_name("gemm-allreduce-udma-config.csv")
@@ -295,7 +294,14 @@ def main():
             flush=True,
         )
 
-    tut.shmem_init(pe, world_size)
+    # The bf16 peer arena is the only symmetric allocation; size the heap for
+    # the worst (case, tuned config) pair the sweep runs.
+    max_required = 0
+    for M, K, N in selected_cases:
+        config = adjust_configuration(M, K, N, ncore, tuned_configs)
+        required = tut.peer_memory_size(M, K, N, world_size, ncore, config) * 2
+        max_required = max(max_required, required)
+    tut.shmem_init(pe, world_size, tut._ash_pool_bytes(max_required))
     try:
         for M, K, N in selected_cases:
             run_test_case(M, K, N, pe, world_size, local_pe, ncore, tuned_configs)

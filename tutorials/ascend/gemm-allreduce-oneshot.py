@@ -14,18 +14,25 @@ from triton_dist.language.extra.ascend.algorithm import (
     gemm_swizzle2d,
 )
 from triton.language.extra.cann.extension import sub_vec_id
-
-g_ash_size = 1024 * 1024 * 1024
-g_malloc_size = 8 * 1024 * 1024
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
 
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
+def _ash_pool_bytes(required: int) -> int:
+    """Symmetric heap: GEMM_ALLREDUCE_ASH_SIZE_GB override, else the requirement, page-aligned."""
+    override = os.environ.get("GEMM_ALLREDUCE_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the GEMM_ALLREDUCE_ASH_SIZE_GB override"
+        )
+    return pool_bytes
 
-
-G_IP_PORT = _get_ash_ip_port()
 
 # ANSI color codes
 GREEN = "\033[92m"
@@ -278,28 +285,21 @@ def run_test_distributed():
     pvalue = 4
     ncore = 20
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
-
-    # Calculate peer_mem size based on world_size (supports any number of ranks)
+    # The fp32 peer staging below is the only symmetric allocation; size the
+    # heap from it, page-aligned.
     peer_mem_size = (
         BLOCK_SIZE_M * pvalue * ncore * buffer_num * BLOCK_SIZE_N * world_size
     )
+    pool_bytes = _ash_pool_bytes(peer_mem_size * 4)
+
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.MTE)
+
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=torch.float32,
-        device_id=pe,
+        device_id=local_pe,
     )
     C = torch.zeros([M, N], dtype=torch.float32).npu()
 
@@ -365,8 +365,9 @@ def run_test_distributed():
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     dtype, M, N, K = [torch.float16, 4096, 4096, 4096]
     world_size = dist.get_world_size()
 

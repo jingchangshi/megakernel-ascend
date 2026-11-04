@@ -84,8 +84,9 @@ def _make_case_executor(speedups, median_speedups):
 def main():
     tutorial = load_tutorial("moe-combine-udma")
     local_rank = int(os.environ["LOCAL_RANK"])
+    rank = int(os.environ["RANK"])
     torch.npu.set_device(local_rank)
-    dist.init_process_group(backend="hccl", rank=local_rank)
+    dist.init_process_group(backend="hccl", rank=rank)
     print(f"[INFO] rank {local_rank}/{dist.get_world_size()} initialized", flush=True)
     dist.barrier()
     if local_rank == 0 and perf_enabled():

@@ -7,18 +7,29 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d_Nz
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-g_ash_size = 1024 * 1024 * 1024 * 8
-g_malloc_size = 8 * 1024 * 1024
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-G_IP_PORT = _get_ash_ip_port()
+
+def _ash_pool_bytes(required: int) -> int:
+    """Symmetric heap: GEMM_REDUCE_SCATTER_ASH_SIZE_GB override, else the requirement, page-aligned."""
+    override = os.environ.get("GEMM_REDUCE_SCATTER_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the GEMM_REDUCE_SCATTER_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
 # ANSI color codes
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -198,7 +209,7 @@ def gemm_reduce_scatter(
     """consume gemm"""
     M, K = A.shape
     _, N = B.shape
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     kernel_gemm_reduce_scatter[ncore, 1, 1](
         A,
         B,
@@ -237,35 +248,31 @@ def run_test_distributed():
     BLOCK_SIZE_K = 256
     pvalue=2
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
-    dist.barrier()
+    # Two symmetric arenas -- the UDMA receive staging and the local C tile
+    # store -- each hold one fp16 tile per (m, n) loop; size the heap from
+    # both, page-aligned.
     m_per_rank = M // world_size
     num_loops_m = ((m_per_rank + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M) * world_size
     num_loops_n = (N + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
     total_loops = num_loops_m * num_loops_n
+    arena_elements = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
+    pool_bytes = _ash_pool_bytes(2 * arena_elements * dtype.itemsize)
+
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.UDMA)
+    dist.barrier()
     recv_mem_size = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
     recv_mem = ash.aclshmem_create_tensor(
         [recv_mem_size],
         dtype=dtype,
-        device_id=pe,
+        device_id=local_pe,
     )
     C_local_size = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
     C_local = ash.aclshmem_create_tensor(
         [C_local_size],
         dtype=dtype,
-        device_id=pe,
+        device_id=local_pe,
     )
     A_local = torch.randn([M, K], dtype=dtype).npu().contiguous()*2-1
     B_local = torch.randn([K, N], dtype=dtype).npu().contiguous()*2-1
@@ -331,8 +338,9 @@ def run_test_distributed():
     _ = ash.aclshmem_finalize()
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     dtype, M, N, K = [torch.float16, 4096, 4096, 4096]
     world_size = dist.get_world_size()
     print(f"[INFO] Rank {local_pe} of {world_size} initialized")

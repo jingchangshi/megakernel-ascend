@@ -17,6 +17,7 @@ fact; whether a particular 950 software stack carries it over URMA must be
 established from target-machine build/runtime/profiler evidence.
 """
 
+import math
 import os
 import random
 import torch
@@ -26,28 +27,23 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 from triton_dist.language.extra import libshmem_device
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-g_ash_size = int(os.environ.get("MOE_ASH_SIZE_GB", "4")) * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 
-# Shape sweep: N (tokens) x topk x num_local_experts; D fixed; ep_size = world_size.
+# Shape sweep: N (tokens) x topk x num_local_experts x hidden_size; ep_size = world_size.
 _DEFAULT_N_LIST = (
-    list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 8193))
+    list(range(2040, 2049))
+    + list(range(4088, 4097))
+    + list(range(8184, 8193))
+    + list(range(16376, 16385))
+    + list(range(32760, 32769))
 )
 N_LIST = [
     int(x)
@@ -56,19 +52,57 @@ N_LIST = [
     ).split(",")
     if x
 ]
-TOPK_LIST = [int(x) for x in os.environ.get("MOE_TOPK_LIST", "2,8").split(",") if x]
+TOPK_LIST = [int(x) for x in os.environ.get("MOE_TOPK_LIST", "8").split(",") if x]
 NUM_LOCAL_EXPERTS_LIST = [
     int(x) for x in os.environ.get("MOE_NLE_LIST", "40,160").split(",") if x
 ]
 ROUTE_MODES = [
     x.strip()
-    for x in os.environ.get("MOE_ROUTE_MODES", "random,hot").split(",")
+    for x in os.environ.get("MOE_ROUTE_MODES", "random").split(",")
     if x.strip()
 ]
-HIDDEN_SIZE = int(os.environ.get("MOE_D", "1536"))
+HIDDEN_SIZE_LIST = [int(x) for x in os.environ.get("MOE_D", "1536").split(",") if x]
 ROUTE_SEED = int(os.environ.get("MOE_ROUTE_SEED", "2026"))
 PACK_BLOCK_N = int(os.environ.get("MOE_PACK_BLOCK_N", "16"))
 PACK_BLOCK_D_CONFIG = os.environ.get("MOE_PACK_BLOCK_D", "auto").strip().lower()
+
+
+def symmetric_memory_size(ep_size: int) -> int:
+    """Return the aligned ACLSHMEM heap capacity the sweep needs.
+
+    The receive workspace holds, per source rank, the tokens this rank
+    receives from it.  Under the default uniform-random routing the
+    per-source count is binomial with mean N * topk / ep_size; mean plus six
+    sigma covers the maximum over all ep_size**2 (dest, source) pairs.
+    Adversarial routings ("hot", "skewed") exceed that by design -- size
+    those runs with the MOE_ASH_SIZE_GB override.
+    """
+    tokens = max(N_LIST) * max(TOPK_LIST)
+    mean = tokens / ep_size
+    sigma = math.sqrt(max(1.0, mean * (1.0 - 1.0 / ep_size)))
+    per_source = math.ceil(mean + 6.0 * sigma) + 1
+    # bf16 output_base plus one int64 recv_offsets entry per expert.
+    output_bytes = ep_size * per_source * max(HIDDEN_SIZE_LIST) * 2
+    recv_offsets_bytes = max(NUM_LOCAL_EXPERTS_LIST) * ep_size * 8
+    required = output_bytes + recv_offsets_bytes
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def ash_pool_bytes(ep_size: int) -> int:
+    """Symmetric heap: MOE_ASH_SIZE_GB override, else the sweep requirement."""
+    override = os.environ.get("MOE_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size(ep_size)
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the MOE_ASH_SIZE_GB override"
+        )
+    return pool_bytes
 STRATEGY_OVERRIDE = os.environ.get("MOE_DISPATCH_STRATEGY", "auto").strip().lower()
 WAVE_REMOTE_BYTES_THRESHOLD = 256 * 1024 * 1024
 WAVE_FIRST_NUM = 1
@@ -100,8 +134,6 @@ def _resolve_pack_block_d(config, hidden_size):
         )
     return block_d
 
-
-PACK_BLOCK_D = _resolve_pack_block_d(PACK_BLOCK_D_CONFIG, HIDDEN_SIZE)
 
 if PACK_BLOCK_N <= 0 or PACK_BLOCK_N & (PACK_BLOCK_N - 1):
     raise ValueError(
@@ -532,9 +564,16 @@ def kernel_udma_dispatch_direct(
                         target_rank,
                     )
     # Keep remote-PE producer cores off the local copy critical path.
-    self_worker_count = ncore - RANK_SIZE + 1
-    self_worker_id = tl.where(pid == rank, 0, pid - RANK_SIZE + 1)
-    is_self_worker = (pid == rank) | (pid >= RANK_SIZE)
+    # Sparse idle-core ownership requires all peer IDs to fit.
+    # Otherwise all cores copy disjoint local stripes after sending.
+    if RANK_SIZE <= ncore:
+        self_worker_count = ncore - RANK_SIZE + 1
+        self_worker_id = tl.where(pid == rank, 0, pid - RANK_SIZE + 1)
+        is_self_worker = (pid == rank) | (pid >= RANK_SIZE)
+    else:
+        self_worker_count = ncore
+        self_worker_id = pid
+        is_self_worker = True
     d_tiles = tl.cdiv(D, COMM_BLOCK_D)
     for expert in range(E):
         metadata_index = rank * E + expert
@@ -644,9 +683,16 @@ def kernel_dispatch_self_copy(
     ncore = tl.num_programs(0) * actual_sub_vec_num // 2
     pid = tl.program_id(0) * actual_sub_vec_num // 2
     global_vec_id = pid * actual_sub_vec_num + sub_vec_id()
-    self_worker_count = ncore - RANK_SIZE + 1
-    self_worker_id = tl.where(pid == rank, 0, pid - RANK_SIZE + 1)
-    is_self_worker = (pid == rank) | (pid >= RANK_SIZE)
+    # Sparse idle-core ownership requires all peer IDs to fit.
+    # Otherwise all cores copy disjoint local stripes after sending.
+    if RANK_SIZE <= ncore:
+        self_worker_count = ncore - RANK_SIZE + 1
+        self_worker_id = tl.where(pid == rank, 0, pid - RANK_SIZE + 1)
+        is_self_worker = (pid == rank) | (pid >= RANK_SIZE)
+    else:
+        self_worker_count = ncore
+        self_worker_id = pid
+        is_self_worker = True
     d_tiles = tl.cdiv(D, COMM_BLOCK_D)
     for expert in range(E):
         metadata_index = rank * E + expert
@@ -704,17 +750,18 @@ def launch_udma_dispatch(
     D_dim = dispatched_input.shape[1]
     R = rank_size
     E = num_local_experts
-    # shmem_device_udma documents a 256 MiB maximum per put request.  Use the
+    # shmem_device_udma documents a 256 MB maximum per put request.  Use the
     # largest whole-row chunk that stays within that limit for this D.
     udma_chunk_rows = max(1, (256 * 1024 * 1024) // (D_dim * 2))
 
-    aicore_num = NPUUtils().get_aicore_num()
+    # Reuse the driver's utility instance to avoid repeated TA 3.6 cache lookups.
+    aicore_num = driver.active.utils.get_aicore_num()
     pack_block_n = PACK_BLOCK_N
     # Larger D tiles reduce repeated scatter-index/address work.  The default
     # auto policy keeps common hidden sizes in one tile where practical and
     # caps BLOCK_D at 2048; fixed power-of-two overrides remain available for
     # targeted measurements.
-    pack_block_d = PACK_BLOCK_D
+    pack_block_d = _resolve_pack_block_d(PACK_BLOCK_D_CONFIG, D_dim)
     token_num = mlp_input.shape[0]
     topk = scatter_index.shape[1]
     d_blocks = triton.cdiv(D_dim, pack_block_d)
@@ -821,13 +868,14 @@ def launch_wave_dispatch(
     main_stream = torch.npu.current_stream()
     pack_stream = ctx["pack_stream"]
     comm_stream = ctx["comm_stream"]
+    pack_block_d = _resolve_pack_block_d(PACK_BLOCK_D_CONFIG, mlp_input.shape[1])
     pack_workers = 8
     heavy_workers = 128
     helper_groups = (heavy_workers - pack_workers) // pack_workers
     pack_grid = (
         rank_size * experts + helper_groups,
         pack_workers,
-        triton.cdiv(mlp_input.shape[1], PACK_BLOCK_D),
+        triton.cdiv(mlp_input.shape[1], pack_block_d),
     )
     row_bytes = mlp_input.shape[1] * mlp_input.element_size()
     tier8_max_rows = max(1, (16 * 1024 * 1024) // row_bytes)
@@ -858,7 +906,7 @@ def launch_wave_dispatch(
                 TIER32_MAX_ROWS=tier32_max_rows,
                 TIER64_MAX_ROWS=tier64_max_rows,
                 BLOCK_N=PACK_BLOCK_N,
-                BLOCK_D=PACK_BLOCK_D,
+                BLOCK_D=pack_block_d,
             )
             ctx["pack_ready"][wave].record(pack_stream)
 
@@ -884,7 +932,7 @@ def launch_wave_dispatch(
         ctx["comm_done"].record(comm_stream)
 
     main_stream.wait_event(ctx["pack_ready"][1])
-    kernel_dispatch_self_copy[(NPUUtils().get_aicore_num(),)](
+    kernel_dispatch_self_copy[(driver.active.utils.get_aicore_num(),)](
         packed,
         output_base,
         splits,
@@ -898,7 +946,7 @@ def launch_wave_dispatch(
         COMM_BLOCK_D=comm_block_d,
     )
     main_stream.wait_event(ctx["comm_done"])
-    kernel_udma_dispatch_sync[(NPUUtils().get_aicore_num(),)]()
+    kernel_udma_dispatch_sync[(driver.active.utils.get_aicore_num(),)]()
 
 
 def generate_random_exp_indices(token_num, total_num_experts, topk, drop_ratio=0.0):
@@ -1039,7 +1087,7 @@ def udma_dispatch_recipe(
         META_SIZE=triton.next_power_of_2(num_buckets),
         SELECT_HEAVY_BUCKET=strategy == "wave",
     )
-    kernel_exchange_dispatch_metadata[NPUUtils().get_aicore_num(), 1, 1](
+    kernel_exchange_dispatch_metadata[driver.active.utils.get_aicore_num(), 1, 1](
         publish_recv_offsets,
         recv_offsets,
         rank,
@@ -1083,18 +1131,7 @@ def udma_dispatch_recipe(
 
 def _init_aclshmem(rank, world_size):
     """Initialize ACL symmetric shared memory environment."""
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(rank, world_size, ash_pool_bytes(world_size), ash.OpEngineType.UDMA)
 
 
 def _make_data(
@@ -1184,13 +1221,13 @@ def _verify_across_ranks(golden, candidate, pe, world_size, rtol=1e-3, atol=1e-3
 def run_test_distributed(case_executor=None, *, case_selector=None, verify=True):
     """Run the correctness sweep, optionally delegating A/B execution.
 
-    ``case_executor`` is the narrow interface used by ``perf/``.  It receives
+    ``case_executor`` is the narrow interface used by ``python/triton_dist/test/ascend/``.  It receives
     the golden and candidate recipes plus case metadata, and returns the final
     golden output.  Benchmark policy and timing therefore stay out of this
     formal operator file.
 
     ``case_selector`` optionally filters the complete case list; ``verify``
-    controls output comparison. Standalone tutorials retain full verification.
+    controls output comparison. Standalone calls retain full verification.
 
     Architecture mirrors NVIDIA test_ep_ll_a2a:
       _make_data -> torch_moe_a2a_dispatch (golden) -> moe_a2a_dispatch_inline_offsets_consumer_local_bypass (candidate) -> verify.
@@ -1198,26 +1235,28 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
     global INVERSE_WAVE_CONTEXT
 
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
     ep_size = world_size
     ep_group = None  # default group == world
 
     _init_aclshmem(pe, world_size)
 
-    # Build the Cartesian sweep of (route_mode, N, topk, E)
+    # Build the Cartesian sweep of (route_mode, N, topk, E, hidden_size)
     test_cases = []
     for route_mode in ROUTE_MODES:
         for n_val in N_LIST:
             for topk in TOPK_LIST:
                 for e_val in NUM_LOCAL_EXPERTS_LIST:
-                    test_cases.append((route_mode, n_val, topk, e_val))
+                    for hidden_size in HIDDEN_SIZE_LIST:
+                        test_cases.append((route_mode, n_val, topk, e_val, hidden_size))
     if case_selector is not None:
         test_cases = case_selector(test_cases)
     total_cases = len(test_cases)
     if pe == 0:
         print(
             f"{BOLD}[START]{RESET} MoE A2A dispatch sweep ({total_cases} cases) on "
-            f"world_size={world_size}, D={HIDDEN_SIZE}, dtype=bfloat16, route_modes={ROUTE_MODES}, "
+            f"world_size={world_size}, hidden_sizes={HIDDEN_SIZE_LIST}, dtype=bfloat16, route_modes={ROUTE_MODES}, "
             f"mode={'perf' if case_executor else 'correctness'}, "
             "transport=UDMA, candidate=production_auto_direct",
             flush=True,
@@ -1225,14 +1264,15 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
 
     COMM_BLOCK_N = int(os.environ.get("MOE_COMM_BLOCK_N", "64"))
     COMM_BLOCK_D = int(os.environ.get("MOE_COMM_BLOCK_D", "256"))
-    for case_idx, (route_mode, N, topk, E) in enumerate(test_cases):
+    for case_idx, (route_mode, N, topk, E, hidden_size) in enumerate(test_cases):
         dist.barrier()
         num_experts = ep_size * E
+        pack_block_d = _resolve_pack_block_d(PACK_BLOCK_D_CONFIG, hidden_size)
 
         if pe == 0:
             print(
                 f"\n{BOLD}Case {case_idx + 1}/{total_cases}:{RESET} N={N}, topk={topk}, "
-                f"E={E}, D={HIDDEN_SIZE}, ep={ep_size}, route={route_mode}, "
+                f"E={E}, D={hidden_size}, ep={ep_size}, route={route_mode}, "
                 f"transport=UDMA",
                 flush=True,
             )
@@ -1247,7 +1287,7 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
         random.seed(case_seed)
         torch.manual_seed(case_seed)
         mlp_input, routing, _ = _make_data(
-            N, HIDDEN_SIZE, num_experts, topk, pe, route_mode, dtype
+            N, hidden_size, num_experts, topk, pe, route_mode, dtype
         )
         mlp_input = mlp_input.npu()
 
@@ -1281,13 +1321,14 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
         # Only capacity workspaces are prepared outside timing.  Every offset
         # is rebuilt from the public local splits inside the candidate recipe.
         send_offsets = torch.empty(num_experts, dtype=torch.int64, device=splits.device)
+        dist.barrier()
         recv_offsets = ash.aclshmem_create_tensor(
-            [num_experts], dtype=torch.int64, device_id=pe
+            [num_experts], dtype=torch.int64, device_id=local_pe
         )
         publish_recv_offsets = torch.empty_like(send_offsets)
         strategy = select_dispatch_strategy(
             N,
-            HIDDEN_SIZE,
+            hidden_size,
             topk,
             mlp_input.element_size(),
             ep_size,
@@ -1312,12 +1353,12 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
                 f"  symmetric_output_rows={ep_size * peer_capacity}, "
                 f"pack_block_n={PACK_BLOCK_N}, "
                 f"pack_block_d_config={PACK_BLOCK_D_CONFIG}, "
-                f"pack_block_d_effective={PACK_BLOCK_D}, "
+                f"pack_block_d_effective={pack_block_d}, "
                 "pack_mode=no_drop_auto, exchange_mode=direct, "
                 f"strategy={strategy}, "
                 f"{timing_boundary}"
                 f"selector_remote_mib="
-                f"{N * topk * HIDDEN_SIZE * 2 * (ep_size - 1) / ep_size / 2**20:.1f}, "
+                f"{N * topk * hidden_size * 2 * (ep_size - 1) / ep_size / 2**20:.1f}, "
                 f"selector_threshold_mib={WAVE_REMOTE_BYTES_THRESHOLD / 2**20:.0f}, "
                 f"comm_block_n={COMM_BLOCK_N}, comm_block_d={COMM_BLOCK_D}",
                 flush=True,
@@ -1343,14 +1384,15 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
 
         # ---- 4. Candidate storage and recipe ----
         total_recv = int(a2a_splits.sum().item())
+        dist.barrier()
         output_base = ash.aclshmem_create_tensor(
-            [ep_size * peer_capacity * HIDDEN_SIZE],
+            [ep_size * peer_capacity * hidden_size],
             dtype=dtype,
-            device_id=pe,
+            device_id=local_pe,
         )
-        out = output_base[: total_recv * HIDDEN_SIZE].view(total_recv, HIDDEN_SIZE)
+        out = output_base[: total_recv * hidden_size].view(total_recv, hidden_size)
         dispatched_input = torch.empty(
-            (end_idx - start_idx, HIDDEN_SIZE),
+            (end_idx - start_idx, hidden_size),
             dtype=dtype,
             device=mlp_input.device,
         )
@@ -1402,11 +1444,11 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
                 strategy,
             )
 
-        # ---- 5. Execute once for correctness, or delegate timing to perf/ ----
+        # ---- 5. Execute once for correctness, or delegate timing to python/triton_dist/test/ascend/ ----
         case_info = {
             "route": route_mode,
             "n": N,
-            "d": HIDDEN_SIZE,
+            "d": hidden_size,
             "topk": topk,
             "local_experts": E,
             "ranks": world_size,
@@ -1439,7 +1481,7 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
         if not all_passed_flag:
             _ = ash.aclshmem_finialize()
             raise AssertionError(
-                f"Sweep failed at case: route={route_mode}, N={N}, topk={topk}, E={E}"
+                f"Sweep failed at case: route={route_mode}, N={N}, D={hidden_size}, topk={topk}, E={E}"
             )
 
     _ = ash.aclshmem_finialize()
@@ -1452,8 +1494,9 @@ def run_test_distributed(case_executor=None, *, case_selector=None, verify=True)
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     world_size = dist.get_world_size()
 
     print(f"[INFO] Rank {local_pe} of {world_size} initialized")

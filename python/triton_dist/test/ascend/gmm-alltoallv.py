@@ -19,7 +19,6 @@ from pathlib import Path
 import shmem as ash
 import torch
 import torch.distributed as dist
-import torch_npu
 from prof import (
     load_tutorial,
     perf_enabled,
@@ -29,8 +28,10 @@ from prof import (
     select_cases,
     verify_enabled,
 )
+from utils import init_aclshmem
 
 tut = load_tutorial("gmm-alltoallv")
+
 
 CASE_CSV = Path(__file__).resolve().with_name("gmm-alltoallv-case.csv")
 
@@ -78,20 +79,11 @@ def main() -> int:
     # product can exceed the device even when every case fits comfortably.
     heap_case = max(cases, key=lambda case: case[0] * case[2])
 
-    address = os.environ.get("ASH_MASTER_ADDR", "") or os.environ.get("MASTER_ADDR", "127.0.0.1")
-    port = os.environ.get("ASH_MASTER_PORT", "28980")
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("aclshmem set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
     # One symmetric heap holds every sampled shape; each case allocates its own
     # output buffer inside it and frees it again.
-    attributes.local_mem_size = tut.symmetric_memory_size(world_size, heap_case[0], heap_case[2])
-    attributes.ip_port = f"tcp://{address}:{port}"
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
+    local_mem_size = tut.symmetric_memory_size(world_size, heap_case[0], heap_case[2])
     if rank == 0:
-        print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={attributes.local_mem_size}", flush=True)
+        print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={local_mem_size}", flush=True)
         print(
             f"GMM_ALLTOALLV_CASES mode=mte cases={len(cases)} "
             f"route={route_mode} sparse={int(sparse)} "
@@ -99,8 +91,7 @@ def main() -> int:
             f"timing={'event_timing' if perf_enabled() else 'off'}",
             flush=True,
         )
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.MTE)
 
     failures: list[str] = []
     skipped: list[str] = []

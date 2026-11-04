@@ -13,24 +13,13 @@ this script re-uses its kernel and golden functions and only adds event timing:
 import os
 
 import torch
-import torch_npu
 import shmem as ash
 import torch.distributed as dist
 
 from prof import run_options, verify_enabled, load_tutorial, prof, prof_report
+from utils import init_aclshmem
 
 tut = load_tutorial("gemm-reduce-scatter-udma")
-
-g_ash_size = 8 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 
 def main():
@@ -40,39 +29,33 @@ def main():
     BLOCK_SIZE_K = 256
     pvalue=2
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
-
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
-
-    dist.barrier()
 
     m_per_rank = M // world_size
     num_loops_m = ((m_per_rank + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M) * world_size
     num_loops_n = (N + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
     total_loops = num_loops_m * num_loops_n
+    # Two fp16 staging tensors (recv + C local); the heap is sized at init.
+    staging_bytes = 2 * total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N * dtype.itemsize
+
+    init_aclshmem(
+        pe, world_size, tut._ash_pool_bytes(staging_bytes), ash.OpEngineType.UDMA
+    )
+
+    dist.barrier()
 
     recv_mem_size = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
     recv_mem = ash.aclshmem_create_tensor(
         [recv_mem_size],
         dtype=dtype,
-        device_id=pe,
+        device_id=local_pe,
     )
     C_local_size = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
     C_local = ash.aclshmem_create_tensor(
         [C_local_size],
         dtype=dtype,
-        device_id=pe,
+        device_id=local_pe,
     )
     A_local = torch.randn([M, K], dtype=dtype).npu().contiguous()*2-1
     B_local = torch.randn([K, N], dtype=dtype).npu().contiguous()*2-1
@@ -135,8 +118,9 @@ def main():
 if __name__ == "__main__":
     run_options()
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
 
     print(f"[INFO] Rank {local_pe} of {dist.get_world_size()} initialized")
     dist.barrier()

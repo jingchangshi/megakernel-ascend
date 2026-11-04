@@ -18,21 +18,12 @@ import triton
 import triton.language as tl
 import triton_dist.language as dl
 import triton_dist.tune
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d_Nz
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-g_ash_size = 8 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -265,7 +256,7 @@ def allgather_gemm(
     """consume gemm"""
     M, K = A.shape
     _, N = B.shape
-    ncore = NPUUtils().get_aicore_num()
+    ncore = driver.active.utils.get_aicore_num()
     kernel_allgather_gemm[ncore, 1, 1](
         A,
         B,
@@ -421,20 +412,9 @@ def allgather_gemm_check_accuracy(C_golden, C_local, rank, rank_size, M, K, N):
         )
 
 
-def shmem_init(pe, world_size):
+def shmem_init(pe, world_size, pool_bytes):
     """Initialize SHMEM once."""
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.UDMA)
 
 
 def _peer_mem_elems(config, world_size, K):
@@ -447,6 +427,35 @@ def _peer_mem_elems(config, world_size, K):
     )
 
 
+def symmetric_memory_size(world_size, int_k_max) -> int:
+    """Return the aligned ACLSHMEM heap capacity the tuned cases need.
+
+    The fp16 peer staging is worst-cased over every candidate config.
+    """
+    peer_elems = max(
+        _peer_mem_elems(config, world_size, int_k_max) for config in TUNE_CONFIG_SPACE
+    )
+    required = peer_elems * 2
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def ash_pool_bytes(world_size, int_k_max) -> int:
+    """Symmetric heap: ALLGATHER_GEMM_ASH_SIZE_GB override, else the requirement."""
+    override = os.environ.get("ALLGATHER_GEMM_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size(world_size, int_k_max)
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the ALLGATHER_GEMM_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
+
 def run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest):
     peer_mem_size = max(
         _peer_mem_elems(config, world_size, K) for config in TUNE_CONFIG_SPACE
@@ -454,7 +463,7 @@ def run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest):
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
-        device_id=pe,
+        device_id=local_pe,
     )
 
     # Each rank creates its own local A and B tensors
@@ -501,6 +510,7 @@ def run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest):
 
 def run_test_distributed():
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
     process_group = dist.new_group(ranks=list(range(world_size)))
     dtype = torch.float16
@@ -511,7 +521,8 @@ def run_test_distributed():
     )
     manifest = []
 
-    shmem_init(pe, world_size)
+    k_max = max(K for _, _, K in test_cases)
+    shmem_init(pe, world_size, ash_pool_bytes(world_size, k_max))
     if pe == 0:
         print(
             f"{BOLD}[START]{RESET} Autotune allgather-gemm UDMA "
@@ -538,8 +549,9 @@ def run_test_distributed():
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     world_size = dist.get_world_size()
     print(f"[INFO] Rank {local_pe} of {world_size} initialized")
     dist.barrier()

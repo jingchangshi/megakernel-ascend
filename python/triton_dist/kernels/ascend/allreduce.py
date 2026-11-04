@@ -221,7 +221,7 @@ class AllReduceContext:
         algorithm: "auto", "oneshot", or "twoshot". Auto selects oneshot below
             256 KiB and twoshot otherwise. Forced oneshot does not split a
             transfer into chunks: each put must be at most UDMA_MAX_BYTES
-            (256 MiB).
+            (256 MB).
     """
 
     def __init__(

@@ -23,19 +23,11 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 import triton_dist.language as dl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton_dist.language.extra import libshmem_device
-
-g_ash_size = 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
 
-G_IP_PORT = _get_ash_ip_port()
 COMM_BLOCK_S = 112
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -117,6 +109,41 @@ def workspace_sizes(
         buffer_num * rank_size * _signal_groups(heads_per_rank) * SIGNAL_SLOT_STRIDE
     )
     return peer_elements, signal_elements, buffer_num
+
+
+def symmetric_memory_size(rank_size, s_values, h_values) -> int:
+    """Return the aligned ACLSHMEM heap capacity the sweep needs.
+
+    The peer staging holds every rank's q/k/v payload for one case and the
+    int32 signal arena one slot-stride row per (S block, rank); both are
+    worst-cased over the sweep via workspace_sizes().
+    """
+    peer_bytes = signal_bytes = 0
+    for s_value, h_value in ((s, h) for s in s_values for h in h_values):
+        peer_elems, signal_elems, _ = workspace_sizes(
+            s_value, h_value * rank_size, rank_size
+        )
+        peer_bytes = max(peer_bytes, peer_elems * 2)
+        signal_bytes = max(signal_bytes, signal_elems * 4)
+    required = peer_bytes + signal_bytes
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def ash_pool_bytes(rank_size, s_values, h_values) -> int:
+    """Symmetric heap: QKV_ASH_SIZE_GB override, else the sweep requirement."""
+    override = os.environ.get("QKV_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size(rank_size, s_values, h_values)
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the QKV_ASH_SIZE_GB override"
+        )
+    return pool_bytes
 
 
 @triton.jit
@@ -797,7 +824,7 @@ def qkv_fuse_a2a(
     if q_out.stride() != k_out.stride() or q_out.stride() != v_out.stride():
         raise ValueError("q_out, k_out, and v_out must have identical strides")
 
-    vec_num = NPUUtils().get_aivector_core_num()
+    vec_num = driver.active.utils.get_aivector_core_num()
     producer_cores, consumer_cores = _aiv_role_counts(vec_num)
     s_wave = 4 if rank_size <= 6 else (2 if rank_size < 24 else 1)
     group_size = _head_group_size(heads_per_rank)
@@ -858,7 +885,7 @@ def run_hccl_benchmark():
     rank = dist.get_rank()
     rank_size = dist.get_world_size()
     if rank == 0:
-        total_aiv_cores = NPUUtils().get_aivector_core_num()
+        total_aiv_cores = driver.active.utils.get_aivector_core_num()
         producer_cores, consumer_cores = _aiv_role_counts(total_aiv_cores)
         print(
             "CONFIG "
@@ -882,18 +909,10 @@ def run_hccl_benchmark():
         int(value)
         for value in os.environ.get("QKV_BENCH_H", "1,2,3,4,5,6,7").split(",")
     ]
+    pool_bytes = ash_pool_bytes(rank_size, sequence_lengths, local_heads)
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, rank_size, pool_bytes, ash.OpEngineType.MTE)
 
     try:
         for sequence_length in sequence_lengths:
@@ -925,10 +944,10 @@ def run_hccl_benchmark():
                     sequence_length, n_head, rank_size
                 )
                 peer_mem = ash.aclshmem_create_tensor(
-                    [peer_elements], dtype=q.dtype, device_id=rank
+                    [peer_elements], dtype=q.dtype, device_id=local_rank
                 )
                 signal_mem = ash.aclshmem_create_tensor(
-                    [signal_elements], dtype=torch.int32, device_id=rank
+                    [signal_elements], dtype=torch.int32, device_id=local_rank
                 )
                 peer_mem.zero_()
 

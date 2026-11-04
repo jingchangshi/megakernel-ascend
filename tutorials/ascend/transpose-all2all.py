@@ -9,18 +9,9 @@ import triton
 import triton.language as tl
 import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-g_ash_size = 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -36,6 +27,43 @@ S_RANGES = list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 
 H_LIST = [1, 2, 3, 4, 5, 6, 7]
 HEAD_DIM = 128
 DSP_SIZE = 8
+COMM_BLOCK_S = 128
+COMM_BLOCK_D = 128
+
+
+def symmetric_memory_size(world_size) -> int:
+    """Return the aligned ACLSHMEM heap capacity the sweep needs.
+
+    The peer staging holds one COMM_BLOCK_S x D chunk per (remote head,
+    S block) and the int32 signal arena one slot-stride entry per
+    (S block, rank, D block, head); both scale with the swept S and H.
+    """
+    s_max, h_max = max(S_RANGES), max(H_LIST)
+    buffer_num = -(-s_max // COMM_BLOCK_S)
+    num_blocks_d = -(-HEAD_DIM // COMM_BLOCK_D)
+    peer_bytes = COMM_BLOCK_S * h_max * world_size * HEAD_DIM * buffer_num * 2
+    signal_bytes = (
+        buffer_num * world_size * num_blocks_d * h_max * SIGNAL_SLOT_STRIDE * 4
+    )
+    required = peer_bytes + signal_bytes
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def ash_pool_bytes(world_size) -> int:
+    """Symmetric heap: A2A_ASH_SIZE_GB override, else the sweep requirement."""
+    override = os.environ.get("A2A_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size(world_size)
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the A2A_ASH_SIZE_GB override"
+        )
+    return pool_bytes
 
 
 def torch_transpose_a2a(tensor, dsp_size, group=None):
@@ -223,7 +251,7 @@ def hccl_transpose_a2a_kernel_launcher(
     # The simplified kernel assumes one D tile covers the whole head dimension.
     assert D == COMM_BLOCK_D, f"D={D} must equal COMM_BLOCK_D={COMM_BLOCK_D}"
 
-    vec_num = NPUUtils().get_aivector_core_num()
+    vec_num = driver.active.utils.get_aivector_core_num()
 
     kernel_hccl_transpose_a2a[vec_num, 1, 1](
         A,
@@ -250,21 +278,11 @@ def hccl_transpose_a2a_kernel_launcher(
 
 def run_test_distributed():
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
 
     # Initialize ACL symmetric shared memory environment
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(pe, world_size, ash_pool_bytes(world_size), ash.OpEngineType.MTE)
 
     # Build test cases: S_RANGES x H_LIST (27 x 7 = 189 cases)
     test_cases = []
@@ -294,8 +312,6 @@ def run_test_distributed():
             n_head = H * world_size
             D = HEAD_DIM
 
-            COMM_BLOCK_S = 128
-            COMM_BLOCK_D = 128
             num_blocks_s = (S + COMM_BLOCK_S - 1) // COMM_BLOCK_S
             num_blocks_d = (D + COMM_BLOCK_D - 1) // COMM_BLOCK_D
             buffer_num = num_blocks_s
@@ -305,12 +321,12 @@ def run_test_distributed():
             peer_mem = ash.aclshmem_create_tensor(
                 [peer_mem_size],
                 dtype=dtype,
-                device_id=pe,
+                device_id=local_pe,
             )
             signal_mem = ash.aclshmem_create_tensor(
                 [buffer_num * world_size * num_blocks_d * H * SIGNAL_SLOT_STRIDE],
                 dtype=torch.int32,
-                device_id=pe,
+                device_id=local_pe,
             )
 
             # Create input/output tensors with seeded data
@@ -377,8 +393,9 @@ def run_test_distributed():
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     world_size = dist.get_world_size()
 
     dist.barrier()

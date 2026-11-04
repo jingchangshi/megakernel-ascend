@@ -1,6 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import math
 import os
 import torch
 import torch_npu
@@ -9,22 +8,37 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 from triton_dist.language.extra import libshmem_device
-from triton.backends.ascend.driver import NPUUtils
-from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
+from triton.runtime import driver
+from triton.language.extra.cann.extension import sync_block_all
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-# Symmetric memory pool (per rank).  The largest case (S=131072, H=16) needs a
-# 2GiB symmetric C; reserve an 8GiB pool out of the 96GiB HBM to avoid
-# fragmentation.
-g_ash_size = 8 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
+# Symmetric memory pool (per rank).  The only symmetric allocation is the
+# output C, which scales with world_size * S * H * D, so the pool is
+# computed from the largest swept case; A2A_ASH_SIZE_GB overrides it.
 
 
-G_IP_PORT = _get_ash_ip_port()
+def symmetric_memory_size(world_size: int, s_values, h_values) -> int:
+    """Return the aligned ACLSHMEM heap capacity the swept cases need."""
+    required = world_size * max(s_values) * max(h_values) * HEAD_DIM * 2
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def ash_pool_bytes(world_size: int, s_values, h_values) -> int:
+    """Symmetric heap: A2A_ASH_SIZE_GB override, else the sweep requirement."""
+    override = os.environ.get("A2A_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size(world_size, s_values, h_values)
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the A2A_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -34,8 +48,8 @@ BOLD = "\033[1m"
 HEAD_DIM = 128
 COMM_BLOCK_D = 128
 
-# Case set: S/H are unioned and fully cross-producted (45 S values x 10 H
-# values = 450 cases, so the matrix has no holes).
+# Case set: S/H are unioned and fully cross-producted (36 S values x 10 H
+# values = 360 cases, so the matrix has no holes).
 TEST_S = list(range(2040, 2049)) + list(range(4088, 4097)) + list(range(8184, 8193))
 TEST_H = [1, 2, 3, 4, 5, 6, 7]
 PERF_S = (
@@ -48,7 +62,6 @@ SWEEP_CASES = [(s, h) for s in SWEEP_S for h in SWEEP_H]
 
 # ---- Tiered scheduling knobs (cannbot #12/#14: parameters are picked per
 # (S,H) region, can be overridden by env, and were frozen after measurement) ----
-A2A_UDMA_CORES = int(os.environ.get("A2A_UDMA_CORES", "0"))  # 0 = auto
 A2A_UDMA_BLOCK_S = int(os.environ.get("A2A_UDMA_BLOCK_S", "0"))  # 0 = auto(128)
 A2A_UDMA_HGROUP = int(os.environ.get("A2A_UDMA_HGROUP", "0"))  # 0 = auto(1)
 A2A_UDMA_PUT_CHUNK = int(
@@ -89,10 +102,11 @@ def kernel_hccl_transpose_a2a_put(
 ):
     """Put-based fused Transpose-All2All (v3).
 
-    Proven-primitive design for this stack: putmem push + barrier_all +
-    quiet.  (getmem-pull and putmem_signal variants both corrupt data on
-    this machine — only the put+barrier+local-consume skeleton of the
-    original 0x kernel passed 360/360.)
+    Proven-primitive design for this stack: putmem push + fence +
+    intra-launch block sync + quiet.  (getmem-pull and putmem_signal
+    variants both corrupt data on this machine — only the
+    put+sync+local-consume skeleton of the original 0x kernel passed
+    360/360.)
 
     The OUTPUT C lives in symmetric memory, so putmem writes the remote
     PE's C directly — the entire consumer pass of the original kernel is
@@ -107,92 +121,94 @@ def kernel_hccl_transpose_a2a_put(
             putmem needs one contiguous payload per target).
 
     Phases:
-        1a (even sub-vec lanes): gather remote-target slices A -> staging.
-        1b (odd sub-vec lanes):  self slice A -> C[self rows] direct copy,
-            overlapping 1a.
-        2:  fence + barrier_all — staging writes of all local cores (and
-            all PEs) visible before any putmem reads them.
-        3:  dedicated even lanes (pid < rank_size) putmem staging[t] ->
-            target t's C[my rows]; quiet() then blocks until every put has
-            landed, so kernel completion implies C is fully written on
-            every PE.  No trailing barrier, single staging buffer: the next
-            launch runs on the same stream and cannot start before this
-            kernel (and therefore quiet) completes.
+        1:  all lanes pack one unified task space: remote-target slices
+            A -> staging, the self slice A -> C[self rows] direct copy,
+            interleaved so no lane idles on self only.
+        2:  fence + sync_block_all — staging writes of all local cores
+            visible before any putmem reads them.  staging is regular
+            GM, so no cross-PE barrier is needed.
+        3:  even lanes (one physical core per target stripe) putmem
+            staging[t] -> target t's C[my rows]; quiet() then blocks until
+            every put has landed, so kernel completion implies C is fully
+            written on every PE.  No trailing barrier, single staging
+            buffer: the next launch runs on the same stream and cannot
+            start before this kernel (and therefore quiet) completes.
     """
     vec_num_per_aicore = 2
-    actual_sub_vec_num = sub_vec_num()
-    physical_ncores = tl.num_programs(axis=0) * actual_sub_vec_num // vec_num_per_aicore
-    physical_pid = tl.program_id(axis=0) * actual_sub_vec_num // vec_num_per_aicore
-    global_vec_id = physical_pid * actual_sub_vec_num + sub_vec_id()
-    vector_ncores = tl.num_programs(axis=0) * actual_sub_vec_num
+    physical_ncores = tl.num_programs(axis=0) // vec_num_per_aicore
+    physical_pid = tl.program_id(axis=0) // vec_num_per_aicore
+    global_vec_id = tl.program_id(axis=0)
+    vector_ncores = tl.num_programs(axis=0)
     sub_id = global_vec_id % vec_num_per_aicore
 
     num_blocks = tl.cdiv(S, COMM_BLOCK_S)
     head_groups = tl.cdiv(H, HEADS_PER_GROUP)
+    S = S.to(tl.int64)
+    D = D.to(tl.int64)
     row_stride = H * D
     slot_elements = S * H * D
     num_put_chunks = tl.cdiv(slot_elements, PUT_CHUNK_ELEMS)
 
-    if True:
-        # ---- Phase 1: pack all targets, striped over ALL vector lanes --
-        # Remote-target slices go to staging slots (contiguous payload for
-        # putmem); the self slice goes straight into C[rank rows] — a local
-        # copy that needs no fence, no barrier, no UDMA.  Using the full
-        # 64-lane vec space (both sub-vec lanes) balances pack and self in
-        # one task space instead of idling half the lanes on self only.
-        pack_tasks = rank_size * num_blocks * head_groups
-        for task_idx in range(global_vec_id, pack_tasks, vector_ncores):
-            head_group = task_idx % head_groups
-            rank_block_idx = task_idx // head_groups
-            block_id = rank_block_idx % num_blocks
-            target_rank = rank_block_idx // num_blocks
+    # ---- Phase 1: pack all targets, striped over ALL vector lanes ----
+    # Remote-target slices go to staging slots (contiguous payload for
+    # putmem); the self slice goes straight into C[rank rows] — a local
+    # copy that needs no fence, no barrier, no UDMA.  Using the full
+    # lane space balances pack and self in one task space instead of
+    # idling half the lanes on self only.
+    pack_tasks = rank_size * num_blocks * head_groups
+    for task_idx in range(global_vec_id, pack_tasks, vector_ncores):
+        head_group = task_idx % head_groups
+        rank_block_idx = task_idx // head_groups
+        block_id = rank_block_idx % num_blocks
+        target_rank = rank_block_idx // num_blocks
 
-            offs_s = block_id * COMM_BLOCK_S + tl.arange(0, COMM_BLOCK_S)
+        offs_s = block_id * COMM_BLOCK_S + tl.arange(0, COMM_BLOCK_S)
+        if HEADS_PER_GROUP == 1:
+            offs_d = tl.arange(0, COMM_BLOCK_D)
+            local_head = head_group
+            mask = (offs_s < S)[:, None]
+        else:
+            offs_hd = tl.arange(0, HEADS_PER_GROUP * COMM_BLOCK_D)
+            head_in_group = offs_hd // COMM_BLOCK_D
+            offs_d = offs_hd % COMM_BLOCK_D
+            local_head = head_group * HEADS_PER_GROUP + head_in_group
+            mask = (offs_s < S)[:, None] & (local_head < H)[None, :]
+
+        global_head = target_rank * H + local_head
+        input_offs = (
+            offs_s[:, None] * stride_as
+            + global_head * stride_ah
+            + offs_d[None, :] * stride_ad
+        )
+        a_data = tl.load(a_ptr + input_offs, mask=mask, other=0.0)
+        if target_rank == rank:
+            # self slice: A -> C[rank rows], direct local store
             if HEADS_PER_GROUP == 1:
-                offs_d = tl.arange(0, COMM_BLOCK_D)
-                local_head = head_group
-                mask = (offs_s < S)[:, None]
+                c_head_offset = local_head * stride_ch
             else:
-                offs_hd = tl.arange(0, HEADS_PER_GROUP * COMM_BLOCK_D)
-                head_in_group = offs_hd // COMM_BLOCK_D
-                offs_d = offs_hd % COMM_BLOCK_D
-                local_head = head_group * HEADS_PER_GROUP + head_in_group
-                mask = (offs_s < S)[:, None] & (local_head < H)[None, :]
-
-            global_head = target_rank * H + local_head
-            input_offs = (
-                offs_s[:, None] * stride_as
-                + global_head * stride_ah
-                + offs_d[None, :] * stride_ad
+                c_head_offset = local_head * stride_ch
+            c_offs = (
+                (rank * S + offs_s)[:, None] * stride_cs
+                + c_head_offset
+                + offs_d[None, :] * stride_cd
             )
-            a_data = tl.load(a_ptr + input_offs, mask=mask, other=0.0)
-            if target_rank == rank:
-                # self slice: A -> C[rank rows], direct local store
-                if HEADS_PER_GROUP == 1:
-                    c_head_offset = local_head * stride_ch
-                else:
-                    c_head_offset = local_head * stride_ch
-                c_offs = (
-                    (rank * S + offs_s)[:, None] * stride_cs
-                    + c_head_offset
-                    + offs_d[None, :] * stride_cd
-                )
-                tl.store(c_ptr + c_offs, a_data, mask=mask)
+            tl.store(c_ptr + c_offs, a_data, mask=mask)
+        else:
+            if HEADS_PER_GROUP == 1:
+                stage_head_offset = local_head * D
             else:
-                if HEADS_PER_GROUP == 1:
-                    stage_head_offset = local_head * D
-                else:
-                    stage_head_offset = local_head * D
-                stage_base = (
-                    target_rank * slot_elements
-                    + offs_s[:, None] * row_stride
-                    + stage_head_offset
-                    + offs_d[None, :]
-                )
-                tl.store(staging_ptr + stage_base, a_data, mask=mask)
+                stage_head_offset = local_head * D
+            stage_base = (
+                target_rank * slot_elements
+                + offs_s[:, None] * row_stride
+                + stage_head_offset
+                + offs_d[None, :]
+            )
+            tl.store(staging_ptr + stage_base, a_data, mask=mask)
 
     if rank_size > 1:
-        libshmem_device.barrier_all()
+        libshmem_device.fence()
+        sync_block_all("all_vector", 10)
 
         # ---- Phase 3: push staging slots into each target's C ----------
         # Owner-per-target (single issuing core per target — concurrent
@@ -226,13 +242,11 @@ def _select_block_s(sequence_length, heads_per_rank):
     return 128
 
 
-def _select_heads_per_group(sequence_length, heads_per_rank):
-    """Tiered contiguous-head packing width (cannbot #14): pairing heads
-    widens the pack loads on large S; H=1 would half-mask so stays at 1."""
+def _select_heads_per_group():
+    """Contiguous-head packing width (cannbot #14): every measured tier
+    picked 1, so the default is 1 and only A2A_UDMA_HGROUP overrides."""
     if A2A_UDMA_HGROUP > 0:
         return A2A_UDMA_HGROUP
-    if sequence_length >= 8184 and heads_per_rank >= 2:
-        return 2
     return 1
 
 
@@ -253,23 +267,6 @@ def _select_put_chunk(slot_elements, element_bytes):
     return slot_elements  # monolithic put per target measured fastest
 
 
-def _select_launch_ai_cores(
-    sequence_length,
-    heads_per_rank,
-    rank_size,
-    ai_cores,
-    remote_pack_tasks,
-    heads_per_group,
-    comm_block_s,
-):
-    """Tiered launch core count (cannbot #12): full AI cores by default."""
-    launch_ai_cores = ai_cores
-    core_override = A2A_UDMA_CORES
-    if core_override > 0:
-        launch_ai_cores = min(ai_cores, max(rank_size, core_override))
-    return launch_ai_cores
-
-
 def hccl_transpose_a2a_kernel_launcher(A, C, staging, rank, rank_size):
     """Launcher for the put Transpose-All2All kernel (v3).
 
@@ -283,24 +280,13 @@ def hccl_transpose_a2a_kernel_launcher(A, C, staging, rank, rank_size):
     assert D == COMM_BLOCK_D, f"D={D} must equal COMM_BLOCK_D={COMM_BLOCK_D}"
 
     comm_block_s = _select_block_s(S, H)
-    heads_per_group = _select_heads_per_group(S, H)
+    heads_per_group = _select_heads_per_group()
     put_chunk_elems = _select_put_chunk(S * H * D, A.element_size())
-    num_blocks = math.ceil(S / comm_block_s)
-    head_groups = math.ceil(H / heads_per_group)
-    remote_pack_tasks = (rank_size - 1) * num_blocks * head_groups
 
-    ai_cores = NPUUtils().get_aicore_num()
-    launch_ai_cores = _select_launch_ai_cores(
-        S,
-        H,
-        rank_size,
-        ai_cores,
-        remote_pack_tasks,
-        heads_per_group,
-        comm_block_s,
-    )
+    # Launch on the vector-core count the driver reports for this hardware.
+    aivector_cores = driver.active.utils.get_aivector_core_num()
 
-    kernel_hccl_transpose_a2a_put[launch_ai_cores, 1, 1](
+    kernel_hccl_transpose_a2a_put[aivector_cores, 1, 1](
         A,
         C,
         staging,
@@ -321,14 +307,15 @@ def hccl_transpose_a2a_kernel_launcher(A, C, staging, rank, rank_size):
         PUT_CHUNK_ELEMS=put_chunk_elems,
         ELEMENT_BYTES=A.element_size(),
     )
-    return launch_ai_cores
+    return aivector_cores
 
 
-def make_symmetric_output(world_size, S, H, D, dtype, pe):
+def make_symmetric_output(world_size, S, H, D, dtype):
     """Allocate the symmetric output C: (S * rank_size, H, D)."""
+    local_pe = int(os.environ["LOCAL_RANK"])
     try:
         C = ash.aclshmem_create_tensor(
-            [world_size * S * H * D], dtype=dtype, device_id=pe
+            [world_size * S * H * D], dtype=dtype, device_id=local_pe
         ).view(world_size * S, H, D)
         return C
     except Exception:
@@ -349,24 +336,14 @@ def run_test_distributed():
     pe = dist.get_rank()
     world_size = dist.get_world_size()
 
-    # Initialize ACL symmetric shared memory environment with UDMA engine
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
-
     # Optional subset filter for quick validation / tuning sweeps.
     bench_s = _parse_int_list("A2A_BENCH_S", SWEEP_S)
     bench_h = _parse_int_list("A2A_BENCH_H", SWEEP_H)
     sweep_cases = [(s, h) for s in bench_s for h in bench_h]
+    pool_bytes = ash_pool_bytes(world_size, bench_s, bench_h)
+
+    # Initialize ACL symmetric shared memory environment with UDMA engine
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.UDMA)
 
     total_cases = len(sweep_cases)
     if pe == 0:
@@ -376,7 +353,7 @@ def run_test_distributed():
             flush=True,
         )
         print(
-            f"CONFIG pool={g_ash_size >> 20}MiB",
+            f"CONFIG pool={pool_bytes >> 20}MB",
             flush=True,
         )
 
@@ -396,7 +373,7 @@ def run_test_distributed():
 
             # Symmetric output C (putmem dest) + local staging buffer.
             # Any rank failing to allocate -> all ranks skip this case.
-            C_local = make_symmetric_output(world_size, S, H, D, dtype, pe)
+            C_local = make_symmetric_output(world_size, S, H, D, dtype)
             can_alloc = torch.tensor([1], dtype=torch.int32).npu()
             if C_local is None:
                 can_alloc[0] = 0
@@ -482,8 +459,9 @@ def run_test_distributed():
 
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     world_size = dist.get_world_size()
 
     dist.barrier()

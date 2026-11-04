@@ -30,8 +30,10 @@ from prof import (
     select_cases,
     verify_enabled,
 )
+from utils import init_aclshmem
 
 kernel = load_kernel("sp_ulysses_o_all2all_gemm")
+
 
 DTYPE = torch.bfloat16
 HEAD_DIM = 128
@@ -160,20 +162,7 @@ def main():
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         cases = select_cases(make_cases(world_size))
-        if ash.set_conf_store_tls(False, "") != 0:
-            raise RuntimeError("set_conf_store_tls failed")
-        attributes = ash.InitAttr()
-        attributes.my_rank = rank
-        attributes.n_ranks = world_size
-        attributes.local_mem_size = SHMEM_BYTES
-        ash_addr = os.environ.get(
-            "ASH_MASTER_ADDR", os.environ.get("MASTER_ADDR", "127.0.0.1")
-        )
-        ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-        attributes.ip_port = f"tcp://{ash_addr}:{ash_port}"
-        attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-        if ash.aclshmem_init(attributes) != 0:
-            raise RuntimeError("aclshmem_init failed")
+        init_aclshmem(rank, world_size, SHMEM_BYTES, ash.OpEngineType.UDMA)
         shmem_initialized = True
         dist.barrier()
         torch.manual_seed(42 + rank)
