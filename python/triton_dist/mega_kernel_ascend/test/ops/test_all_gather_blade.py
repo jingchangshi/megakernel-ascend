@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Blade megakernel smoke: make_all_gather -> codegen.
-# world_size=1 is a local copy (no shmem). Multi-rank needs torchrun plus
-# an aclshmem local shard.
+# world_size=1 is a local copy (workspaces unused). Multi-rank needs
+# torchrun plus symmetric stage/sync and putmem_signal.
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_all_gather_blade
 
@@ -23,7 +23,7 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     assert (
         "all_gather_compute(ios, args, tileid, tilecnt, "
         "BLOCK_M=32, BLOCK_N=256, WORLD_SIZE=1, "
-        "DATA_DTYPE=tl.bfloat16)" in src
+        "DATA_DTYPE=tl.bfloat16, ELEM_BYTES=2)" in src
     )
     assert "if op_id == 0:" in src
     resolved = builder.tiling_table()[0]
@@ -40,9 +40,11 @@ def main():
 
     local = torch.randn(M, N, dtype=torch.bfloat16, device="npu")
     out = torch.empty(M, N, dtype=torch.bfloat16, device="npu")
+    stage = torch.empty(M * N, dtype=torch.bfloat16, device="npu")
+    sync = torch.zeros(16 + 16, dtype=torch.int32, device="npu")
 
     builder = ModelBuilder(rank=0, world_size=1)
-    builder.make_all_gather(local, out)
+    builder.make_all_gather(local, out, stage, sync, TILE_ROWS=TILE_ROWS)
     builder.compile()
     check_codegen(builder, builder._dsl_src)
 
