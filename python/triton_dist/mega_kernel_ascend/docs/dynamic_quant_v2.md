@@ -199,7 +199,8 @@ Symmetric mode:
 absmax = max(abs(x[row, :]))
 scale = absmax * (1 / 448)
 offset = 0
-y = fp8_e4m3fn(x / scale)
+division_scale = 1 if absmax == 0 else scale
+y = fp8_e4m3fn(x / division_scale)
 ```
 
 Asymmetric quantization shifts the ruler so the row minimum and maximum use
@@ -224,15 +225,30 @@ y = fp8_e4m3fn(x / scale + offset)
 
 A degenerate row has no usable range: in symmetric mode, all values are zero
 (`absmax == 0`); in asymmetric mode, all values are equal (`xmax == xmin`).
-The normal formula would produce a zero scale, so explicit fallback policies
-are used to avoid division by zero.
+The normal formula produces a zero scale, so division needs explicit handling.
+In symmetric mode, the reported scale remains `absmax / 448`, including zero;
+only the internal divisor uses a fallback. This matches the GLM 5.2 integration
+contract for symmetric quantization.
 
 Degenerate-row policy:
 
-- A symmetric row with `absmax == 0` should use `scale = 1` and `offset = 0`.
+- A symmetric row with `absmax == 0` writes `scale = 0`, `offset = 0`, and
+  zero FP8 values. Use an internal divisor of `1` for that row to avoid `0 / 0`;
+  this fallback must not be written to the caller-owned `scale` output.
 - An asymmetric row with `xmax == xmin` should use `scale = 1`,
   `offset = 448 - xmax`, and `y = fp8_e4m3fn(448)` for every element.
 - Symmetric mode should still write the caller-owned `offset` output with zero.
+
+The original implementation in commit `11fbb804dc4bd7f0da0ac52a73e9c92c3fd48ea3`
+reported `scale = 1` for symmetric zero rows. Its CPU oracle and tests used the
+same fallback, so they did not detect the contract mismatch. The upstream C++
+example's `goldenSym` also uses this fallback, whereas the actual AscendC kernel's
+`ComputeScaleSymVF` stores `amax * FP8_MAX_INV` directly. The corrected oracle
+reports zero, and regression tests assert the zero scale explicitly,
+alongside finite zero FP8 output and small nonzero rows. The existing mixed
+zero/nonzero `constants` fixture checks the same contract in the standalone
+and manual/automatic Blade device suites. Earlier device validation results
+in this document predate this correction.
 
 FP8 conversion policy:
 
@@ -396,13 +412,13 @@ Device and reference comparisons use the same generated input tensor.
 
 The suite in
 [`test_dynamic_quant_v2_reference.py`](../test/ops/test_dynamic_quant_v2_reference.py)
-contains 25 tests: 12 reference/conversion tests and 13 input/reporting/runner
+contains 26 tests: 13 reference/conversion tests and 13 input/reporting/runner
 tests. Conversion checks include the seven BF16 and eleven FP8 samples from
 the AscendC Megakernel's example. These tests run without NPU hardware.
 
 ### Test Commands
 
-This command runs all 25 reference and test-support checks entirely on the CPU.
+This command runs all 26 reference and test-support checks entirely on the CPU.
 They exercise the PyTorch reference calculation and the input-generation,
 comparison, reporting, and runner logic. Device calls in the runner checks are
 simulated: no Triton kernel is compiled or executed on an Ascend NPU.
@@ -610,7 +626,7 @@ shared support code. CPU and host tests have execution headers with
 | File                                                                                   | Responsibility                                                                                                                      |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | [`dynamic_quant_v2_reference.py`](../test/ops/dynamic_quant_v2_reference.py)           | Shared CPU oracle and FP8 conversion helpers                                                                                        |
-| [`test_dynamic_quant_v2_reference.py`](../test/ops/test_dynamic_quant_v2_reference.py) | 25 CPU reference, input, reporting, and runner tests                                                                                |
+| [`test_dynamic_quant_v2_reference.py`](../test/ops/test_dynamic_quant_v2_reference.py) | 26 CPU reference, input, reporting, and runner tests                                                                                |
 | [`test_dynamic_quant_v2_host.py`](../test/ops/test_dynamic_quant_v2_host.py)           | All 14 host API, tiling, code-generation, and validation tests                                                                      |
 | [`test_dynamic_quant_v2_direct.py`](../test/ops/test_dynamic_quant_v2_direct.py)       | Test-only standalone wrapper and lazy loader; nine configurations and 45 device cases                                               |
 | [`test_dynamic_quant_v2_blade.py`](../test/ops/test_dynamic_quant_v2_blade.py)         | Both tiling strategies and quantization modes; 52 device comparisons                                                                |
@@ -622,7 +638,7 @@ shared support code. CPU and host tests have execution headers with
 | --- | --------------------------------- | ----------------: | ----------------------------------------------------------------------- | ------------ |
 | [A] | Standalone Triton tests on A5 NPU |                 1 | 45 A5 NPU device test cases                                             | Yes          |
 | [B] | Blade tests on A5 NPU             |                 1 | 52 A5 NPU device test cases (13 shapes × 2 modes × 2 tiling strategies) | Yes          |
-| [C] | CI tests without an NPU launch    |                 3 | 25 CPU tests, 14 host tests, and direct/Blade offline compilation       | No           |
+| [C] | CI tests without an NPU launch    |                 3 | 26 CPU tests, 14 host tests, and direct/Blade offline compilation       | No           |
 
 #### [A] Standalone Triton tests on A5 NPU
 
@@ -660,7 +676,7 @@ These three selected scripts do not execute tests on an NPU:
 
 | Test script                                                                            | Coverage                                                                                                                                                    |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`test_dynamic_quant_v2_reference.py`](../test/ops/test_dynamic_quant_v2_reference.py) | 25 CPU reference, input, reporting, and runner tests                                                                                                        |
+| [`test_dynamic_quant_v2_reference.py`](../test/ops/test_dynamic_quant_v2_reference.py) | 26 CPU reference, input, reporting, and runner tests                                                                                                        |
 | [`test_dynamic_quant_v2_host.py`](../test/ops/test_dynamic_quant_v2_host.py)           | 14 API, tiling, code-generation, dependency, and validation tests                                                                                           |
 | [`test_dynamic_quant_v2_compile.py`](../test/ops/test_dynamic_quant_v2_compile.py)     | Six direct compilation cases: both modes at widths 128, 513, and 3072; two Blade dispatch compilations, one per tiling strategy, each containing both modes |
 
@@ -716,6 +732,7 @@ No unrelated project tests are temporarily disabled.
 ## References
 
 - [DynamicQuantV2 C++ correctness example](https://gitcode.com/zaq15csdn/megakernel/blob/ffbaf1e505392da6bfba8beb5c6e88eed242c60e/examples/operators/dynamic_quant_v2/dynamic_quant_v2.cpp): source shapes, both modes, exact output comparisons, and BF16/FP8 conversion self-checks.
+- [DynamicQuantV2 AscendC kernel](https://gitcode.com/zaq15csdn/megakernel/blob/ffbaf1e505392da6bfba8beb5c6e88eed242c60e/examples/operators/dynamic_quant_v2/register/op_kernel/dynamic_quant_v2.cpp): `ComputeScaleSymVF` stores the mathematical symmetric scale, including zero for all-zero rows.
 - [DynamicQuantV2 Python test](https://gitcode.com/zaq15csdn/megakernel/blob/ffbaf1e505392da6bfba8beb5c6e88eed242c60e/python/blockrt/ops_test/test_dynamic_quant_v2.py): the active `256x3072` random BF16 case and graph execution.
 - [`select_v2` Blade integration commit `2ce3add483df3b46bb8aa3b488714f5d0f4c81c5`](https://gitcode.com/Ascend/Triton-distributed-ascend/commit/2ce3add483df3b46bb8aa3b488714f5d0f4c81c5): an example of integrating a kernel through exports, tiling, task registration,
   `ModelBuilder`, and host/device tests.
