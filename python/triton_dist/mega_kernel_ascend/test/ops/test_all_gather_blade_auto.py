@@ -225,6 +225,85 @@ class AllGatherAutoTilingTests(unittest.TestCase):
                 )
                 self.assertEqual(work, expected)
 
+    def test_estimate_resources_excludes_workspace_tiles(self):
+        """stage/sync are not UB tiles; FP32 32x256 stays at 128 KiB."""
+        inner = {"BLOCK_M": 32, "BLOCK_N": 256}
+        for world_size in (1, 4):
+            with self.subTest(world_size=world_size):
+                local, out, stage, sync = make_tensors(
+                    world_size=world_size, dtype=torch.float32
+                )
+                problem = TilingProblem(
+                    op_type="all_gather",
+                    inputs=(local, stage, sync),
+                    outputs=(out,),
+                    hardware=HardwareProfile.pinned("910B"),
+                    intended_block_dim=24,
+                    semantic_attrs={"rank": 0, "world_size": world_size},
+                )
+                resources = ALL_GATHER.estimate_resources(problem, inner)
+                self.assertEqual(resources.ub_bytes, 128 * 1024)
+
+    def test_fp32_910b_prune_fits_without_workspace_ub(self):
+        """910B prune=True used to reject FP32 once stage/sync were billed."""
+        local, out, stage, sync = make_tensors(world_size=1, dtype=torch.float32)
+        builder = ModelBuilder(
+            rank=0,
+            world_size=1,
+            tiling_options=TilingOptions(prune=True),
+            hardware=HardwareProfile.pinned("910B"),
+        )
+        self.addCleanup(builder.finalize)
+        op_id = builder.make_all_gather(local, out, stage, sync)
+        resolved = builder.tiling_table()[op_id]
+        self.assertEqual(resolved.inner_block, {"BLOCK_M": 32, "BLOCK_N": 256})
+        self.assertEqual(builder.tiling_report()[op_id].origin, "provisional")
+
+
+class AllGatherAdapterTests(unittest.TestCase):
+    def test_td_adapter_allocates_zeroed_symmetric_workspaces(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import (
+            ShapeOnlyContext,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import (
+            ShapeTensor,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import (
+            RuntimeProviderBuilder,
+        )
+
+        ctx = ShapeOnlyContext()
+        ctx.symmetric_allocator = object()
+        m, n, world_size = 128, 256, 4
+        with ctx.activate():
+            builder = RuntimeProviderBuilder(
+                rank=0,
+                world_size=world_size,
+                hardware=HardwareProfile.pinned("950"),
+                op_backends={"all_gather": "td"},
+            )
+            self.addCleanup(builder.finalize)
+            local = ShapeTensor((m, n), torch.bfloat16)
+            output = builder.make_all_gather(local)
+
+        op_id = next(iter(builder._op_table))
+        inputs, outputs = builder._op_table[op_id].io_tensors
+        self.assertEqual(len(inputs), 3)
+        self.assertEqual(len(outputs), 1)
+        registered_local, stage, sync = inputs
+        self.assertIs(registered_local, local)
+        self.assertEqual(tuple(output.shape), (m, world_size * n))
+        self.assertEqual(stage.numel(), world_size * m * n)
+        self.assertEqual(stage.dtype, local.dtype)
+        self.assertEqual(sync.dtype, torch.int32)
+        self.assertEqual(sync.numel(), (world_size + 1) * SYNC_STRIDE)
+        self.assertEqual(sync._value, 0)
+        marked = {ptr for ptr in builder._shared}
+        self.assertIn(local.data_ptr(), marked)
+        self.assertIn(stage.data_ptr(), marked)
+        self.assertIn(sync.data_ptr(), marked)
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
