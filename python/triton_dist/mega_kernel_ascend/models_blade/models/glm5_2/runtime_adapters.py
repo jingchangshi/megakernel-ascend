@@ -16,7 +16,7 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "silu_mul_up", "dynamic_mx_quant", "dynamic_quant_v2", "rms_norm_dynamic_mxfp8",
     "rms_norm_rope_scatter", "rms_norm", "layer_norm_v4", "matmul_rope",
     "matmul_transpose", "router_projection", "scatter_update", "indexer_rope",
-    "moe_gating_topk", "moe_init_routing", "moe_sort_expertidx_and_token_count",
+    "moe_gating_topk", "moe_init_routing_v3", "moe_sort_expertidx_and_token_count",
     "grouped_matmul_w4a8", "grouped_matmul_gateup_swiglu_quant", "swiglu_group_quant",
     "moe_finalize_routing_v2", "quant_lightning_indexer", "kv_quant_sparse_flash_attention",
     "add", "abs", "equal_scalar_1d", "select_v2", "concat_d", "arg_max_v2",
@@ -28,8 +28,6 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
 TD_CONTRACT_DEFERRED = {
     "grouped_matmul_w4a8": "TD FP16 output versus reference BF16 output",
     "grouped_matmul_gateup_swiglu_quant": "TD fused output lacks reference gate_up/origin/ready outputs",
-    "moe_init_routing": "TD expands floating activations; reference routing produces FP8, scales and expert completion metadata",
-    "dynamic_quant_v2": "TD uses scale=1 for a zero row; Golden symmetric quantization writes amax/448, including scale=0",
     "index_3d": "TD gathers two indexed axes; the model requires selection of the leading axis only",
 }
 
@@ -115,9 +113,9 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         "matmul_lmhead", "matmul_mxfp8", "matmul_mxfp8_colmajor",
         "matmul_f32_bf16", "router_projection", "matmul_rope", "scatter_update", "silu_mul_up",
         "matmul_w4a8", "quant_lightning_indexer",
-        "dynamic_mx_quant", "rms_norm_dynamic_mxfp8", "rms_norm_rope_scatter", "layer_norm_v4",
+        "dynamic_mx_quant", "dynamic_quant_v2", "rms_norm_dynamic_mxfp8", "rms_norm_rope_scatter", "layer_norm_v4",
         "matmul_transpose", "indexer_rope", "kv_quant_sparse_flash_attention",
-        "moe_sort_expertidx_and_token_count", "moe_finalize_routing_v2",
+        "moe_sort_expertidx_and_token_count", "moe_init_routing_v3", "moe_finalize_routing_v2",
         "add", "abs", "select_v2", "concat_d", "arg_max_v2",
         "rms_norm", "swiglu", "moe_gating_topk", "equal_scalar_1d",
         "index_rows", "zeros_like", "swiglu_group_quant",
@@ -165,6 +163,27 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         scale = scale if scale is not None else tensor((x.shape[0], (x.shape[1]+63)//64, 2), torch.uint8)
         ModelBuilder.make_dynamic_mx_quant(self, x, y, scale, **kwargs)
         return y, scale
+
+    @routed("dynamic_quant_v2")
+    def make_dynamic_quant_v2(self, x, **kwargs):
+        shape = x.shape
+        source = x.reshape(-1, shape[-1])
+        y = tensor(source.shape, torch.float8_e4m3fn)
+        scale = tensor((source.shape[0],), torch.float32)
+        offset = tensor(scale.shape, torch.float32)
+        # The model always uses the symmetric Golden contract. PR373 keeps
+        # scale=0 for all-zero rows while using an internal divisor of 1.
+        kwargs.pop("is_symmetrical", None)
+        ModelBuilder.make_dynamic_quant_v2(
+            self,
+            source,
+            y,
+            scale,
+            offset,
+            is_symmetrical=True,
+            **kwargs,
+        )
+        return y.reshape(shape), scale.reshape(shape[:-1])
 
     @routed("rms_norm_dynamic_mxfp8")
     def make_rms_norm_dynamic_mxfp8(self, x, weight, eps, **kwargs):
@@ -412,6 +431,15 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
     def make_moe_sort_expertidx_and_token_count(self, *args, **kwargs):
         return ModelBuilder.make_moe_sort_expertidx_and_token_count(self, *args, **kwargs)
 
+    @routed("moe_init_routing_v3")
+    def make_moe_init_routing_v3(
+        self, x, expert_idx, expanded_row_idx, sort_expert_and_token_count,
+        expanded_x, expanded_scale, **kwargs,
+    ):
+        return ModelBuilder.make_moe_init_routing_v3(
+            self, x, expert_idx, expanded_row_idx, sort_expert_and_token_count,
+            expanded_x, expanded_scale, **kwargs)
+
     @routed("moe_gating_topk")
     def make_moe_gating_topk(self, logits, bias, scratch, **kwargs):
         from ...tiling.ops.moe_gating_topk import validate_gating
@@ -441,6 +469,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             bias=bias,
             out=scores if attrs["out_mode"] else None,
             prepared=prepared,
+            round_bf16_io=True,
             **kwargs,
         )
         return weights, ids, scores

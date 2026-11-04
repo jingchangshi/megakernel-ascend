@@ -50,7 +50,6 @@ The following calls do not satisfy the native TD contract:
 | scatter_update | BF16 data/INT32 indices versus reference FP8/FP32 caches and INT64 slots |
 | grouped_matmul_w4a8 | FP16 output versus reference BF16 output; also needs expert metadata adaptation |
 | grouped_matmul_gateup_swiglu_quant | Fused TD output lacks reference gate_up/origin/ready outputs |
-| moe_init_routing | Native floating expansion does not produce reference FP8 activations, scales and completion metadata |
 | router_projection | FP32 x FP32 -> BF16 versus reference BF16 x BF16 -> FP32 |
 | rms_norm_rope_scatter | TD quantizes FP32 directly; reference rounds to BF16 before quantization |
 | dynamic_quant_v2 | TD writes scale=1 for zero rows; Golden symmetric quantization writes amax/448, including scale=0 |
