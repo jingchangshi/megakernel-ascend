@@ -1668,28 +1668,52 @@ class ModelBuilder:
             raise ValueError("indexer_rope position must be int64")
         if any(t.dtype != torch.bfloat16 for t in tensors[1:]):
             raise ValueError("indexer_rope Q/K/cache/outputs must be bfloat16")
+        # Make/graph construction is metadata-only: when every operand is a
+        # ShapeTensor, data_ptr() is a synthetic graph identity and no NPU
+        # storage is allocated or touched. Runtime capture may instead mix
+        # ShapeTensor metadata (newly allocated Q/K and outputs) with real
+        # NPU operands (pre-allocated positions or cache); validate only the
+        # real tensors because ShapeTensor gets its device storage after
+        # graph liveness planning.
         shape_only = all(getattr(t, "_shape_only", False) for t in tensors)
-        if any(getattr(t, "_shape_only", False) for t in tensors) and not shape_only:
-            raise ValueError("indexer_rope cannot mix ShapeTensor and real tensors")
-        if shape_only:
-            # ShapeTensor has no storage object, but its synthetic pointer is
-            # stable across metadata views. Preserve the no-alias contract
-            # without requiring a real NPU allocation during graph capture.
-            inputs = {t.data_ptr() for t in tensors[:4]}
-            if (query_out.data_ptr() in inputs or key_out.data_ptr() in inputs
-                    or query_out.data_ptr() == key_out.data_ptr()):
-                raise ValueError("indexer_rope requires separate output storage")
-        else:
-            if any(t.device != query.device for t in tensors):
+        real = [t for t in tensors if not getattr(t, "_shape_only", False)]
+        if real:
+            device = real[0].device
+            if any(t.device != device for t in real[1:]):
                 raise ValueError("indexer_rope tensors must share one device")
-            if query.device.type != "npu":
+            if device.type != "npu":
                 raise ValueError("indexer_rope tensors must be on NPU")
-            # Conservative storage-level rejection also catches offset aliases.
-            inputs = {t.untyped_storage().data_ptr() for t in tensors[:4]}
-            qstore = query_out.untyped_storage().data_ptr()
-            kstore = key_out.untyped_storage().data_ptr()
-            if qstore in inputs or kstore in inputs or qstore == kstore:
-                raise ValueError("indexer_rope requires separate output storage")
+
+        if real and not shape_only:
+            # A mixed call is only sound when every ShapeTensor input is a
+            # graph-produced intermediate: _plan_io_declarations would turn a
+            # producer-less ShapeTensor into an External wire address from its
+            # synthetic pointer, which the kernel would then dereference.
+            synthetic_inputs = [
+                t for t in tensors[:4]
+                if getattr(t, "_shape_only", False)
+                and self._graph.find_producer(t) is None
+            ]
+            if synthetic_inputs:
+                raise ValueError(
+                    "indexer_rope cannot bind a producer-less ShapeTensor as "
+                    "an external input; pass a real NPU position/cache")
+
+        if shape_only:
+            inputs = {t.data_ptr() for t in tensors[:4]}
+            qstore, kstore = query_out.data_ptr(), key_out.data_ptr()
+        else:
+            def _storage_key(t):
+                # ShapeTensor pointers are synthetic and never alias device
+                # storage, so the no-alias check stays within one space.
+                if getattr(t, "_shape_only", False):
+                    return ("shape", t.data_ptr())
+                return ("real", t.untyped_storage().data_ptr())
+
+            inputs = {_storage_key(t) for t in tensors[:4]}
+            qstore, kstore = _storage_key(query_out), _storage_key(key_out)
+        if qstore in inputs or kstore in inputs or qstore == kstore:
+            raise ValueError("indexer_rope requires separate output storage")
         return self._register_op(
             "indexer_rope", [[position, query, key, cos_sin_cache], [query_out, key_out]],
             tiling=tiling, tiling_fields={"TILE_ROWS": TILE_ROWS, "BLOCK_N": BLOCK_N},
