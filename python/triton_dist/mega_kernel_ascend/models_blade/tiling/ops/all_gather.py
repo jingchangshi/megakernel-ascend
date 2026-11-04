@@ -152,9 +152,22 @@ class AllGatherSpec(RowTilingSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
+        """Bill the BLOCK_M x BLOCK_N vectors the kernel actually stages.
+
+        world_size=1 copies local->output and never touches stage/sync.
+        Multi-rank DMA-pushes local and tile-loads stage into output; sync
+        is a few int32 flags, not a tile. Charging all four tensors as
+        tiles doubled the FP32 estimate to 256 KiB and pruned every 910B
+        candidate (192 KiB UB).
+        """
         rows = int(inner_block["BLOCK_M"])
         cols = int(inner_block["BLOCK_N"])
-        sizes = [int(t.element_size()) for t in (*problem.inputs, *problem.outputs)]
+        local, stage, _sync = problem.inputs
+        (output,) = problem.outputs
+        if _world_size(problem) == 1:
+            sizes = [int(local.element_size()), int(output.element_size())]
+        else:
+            sizes = [int(stage.element_size()), int(output.element_size())]
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=rows * cols * sum(sizes) * self.buffer_depths["ub"],
