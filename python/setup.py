@@ -143,6 +143,7 @@ def _check_system_glibcxx_3_4_30():
         except OSError:
             return False
 
+
 def apply_upstream_ascend_patches(TA_dir):
     """Apply the patches that triton-ascend ships for its own sources.
 
@@ -228,33 +229,75 @@ class BackendInstaller:
                     cwd=TA_dir,
                 )
                 if not TA_dirty:
-                    # triton-ascend ships its own patches under
-                    # third_party/ascend/patch which its own setup.py would
-                    # normally apply. We drive the build from our own
-                    # CMakeLists, so upstream's setup.py never runs and we
-                    # must apply those patches ourselves before our own.
-                    apply_upstream_ascend_patches(TA_dir)
-
                     print("triton-ascend is clean, applying patch...")
-                    # Check if patch file is not empty
-                    if TA_patch.stat().st_size > 0:
-                        try:
+                    try:
+                        # triton-ascend ships its own patches under
+                        # third_party/ascend/patch which its own setup.py would
+                        # normally apply. We drive the build from our own
+                        # CMakeLists, so upstream's setup.py never runs and we
+                        # must apply those patches ourselves before our own.
+                        apply_upstream_ascend_patches(TA_dir)
+                        # Check if patch file is not empty
+                        if TA_patch.stat().st_size > 0:
                             subprocess.check_call(
                                 ["git", "apply", "--whitespace=fix", TA_patch],
                                 cwd=TA_dir,
                             )
                             subprocess.check_call(
-                                ["git", "fetch", "--depth", "1", "origin", "af366381db32f9c4c73521a2fe54647bf77e0614"],
+                                [
+                                    "git",
+                                    "fetch",
+                                    "--depth=1",
+                                    "origin",
+                                    "af366381db32f9c4c73521a2fe54647bf77e0614",
+                                ],
                                 cwd=NPU_IR_dir,
                             )
                             subprocess.check_call(
-                                ["git", "checkout", "af366381db32f9c4c73521a2fe54647bf77e0614"],
+                                [
+                                    "git",
+                                    "checkout",
+                                    "af366381db32f9c4c73521a2fe54647bf77e0614",
+                                ],
                                 cwd=NPU_IR_dir,
                             )
-                        except Exception as e:
-                            raise RuntimeError(f"Failed to apply patch: {e}")
-                    else:
-                        print("triton-ascend patch is empty, skipping...")
+                        else:
+                            print("triton-ascend patch is empty, skipping...")
+                    except BaseException as e:
+                        # git apply dirties triton-ascend before the HIVM
+                        # fetch. KeyboardInterrupt and SystemExit are
+                        # BaseException, not Exception, so Ctrl-C between
+                        # the two patch applies must restore the tree too.
+                        # Leaving that dirt makes the next install take the
+                        # TA_dirty path and never retry the pin.
+                        # reset --hard drops the applied patch files;
+                        # submodule update alone does not, because those
+                        # files belong to triton-ascend, not the submodule.
+                        try:
+                            subprocess.check_call(
+                                ["git", "reset", "--hard", "HEAD"],
+                                cwd=TA_dir,
+                            )
+                            subprocess.check_call(
+                                [
+                                    "git",
+                                    "submodule",
+                                    "update",
+                                    "--init",
+                                    "--depth=1",
+                                    "--force",
+                                ],
+                                cwd=TA_dir,
+                            )
+                        except Exception as reset_error:
+                            if not isinstance(e, Exception):
+                                raise e
+                            raise RuntimeError(
+                                f"Failed to apply patch: {e}; also failed to restore triton-ascend: {reset_error}"
+                            ) from e
+                        if not isinstance(e, Exception):
+                            raise
+                        raise RuntimeError(f"Failed to apply patch: {e}") from e
 
             backend_src_dir = os.path.join(root_dir, backend_name)
 
