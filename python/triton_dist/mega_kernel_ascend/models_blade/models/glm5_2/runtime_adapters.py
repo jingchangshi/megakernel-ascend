@@ -551,10 +551,14 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             raise NotImplementedError(
                 "direct TD all_gather requires a graph-owned input allocated in symmetric memory")
         output = tensor((m, self._world_size*n), x.dtype)
+        # TILE_ROWS=M is one tile, so sync is one epoch slot plus one
+        # per-rank ADD counter. Zero the flags before the first launch.
+        stage = tensor((self._world_size * m * n,), x.dtype)
+        sync = tensor(((self._world_size + 1) * 16,), torch.int32, value=0)
         self._symmetric(x)
-        # Native TD now concatenates columns and owns both publication and
-        # completion barriers. No rank-major layout bridge is needed.
-        ModelBuilder.make_all_gather(self, x, output, TILE_ROWS=int(m))
+        self._symmetric(stage)
+        self._symmetric(sync)
+        ModelBuilder.make_all_gather(self, x, output, stage, sync, TILE_ROWS=int(m))
         return output
 
 def _unavailable(op):
