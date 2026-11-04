@@ -249,6 +249,36 @@ class Metadata:
 
 
 class GatingContractTests(unittest.TestCase):
+    @patch(NPU_GUARD)
+    def test_glm_adapter_enables_bf16_rounding_without_external_cast(self, _npu_guard):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import ShapeOnlyContext
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+
+        for use_td in (False, True):
+            with self.subTest(use_td=use_td), ShapeOnlyContext().activate() as ctx, \
+                 patch.object(ModelBuilder, "make_ascendc_moe_gating_topk") as native:
+                b = RuntimeProviderBuilder(auto_declare=False,
+                    op_backends={"moe_gating_topk": "td"} if use_td else {})
+                self.addCleanup(b.finalize)
+                x = ctx.tensor((8, 256), torch.float32)
+                bias = ctx.tensor((256,), torch.float32)
+                weights, ids, scores = b.make_moe_gating_topk(x, bias, None, k=8)
+                self.assertEqual(weights.dtype, torch.float32)
+                self.assertEqual(ids.dtype, torch.int32)
+                if use_td:
+                    native.assert_not_called()
+                    self.assertEqual(len(b._op_table), 1)
+                    task = b._op_table[0]
+                    self.assertEqual(task.op_type, "moe_gating_topk")
+                    self.assertIs(task.io_tensors[0][0], x)
+                    self.assertTrue(task.extra_params["round_bf16_io"])
+                    self.assertEqual(task.extra_params["norm_type"], 1)
+                    self.assertEqual(task.extra_params["routed_scaling_factor"], 1.0)
+                    self.assertIn("ROUND_BF16_IO=True", b._code_generator.generate_code(b._op_table))
+                else:
+                    native.assert_called_once()
+                    self.assertFalse(b._op_table)
+
     def test_default_script_runs_comparisons_and_propagates_failure(self):
         from triton_dist.mega_kernel_ascend.test.ops import test_moe_gating_topk_blade as module
 

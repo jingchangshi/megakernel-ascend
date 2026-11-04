@@ -326,6 +326,84 @@ def _quantized_problem():
 
 
 class QuantizedRoutingTests(unittest.TestCase):
+    @patch(NPU_GUARD)
+    def test_glm_wrapper_connects_native_sort_outputs_to_v3(self, _npu_guard):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import ShapeOnlyContext
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.moe import MoeInitRouting
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+
+        # Native registrations require CANN and are stubbed. TD v3 uses the
+        # real Builder, validation, tiling and codegen on symbolic tensors.
+        for provider in ("td", "auto", "ascendc"):
+            with self.subTest(provider=provider), ShapeOnlyContext().activate() as ctx, \
+                 patch.object(ModelBuilder, "make_ascendc_moe_sort_expertidx_and_token_count") as native_sort, \
+                 patch.object(ModelBuilder, "make_ascendc_moe_init_routing_v3", return_value=73) as native_v3:
+                b = RuntimeProviderBuilder(auto_declare=False, op_backends={"moe_init_routing_v3": provider})
+                self.addCleanup(b.finalize)
+                x, ids = ctx.tensor((9, 256), torch.bfloat16), ctx.tensor((9, 4), torch.int32)
+                expanded, inverse, counts, scale, active, completion = MoeInitRouting(b)(x, ids)
+                native_sort.assert_called_once()
+                sort_ids, order, sort_inverse, sort_counts, sort_active = native_sort.call_args.args
+                self.assertIs(sort_ids, ids)
+                self.assertIs(sort_inverse, inverse)
+                self.assertIs(sort_counts, counts)
+                self.assertIs(sort_active, active)
+                self.assertIs(completion, active)
+                self.assertEqual(order.numel(), 2 * 40 + 512)
+                self.assertEqual(expanded.shape, (36, 256))
+                self.assertEqual(expanded.dtype, torch.float8_e4m3fn)
+                self.assertEqual(scale.shape, (36, 4, 2))
+                self.assertEqual(counts.dtype, torch.int64)
+                if provider == "ascendc":
+                    native_v3.assert_called_once_with(x, ids, inverse, order, expanded, scale)
+                    self.assertFalse(b._op_table)
+                else:
+                    native_v3.assert_not_called()
+                    self.assertEqual(len(b._op_table), 1)
+                    task = b._op_table[0]
+                    self.assertEqual(task.op_type, "moe_init_routing_v3")
+                    self.assertTrue(all(a is c for a, c in zip(task.io_tensors[0], (x, ids, inverse, order))))
+                    self.assertEqual(task.cache_refresh_ranges, ((3, order.numel() * 4),))
+
+    @patch(NPU_GUARD)
+    def test_glm_v3_six_port_interface_returns_op_id(self, _npu_guard):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import ShapeOnlyContext
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+
+        for provider in ("ascendc", "td"):
+            with self.subTest(provider=provider), ShapeOnlyContext().activate() as ctx, \
+                 patch.object(ModelBuilder, "make_ascendc_moe_init_routing_v3", return_value=73) as native, \
+                 patch.object(ModelBuilder, "make_ascendc_moe_sort_expertidx_and_token_count") as sort:
+                b = RuntimeProviderBuilder(auto_declare=False, op_backends={"moe_init_routing_v3": provider})
+                self.addCleanup(b.finalize)
+                p = _quantized_problem()
+                ports = [ctx.tensor(v.shape, v.dtype) for v in (*p.inputs, *p.outputs)]
+                op_id = b.make_moe_init_routing_v3(*ports, layer_id=2)
+                sort.assert_not_called()
+                if provider == "ascendc":
+                    self.assertEqual(op_id, 73)
+                    native.assert_called_once_with(*ports, layer_id=2)
+                else:
+                    native.assert_not_called()
+                    self.assertEqual(op_id, 0)
+                    self.assertEqual(b._op_table[op_id].extra_params["layer_id"], 2)
+                    self.assertTrue(all(a is c for a, c in zip(b._op_table[op_id].io_tensors[1], ports[4:])))
+
+    def test_glm_wrapper_rejects_incompatible_sort_before_registration(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import ShapeOnlyContext
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.moe import MoeInitRouting
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+
+        for routing in ("td", "ascendc"):
+            for provider in ("td", "auto"):
+                with self.subTest(routing=routing, provider=provider), ShapeOnlyContext().activate() as ctx:
+                    b = RuntimeProviderBuilder(auto_declare=False, op_backends={
+                        "moe_init_routing_v3": routing, "moe_sort_expertidx_and_token_count": provider})
+                    self.addCleanup(b.finalize)
+                    with self.assertRaisesRegex(NotImplementedError, "AscendC sort/count"):
+                        MoeInitRouting(b)(ctx.tensor((9, 256), torch.bfloat16), ctx.tensor((9, 4), torch.int32))
+                    self.assertFalse(b._op_table)
+
     def test_default_script_runs_comparisons_and_propagates_failure(self):
         from triton_dist.mega_kernel_ascend.test.ops import test_moe_init_routing_blade as module
 

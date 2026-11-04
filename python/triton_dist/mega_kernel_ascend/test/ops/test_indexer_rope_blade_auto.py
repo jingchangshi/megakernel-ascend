@@ -188,6 +188,43 @@ class IndexerRopeMetadataTests(unittest.TestCase):
 
 
 class IndexerRopeBuilderTests(unittest.TestCase):
+    def test_mixed_shape_and_real_rejects_unproduced_metadata_input(self):
+        from types import SimpleNamespace
+        import torch
+        from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import ShapeTensor
+
+        class Real:
+            def __init__(self, shape, dtype):
+                self.shape, self.dtype = tuple(shape), dtype
+                self.device = torch.device("npu:0")
+
+            def data_ptr(self):
+                return 0x2000
+
+            def numel(self):
+                result = 1
+                for dim in self.shape:
+                    result *= dim
+                return result
+
+            def is_contiguous(self):
+                return True
+
+            def untyped_storage(self):
+                return SimpleNamespace(data_ptr=lambda: 0x2000)
+
+        builder = ModelBuilder(auto_declare=False)
+        self.addCleanup(builder.finalize)
+        position = ShapeTensor((4,), torch.int64)
+        query = Real((4, 2, 128), torch.bfloat16)
+        key = Real((4, 1, 128), torch.bfloat16)
+        cache = Real((257, 64), torch.bfloat16)
+        query_out = Real((4, 2, 128), torch.bfloat16)
+        key_out = Real((4, 1, 128), torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "external input"):
+            builder.make_indexer_rope(position, query, key, cache, query_out, key_out)
+
     def test_pruned_builder_and_output_alias_rejection(self):
         import torch
         from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
