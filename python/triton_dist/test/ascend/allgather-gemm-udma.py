@@ -21,22 +21,13 @@ from prof import (
     run_options,
     select_cases,
 )
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 
 import shmem as ash
+from utils import init_aclshmem
 
 tut = load_tutorial("allgather-gemm-udma")
 
-g_ash_size = 8 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 RESET = "\033[0m"
 CYAN = "\033[96m"
@@ -74,20 +65,15 @@ def adjust_configuration(M, K, N):
     )
 
 
-def shmem_init(pe, world_size):
+def peer_staging_elems(M, K, N, world_size, buffer_num):
+    """Return the fp16 peer staging elements one (M, K, N) case needs."""
+    BLOCK_SIZE_M, BLOCK_SIZE_K, _, _, _, pvalue = adjust_configuration(M, K, N)
+    return BLOCK_SIZE_M * pvalue * world_size * buffer_num * max(K, BLOCK_SIZE_K)
+
+
+def shmem_init(pe, world_size, pool_bytes):
     """Initialize SHMEM once."""
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.UDMA)
 
 
 def run_test_case(
@@ -105,14 +91,13 @@ def run_test_case(
     COMM_BLOCK_SIZE_M,
     COMM_BLOCK_SIZE_K,
 ):
+    local_pe = int(os.environ["LOCAL_RANK"])
     # Calculate peer_mem size based on world_size
-    peer_mem_size = (
-        BLOCK_SIZE_M * pvalue * world_size * buffer_num * max(K, BLOCK_SIZE_K)
-    )
+    peer_mem_size = peer_staging_elems(M, K, N, world_size, buffer_num)
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
-        device_id=pe,
+        device_id=local_pe,
     )
     # Each rank creates its own local A and B tensors
     torch.manual_seed(42 + pe)
@@ -157,8 +142,9 @@ def run_test_case(
 if __name__ == "__main__":
     options = run_options()
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
     dtype = torch.float16
     world_size = dist.get_world_size()
     buffer_num = 2
@@ -173,8 +159,8 @@ if __name__ == "__main__":
             "CONFIG "
             f"engine=allgather-gemm-udma ranks={world_size} "
             f"mode={options.mode} case={options.case} "
-            f"aicore_num={NPUUtils().get_aicore_num()} "
-            f"vector_cores={NPUUtils().get_aivector_core_num()} ",
+            f"aicore_num={driver.active.utils.get_aicore_num()} "
+            f"vector_cores={driver.active.utils.get_aivector_core_num()} ",
             flush=True,
         )
         if perf_enabled():
@@ -185,7 +171,12 @@ if __name__ == "__main__":
             )
     dist.barrier()
 
-    shmem_init(local_pe, world_size)
+    # One heap for the whole CSV sweep: the largest case's peer staging.
+    max_required = max(
+        peer_staging_elems(M, K, N, world_size, buffer_num) * dtype.itemsize
+        for M, K, N in selected_cases
+    )
+    shmem_init(pe, world_size, tut._ash_pool_bytes(max_required))
     try:
         for M, K, N in selected_cases:
             (
@@ -200,7 +191,7 @@ if __name__ == "__main__":
                 M,
                 N,
                 K,
-                local_pe,
+                pe,
                 world_size,
                 dtype,
                 buffer_num,

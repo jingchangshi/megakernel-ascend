@@ -59,7 +59,7 @@ torchrun --standalone --nproc_per_node=2 \
 
 通信地址与端口配置：
 
-- 启动器为每个脚本设置独立的 `ASH_MASTER_PORT` 和 `G_IP_PORT`，端口从 31007 开始，每次增加 7。
+- 启动器为每个脚本设置独立的 `ASH_MASTER_PORT`，端口从 31007 开始，每次增加 7。
 - 直接启动脚本时，使用各脚本自身的通信地址和端口默认值；基于 shmem 的脚本还支持 `ASH_MASTER_ADDR`。
 - 启动器不设置 `HCCL_NPU_SOCKET_PORT_RANGE`。
 

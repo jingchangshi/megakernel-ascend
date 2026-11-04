@@ -17,17 +17,12 @@ import torch.distributed as dist
 import torch_npu
 import triton
 import triton.language as tl
-from triton.backends.ascend.driver import NPUUtils
 from triton.runtime import driver
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend import libaclshmem_device
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
 import shmem as ash
-
-# ACLSHMEM hands out symmetric memory in 2 MiB pages and keeps a margin for its
-# own bookkeeping, so every capacity request is rounded up over both.
-SHMEM_PAGE_SIZE = 2 * 1024 * 1024
-SHMEM_ALLOCATOR_MARGIN = 64 * 1024 * 1024
 
 
 # Ascend 950 UDMA uses uint64 notify/wait slots. Eight elements preserve one
@@ -42,33 +37,32 @@ def _env_bytes(name: str, default: int) -> int:
 
 
 # Low-level putmem is only safe up to this many bytes per call: 02 chunks above
-# 256 MiB, and 06 records that a single put around 512 MiB corrupts data and drops
+# 256 MB, and 06 records that a single put around 512 MB corrupts data and drops
 # into a ~20x slow path (an int32 offset/length limit in the UDMA engine).  One
 # put therefore ships at most `min(PUT_CHUNK_BYTES, MAX_PUT_BYTES)` bytes, and a
 # segment larger than that is split into row-aligned pieces; lower PUT_CHUNK_BYTES
-# (for example to 2 MiB, 06's proven choice for multi-hundred-MB slots) if a
+# (for example to 2 MB, 06's proven choice for multi-hundred-MB slots) if a
 # slotted shape ever shows the slow path.
 MAX_PUT_BYTES = _env_bytes("TRITON_UDMA_PUT_MAX_BYTES", 256 * 1024 * 1024)
 PUT_CHUNK_BYTES = _env_bytes("TRITON_UDMA_PUT_CHUNK_BYTES", MAX_PUT_BYTES)
 
 
-# Core counts are constant for the lifetime of a process, while constructing
-# NPUUtils() costs roughly 0.3 ms on the host; cache them so the per-round
-# launch path never pays that cost again.
+# Core counts are constant for the lifetime of a process; cache them so the
+# per-round launch path never queries the driver utilities again.
 _CORE_COUNTS: dict[str, int] = {}
 
 
 def _aicore_num() -> int:
     """Return the Cube core count for this process."""
     if "aicore" not in _CORE_COUNTS:
-        _CORE_COUNTS["aicore"] = NPUUtils().get_aicore_num()
+        _CORE_COUNTS["aicore"] = driver.active.utils.get_aicore_num()
     return _CORE_COUNTS["aicore"]
 
 
 def _aivector_core_num() -> int:
     """Return the Vector core count for this process."""
     if "aivector" not in _CORE_COUNTS:
-        _CORE_COUNTS["aivector"] = NPUUtils().get_aivector_core_num()
+        _CORE_COUNTS["aivector"] = driver.active.utils.get_aivector_core_num()
     return _CORE_COUNTS["aivector"]
 
 
@@ -179,8 +173,15 @@ def symmetric_memory_size(
     """Return aligned ACLSHMEM capacity for the symmetric output and signals."""
     dtype_bytes = torch.tensor([], dtype=torch.float16).element_size()
     output_bytes = world_size * m * n * dtype_bytes
-    required_bytes = output_bytes + SHMEM_ALLOCATOR_MARGIN
-    return ((required_bytes + SHMEM_PAGE_SIZE - 1) // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+    pool_bytes = (
+        (output_bytes + SHMEM_PAGE_SIZE - 1) // SHMEM_PAGE_SIZE
+    ) * SHMEM_PAGE_SIZE
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the swept cases"
+        )
+    return pool_bytes
 
 
 ROUTE_SEED = 20260828
@@ -563,14 +564,22 @@ def _gmm_alltoallv_oneshot_kernel(
         accumulator = tl.zeros((block_m, block_n), dtype=tl.float32)
         for k_tile in range(tl.cdiv(k, block_k)):
             k_offsets = k_tile * block_k + tl.arange(0, block_k)
-            lhs_ptrs = receive_buffer + (group_start + rows[:, None]) * k + k_offsets[None, :]
-            rhs_ptrs = weights + expert * k * n + k_offsets[:, None] * n + columns[None, :]
+            lhs_ptrs = (
+                receive_buffer
+                + (group_start + rows[:, None]).to(tl.int64) * k
+                + k_offsets[None, :]
+            )
+            rhs_ptrs = (
+                weights + expert * k * n + k_offsets[:, None] * n + columns[None, :]
+            )
             lhs = tl.load(lhs_ptrs, mask=row_mask & (k_offsets[None, :] < k), other=0.0)
             rhs = tl.load(rhs_ptrs, mask=(k_offsets[:, None] < k) & column_mask, other=0.0)
             accumulator += tl.dot(lhs, rhs)
         tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
         tl.store(
-            workspace + (group_start + rows[:, None]) * n + columns[None, :],
+            workspace
+            + (group_start + rows[:, None]).to(tl.int64) * n
+            + columns[None, :],
             accumulator.to(workspace.dtype.element_ty),
             mask=row_mask & column_mask,
         )
@@ -662,12 +671,18 @@ def _build_oneshot_metadata(
     return OneshotMetadata(
         group_offsets=torch.tensor(plan["group_offsets"], dtype=torch.int32).npu(),
         group_tile_offsets=torch.tensor(plan["group_tile_offsets"], dtype=torch.int32).npu(),
-        ws_offsets=torch.tensor(plan["ws_offsets"], dtype=torch.int32).npu(),
-        dst_offsets=torch.tensor(plan["dst_offsets"], dtype=torch.int32).npu(),
+        ws_offsets=torch.tensor(plan["ws_offsets"], dtype=torch.int64).npu(),
+        dst_offsets=torch.tensor(plan["dst_offsets"], dtype=torch.int64).npu(),
         token_counts=token_counts.npu(),
-        local_tile_offsets=torch.tensor(plan["local_tile_offsets"], dtype=torch.int32).npu(),
-        local_ws_offsets=torch.tensor(plan["local_ws_offsets"], dtype=torch.int32).npu(),
-        local_dst_offsets=torch.tensor(plan["local_dst_offsets"], dtype=torch.int32).npu(),
+        local_tile_offsets=torch.tensor(
+            plan["local_tile_offsets"], dtype=torch.int32
+        ).npu(),
+        local_ws_offsets=torch.tensor(
+            plan["local_ws_offsets"], dtype=torch.int64
+        ).npu(),
+        local_dst_offsets=torch.tensor(
+            plan["local_dst_offsets"], dtype=torch.int64
+        ).npu(),
         local_counts=torch.tensor(plan["local_counts"], dtype=torch.int32).npu(),
         experts_per_rank=experts_per_rank,
         total_m_tiles=plan["group_tile_offsets"][-1],
@@ -928,18 +943,9 @@ def run() -> None:
         baseline_error = precision_error(baseline_result, expected, precision_rtol(k))
         if baseline_error:
             raise AssertionError(f"torch_npu baseline does not match the fp32 golden: {baseline_error}")
-        if ash.set_conf_store_tls(False, "") != 0:
-            raise RuntimeError("aclshmem set_conf_store_tls failed")
-        attributes = ash.InitAttr()
-        attributes.my_rank = rank
-        attributes.n_ranks = world_size
-        attributes.local_mem_size = symmetric_memory_size(world_size, m, n)
-        address = os.environ.get("ASH_MASTER_ADDR", "") or os.environ.get("MASTER_ADDR", "127.0.0.1")
-        port = os.environ.get("ASH_MASTER_PORT", "28980")
-        attributes.ip_port = f"tcp://{address}:{port}"
-        attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
+        local_mem_size = symmetric_memory_size(world_size, m, n)
         if rank == 0:
-            print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={attributes.local_mem_size}", flush=True)
+            print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={local_mem_size}", flush=True)
             print(
                 "CONFIG "
                 f"engine=udma ranks={world_size} shape=m{m}_k{k}_n{n} "
@@ -948,8 +954,7 @@ def run() -> None:
                 f"aicore_num={_aicore_num()} vector_cores={_aivector_core_num()}",
                 flush=True,
             )
-        if ash.aclshmem_init(attributes) != 0:
-            raise RuntimeError("aclshmem_init failed for UDMA")
+        init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
         output = ash.aclshmem_create_tensor(
             [world_size * m, n], dtype=torch.float16, device_id=local_rank
         )

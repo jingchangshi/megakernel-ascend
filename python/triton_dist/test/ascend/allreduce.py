@@ -29,6 +29,7 @@ from prof import (
     select_cases,
     verify_enabled,
 )
+from utils import init_aclshmem
 
 kernel_module = load_kernel("allreduce")
 
@@ -54,23 +55,8 @@ def cpu_allreduce_reference(local_input, rank, world_size):
     return expected.to(device=local_input.device, dtype=local_input.dtype)
 
 
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
 def _init_aclshmem(rank, world_size):
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = SHMEM_BYTES
-    attributes.ip_port = _get_ash_ip_port()
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, world_size, SHMEM_BYTES, ash.OpEngineType.UDMA)
 
 
 def _cases():

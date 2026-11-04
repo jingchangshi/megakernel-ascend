@@ -32,7 +32,7 @@ torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/<用例文件>.py
 ```
 
-shmem 初始化地址由 ASH_MASTER_ADDR 和 ASH_MASTER_PORT 控制，脚本会拼成 tcp://{ASH_MASTER_ADDR}:{ASH_MASTER_PORT}。
+shmem 初始化地址由 ASH_MASTER_ADDR 和 ASH_MASTER_PORT 控制，脚本会拼成 tcp://{ASH_MASTER_ADDR}:{ASH_MASTER_PORT}。共享的初始化逻辑（地址推导和所有示例、测试共用的 `init_aclshmem` 调用）位于 `utils.py`；示例在 `torchrun` 下按同目录模块名直接导入，测试侧由 prof/conftest 把该目录加入 `sys.path`。
 
 | 环境变量 | 默认值 | 作用 |
 | --- | ---: | --- |
@@ -166,7 +166,6 @@ UDMA 版本可能在单个 case 分配失败时输出 `SKIP (OOM)` 并继续后�
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
-G_IP_PORT=tcp://127.0.0.1:9571 \
 torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/reverse-a2a-norm-matmul.py
 ```
@@ -179,7 +178,7 @@ torchrun --standalone --nproc_per_node=2 \
 | `FUSED_D` | `128` | 单 case 的特征维度 |
 | `FUSED_N` | `128` | 输出维度（仅单输入版本；双输入版本固定 `N = D`） |
 | `FUSED_EPS` | `1e-6` | RMSNorm 的 epsilon |
-| `FUSED_ASH_SIZE_MB` | `1024` | 每 rank 的 shmem 堆大小，单位 MiB（须为 2 的倍数） |
+| `FUSED_ASH_SIZE_MB` | `1024` | 每 rank 的 shmem 堆大小，单位 MB（须为 2 的倍数） |
 | `FUSED_COMM_BLOCK_S` | `1024` | S 维度的通信分块大小 |
 
 ### AllToAllV-GMM

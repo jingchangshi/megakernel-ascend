@@ -22,11 +22,10 @@
 #   RUN_AUTOTUNE    set to 1 to include autotune experiments (default: 0)
 #   ASCEND_RT_VISIBLE_DEVICES  passed through, defaults to 0,1 for 2 ranks
 #
-# Each run gets a fresh port via ASH_MASTER_PORT / G_IP_PORT so
-# back-to-back shmem launches do not trip over TCP TIME_WAIT sockets.  The
-# examples read different variables (most ASH_MASTER_PORT, reverse-a2a-norm-matmul variants G_IP_PORT),
-# so both are set.  HCCL_NPU_SOCKET_PORT_RANGE is NOT injected: the examples
-# that need it set it themselves with os.environ.setdefault.
+# Each run gets a fresh port via ASH_MASTER_PORT so back-to-back shmem
+# launches do not trip over TCP TIME_WAIT sockets.  HCCL_NPU_SOCKET_PORT_RANGE
+# is NOT injected: the examples that need it set it themselves with
+# os.environ.setdefault.
 
 set -u -o pipefail
 
@@ -82,7 +81,7 @@ launch() {
     echo "==================================================================="
     local start_ts end_ts
     start_ts=$(date +%s)
-    local run_cmd=(env ASH_MASTER_PORT="${port}" G_IP_PORT="tcp://127.0.0.1:${port}" \
+    local run_cmd=(env ASH_MASTER_PORT="${port}" \
         torchrun --standalone --nproc_per_node="${NPROC_PER_NODE}" "${file}")
     if "${run_cmd[@]}"; then
         end_ts=$(date +%s)

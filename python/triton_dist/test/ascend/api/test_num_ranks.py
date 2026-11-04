@@ -1,5 +1,4 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-import os
 
 import pytest
 import shmem as ash
@@ -10,15 +9,9 @@ import triton
 import triton.language as tl
 import triton_dist.language as dl
 from triton.language.extra.cann.extension import sub_vec_id
+from utils import init_aclshmem
 
 g_ash_size = 1024 * 1024 * 1024
-g_malloc_size = 8 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
 
 
 def torch_num_ranks(x0, world_size, ncore):
@@ -42,18 +35,7 @@ def _shmemx_get_num_ranks(ptr):
 def run_test_distributed(rank, world_size):
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = _get_ash_ip_port()
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(rank, world_size, g_ash_size, ash.OpEngineType.MTE)
     x0 = torch.zeros([32], dtype=torch.int64).npu()
     y_ref = torch_num_ranks(x0, world_size, 3)
     _shmemx_get_num_ranks[3, 1, 1](x0)

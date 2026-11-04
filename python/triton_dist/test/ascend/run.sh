@@ -29,10 +29,9 @@
 #   ASCEND_CASE_SEED reproducible --case=random sampling seed (default: random)
 #   QKV_BENCH_S / QKV_BENCH_H / A2A_BENCH_S / A2A_BENCH_H  passed through
 #
-# Each run gets a fresh port via ASH_MASTER_PORT / G_IP_PORT (base 31000,
-# away from tutorials/ascend/run.sh's 21000 so back-to-back sweeps do not
-# trip over TCP TIME_WAIT sockets).  The scripts read different variables
-# (most ASH_MASTER_PORT, fused reverse A2A G_IP_PORT via the tutorial), so both are set.
+# Each run gets a fresh port via ASH_MASTER_PORT (base 31000, away from
+# tutorials/ascend/run.sh's 21000 so back-to-back sweeps do not trip over
+# TCP TIME_WAIT sockets).
 # HCCL_NPU_SOCKET_PORT_RANGE is NOT injected: the scripts that need it set it
 # themselves with os.environ.setdefault.
 
@@ -140,7 +139,7 @@ launch() {
     echo "==================================================================="
     local start_ts end_ts
     start_ts=$(date +%s)
-    local run_cmd=(env ASH_MASTER_PORT="${port}" G_IP_PORT="tcp://127.0.0.1:${port}" \
+    local run_cmd=(env ASH_MASTER_PORT="${port}" \
         torchrun --standalone --nproc_per_node="${NPROC_PER_NODE}" "${file}" \
         "--mode=${RUN_MODE}" "--case=${CASE_SELECTION}")
     if "${run_cmd[@]}"; then

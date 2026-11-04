@@ -14,7 +14,6 @@ this script re-uses its kernel and golden functions and only adds event timing:
 import os
 
 import torch
-import torch_npu
 import shmem as ash
 import torch.distributed as dist
 
@@ -26,41 +25,26 @@ from prof import (
     run_options,
     select_cases,
 )
+from utils import init_aclshmem
 
 tut = load_tutorial("transpose-all2all-udma")
-
-g_ash_size = 8 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 
 def main():
     pe = dist.get_rank()
     world_size = dist.get_world_size()
 
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
-
-    # Optional subset filter for quick validation / tuning sweeps.
     bench_s = tut._parse_int_list("A2A_BENCH_S", tut.SWEEP_S)
     bench_h = tut._parse_int_list("A2A_BENCH_H", tut.SWEEP_H)
+
+    init_aclshmem(
+        pe,
+        world_size,
+        tut.ash_pool_bytes(world_size, bench_s, bench_h),
+        ash.OpEngineType.UDMA,
+    )
+
+    # Optional subset filter for quick validation / tuning sweeps.
     sweep_cases = [(s, h) for s in bench_s for h in bench_h]
 
     sweep_cases = select_cases(sweep_cases)
@@ -82,7 +66,7 @@ def main():
 
             # Symmetric output C (putmem dest) + local staging buffer.
             # Any rank failing to allocate -> all ranks skip this case.
-            C_local = tut.make_symmetric_output(world_size, S, H, D, dtype, pe)
+            C_local = tut.make_symmetric_output(world_size, S, H, D, dtype)
             can_alloc = torch.tensor([1], dtype=torch.int32).npu()
             if C_local is None:
                 can_alloc[0] = 0
@@ -134,8 +118,9 @@ def main():
 if __name__ == "__main__":
     run_options()
     local_pe = int(os.environ["LOCAL_RANK"])
+    pe = int(os.environ["RANK"])
     torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=local_pe)
+    dist.init_process_group(backend="hccl", rank=pe)
 
     dist.barrier()
     main()

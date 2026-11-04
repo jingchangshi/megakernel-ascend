@@ -9,7 +9,6 @@ for all required rows; GMM and UDMA overlap within the main kernel.
 Example for case002 (four NPUs):
     ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
     HCCL_NPU_SOCKET_PORT_RANGE=auto \
-    ASH_MASTER_PORT=9591 \
     torchrun --standalone --nproc-per-node=4 \
         tutorials/ascend/gmm-combine-udma.py \
         --tokens-per-rank 2040 --hidden-size 1536 \
@@ -32,9 +31,10 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 import triton_dist.language as dl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 import triton.language.extra.cann.extension as ext
 from triton_dist.language.extra import libshmem_device
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, init_aclshmem
 
 SIG_STRIDE = 16  # int32 elements per 64-byte signal slot.
 
@@ -56,13 +56,13 @@ ACCURACY_ATOL = 3e-2
 @lru_cache(maxsize=1)
 def _aicore_num() -> int:
     """Query the local Cube core count once per process."""
-    return NPUUtils().get_aicore_num()
+    return driver.active.utils.get_aicore_num()
 
 
 @lru_cache(maxsize=1)
 def _aivector_core_num() -> int:
     """Query the local Vector core count once per process."""
-    return NPUUtils().get_aivector_core_num()
+    return driver.active.utils.get_aivector_core_num()
 
 
 class GmmCombineShape(NamedTuple):
@@ -72,19 +72,6 @@ class GmmCombineShape(NamedTuple):
     ffn_size: int
     topk: int
     num_experts: int
-
-
-def _get_ash_ip_port() -> str:
-    """Resolve the ASH endpoint while retaining the legacy PR interface."""
-
-    if "ASH_MASTER_ADDR" in os.environ or "ASH_MASTER_PORT" in os.environ:
-        ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-        ash_port = os.environ.get("ASH_MASTER_PORT", "9571")
-        return f"tcp://{ash_addr}:{ash_port}"
-    return os.environ.get("G_IP_PORT", "tcp://127.0.0.1:9571")
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 
 def all_to_all(group, inputs, output_split_sizes=None, input_split_sizes=None):
@@ -411,8 +398,8 @@ def required_ash_size_mb(
     slot = shape.tokens_per_rank * shape.topk
     batches = (slot + PIPELINE_BATCH_ROWS - 1) // PIPELINE_BATCH_ROWS
     signal_bytes = (2 * rank_size * batches + rank_size) * SIG_STRIDE * 4
-    mib = 1024 * 1024
-    required_mib = math.ceil((peer_bytes + signal_bytes) * 1.1 / mib)
+    MB = 1024 * 1024
+    required_mib = math.ceil((peer_bytes + signal_bytes) * 1.1 / MB)
     return max(64, (required_mib + 1) // 2 * 2)
 
 
@@ -480,17 +467,13 @@ def initialize_shmem(shape: GmmCombineShape) -> int:
     rank = dist.get_rank()
     rank_size = dist.get_world_size()
     ash_size_mb = required_ash_size_mb(shape, rank_size)
+    if ash_size_mb * 1024 * 1024 > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {ash_size_mb / 1024:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the swept shapes"
+        )
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = ash_size_mb * 1024 * 1024
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, rank_size, ash_size_mb * 1024 * 1024, ash.OpEngineType.UDMA)
     return ash_size_mb
 
 
@@ -556,8 +539,7 @@ def run(
     try:
         if rank == 0:
             print(
-                f"GMM_COMBINE_CONFIG case={shape.name} "
-                f"ash_heap={ash_size_mb}MiB",
+                f"GMM_COMBINE_CONFIG case={shape.name} " f"ash_heap={ash_size_mb}MB",
                 flush=True,
             )
         run_case(shape, case_executor, seed, rtol, atol, verify)
@@ -698,8 +680,8 @@ def batch_send(peer_mem, completed, expected, send_rows, signals,
             source = dl.consume_token(peer_mem, token)
             begin = batch * ROWS
             elements = tl.minimum(ROWS, rows - begin) * H
-            src = (peer * SLOT + begin) * H
-            dst = (R * SLOT + rank * SLOT + begin) * H
+            src = (peer * SLOT + begin).to(tl.int64) * H
+            dst = (R * SLOT + rank * SLOT + begin).to(tl.int64) * H
             for offset in range(0, elements, PUT_BYTES // 2):
                 size = tl.minimum(elements - offset, PUT_BYTES // 2)
                 libshmem_device.putmem(peer_mem + dst + offset,
@@ -972,10 +954,17 @@ def _run_single_case(
     case = _build_case(args, rank, ranks, device)
     slot = args.tokens_per_rank * args.topk
     rows = PIPELINE_BATCH_ROWS
+    local_rank = int(os.environ["LOCAL_RANK"])
     peer = ash.aclshmem_create_tensor(
-        [2 * ranks * slot * args.hidden_size], dtype=torch.bfloat16, device_id=rank)
+        [2 * ranks * slot * args.hidden_size],
+        dtype=torch.bfloat16,
+        device_id=local_rank,
+    )
     signal = ash.aclshmem_create_tensor(
-        [(2 * ranks * triton.cdiv(slot, rows) + ranks) * 16], dtype=torch.int32, device_id=rank)
+        [(2 * ranks * triton.cdiv(slot, rows) + ranks) * 16],
+        dtype=torch.int32,
+        device_id=local_rank,
+    )
     output = torch.empty_like(case["hidden_states"])
     workspace = _allocate_gmm_combine_workspace(case, ranks, slot)
 

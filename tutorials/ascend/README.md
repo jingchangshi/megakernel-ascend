@@ -31,7 +31,7 @@ torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/<example-file>.py
 ```
 
-shmem initialization is controlled by ASH_MASTER_ADDR and ASH_MASTER_PORT, and the scripts combine them into tcp://{ASH_MASTER_ADDR}:{ASH_MASTER_PORT}.
+shmem initialization is controlled by ASH_MASTER_ADDR and ASH_MASTER_PORT, and the scripts combine them into tcp://{ASH_MASTER_ADDR}:{ASH_MASTER_PORT}. The shared bootstrap — the endpoint derivation plus the `init_aclshmem` call every example and test uses — lives in `utils.py`; examples import it by plain name under `torchrun`, and the test harness puts this directory on `sys.path`.
 
 | Environment variable | Default | Description |
 | --- | ---: | --- |
@@ -167,7 +167,6 @@ Run the single default case (S=128, H=4, D=128, N=128):
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
-G_IP_PORT=tcp://127.0.0.1:9571 \
 torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/reverse-a2a-norm-matmul.py
 ```
@@ -180,7 +179,7 @@ torchrun --standalone --nproc_per_node=2 \
 | `FUSED_D` | `128` | Feature dimension for the single case |
 | `FUSED_N` | `128` | Output dimension (single-input variant only; dual-input variant uses `N = D`) |
 | `FUSED_EPS` | `1e-6` | RMSNorm epsilon |
-| `FUSED_ASH_SIZE_MB` | `1024` | shmem heap size per rank, MiB (positive multiple of 2) |
+| `FUSED_ASH_SIZE_MB` | `1024` | shmem heap size per rank, MB (positive multiple of 2) |
 | `FUSED_COMM_BLOCK_S` | `1024` | Communication block size along S |
 
 ### AllToAllV-GMM

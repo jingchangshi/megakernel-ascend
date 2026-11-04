@@ -19,19 +19,69 @@ import triton
 import triton.language as tl
 import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
-g_ash_size = 8 * 1024 * 1024 * 1024
+# Default sweeps match reverse-alltoall-wait-notify.py.
+S_RANGES = (
+    list(range(2040, 2049))  # 2040 to 2048 (9 values)
+    + list(range(4088, 4097))  # 4088 to 4096 (9 values)
+    + list(range(8184, 8193))  # 8184 to 8192 (9 values)
+    + list(range(32760, 32769))  # 32760 to 32769 (9 values)
+)
+H_LIST = [3, 6, 8, 12, 16, 24, 28, 32, 40, 48, 56]
+D = 128
+COMM_BLOCK_S = 128
+COMM_BLOCK_D = D
+BUFFER_NUM = 2
 
 
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
+def symmetric_memory_size(rank_size: int, s_values=None, h_values=None) -> int:
+    """Return the aligned ACLSHMEM heap capacity a sweep needs.
+
+    The peer staging buffer holds every rank's S x H x D bf16 tile, and the
+    signal arena holds one int64 slot per (S block, rank) plus the
+    double-buffered D blocks per head, both worst-cased over the sweep.
+    """
+    s_max = max(s_values if s_values is not None else S_RANGES)
+    h_max = max(h_values if h_values is not None else H_LIST)
+    peer_bytes = rank_size * s_max * h_max * D * 2
+    num_blocks_s = -(-s_max // COMM_BLOCK_S)
+    num_blocks_d = -(-D // COMM_BLOCK_D)
+    signal_bytes = (
+        (num_blocks_s * rank_size + BUFFER_NUM * num_blocks_d * h_max) * 8 * 8
+    )
+    required = peer_bytes + signal_bytes
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
 
 
-G_IP_PORT = _get_ash_ip_port()
+def ash_pool_bytes(rank_size: int, s_values=None, h_values=None) -> int:
+    """Symmetric heap: A2A_ASH_SIZE_GB override, else the sweep requirement."""
+    override = os.environ.get("A2A_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size(rank_size, s_values, h_values)
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the A2A_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
+
+# Logical vector cores reserved for cross-rank UDMA sends; the remaining
+# even lanes produce the self copy.  Decoupled from rank_size so large
+# worlds (rank_size > logical core count) cannot starve the producer role.
+# Must stay below n_role_cores so at least one lane produces.
+A2A_UDMA_SENDER_CORES = int(
+    os.environ.get(
+        "A2A_UDMA_SENDER_CORES", str(driver.active.utils.get_aicore_num() // 2)
+    )
+)
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -59,6 +109,7 @@ def kernel_hccl_reverse_a2a_pipelined(
     stride_cd,
     COMM_BLOCK_S: tl.constexpr,
     COMM_BLOCK_D: tl.constexpr,
+    UDMA_CORES: tl.constexpr,
 ):
     """
     Optimized HCCL Reverse All-to-All Triton kernel on Ascend AICore.
@@ -108,15 +159,15 @@ def kernel_hccl_reverse_a2a_pipelined(
         buffer_id = global_id_s % buffer_num
         cur_block_s = tl.minimum(COMM_BLOCK_S, S - global_id_s * COMM_BLOCK_S)
 
-        # Sender Stage (Even Vector Cores, logical_core_id in [0, rank_size)): UDMA-put this
+        # Sender Stage (Even Vector Cores, logical_core_id in [0, UDMA_CORES)): UDMA-put this
         # S-block to each assigned peer rank, then notify only that rank's own
         # (global_id_s, rank) flag on its local signal_mem via symm_at. Since
         # peer_mem_ptr has a unique address per (block, sender) pair, there is
         # nothing to wait for before sending -- block i+1's put can fire right
         # after block i's, and a consumer on another rank only ever blocks on
         # the specific sender it needs, not on a cluster-wide rendezvous.
-        if global_vec_id % 2 == 0 and logical_core_id < rank_size:
-            for udma_target_rank in range(logical_core_id, rank_size, n_role_cores):
+        if global_vec_id % 2 == 0 and logical_core_id < UDMA_CORES:
+            for udma_target_rank in range(logical_core_id, rank_size, UDMA_CORES):
                 if udma_target_rank != rank:
                     libshmem_device.putmem(
                         peer_mem_ptr
@@ -128,7 +179,7 @@ def kernel_hccl_reverse_a2a_pipelined(
                         cur_block_s * H * D * elem_bytes,
                         udma_target_rank,
                     )
-            for udma_target_rank in range(logical_core_id, rank_size, n_role_cores):
+            for udma_target_rank in range(logical_core_id, rank_size, UDMA_CORES):
                 if udma_target_rank != rank:
                     dl.notify(
                         signal_mem_ptr + (global_id_s * rank_size + rank) * SIG_STRIDE,
@@ -136,12 +187,12 @@ def kernel_hccl_reverse_a2a_pipelined(
                     )
 
         # Producer Stage (self data, no cross-card comm needed): write to local
-        # symmetric memory by mte, execute on logical_core_id[rank_size, n_role_cores). Each
+        # symmetric memory by mte, execute on logical_core_id[UDMA_CORES, n_role_cores). Each
         # (h, block_d) task owns its own double-buffer flag, so overwriting a
         # slot only waits on the specific consumer task that last drained it.
-        if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
-            logical_mte_pid = logical_core_id - rank_size
-            logical_mte_ncores = n_role_cores - rank_size
+        if global_vec_id % 2 == 0 and logical_core_id >= UDMA_CORES:
+            logical_mte_pid = logical_core_id - UDMA_CORES
+            logical_mte_ncores = n_role_cores - UDMA_CORES
             for task_idx in range(logical_mte_pid, tasks_per_block, logical_mte_ncores):
                 h_id = task_idx % H
                 block_id_d = task_idx // H
@@ -289,7 +340,16 @@ def _prepare_reverse_launch(
     The caller zeroes ``signal_mem`` before each launch; this launcher only
     issues the kernel launch.
     """
-    aivectorcore_num = NPUUtils().get_aivector_core_num()
+    aivectorcore_num = driver.active.utils.get_aivector_core_num()
+    # UDMA sender lanes must leave at least one even lane for the self-copy
+    # producer, otherwise the consumer deadlocks on its own double-buffer
+    # flags.
+    role_cores = aivectorcore_num // 2
+    if not 0 < A2A_UDMA_SENDER_CORES < role_cores:
+        raise ValueError(
+            f"A2A_UDMA_SENDER_CORES={A2A_UDMA_SENDER_CORES} must be in "
+            f"[1, {role_cores - 1}] for aivectorcore_num={aivectorcore_num}"
+        )
 
     def launch():
         kernel_hccl_reverse_a2a_pipelined[aivectorcore_num, 1, 1](
@@ -311,6 +371,7 @@ def _prepare_reverse_launch(
             C.stride(2),
             COMM_BLOCK_S=COMM_BLOCK_S,
             COMM_BLOCK_D=COMM_BLOCK_D,
+            UDMA_CORES=A2A_UDMA_SENDER_CORES,
         )
 
     return launch
@@ -358,59 +419,38 @@ def run_reverse_benchmark():
     rank_size = dist.get_world_size()
     device = torch.device(f"npu:{local_rank}")
 
-    # Default sweeps match reverse-alltoall-wait-notify.py.
-    S_ranges = (
-        list(range(2040, 2049))  # 2040 to 2048 (9 values)
-        + list(range(4088, 4097))  # 4088 to 4096 (9 values)
-        + list(range(8184, 8193))  # 8184 to 8192 (9 values)
-        + list(range(32760, 32769))  # 32760 to 32769 (9 values)
-        + list(range(131064, 131073))  # 131064 to 131073 (9 values)
-    )
-    H_list = [3, 6, 8, 12, 16, 24, 28, 32, 40, 48, 56]
-    D = 128
-    COMM_BLOCK_S = 128
-    COMM_BLOCK_D = D
-    buffer_num = 2
-
+    pool_bytes = ash_pool_bytes(rank_size)
     if rank == 0:
         print(
             "CONFIG "
             f"engine=reverse-a2a-event ranks={rank_size} "
-            f"aicore_num={NPUUtils().get_aicore_num()} "
-            f"vector_cores={NPUUtils().get_aivector_core_num()} "
+            f"pool={pool_bytes >> 20}MB "
+            f"aicore_num={driver.active.utils.get_aicore_num()} "
+            f"vector_cores={driver.active.utils.get_aivector_core_num()} "
             f"block_s={COMM_BLOCK_S} block_d={COMM_BLOCK_D} "
-            f"buffer_num={buffer_num} "
-            f"cases={len(S_ranges) * len(H_list)}",
+            f"buffer_num={BUFFER_NUM} "
+            f"cases={len(S_RANGES) * len(H_LIST)}",
             flush=True,
         )
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, rank_size, pool_bytes, ash.OpEngineType.UDMA)
 
     try:
-        for S in S_ranges:
-            for H in H_list:
+        for S in S_RANGES:
+            for H in H_LIST:
                 S_total = S * rank_size
                 peer_mem_size = rank_size * S * H * D
                 peer_mem = ash.aclshmem_create_tensor(
-                    [peer_mem_size], dtype=torch.bfloat16, device_id=rank
+                    [peer_mem_size], dtype=torch.bfloat16, device_id=local_rank
                 )
                 num_blocks_s = -(-S // COMM_BLOCK_S)
                 num_blocks_d = -(-D // COMM_BLOCK_D)
                 signal_mem_size = (
-                    num_blocks_s * rank_size + buffer_num * num_blocks_d * H
+                    num_blocks_s * rank_size + BUFFER_NUM * num_blocks_d * H
                 ) * 8
                 signal_mem = ash.aclshmem_create_tensor(
-                    [signal_mem_size], dtype=torch.int64, device_id=rank
+                    [signal_mem_size], dtype=torch.int64, device_id=local_rank
                 )
                 torch.npu.synchronize()
                 dist.barrier()
@@ -433,7 +473,7 @@ def run_reverse_benchmark():
                     signal_mem,
                     rank,
                     rank_size,
-                    buffer_num,
+                    BUFFER_NUM,
                     S,
                     H,
                     D,

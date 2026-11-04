@@ -14,7 +14,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401
 
 from prof import (
     distributed_max_times,
@@ -147,7 +146,7 @@ def main():
         ash_size_mb = tutorial.initialize_shmem(heap_shape)
         try:
             if rank == 0:
-                print(f"[PERF CONFIG] ash_heap={ash_size_mb}MiB", flush=True)
+                print(f"[PERF CONFIG] ash_heap={ash_size_mb}MB", flush=True)
             executor = _make_case_executor(speedups, options.mode)
             for case_id, case in enumerate(cases):
                 if rank == 0:

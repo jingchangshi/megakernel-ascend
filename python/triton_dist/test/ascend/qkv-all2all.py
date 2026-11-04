@@ -14,7 +14,6 @@ script re-uses its kernel and golden functions and only adds event timing:
 import os
 
 import torch
-import torch_npu
 import shmem as ash
 import torch.distributed as dist
 
@@ -29,19 +28,10 @@ from prof import (
     select_cases,
     verify_enabled,
 )
+from utils import init_aclshmem
 
 tut = load_tutorial("qkv-all2all")
 
-g_ash_size = 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 COMM_BLOCK_S = tut.COMM_BLOCK_S
 COMM_BLOCK_D = tut.COMM_BLOCK_D
 
@@ -70,16 +60,12 @@ def main():
     ]
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(
+        rank,
+        rank_size,
+        tut.ash_pool_bytes(rank_size, sequence_lengths, local_heads),
+        ash.OpEngineType.MTE,
+    )
 
     try:
         for sequence_length, heads_per_rank in select_cases(
@@ -114,10 +100,10 @@ def main():
                 sequence_length, n_head, rank_size
             )
             peer_mem = ash.aclshmem_create_tensor(
-                [peer_elements], dtype=q.dtype, device_id=rank
+                [peer_elements], dtype=q.dtype, device_id=local_rank
             )
             signal_mem = ash.aclshmem_create_tensor(
-                [signal_elements], dtype=torch.int32, device_id=rank
+                [signal_elements], dtype=torch.int32, device_id=local_rank
             )
             peer_mem.zero_()
             signal_mem.zero_()

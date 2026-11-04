@@ -13,10 +13,9 @@ this script re-uses its kernel and golden functions and only adds event timing:
 import os
 
 import torch
-import torch_npu
 import shmem as ash
 import torch.distributed as dist
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 
 from prof import (
     check_all_ranks_close,
@@ -26,23 +25,14 @@ from prof import (
     run_options,
     select_cases,
 )
+from utils import init_aclshmem
 
 tut = load_tutorial("reverse-all2all-udma")
-
-g_ash_size = 8 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 
 def main():
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
 
     # Default sweeps match the tutorial.
@@ -62,31 +52,27 @@ def main():
     if pe == 0:
         print(
             f"CONFIG engine=reverse-a2a-event ranks={world_size} "
-            f"aicore_num={NPUUtils().get_aicore_num()} "
-            f"vector_cores={NPUUtils().get_aivector_core_num()} "
+            f"aicore_num={driver.active.utils.get_aicore_num()} "
+            f"vector_cores={driver.active.utils.get_aivector_core_num()} "
             f"block_s={COMM_BLOCK_S} block_d={COMM_BLOCK_D} "
             f"buffer_num={buffer_num} cases={len(S_ranges) * len(H_list)}",
             flush=True,
         )
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = pe
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = g_ash_size
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(
+        pe,
+        world_size,
+        tut.ash_pool_bytes(world_size, S_ranges, H_list),
+        ash.OpEngineType.UDMA,
+    )
 
     try:
         for S, H in select_cases(((S, H) for S in S_ranges for H in H_list)):
             S_total = S * world_size
             peer_mem_size = world_size * S * H * D
             peer_mem = ash.aclshmem_create_tensor(
-                [peer_mem_size], dtype=torch.bfloat16, device_id=pe
+                [peer_mem_size], dtype=torch.bfloat16, device_id=local_pe
             )
             num_blocks_s = -(-S // COMM_BLOCK_S)
             num_blocks_d = -(-D // COMM_BLOCK_D)
@@ -94,7 +80,7 @@ def main():
                 num_blocks_s * world_size + buffer_num * num_blocks_d * H
             ) * 8
             signal_mem = ash.aclshmem_create_tensor(
-                [signal_mem_size], dtype=torch.int64, device_id=pe
+                [signal_mem_size], dtype=torch.int64, device_id=local_pe
             )
             torch.npu.synchronize()
             dist.barrier()

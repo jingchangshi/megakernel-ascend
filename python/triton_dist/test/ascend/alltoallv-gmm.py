@@ -6,7 +6,7 @@ Correctness path lives in tutorials/ascend/alltoallv-gmm.py; this
 script re-uses its kernel and reference functions and only adds event timing:
 
     ASCEND_RT_VISIBLE_DEVICES=0,1 \
-    HCCL_NPU_SOCKET_PORT_RANGE=auto ASH_MASTER_PORT=28980 \
+    HCCL_NPU_SOCKET_PORT_RANGE=auto \
     torchrun --standalone --nproc_per_node=2 \
       python/triton_dist/test/ascend/alltoallv-gmm.py
 """
@@ -16,11 +16,11 @@ import os
 import statistics
 
 import torch
-import torch_npu
 import shmem as ash
 import torch.distributed as dist
 
 from prof import run_options, perf_enabled, verify_enabled, load_tutorial, prof
+from utils import init_aclshmem
 
 tut = load_tutorial("alltoallv-gmm")
 
@@ -90,28 +90,14 @@ def main() -> None:
         validation_iterations = 0
     if iterations <= 0:
         raise ValueError("ASCEND_PROFILE_ITERS must be positive")
-    address = os.environ.get("ASH_MASTER_ADDR", "") or os.environ.get(
-        "MASTER_ADDR", "127.0.0.1"
-    )
-    port = os.environ.get("ASH_MASTER_PORT", "28980")
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("aclshmem set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
     buffer_count = 2
-    attributes.local_mem_size = tut.symmetric_memory_size(
-        world_size, m, k, buffer_count
-    )
-    attributes.ip_port = f"tcp://{address}:{port}"
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
+    local_mem_size = tut.symmetric_memory_size(world_size, m, k, buffer_count)
     if rank == 0:
         print(
-            f"ALLTOALLV_GMM_LOCAL_MEM_SIZE_BYTES={attributes.local_mem_size}",
+            f"ALLTOALLV_GMM_LOCAL_MEM_SIZE_BYTES={local_mem_size}",
             flush=True,
         )
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.MTE)
 
     receive_buffers = []
     try:

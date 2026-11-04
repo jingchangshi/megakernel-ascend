@@ -14,10 +14,9 @@ script re-uses its kernel and golden functions and only adds event timing:
 import os
 
 import torch
-import torch_npu
 import shmem as ash
 import torch.distributed as dist
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 
 from prof import (
     load_tutorial,
@@ -27,17 +26,9 @@ from prof import (
     select_cases,
     verify_enabled,
 )
+from utils import init_aclshmem
 
 tut = load_tutorial("qkv-all2all-udma")
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
-G_IP_PORT = _get_ash_ip_port()
 
 
 def main():
@@ -66,8 +57,8 @@ def main():
         print(
             "CONFIG "
             f"engine=UDMA-event-s32k-chunk ranks={rank_size} "
-            f"aicore_num={NPUUtils().get_aicore_num()} "
-            f"vector_cores={NPUUtils().get_aivector_core_num()} "
+            f"aicore_num={driver.active.utils.get_aicore_num()} "
+            f"vector_cores={driver.active.utils.get_aivector_core_num()} "
             f"block_s={COMM_BLOCK_S} "
             f"head_group_override={tut.COMM_HEAD_GROUP_OVERRIDE} "
             f"cases={expected_cases}",
@@ -75,16 +66,12 @@ def main():
         )
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = tut.G_ASH_SIZE
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(
+        rank,
+        rank_size,
+        tut.ash_pool_bytes(rank_size, sequence_lengths, local_heads),
+        ash.OpEngineType.UDMA,
+    )
 
     try:
         for sequence_length, heads_per_rank in select_cases(
@@ -126,7 +113,7 @@ def main():
                 comm_block_s=case_block_s,
             )
             peer_mem = ash.aclshmem_create_tensor(
-                [peer_elements], dtype=q.dtype, device_id=rank
+                [peer_elements], dtype=q.dtype, device_id=local_rank
             )
             torch.npu.synchronize()
             dist.barrier()

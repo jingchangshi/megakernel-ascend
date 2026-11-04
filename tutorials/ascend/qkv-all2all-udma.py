@@ -34,20 +34,12 @@ import torch_npu  # noqa: F401  # Register the torch.npu backend.
 import torch.distributed as dist
 import triton
 import triton.language as tl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
 from triton_dist.language.extra import libshmem_device
-
-G_ASH_SIZE = 8 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
 
-G_IP_PORT = _get_ash_ip_port()
 os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "20000-29999")
 MAX_GET_BYTES = 128 * 1024 * 1024
 COMM_BLOCK_S = 112
@@ -94,6 +86,38 @@ def workspace_size(
     heads_per_rank = n_head // rank_size
     rank_payload_elements = 3 * heads_per_rank * sequence_length * head_dim
     return 2 * rank_size * rank_payload_elements
+
+
+def symmetric_memory_size(rank_size, s_values, h_values) -> int:
+    """Return the aligned ACLSHMEM heap capacity the sweep needs.
+
+    The peer staging is a double-buffered mirror of every rank's bf16 q/k/v
+    payload for one case, worst-cased over the sweep via workspace_size().
+    """
+    peer_bytes = max(
+        workspace_size(s, h * rank_size, rank_size) * 2
+        for s in s_values
+        for h in h_values
+    )
+    required = peer_bytes
+    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def ash_pool_bytes(rank_size, s_values, h_values) -> int:
+    """Symmetric heap: QKV_ASH_SIZE_GB override, else the sweep requirement."""
+    override = os.environ.get("QKV_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else symmetric_memory_size(rank_size, s_values, h_values)
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the QKV_ASH_SIZE_GB override"
+        )
+    return pool_bytes
 
 
 def _select_launch_ai_cores(
@@ -199,7 +223,9 @@ def kernel_qkv_fuse_a2a_udma_get(
         if remote_index >= rank:
             target_rank += 1
 
-        offs_s = block_id * BLOCK_S + tl.arange(0, BLOCK_S)
+        # S-block offsets address the full [S, n_head, D] input, so they
+        # need int64 once S * n_head * D crosses 2**31 elements.
+        offs_s = (block_id * BLOCK_S + tl.arange(0, BLOCK_S)).to(tl.int64)
         if HEADS_PER_GROUP == 1:
             offs_d = tl.arange(0, BLOCK_D)
             local_head = head_group
@@ -297,7 +323,7 @@ def kernel_qkv_fuse_a2a_udma_get(
         for local_task_idx in range(physical_pid, local_copy_tasks, physical_ncores):
             head_group = local_task_idx % head_groups
             block_id = local_task_idx // head_groups
-            offs_s = block_id * BLOCK_S + tl.arange(0, BLOCK_S)
+            offs_s = (block_id * BLOCK_S + tl.arange(0, BLOCK_S)).to(tl.int64)
             if HEADS_PER_GROUP == 1:
                 offs_d = tl.arange(0, BLOCK_D)
                 local_head = head_group
@@ -467,7 +493,7 @@ def qkv_fuse_a2a(
         comm_block_d,
     )
     rank_payload_elements = 3 * heads_per_rank * sequence_length * comm_block_d
-    ai_cores = NPUUtils().get_aicore_num()
+    ai_cores = driver.active.utils.get_aicore_num()
     if ai_cores <= 0:
         raise RuntimeError(f"invalid AI Core count: {ai_cores}")
     num_blocks = math.ceil(sequence_length / comm_block_s)
@@ -541,7 +567,7 @@ def _prepare_qkv_fuse_a2a(
         comm_block_d,
     )
     rank_payload_elements = 3 * heads_per_rank * sequence_length * comm_block_d
-    ai_cores = NPUUtils().get_aicore_num()
+    ai_cores = driver.active.utils.get_aicore_num()
     if ai_cores <= 0:
         raise RuntimeError(f"invalid AI Core count: {ai_cores}")
     num_blocks = math.ceil(sequence_length / comm_block_s)
@@ -677,8 +703,8 @@ def run_hccl_benchmark():
         print(
             "CONFIG "
             f"engine=UDMA-event-s32k-chunk ranks={rank_size} "
-            f"aicore_num={NPUUtils().get_aicore_num()} "
-            f"vector_cores={NPUUtils().get_aivector_core_num()} "
+            f"aicore_num={driver.active.utils.get_aicore_num()} "
+            f"vector_cores={driver.active.utils.get_aivector_core_num()} "
             f"block_s={COMM_BLOCK_S} "
             f"head_group_override={COMM_HEAD_GROUP_OVERRIDE} "
             f"cases={expected_cases}",
@@ -686,16 +712,12 @@ def run_hccl_benchmark():
         )
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = G_ASH_SIZE
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(
+        rank,
+        rank_size,
+        ash_pool_bytes(rank_size, sequence_lengths, local_heads),
+        ash.OpEngineType.UDMA,
+    )
 
     try:
         for sequence_length in sequence_lengths:
@@ -734,7 +756,7 @@ def run_hccl_benchmark():
                     comm_block_s=case_block_s,
                 )
                 peer_mem = ash.aclshmem_create_tensor(
-                    [peer_elements], dtype=q.dtype, device_id=rank
+                    [peer_elements], dtype=q.dtype, device_id=local_rank
                 )
                 torch.npu.synchronize()
                 dist.barrier()

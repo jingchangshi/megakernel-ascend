@@ -25,6 +25,7 @@ from prof import (
     run_options,
     select_cases,
 )
+from utils import init_aclshmem
 
 kernel_module = load_kernel("allgather")
 
@@ -34,7 +35,7 @@ M_SHAPES = tuple(sorted({base + offset for base in (4096, 8192, 16384, 32768) fo
 HIDDEN_DIMS = tuple(value * 128 for value in (36, 40, 44))
 
 # The kernel copies the local shard in 8192-element tiles. UDMA transfers are
-# split at 256 MiB, which corresponds to M=16384 for 8192-wide 2-byte tensors
+# split at 256 MB, which corresponds to M=16384 for 8192-wide 2-byte tensors
 # and M=8192 for 8192-wide 4-byte tensors.
 BOUNDARY_CASES = (
     (1, 8191, torch.bfloat16),
@@ -49,23 +50,8 @@ BOUNDARY_CASES = (
 )
 
 
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
 def _init_aclshmem(rank, world_size):
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = SHMEM_BYTES
-    attributes.ip_port = _get_ash_ip_port()
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, world_size, SHMEM_BYTES, ash.OpEngineType.UDMA)
 
 
 def _cases():
@@ -163,7 +149,7 @@ def main():
             run_case(m, hidden_dim, dtype, case_idx, rank, world_size, device, store)
             # Some NPU/HCCL/Triton runtime objects participate in Python
             # reference cycles and keep the case tensors alive after
-            # run_case() returns.  Their device storage can be several GiB,
+            # run_case() returns.  Their device storage can be several GB,
             # while the cyclic GC only sees a small number of Python objects,
             # so it may not run before the next large allocation.
             gc.collect()

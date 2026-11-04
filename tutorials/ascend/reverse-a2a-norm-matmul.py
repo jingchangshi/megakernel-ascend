@@ -39,12 +39,13 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 import triton_dist.language as dl
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
+from utils import init_aclshmem
 
 DEFAULT_ASH_SIZE_MB = 1024
-G_IP_PORT = os.environ.get("G_IP_PORT", "tcp://127.0.0.1:9571")
+
 SIG_STRIDE = 16  # int32 elements per 64-byte signal slot.
 
 # Accuracy verification has two levels: first compare the Triton output with
@@ -457,7 +458,7 @@ def hccl_reverse_a2a_norm_matmul(
     parallel_cap = triton.next_power_of_2(max(1, comm_block_s // (2 * rank_size)))
     sub_rows = max(1, min(comm_block_s, max_rows, parallel_cap))
 
-    aivectorcore_num = NPUUtils().get_aivector_core_num()
+    aivectorcore_num = driver.active.utils.get_aivector_core_num()
     if aivectorcore_num // 2 <= rank_size:
         raise RuntimeError("not enough Vector Cores for the peer senders")
 
@@ -486,7 +487,7 @@ def hccl_reverse_a2a_norm_matmul(
 
     M = S * H * rank_size
     block_d = max(16, triton.next_power_of_2(D))
-    aicore_num = NPUUtils().get_aicore_num()
+    aicore_num = driver.active.utils.get_aicore_num()
     kernel_rmsnorm_matmul[aicore_num, 1, 1](
         recv,
         norm_weight,
@@ -604,10 +605,11 @@ def _run_single_case(
     buffer_num,
 ):
     """Run one S/H/D/N case end to end. Returns True when accuracy checks pass."""
+    local_rank = int(os.environ["LOCAL_RANK"])
     if min(S, H, D, N) <= 0:
         raise ValueError("S/H/D/N must be positive")
     if ash_size_mb <= 0 or ash_size_mb % 2 != 0:
-        raise ValueError("FUSED_ASH_SIZE_MB must be a positive multiple of 2 MiB")
+        raise ValueError("FUSED_ASH_SIZE_MB must be a positive multiple of 2 MB")
 
     comm_block_d = max(D, triton.next_power_of_2(D))
     peer_mem = None
@@ -616,12 +618,12 @@ def _run_single_case(
         S_total = S * rank_size
         peer_mem_elems = max(rank_size - 1, 1) * S * H * D
         peer_mem = ash.aclshmem_create_tensor(
-            [peer_mem_elems], dtype=torch.bfloat16, device_id=rank
+            [peer_mem_elems], dtype=torch.bfloat16, device_id=local_rank
         )
         num_blocks_s = triton.cdiv(S, comm_block_s)
         signal_elements = num_blocks_s * rank_size * SIG_STRIDE
         signal_mem = ash.aclshmem_create_tensor(
-            [signal_elements], dtype=torch.int32, device_id=rank
+            [signal_elements], dtype=torch.int32, device_id=local_rank
         )
 
         torch.manual_seed(2026)
@@ -693,7 +695,7 @@ def _run_single_case(
             print(
                 "CONFIG "
                 f"engine=UDMA ranks={rank_size} S={S} H={H} D={D} N={N} "
-                f"ash_heap={ash_size_mb}MiB "
+                f"ash_heap={ash_size_mb}MB "
                 f"norm_weight=[{D}] linear_weight=[{N}, {D}]",
                 flush=True,
             )
@@ -751,16 +753,7 @@ def run_tutorial():
         ]
 
     dist.barrier()
-    if ash.set_conf_store_tls(False, "") != 0:
-        raise RuntimeError("set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = rank_size
-    attributes.local_mem_size = ash_size_mb * 1024 * 1024
-    attributes.ip_port = G_IP_PORT
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    if ash.aclshmem_init(attributes) != 0:
-        raise RuntimeError("aclshmem_init failed")
+    init_aclshmem(rank, rank_size, ash_size_mb * 1024 * 1024, ash.OpEngineType.UDMA)
 
     try:
         failed_cases = []

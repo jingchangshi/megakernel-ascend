@@ -1,6 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import os
 
 import pytest
 import shmem as ash
@@ -13,6 +12,7 @@ from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend import libaclshmem_device
 
 from shmem_api_test_utils import capture_extern, check_extern_lowering
+from utils import init_aclshmem
 
 SYNC_OPS = [
     ("sync", "aclshmem_sync", True, "CUBE_AND_VECTOR"),
@@ -26,25 +26,8 @@ pytestmark = [pytest.mark.dist]
 G_ASH_SIZE = 1024 * 1024 * 1024
 
 
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
-
-
 def _init_aclshmem(rank, world_size):
-    ret = ash.set_conf_store_tls(False, "")
-    if ret != 0:
-        raise ValueError("[ERROR] set_conf_store_tls failed")
-    attributes = ash.InitAttr()
-    attributes.my_rank = rank
-    attributes.n_ranks = world_size
-    attributes.local_mem_size = G_ASH_SIZE
-    attributes.ip_port = _get_ash_ip_port()
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
-    ret = ash.aclshmem_init(attributes)
-    if ret != 0:
-        raise ValueError("[ERROR] aclshmem_init failed")
+    init_aclshmem(rank, world_size, G_ASH_SIZE, ash.OpEngineType.MTE)
 
 
 @pytest.mark.ci

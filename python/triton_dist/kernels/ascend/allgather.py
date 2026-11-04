@@ -8,7 +8,7 @@ while the local tile is copied directly from the input.
 
 shared data mem size: (world_size * m, hidden_dim)
 
-Each UDMA transaction transfers min(256 MiB, remaining data for one remote
+Each UDMA transaction transfers min(256 MB, remaining data for one remote
 rank). All receiver cores wait on the transaction's ready signal, copy their
 share of that contiguous range, and publish one ack per core.
 
@@ -65,7 +65,7 @@ def _mesh_udma_allgather_kernel(
     remote_producer_cores = num_remote_ranks
     ack_signal_offset = NUM_SEND_CHUNKS * num_remote_ranks * SIGNAL_STRIDE
 
-    # One producer core owns each remote PE and sends at most 256 MiB per put.
+    # One producer core owns each remote PE and sends at most 256 MB per put.
     if role == 0 and logical_core_id < remote_producer_cores:
         for producer_id in range(logical_core_id, remote_producer_cores, n_role_cores):
             target_rank = (rank + producer_id + 1) % world_size  # rank rotation

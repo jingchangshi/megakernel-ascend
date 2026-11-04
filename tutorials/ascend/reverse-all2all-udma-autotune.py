@@ -21,19 +21,37 @@ import triton.language as tl
 import triton_dist.language as dl
 import triton_dist.tune
 from triton_dist.language.extra import libshmem_device
-from triton.backends.ascend.driver import NPUUtils
+from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
-
-g_ash_size = 12 * 1024 * 1024 * 1024
-
-
-def _get_ash_ip_port():
-    ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
-    ash_addr = os.environ.get("ASH_MASTER_ADDR", "127.0.0.1")
-    return f"tcp://{ash_addr}:{ash_port}"
+from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
 
-G_IP_PORT = _get_ash_ip_port()
+def _ash_pool_bytes(required: int) -> int:
+    """Symmetric heap: A2A_ASH_SIZE_GB override, else the requirement, page-aligned."""
+    override = os.environ.get("A2A_ASH_SIZE_GB")
+    pool_bytes = (
+        int(override) * 1024 * 1024 * 1024
+        if override is not None
+        else -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+    )
+    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
+        raise ValueError(
+            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
+            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
+            "the A2A_ASH_SIZE_GB override"
+        )
+    return pool_bytes
+
+
+# Logical vector cores reserved for cross-rank UDMA sends; the remaining
+# even lanes produce the self copy.  Decoupled from rank_size so large
+# worlds (rank_size > logical core count) cannot starve the producer role.
+# Must stay below n_role_cores so at least one lane produces.
+A2A_UDMA_SENDER_CORES = int(
+    os.environ.get(
+        "A2A_UDMA_SENDER_CORES", str(driver.active.utils.get_aicore_num() // 2)
+    )
+)
 
 TUNE_CONFIG_SPACE = [
     {"COMM_BLOCK_S": bs, "COMM_BLOCK_D": bd, "buffer_num": bn}
@@ -64,6 +82,7 @@ def kernel_hccl_reverse_a2a_pipelined(
     stride_cd,
     COMM_BLOCK_S: tl.constexpr,
     COMM_BLOCK_D: tl.constexpr,
+    UDMA_CORES: tl.constexpr,
 ):
     n_vec = 1
     total_vec = tl.num_programs(axis=0) * n_vec
@@ -89,8 +108,8 @@ def kernel_hccl_reverse_a2a_pipelined(
         buffer_id = global_id_s % buffer_num
         cur_block_s = tl.minimum(COMM_BLOCK_S, S - global_id_s * COMM_BLOCK_S)
 
-        if global_vec_id % 2 == 0 and logical_core_id < rank_size:
-            for udma_target_rank in range(logical_core_id, rank_size, n_role_cores):
+        if global_vec_id % 2 == 0 and logical_core_id < UDMA_CORES:
+            for udma_target_rank in range(logical_core_id, rank_size, UDMA_CORES):
                 if udma_target_rank != rank:
                     libshmem_device.putmem(
                         peer_mem_ptr
@@ -102,16 +121,16 @@ def kernel_hccl_reverse_a2a_pipelined(
                         cur_block_s * H * D * elem_bytes,
                         udma_target_rank,
                     )
-            for udma_target_rank in range(logical_core_id, rank_size, n_role_cores):
+            for udma_target_rank in range(logical_core_id, rank_size, UDMA_CORES):
                 if udma_target_rank != rank:
                     dl.notify(
                         signal_mem_ptr + (global_id_s * rank_size + rank) * SIG_STRIDE,
                         udma_target_rank.to(tl.int32),
                     )
 
-        if global_vec_id % 2 == 0 and logical_core_id >= rank_size:
-            logical_mte_pid = logical_core_id - rank_size
-            logical_mte_ncores = n_role_cores - rank_size
+        if global_vec_id % 2 == 0 and logical_core_id >= UDMA_CORES:
+            logical_mte_pid = logical_core_id - UDMA_CORES
+            logical_mte_ncores = n_role_cores - UDMA_CORES
             for task_idx in range(logical_mte_pid, tasks_per_block, logical_mte_ncores):
                 h_id = task_idx % H
                 block_id_d = task_idx // H
@@ -264,7 +283,16 @@ def _function_autotuned_hccl_reverse_a2a_udma_bare(
 ):
     S_total, H, D = A.shape
     S = S_total // rank_size
-    vec_num = NPUUtils().get_aivector_core_num()
+    vec_num = driver.active.utils.get_aivector_core_num()
+    # UDMA sender lanes must leave at least one even lane for the self-copy
+    # producer, otherwise the consumer deadlocks on its own double-buffer
+    # flags.
+    role_cores = vec_num // 2
+    if not 0 < A2A_UDMA_SENDER_CORES < role_cores:
+        raise ValueError(
+            f"A2A_UDMA_SENDER_CORES={A2A_UDMA_SENDER_CORES} must be in "
+            f"[1, {role_cores - 1}] for aivectorcore_num={vec_num}"
+        )
     signal_mem.fill_(0)
     dist.barrier()
     kernel_hccl_reverse_a2a_pipelined[vec_num, 1, 1](
@@ -286,6 +314,7 @@ def _function_autotuned_hccl_reverse_a2a_udma_bare(
         C.stride(2),
         COMM_BLOCK_S=COMM_BLOCK_S,
         COMM_BLOCK_D=COMM_BLOCK_D,
+        UDMA_CORES=A2A_UDMA_SENDER_CORES,
     )
 
 
@@ -298,15 +327,8 @@ def torch_reverse_a2a(tensor, dsp_size, group=None):
     return recv
 
 
-def _init_shmem(rank, rank_size):
-    ash.set_conf_store_tls(False, "")
-    attr = ash.InitAttr()
-    attr.my_rank = rank
-    attr.n_ranks = rank_size
-    attr.local_mem_size = g_ash_size
-    attr.ip_port = G_IP_PORT
-    attr.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
-    ash.aclshmem_init(attr)
+def _init_shmem(rank, rank_size, local_mem_size):
+    init_aclshmem(rank, rank_size, local_mem_size, ash.OpEngineType.UDMA)
 
 
 def _signal_mem_size(
@@ -320,6 +342,7 @@ def _signal_mem_size(
 
 def run_test_distributed():
     pe = dist.get_rank()
+    local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
     process_group = dist.new_group(ranks=list(range(world_size)))
     S_ranges = (
@@ -341,13 +364,24 @@ def run_test_distributed():
     )
     manifest = []
 
-    _init_shmem(pe, world_size)
     dtype = torch.bfloat16
     min_bs = min(config["COMM_BLOCK_S"] for config in TUNE_CONFIG_SPACE)
     max_bn = max(config["buffer_num"] for config in TUNE_CONFIG_SPACE)
     max_num_blocks_d = max(
         triton.cdiv(D, config["COMM_BLOCK_D"]) for config in TUNE_CONFIG_SPACE
     )
+    # The peer staging mirrors every rank's S x H x D bf16 tile and the int64
+    # signal arena one slot row per (S block, rank) plus the buffered D blocks
+    # per head; size the heap from both, page-aligned.
+    s_max, h_max = max(S_ranges), max(H_list)
+    peer_bytes = world_size * s_max * h_max * D * 2
+    signal_bytes = (
+        (triton.cdiv(s_max, min_bs) * world_size + max_bn * max_num_blocks_d * h_max)
+        * 8
+        * 8
+    )
+    pool_bytes = ash_pool_bytes(peer_bytes + signal_bytes)
+    _init_shmem(pe, world_size, pool_bytes)
 
     try:
         for case_idx, (S, H_local) in enumerate(test_cases):
@@ -355,14 +389,14 @@ def run_test_distributed():
             S_total = S * world_size
             peer_mem_size = world_size * S * H_local * D
             peer_mem = ash.aclshmem_create_tensor(
-                [peer_mem_size], dtype=dtype, device_id=pe
+                [peer_mem_size], dtype=dtype, device_id=local_pe
             )
             max_num_blocks_s = triton.cdiv(S, min_bs)
             signal_mem_size = _signal_mem_size(
                 S, H_local, D, world_size, max_bn, max_num_blocks_s, max_num_blocks_d
             )
             signal_mem = ash.aclshmem_create_tensor(
-                [signal_mem_size], dtype=torch.int64, device_id=pe
+                [signal_mem_size], dtype=torch.int64, device_id=local_pe
             )
             signal_mem.zero_()
             torch.npu.synchronize()
