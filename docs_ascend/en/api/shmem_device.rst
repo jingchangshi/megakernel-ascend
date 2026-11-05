@@ -5,11 +5,22 @@ This module provides device-side ACLSHMEM operations that can be called from wit
 running on Ascend NPUs. These APIs enable fine-grained control over remote memory access,
 synchronization, and inter-PE communication.
 
-All device APIs are available through:
+Portable device APIs are available through:
 
 .. code-block:: python
 
    from triton_dist.language.extra import libshmem_device
+
+You can also call the Ascend module directly:
+
+.. code-block:: python
+
+   from triton_dist.language.extra.ascend import libaclshmem_device as ascend_shmem
+
+RMA APIs with the ``_lowlevel`` suffix expose explicit Ascend transport
+selection through both modules. The high-level RMA APIs use generic runtime
+routing. RoCE barriers use separate ``barrier*_roce`` entry points.
+Atomic and sync transport keywords remain Ascend-specific.
 
 For more information about the underlying ACLSHMEM library, refer to the `ACLSHMEM documentation <https://gitcode.com/cann/shmem/blob/master/docs/index.rst>`_.
 
@@ -150,7 +161,11 @@ Remote Memory Access (RMA)
 
    **Supported Types:** fp16, fp32, int8, int16, int32, int64, uint8, uint16, uint32, uint64, bf16
 
-.. py:function:: getmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id: int = 0) -> void
+.. py:function:: getmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id=None) -> void
+
+   Use generic runtime routing. Complete with ``quiet()``.
+
+.. py:function:: getmem_nbi_lowlevel(dest, source, bytes: uint32, pe: int32, qp_id=None, *, transport) -> void
 
    Non-blocking get (read) operation from remote memory.
 
@@ -158,12 +173,17 @@ Remote Memory Access (RMA)
    :param source: Pointer to source on remote PE
    :param bytes: Number of bytes to transfer
    :param pe: Source PE number
-   :param qp_id: Queue pair ID (default: 0, currently unused)
+   :param qp_id: Optional explicit UDMA/RoCE QP index; None selects the ordinary API
+   :param transport: Required compile-time MTE, UDMA or ROCE selector
 
-   Operation may complete asynchronously. Use ``quiet()`` or ``fence()`` to ensure completion before
-   accessing result.
+   Use ``quiet_lowlevel`` with the same transport before accessing the result.
+   For UDMA/RoCE pass the matching PE and QP; for MTE omit PE and QP.
 
-.. py:function:: putmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id: int = 0) -> void
+.. py:function:: putmem_nbi(dest, source, bytes: uint32, pe: int32, qp_id=None) -> void
+
+   Use generic runtime routing. Complete with ``quiet()``.
+
+.. py:function:: putmem_nbi_lowlevel(dest, source, bytes: uint32, pe: int32, qp_id=None, *, transport) -> void
 
    Non-blocking put (write) operation to remote memory.
 
@@ -171,9 +191,11 @@ Remote Memory Access (RMA)
    :param source: Pointer to local source buffer
    :param bytes: Number of bytes to transfer
    :param pe: Destination PE number
-   :param qp_id: Queue pair ID (default: 0, currently unused)
+   :param qp_id: Optional explicit UDMA/RoCE QP index; None selects the ordinary API
+   :param transport: Required compile-time MTE, UDMA or ROCE selector
 
-   Operation may complete asynchronously. Use ``quiet()`` or ``fence()`` to ensure completion.
+   Use ``quiet_lowlevel`` with the same transport before reusing the source buffer.
+   For UDMA/RoCE pass the matching PE and QP; for MTE omit PE and QP.
 
 Scalar Get and Atomics
 ----------------------
@@ -192,9 +214,9 @@ pointer's element type; PE arguments are cast to ``int32``.
 
    * - API
      - Result
-   * - ``atomic_op(dest, value, pe, op)``
+   * - ``atomic_op(dest, value, pe, op, transport=AUTO)``
      - Old value for ``op=shmem.ACLSHMEM_AMO_SWAP``; void otherwise
-   * - ``atomic_fetch_op(dest, value, pe, op)``
+   * - ``atomic_fetch_op(dest, value, pe, op, transport=AUTO)``
      - Old value in the destination element type
    * - ``atomic_compare_swap(dest, cond, value, pe)``
      - Old value; replacement occurs only when it equals ``cond``
@@ -237,6 +259,210 @@ updates from other ranks, each participating rank must call ``quiet`` or
 ``fence`` followed by a matching ``sync`` before consuming those updates.
 ``sync`` alone does not complete outstanding remote memory operations.
 
+Atomic dispatch checks ``is_compile_on_910_95()`` before emitting a call.
+On pre-950 devices, only AUTO/MTE ``add`` on int8, int16, int32, float16,
+bfloat16 and float32 is accepted. Other operation/type/transport combinations
+require Ascend950 or later and are rejected at compile time on older targets.
+
+Atomic Transport Selection
+--------------------------
+
+Every scalar ``atomic_*`` API in the Ascend module accepts an optional
+compile-time ``transport`` argument, defaulting to AUTO. Shared API signatures
+do not expose this parameter; the constants remain in ``libshmem_device``.
+
+.. code-block:: python
+
+   from triton_dist.language.extra import libshmem_device
+   from triton_dist.language.extra.ascend import libaclshmem_device as ascend_shmem
+
+   # Generic ACLSHMEM API: runtime topology determines the transport.
+   old = libshmem_device.atomic_fetch_op(dest, 1, pe, libshmem_device.ACLSHMEM_AMO_ADD)
+   # Explicit engine APIs: bypass generic runtime transport selection.
+   old = ascend_shmem.atomic_fetch_op(dest, 1, pe, libshmem_device.ACLSHMEM_AMO_ADD, transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA)
+   old = ascend_shmem.atomic_fetch_op(dest, 1, pe, libshmem_device.ACLSHMEM_AMO_ADD, transport=libshmem_device.ACLSHMEM_TRANSPORT_ROCE)
+
+``AUTO`` emits ``aclshmem_atomic_<op>_<dtype>``, ``UDMA`` emits
+``aclshmemx_udma_atomic_<op>_<dtype>``, and ``ROCE`` emits
+``aclshmemx_roce_atomic_<op>_<dtype>``. The selector is resolved during Triton
+compilation and does not become a kernel operand or an ACLSHMEM ABI argument.
+Use an enum constant or a ``tl.constexpr`` kernel parameter; a runtime tensor
+cannot select the transport.
+
+``AUTO`` preserves the underlying ACLSHMEM dispatch and its restrictions.
+For this version, most generic atomics check MTE, then RoCE, then UDMA;
+bitwise atomics check RoCE, then UDMA. Selection uses the target PE's topology
+and does not fall back to another engine when the chosen operation or dtype
+is unsupported. Explicit selections require that engine to be initialized
+and usable for the target PE.
+
+All modes expose ``int32``, ``uint32``, ``int64`` and ``uint64`` signatures.
+Additional signatures depend on the mode:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Mode
+     - Additional dtypes
+   * - ``AUTO``
+     - ``set``/``swap``: ``fp32``; ``add``: ``int8``, ``int16``, ``fp16``, ``bf16``, ``fp32``
+   * - ``UDMA``
+     - ``add``: ``fp32``
+   * - ``ROCE``
+     - ``fetch``/``set``/``swap``: ``fp32``
+
+These signatures describe the wrapper ABI; hardware and runtime transport
+support must still match the underlying ACLSHMEM operation.
+
+Use ``atomic_*`` with ``ACLSHMEM_TRANSPORT_UDMA`` or
+``ACLSHMEM_TRANSPORT_ROCE`` in place of the removed ``udma_atomic_*`` and
+``roce_atomic_*`` Python entry points. The underlying engine-specific
+ACLSHMEM symbols remain the lowering targets.
+
+High-level and low-level RMA
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``getmem_nbi``, ``putmem_nbi``, ``putmem_signal_nbi``, and ``quiet`` use
+generic runtime routing and accept no transport argument on Ascend.
+The get/put and quiet ``*_lowlevel`` counterparts require a compile-time
+``transport`` keyword:
+``ACLSHMEM_TRANSPORT_MTE``, ``ACLSHMEM_TRANSPORT_UDMA`` or
+``ACLSHMEM_TRANSPORT_ROCE``. AUTO is rejected by
+these low-level APIs. Both the shared dispatcher and the Ascend module expose
+these entry points. Get/put and quiet require explicit transport selection.
+``putmem_signal_nbi_lowlevel`` defaults to UDMA and accepts only
+``transport=ACLSHMEM_TRANSPORT_UDMA``. AUTO, MTE and RoCE are rejected.
+
+MTE transport
+^^^^^^^^^^^^^
+
+``ACLSHMEM_TRANSPORT_MTE`` selects directly mapped peer memory; all peers must
+be reachable through MTE. It never falls back to UDMA or RoCE. Transfers use
+``mte_config.aclshmem_ub``, ``mte_config.ub_size`` and ``mte_config.sync_id``.
+Configure these runtime resources before use and complete outstanding work
+before reusing them. Transfer sizes are bytes for every payload type.
+
+MTE has no QPs: omit ``qp_id`` or pass ``None``. Its completion is core-wide:
+call ``quiet_lowlevel(transport=ACLSHMEM_TRANSPORT_MTE)`` without ``pe``.
+Supplying a PE or QP to MTE quiet is rejected.
+
+.. code-block:: python
+
+   shmem.putmem_nbi_lowlevel(dst, src, nbytes, pe,
+                            transport=shmem.ACLSHMEM_TRANSPORT_MTE)
+   shmem.quiet_lowlevel(transport=shmem.ACLSHMEM_TRANSPORT_MTE)
+
+Only existing SHMEM MTE APIs are exposed. Explicit MTE barrier/sync and
+put-with-signal are unsupported and rejected during compilation.
+
+Ascend atomic transport keywords also accept MTE. ``add`` supports int8,
+int16, half, bfloat16, int32 and float on C220/C310, plus uint32, int64 and
+uint64 on C310. ``fetch``, ``inc``, ``fetch_inc`` and ``fetch_add`` require
+C310 and support int32, uint32, int64, uint64 and float. ``set``, ``swap`` and
+``compare_swap`` require C310 and uint32/uint64. MTE bitwise atomics are
+rejected. Completion and workspace reuse follow the MTE runtime contract.
+
+Network transport resources
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+RoCE get/put and quiet obtain ``rdma_config.aclshmem_ub`` and
+``rdma_config.sync_id`` from runtime state inside the template wrappers.
+There are no public ``scratch`` or ``sync_id`` parameters; SHMEM must configure
+those resources before use.
+
+Rebuild the template library for this workspace-free RoCE ABI. RoCE QP
+operations require an XSCALE or HNS_1825 template backend; IN_DIE does not
+provide the QP symbols. RoCE runtime tests remain outside the ``dist`` selection,
+pending official enablement.
+
+``qp_id=None`` selects the ordinary API. An explicit index, including zero,
+selects the corresponding QP API. QP selection belongs to the low-level APIs.
+QP indices can be scalar runtime integers;
+callers must keep them in the configured QP range and representable as uint32.
+PEs must be nonnegative int32 values, and transfer sizes must fit uint32.
+Literal out-of-range indices and counts are rejected during compilation.
+Use a direct-mode SHMEM runtime and templates for explicit UDMA QP operations.
+
+All ``*mem`` counts remain **bytes**, including when payload pointers have wider
+pointee types. MTE, UDMA and RoCE dispatch preserve the payload pointer types. The C++ template
+wrappers apply typed memref offsets, then reinterpret payload pointers as char
+pointers, preserving byte counts even when they are not a multiple of the
+original element size. Rebuild the template library together with this frontend
+change; typed low-level wrappers now interpret transfer counts as bytes.
+For UDMA use ``putmem_nbi_lowlevel(..., transport=ACLSHMEM_TRANSPORT_UDMA)``,
+``putmem_signal_nbi_lowlevel`` and
+``quiet_lowlevel(pe, transport=ACLSHMEM_TRANSPORT_UDMA)``.
+Omit ``qp_id`` or pass ``None`` for ordinary UDMA completion.
+
+.. code-block:: python
+
+   from triton_dist.language.extra import libshmem_device as shmem
+   from triton_dist.language.extra.ascend import libaclshmem_device as ascend_shmem
+
+   shmem.putmem_nbi(dst, src, nbytes, pe)  # Existing generic routing
+   ascend_shmem.putmem_nbi_lowlevel(dst, src, nbytes, pe, qp_id=qp,
+                   transport=shmem.ACLSHMEM_TRANSPORT_UDMA)
+   ascend_shmem.quiet_lowlevel(pe, qp_id=qp, transport=shmem.ACLSHMEM_TRANSPORT_UDMA)
+
+Relay is a separate API family available through both the shared module
+(``shmem.getmem_nbi_relay`` and ``shmem.putmem_nbi_relay``) and the Ascend
+module, with no QP argument:
+
+.. py:function:: putmem_nbi_relay(dest, source, bytes, pe, relay_pe) -> void
+.. py:function:: getmem_nbi_relay(dest, source, bytes, pe, relay_pe) -> void
+
+   Submit a byte-counted UDMA relay transfer. These APIs require C310 templates
+   built with ``BISHENGIR_SHMEM_RELAY_SUPPORT=ON`` and a matching relay-enabled
+   SHMEM runtime. Complete them with ``quiet_lowlevel(pe, transport=ACLSHMEM_TRANSPORT_UDMA)``
+   without a QP index. Relay is disabled by default; it cannot be combined with
+   explicit QP operations in the current SHMEM runtime.
+
+Relay frontend coverage is in ``test_rma_relay.py`` and carries both ``ci`` and
+``dist`` marks; it requires no hardware. Runtime coverage is in
+``test_rma_transport_runtime.py``. Relay runtime cases have neither mark because
+the default NPU-IR package is built without relay support. Runtime cases require
+the relay-enabled build described above, four visible NPUs, and
+``TRITON_DIST_TEST_UDMA_RELAY=1`` and must be selected explicitly.
+The default ``dist`` run includes relay frontend tests and UDMA QP runtime tests,
+but excludes relay runtime tests.
+
+Shared dispatch and backend defaults
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The shared ``libshmem_device`` dispatcher forwards only caller-supplied
+arguments to the selected backend. It does not bind arguments to the shared
+signature or insert its defaults. Omitted arguments therefore use the
+**backend's defaults**, even when the shared signature displays a different
+value.
+
+The shared ``putmem_nbi`` signature retains ``qp_id=0`` for other backends.
+Omitting it forwards no QP argument to Ascend's high-level API. Passing a
+non-None ``qp_id`` to high-level Ascend get/put emits ``UserWarning`` during
+compilation and ignores the QP, retaining generic routing. For explicit
+Ascend transport and QP selection, use the separate low-level dispatch:
+
+.. code-block:: python
+
+   from triton_dist.language.extra import libshmem_device as shmem
+
+   shmem.putmem_nbi(dst, src, nbytes, pe)
+   shmem.quiet()
+
+   # Ordinary UDMA queue; qp_id=None is the default.
+   shmem.putmem_nbi_lowlevel(dst, src, nbytes, pe,
+                            transport=shmem.ACLSHMEM_TRANSPORT_UDMA)
+   shmem.quiet_lowlevel(pe, transport=shmem.ACLSHMEM_TRANSPORT_UDMA)
+
+   # Explicit QP zero and matching completion.
+   shmem.putmem_nbi_lowlevel(dst, src, nbytes, pe, qp_id=0,
+                            transport=shmem.ACLSHMEM_TRANSPORT_ROCE)
+   shmem.quiet_lowlevel(pe, qp_id=0, transport=shmem.ACLSHMEM_TRANSPORT_ROCE)
+
+
+Other vendor backends retain their native defaults when arguments are omitted.
+Explicit backend-specific keywords are not portable: passing ``transport`` to
+a backend that does not accept it raises ``TypeError``.
+
 Signaling Operations
 --------------------
 
@@ -266,20 +492,30 @@ Signaling Operations
       libshmem_device.putmem_signal(remote_buf, local_buf, nbytes, signal_addr,
                           1, libshmem_device.ACLSHMEM_SIGNAL_SET, target_pe)
 
-.. py:function:: putmem_signal_nbi(dest, source, nbytes: uint32, sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
+.. py:function:: putmem_signal_nbi(dest, source, nbytes: uint32, sig_addr, signal, sig_op, pe: int32) -> void
+
+   Generic runtime routing with an int32 signal. Complete with ``quiet()``.
+
+.. py:function:: putmem_signal_nbi_lowlevel(dest, source, nbytes: uint32, sig_addr, signal, sig_op, pe: int32, qp_id=None, *, transport=ACLSHMEM_TRANSPORT_UDMA) -> void
 
    Non-blocking put operation with atomic signal update on completion.
 
    :param dest: Pointer to destination on remote PE
    :param source: Pointer to local source buffer
    :param nbytes: Number of bytes to transfer
-   :param sig_addr: Pointer to signal location on remote PE (must be ``int32*``)
+   :param sig_addr: Signal pointer (``uint64*``)
    :param signal: Signal value to apply
    :param sig_op: Signal operation (see :ref:`Constants <shmem-device-constants>`)
    :param pe: Target PE number
+   :param qp_id: Optional explicit UDMA QP index
+   :param transport: Compile-time transport; defaults to UDMA, the only supported value
 
-   The signal operation occurs when the data transfer completes. Use ``quiet()`` to ensure all
-   non-blocking operations have completed.
+   This API defaults to UDMA and rejects every other transport.
+   It requires a ``uint64*`` signal
+   address and a uint64 signal value, and only accepts compile-time
+   ``ACLSHMEM_SIGNAL_SET`` (the write-with-notify API has no ADD selector).
+   Neither signal pointer type is implicitly reinterpreted. An optional QP
+   index selects UDMA-QP put-signal. Use the matching ``quiet_lowlevel`` for completion.
 
 .. py:function:: signal_op(sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
@@ -362,10 +598,15 @@ Synchronization
 
 .. py:function:: quiet() -> void
 
-   Wait for completion of all outstanding RMA operations initiated by the local PE.
+   Complete operations using the generic SHMEM completion contract.
 
-   Ensures all preceding non-blocking put and get operations have completed. Does not guarantee
-   remote visibility (use ``fence()`` for ordering).
+.. py:function:: quiet_lowlevel(pe=None, *, transport, qp_id=None) -> void
+
+   Complete operations for the required UDMA/RoCE transport and PE. Omit QP
+   to drain the ordinary queue (or UDMA relay slots in a relay build), or pass
+   the QP used for submission. RoCE workspace and event IDs come from runtime
+   state. MTE completes core-wide work and requires omitting PE and QP.
+   AUTO is not accepted.
 
 .. py:function:: fence() -> void
 
@@ -554,3 +795,47 @@ Performance Considerations
 - Use ``barrier_vec`` and ``barrier_all_vec`` for potentially better performance than standard barriers
 - Batch multiple small transfers into larger ones when possible to amortize communication overhead
 - Use ``extern_call`` infrastructure to invoke these operations from Triton kernels
+
+
+Explicit RoCE synchronization
+-----------------------------
+
+``barrier``, ``barrier_all``, ``barrier_vec``, and ``barrier_all_vec`` retain
+generic runtime routing without a transport argument. Explicit RoCE selection
+uses transport-specific entry points through both the shared dispatcher and
+the Ascend module:
+
+.. py:function:: barrier_roce(team) -> int32
+.. py:function:: barrier_all_roce() -> void
+.. py:function:: barrier_vec_roce(team) -> int32
+.. py:function:: barrier_all_vec_roce() -> void
+
+All four use RoCE and execute on vector cores. The vector variants use the
+same RoCE calls as their non-vector counterparts. The transport is fixed by
+the API name; these functions do not accept a ``transport`` argument.
+
+``sync(team)`` and ``sync_all()`` continue to accept an optional transport
+keyword; omitting it retains AUTO behavior. UDMA and MTE collective selection is rejected.
+The generic AUTO collectives can be used with UDMA initialized: synchronization
+uses shared-memory signaling, not UDMA queue operations. Complete outstanding
+UDMA transfers with ``quiet_lowlevel(pe, transport=ACLSHMEM_TRANSPORT_UDMA)``
+before entering the collective. SHMEM has no UDMA-specific sync entry point.
+
+.. code-block:: python
+
+   from triton_dist.language.extra import libshmem_device as shmem
+
+   status = shmem.sync(shmem.ACLSHMEM_TEAM_WORLD,
+                            transport=shmem.ACLSHMEM_TRANSPORT_ROCE)
+   shmem.sync_all(transport=shmem.ACLSHMEM_TRANSPORT_ROCE)
+   status = shmem.barrier_roce(shmem.ACLSHMEM_TEAM_WORLD)
+   shmem.barrier_all_roce()
+
+Explicit RoCE team operations take an integer team handle and return an int32
+status. The template wrappers resolve the handle to SHMEM's internal team
+pointer. ``sync`` lowers to ``aclshmemx_roce_team_sync`` when RoCE is selected.
+The all-PE operations return void. Generic AUTO operations retain their existing
+void return behavior.
+
+These overloads use SHMEM-configured workspace and synchronization resources;
+there are no Python ``scratch`` or ``sync_id`` parameters.

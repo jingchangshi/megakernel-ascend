@@ -43,16 +43,6 @@ def _ash_pool_bytes(required: int) -> int:
     return pool_bytes
 
 
-# Logical vector cores reserved for cross-rank UDMA sends; the remaining
-# even lanes produce the self copy.  Decoupled from rank_size so large
-# worlds (rank_size > logical core count) cannot starve the producer role.
-# Must stay below n_role_cores so at least one lane produces.
-A2A_UDMA_SENDER_CORES = int(
-    os.environ.get(
-        "A2A_UDMA_SENDER_CORES", str(driver.active.utils.get_aicore_num() // 2)
-    )
-)
-
 TUNE_CONFIG_SPACE = [
     {"COMM_BLOCK_S": bs, "COMM_BLOCK_D": bd, "buffer_num": bn}
     for bs in [32, 64, 128, 256, 512]
@@ -163,7 +153,9 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + offs_d[None, :]
                 )
                 tl.store(store_ptr + peer_offs_write, a_data, mask=mask)
-            libshmem_device.fence()
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
             for task_idx in range(logical_mte_pid, tasks_per_block, logical_mte_ncores):
                 self_sig_ptr = (
                     signal_mem_ptr
@@ -222,7 +214,9 @@ def kernel_hccl_reverse_a2a_pipelined(
                     + offs_d[None, :] * stride_cd
                 )
                 tl.store(c_ptr + c_offs, peer_data, mask=mask)
-            libshmem_device.fence()
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
             for task_idx in range(logical_core_id, total_cons_tasks, n_role_cores):
                 tmp = task_idx
                 r = tmp % rank_size
@@ -284,13 +278,23 @@ def _function_autotuned_hccl_reverse_a2a_udma_bare(
     S_total, H, D = A.shape
     S = S_total // rank_size
     vec_num = driver.active.utils.get_aivector_core_num()
+    # Logical vector cores reserved for cross-rank UDMA sends; the remaining
+    # even lanes produce the self copy.  Decoupled from rank_size so large
+    # worlds (rank_size > logical core count) cannot starve the producer role.
+    # Must stay below n_role_cores so at least one lane produces.
+    sender_override = os.environ.get("A2A_UDMA_SENDER_CORES")
+    udma_sender_cores = (
+        int(sender_override)
+        if sender_override is not None
+        else driver.active.utils.get_aicore_num() // 2
+    )
     # UDMA sender lanes must leave at least one even lane for the self-copy
     # producer, otherwise the consumer deadlocks on its own double-buffer
     # flags.
     role_cores = vec_num // 2
-    if not 0 < A2A_UDMA_SENDER_CORES < role_cores:
+    if not 0 < udma_sender_cores < role_cores:
         raise ValueError(
-            f"A2A_UDMA_SENDER_CORES={A2A_UDMA_SENDER_CORES} must be in "
+            f"A2A_UDMA_SENDER_CORES={udma_sender_cores} must be in "
             f"[1, {role_cores - 1}] for aivectorcore_num={vec_num}"
         )
     signal_mem.fill_(0)
@@ -314,7 +318,7 @@ def _function_autotuned_hccl_reverse_a2a_udma_bare(
         C.stride(2),
         COMM_BLOCK_S=COMM_BLOCK_S,
         COMM_BLOCK_D=COMM_BLOCK_D,
-        UDMA_CORES=A2A_UDMA_SENDER_CORES,
+        UDMA_CORES=udma_sender_cores,
     )
 
 

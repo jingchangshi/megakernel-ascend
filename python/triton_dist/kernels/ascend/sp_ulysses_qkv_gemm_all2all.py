@@ -9,7 +9,7 @@ import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 from triton.runtime import driver
-from triton.language.extra.cann.extension import sub_vec_id
+from triton.language.extra.cann.extension import sub_vec_id, sync_block_all
 from triton_dist.language.extra import libshmem_device
 
 
@@ -107,10 +107,12 @@ def kernel_sp_ulysses_qkv_gemm_all2all(x, w, projected, staging, signals, output
             tl.store(projected + rows[:, None] * N + columns[None, :],
                      acc.to(projected.dtype.element_ty), (rows[:, None] < M) & (columns[None, :] < N))
 
-        # Publish before any wait. Full storage and distinct per-wave flags
+        # Publish before producer-signal waits. Full storage and per-wave flags
         # permit faster programs/ranks to advance without overwriting old data.
         epoch = wave + 1
-        libshmem_device.fence()
+        # Complete this wave's GEMM on all Cube and Vector cores before repacking.
+        # TODO: switch to lowlevel MTE transport quiet after NPU-IR fix
+        sync_block_all("all", 8)
         libshmem_device.signal_op(signals + _gemm_signal(wave, pid, CORES, SIGNAL_STRIDE), epoch,
                         libshmem_device.ACLSHMEM_SIGNAL_SET, rank)
         if sub == 0:
@@ -162,10 +164,12 @@ def kernel_sp_ulysses_qkv_gemm_all2all(x, w, projected, staging, signals, output
                         dest_base = wave_base + copy_target.to(tl.int64) * PEER + copy_rows[:, None] * WIDTH
                         tl.store(staging + dest_base + copy_offset + copy_cols[None, :],
                                  data, copy_mask)
-            # Local output has no packed-ready consumer; publish only remotely.
-            # Keep the fence even for programs writing local output.
-            libshmem_device.fence()
-            packed_ready = _packed_signal(rank, wave, pid // RANKS, BLOCKS, WAVES, CORES, SIGNAL_STRIDE)
+        # Every core must join before either core type publishes packed readiness.
+        sync_block_all("all", 9)
+        if sub == 0:
+            packed_ready = _packed_signal(
+                rank, wave, pid // RANKS, BLOCKS, WAVES, CORES, SIGNAL_STRIDE
+            )
             if pid % RANKS != rank:
                 libshmem_device.signal_op(signals + packed_ready, epoch,
                                   libshmem_device.ACLSHMEM_SIGNAL_SET, pid % RANKS)

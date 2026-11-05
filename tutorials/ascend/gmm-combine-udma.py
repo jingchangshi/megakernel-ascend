@@ -792,12 +792,16 @@ def single_batch_gmm_publish(tile_total, tile_batches, tile_batch_counts,
     for task in range(pid, tasks, tl.num_programs(0)):
         sequence = epoch * (tasks + 1) + task + 1
         ext.sync_block_wait("cube", "vector", 15, ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2)
-        libshmem_device.fence()
+        libshmem_device.quiet_lowlevel(
+            transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+        )
         for i in range(tl.load(tile_batch_counts + task)):
             batch = tl.load(tile_batches + task * 2 + i)
             tl.atomic_add(completed + batch * 16, 1, sem="acq_rel", scope="sys")
         tl.store(ack, sequence)
-        libshmem_device.fence()
+        libshmem_device.quiet_lowlevel(
+            transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+        )
 
 
 @triton.jit(do_not_specialize=["epoch", "T", "SLOT", "BATCHES"])

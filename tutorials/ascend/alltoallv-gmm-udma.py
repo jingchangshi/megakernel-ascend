@@ -366,7 +366,9 @@ def _alltoallv_gmm_single_kernel(
                                     values, mask=copy_mask,
                                 )
             # Order data transfers before publishing readiness for this peer.
-            libaclshmem_device.fence()
+            libaclshmem_device.quiet_lowlevel(
+                transport=libaclshmem_device.ACLSHMEMTransport.MTE
+            )
             dl.notify(
                 ready_signals + rank_id * signal_stride,
                 destination_rank.to(tl.int32),

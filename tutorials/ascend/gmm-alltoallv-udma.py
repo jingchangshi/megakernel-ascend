@@ -623,7 +623,9 @@ def _gmm_alltoallv_oneshot_kernel(
                             destination_rank.to(tl.int32),
                         )
         if peer_rows > 0:
-            libaclshmem_device.quiet()
+            libaclshmem_device.quiet_lowlevel(
+                transport=libaclshmem_device.ACLSHMEMTransport.MTE
+            )
     else:
         copy_workers = num_programs - peer_programs
         copy_task = program - peer_programs

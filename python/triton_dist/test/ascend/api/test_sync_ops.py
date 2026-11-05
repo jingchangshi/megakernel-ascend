@@ -39,7 +39,9 @@ def test_sync_extern_abi(monkeypatch, name, symbol, has_team, core_type, public)
     module = libshmem_device if public else libaclshmem_device
     team = tl.constexpr(0)
     args = [team] if has_team else []
-    assert getattr(module, name)(*args, _semantic=semantic) == "extern_result"
+    result = getattr(module, name)(*args, _semantic=semantic)
+    assert result == "extern_result"
+    assert result.attrs == {"distributed.core_type": core_type.lower()}
     assert calls == [
         (
             [("cast", team, tl.int32)] if has_team else [],
@@ -126,3 +128,55 @@ def run_test_sync_ops(rank, world_size):
 @pytest.mark.dist
 def test_sync_ops_kernel(dist_test):
     dist_test(run_test_sync_ops, world_size=2)
+
+
+@triton.jit
+def udma_put_completed_kernel(dst, src, peer: tl.constexpr):
+    libshmem_device.putmem_nbi_lowlevel(
+        dst, src, 4, peer, transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA
+    )
+    libshmem_device.quiet_lowlevel(
+        peer, transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA
+    )
+
+
+def run_test_sync_with_udma(rank, world_size, use_team):
+    from test_atomic_transport_runtime import _init_aclshmem, _synchronize_ranks
+
+    ash, _ = _init_aclshmem(rank, world_size, libshmem_device.ACLSHMEM_TRANSPORT_UDMA)
+    src = ash.aclshmem_create_tensor([1], dtype=torch.int32, device_id=rank)
+    dst = ash.aclshmem_create_tensor([1], dtype=torch.int32, device_id=rank)
+    observed = []
+
+    def synchronize():
+        if use_team:
+            sync_kernel[(1,)](libshmem_device.ACLSHMEM_TEAM_WORLD)
+        else:
+            sync_all_kernel[(1,)]()
+
+    try:
+        dst.copy_(torch.zeros(1, dtype=torch.int32))
+        _synchronize_ranks()
+        for epoch in range(1, 6):
+            src.copy_(torch.tensor([epoch * 10 + rank], dtype=torch.int32))
+            udma_put_completed_kernel[(1,)](dst, src, (rank + 1) % world_size)
+            # No host PE barrier between the UDMA transfer and observation:
+            # the collective under test must rendezvous with the remote writer.
+            synchronize()
+            observed.append(dst.cpu().item())
+            synchronize()  # No writer may start the next epoch before all reads.
+        _synchronize_ranks()
+    finally:
+        ash.aclshmem_free_tensor(src)
+        ash.aclshmem_free_tensor(dst)
+        ash.aclshmem_finalize()
+    assert observed == [epoch * 10 + (rank - 1) % world_size for epoch in range(1, 6)]
+
+
+@pytest.mark.dist
+@pytest.mark.parametrize("use_team", [False, True], ids=["sync_all", "sync"])
+def test_sync_with_udma(dist_test, use_team):
+    from test_atomic_transport_runtime import _require_atomic_runtime
+
+    _require_atomic_runtime(ascend950=True)
+    dist_test(run_test_sync_with_udma, world_size=2, args=(use_team,))

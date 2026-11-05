@@ -77,18 +77,20 @@ def check_extern_lowering(symbol, arg_types, result_type, core_type, collective,
     assert "hivm.pipe = #hivm.pipe<PIPE_S>" in line
     assert "pure = false" in line
     assert "no_side_effect" not in line
+    assert "distributed.core_type" not in line
     assert ("already_sub_block_bound" in line) == collective
     indices = [str(i) for i, ty in enumerate(arg_types) if ty.startswith("!tt.ptr")]
     expected_indices = ": " + ", ".join(indices) if indices else ""
     assert f"gm_addr_args_indices = array<i32{expected_indices}>" in line
     if result_type:
-        assert f"-> {result_type}" in line
+        # MLIR printers may append a source location after the result type.
+        assert line.split(" loc(", 1)[0].rstrip().endswith(f"-> {result_type}")
     else:
         assert " -> " not in line
 
 
 def check_scalar_extern_abi(
-    monkeypatch, module, name, symbol, dtype, num_values, type_map, *, op=None
+    monkeypatch, module, name, symbol, dtype, num_values, type_map, *, op=None, **kwargs
 ):
     from types import SimpleNamespace
     import triton.language as tl
@@ -100,8 +102,10 @@ def check_scalar_extern_abi(
     args = [ptr, *values, pe]
     if op is not None:
         args = [ptr, values[0] if values else None, pe, tl.constexpr(op)]
-    result = getattr(module, name)(*args, _semantic=semantic)
+    result = getattr(module, name)(*args, _semantic=semantic, **kwargs)
     assert result == "extern_result"
+    core_type = "cube_or_vector" if name == "g" else "vector"
+    assert result.attrs == {"distributed.core_type": core_type}
     assert calls == [
         (
             [ptr]
@@ -114,7 +118,7 @@ def check_scalar_extern_abi(
     assert calls[0][1][signature][0] == symbol
 
 
-def check_unsupported_dtype(monkeypatch, name, dtype, num_values, *, op=None):
+def check_unsupported_dtype(monkeypatch, name, dtype, num_values, *, op=None, **kwargs):
     from types import SimpleNamespace
     import pytest
     import triton.language as tl
@@ -135,4 +139,4 @@ def check_unsupported_dtype(monkeypatch, name, dtype, num_values, *, op=None):
         args = [ptr, *values, 1]
         if op is not None:
             args = [ptr, values[0] if values else None, 1, tl.constexpr(op)]
-        getattr(libaclshmem_device, name)(*args, _semantic=semantic)
+        getattr(libaclshmem_device, name)(*args, _semantic=semantic, **kwargs)
