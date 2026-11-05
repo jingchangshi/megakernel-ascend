@@ -83,3 +83,11 @@ def dist_test():
             dist_test(my_worker_fn, world_size=2)
     """
     return run_dist_test
+
+
+@pytest.fixture
+def ascend950_atomic_target(monkeypatch):
+    """ABI tests model an Ascend950 target independently of the host device."""
+    from triton.backends.ascend import utils
+
+    monkeypatch.setattr(utils, "is_compile_on_910_95", lambda: True)

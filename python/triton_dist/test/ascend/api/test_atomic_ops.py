@@ -139,7 +139,7 @@ ATOMIC_CASES = [
     for op, num_values, returns_value in ATOMIC_OPS
     for dtype, suffix, ir_type in _atomic_types(op)
 ]
-pytestmark = [pytest.mark.dist]
+pytestmark = [pytest.mark.dist, pytest.mark.usefixtures("ascend950_atomic_target")]
 
 
 @triton.jit

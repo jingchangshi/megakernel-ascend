@@ -33,3 +33,12 @@ class ACLSHMEMAtomicOp(IntEnum):
     XOR = 5
     SET = 6
     SWAP = 7
+
+
+class ACLSHMEMTransport(IntEnum):
+    """Compile-time API selection; AUTO delegates routing to ACLSHMEM."""
+
+    AUTO = 0
+    UDMA = 1
+    ROCE = 2
+    MTE = 3

@@ -153,7 +153,9 @@ def _mesh_udma_allgather_kernel(
                     values = tl.load(load_ptr + source_offsets, mask=mask)
                     tl.store(output_ptr + source_offsets, values, mask=mask)
 
-                libshmem_device.fence()
+                libshmem_device.quiet_lowlevel(
+                    transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+                )
                 target_slot = rank - tl.where(rank > source_rank, 1, 0)
                 ack_slot = (
                     send_chunk_id * num_remote_ranks + target_slot

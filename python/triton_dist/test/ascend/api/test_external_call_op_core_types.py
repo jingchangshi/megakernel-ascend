@@ -179,33 +179,6 @@ def test_barrier_vec_core_type():
 
 
 @triton.jit
-def _udma_ops_kernel(dest, source, udma_sig_addr):
-    libshmem_device.udma_put_nbi(dest, source, 4, 0)
-    libshmem_device.udma_put_signal_nbi(dest, source, 4, udma_sig_addr, 1, 0)
-    libshmem_device.udma_quiet(0)
-
-
-@pytest.mark.ci
-@pytest.mark.dist
-def test_udma_ops_core_type():
-    expected_symbols = [
-        "aclshmemi_udma_put_nbi_float",
-        "aclshmemx_udma_put_signal_nbi_float",
-        "aclshmemx_udma_quiet",
-    ]
-    _assert_two_stages(
-        _udma_ops_kernel,
-        {
-            "dest": "*fp32",
-            "source": "*fp32",
-            "udma_sig_addr": "*u64",
-        },
-        [(symbol, "vector") for symbol in expected_symbols],
-        {symbol: "VECTOR" for symbol in expected_symbols},
-    )
-
-
-@triton.jit
 def _rma_ops_kernel(dest, source, sig_addr):
     libshmem_device.putmem(dest, source, 4, 0)
     libshmem_device.getmem(dest, source, 4, 0)

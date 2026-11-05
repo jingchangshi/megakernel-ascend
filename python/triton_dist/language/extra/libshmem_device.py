@@ -32,6 +32,7 @@ from triton_dist.language.extra.ascend.aclshmem_constants import (
     ACLSHMEMCmpOp,
     ACLSHMEMSignalOp,
     ACLSHMEMTeam,
+    ACLSHMEMTransport,
 )
 
 _BACKENDS = (
@@ -75,6 +76,10 @@ def team_my_pe(team): ...
 
 @_shmem_module.dispatch
 def team_n_pes(team): ...
+
+
+@_shmem_module.dispatch
+def team_pe_mapping(team, pe): ...
 
 
 @_shmem_module.dispatch
@@ -130,8 +135,20 @@ def barrier_all(): ...
 
 
 @_shmem_module.dispatch
+def barrier_all_roce():
+    """ACLSHMEM only: vector-core barrier using RoCE transport."""
+    ...
+
+
+@_shmem_module.dispatch
 def barrier_all_vec():
     """ACLSHMEM only"""
+    ...
+
+
+@_shmem_module.dispatch
+def barrier_all_vec_roce():
+    """ACLSHMEM only: vector-core barrier using RoCE transport."""
     ...
 
 
@@ -156,8 +173,20 @@ def barrier(team): ...
 
 
 @_shmem_module.dispatch
+def barrier_roce(team):
+    """ACLSHMEM only: vector-core barrier using RoCE transport."""
+    ...
+
+
+@_shmem_module.dispatch
 def barrier_vec(team):
     """ACLSHMEM Only"""
+    ...
+
+
+@_shmem_module.dispatch
+def barrier_vec_roce(team):
+    """ACLSHMEM only: vector-core barrier using RoCE transport."""
     ...
 
 
@@ -212,13 +241,13 @@ def quiet(): ...
 
 
 @_shmem_module.dispatch
-def quiet_pe(): ...
+def quiet_lowlevel(pe=None, *, transport, qp_id=None):
+    """ACLSHMEM only: explicit MTE/UDMA/RoCE transport; QPs require UDMA/RoCE."""
+    ...
 
 
 @_shmem_module.dispatch
-def udma_quiet(pe):
-    """Ascend only: wait for PIPE_S UDMA work sent to one destination PE."""
-    ...
+def quiet_pe(): ...
 
 
 @_shmem_module.dispatch
@@ -243,6 +272,12 @@ def getmem_warp(dest, source, bytes, pe): ...
 
 @_shmem_module.dispatch
 def getmem_nbi(dest, source, bytes, pe): ...
+
+
+@_shmem_module.dispatch
+def getmem_nbi_lowlevel(dest, source, bytes, pe, qp_id=None, *, transport):
+    """ACLSHMEM only: explicit MTE/UDMA/RoCE transport; QPs require UDMA/RoCE."""
+    ...
 
 
 @_shmem_module.dispatch
@@ -298,14 +333,20 @@ def putmem_nbi(dest, source, bytes, pe, qp_id=0): ...
 
 
 @_shmem_module.dispatch
-def udma_put_nbi(dest, source, num_elements, pe):
-    """Ascend only: submit an element-counted PIPE_S UDMA put."""
+def putmem_nbi_lowlevel(dest, source, bytes, pe, qp_id=None, *, transport):
+    """ACLSHMEM only: explicit MTE/UDMA/RoCE transport; QPs require UDMA/RoCE."""
     ...
 
 
 @_shmem_module.dispatch
-def udma_put_signal_nbi(dest, source, num_elements, sig_addr, signal, pe):
-    """Ascend only: submit a PIPE_S UDMA put with arrival notification."""
+def getmem_nbi_relay(dest, source, bytes, pe, relay_pe):
+    """Ascend only: byte-counted UDMA relay get; requires a relay-enabled build."""
+    ...
+
+
+@_shmem_module.dispatch
+def putmem_nbi_relay(dest, source, bytes, pe, relay_pe):
+    """Ascend only: byte-counted UDMA relay put; requires a relay-enabled build."""
     ...
 
 
@@ -319,6 +360,23 @@ def putmem_nbi_wg(dest, source, bytes, pe): ...
 
 @_shmem_module.dispatch
 def putmem_signal_nbi(dest, source, bytes, sig_addr, signal, sig_op, pe): ...
+
+
+@_shmem_module.dispatch
+def putmem_signal_nbi_lowlevel(
+    dest,
+    source,
+    bytes,
+    sig_addr,
+    signal,
+    sig_op,
+    pe,
+    qp_id=None,
+    *,
+    transport=ACLSHMEMTransport.UDMA,
+):
+    """ACLSHMEM only: low-level signaling; only the default UDMA transport is supported."""
+    ...
 
 
 @_shmem_module.dispatch
@@ -475,10 +533,6 @@ def putmem_signal_rma_nbi_block(dest, source, bytes, sig_addr, signal, sig_op, p
 def team_translate_pe(src_team, pe_in_src_team, dest_team): ...
 
 
-@_shmem_module.dispatch
-def team_pe_mapping(team, pe): ...
-
-
 # class nvshmemi_cmp_type(Enum):
 NVSHMEM_CMP_EQ = 0
 NVSHMEM_CMP_NE = 1
@@ -600,3 +654,9 @@ ACLSHMEM_AMO_OR = ACLSHMEMAtomicOp.OR
 ACLSHMEM_AMO_XOR = ACLSHMEMAtomicOp.XOR
 ACLSHMEM_AMO_SET = ACLSHMEMAtomicOp.SET
 ACLSHMEM_AMO_SWAP = ACLSHMEMAtomicOp.SWAP
+
+# Compile-time ACLSHMEMTransport API selectors
+ACLSHMEM_TRANSPORT_AUTO = ACLSHMEMTransport.AUTO
+ACLSHMEM_TRANSPORT_UDMA = ACLSHMEMTransport.UDMA
+ACLSHMEM_TRANSPORT_ROCE = ACLSHMEMTransport.ROCE
+ACLSHMEM_TRANSPORT_MTE = ACLSHMEMTransport.MTE

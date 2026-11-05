@@ -160,7 +160,7 @@ def kernel_dispatch_gmm_metadata(
         # Complete local count-row stores before UDMA reads that GM source.
         # Epoch signals announce completion of count_matrix rows, not payloads
         # at the signal address; subsequent loads consume those peer rows.
-        sh.fence()
+        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
         for layout_peer in tl.static_range(R):
             if layout_peer != RANK:
                 sh.putmem(
@@ -352,9 +352,9 @@ def kernel_dispatch_gmm_fused(
                                         values,
                                         mask,
                                     )
-                    sh.fence()
+                    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
                     tl.store(packed + (wave * PRODUCERS + pid) * SLOT, epoch)
-                    sh.fence()
+                    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
                 else:
                     peer = pid - PRODUCERS
                     for worker in range(PRODUCERS):
