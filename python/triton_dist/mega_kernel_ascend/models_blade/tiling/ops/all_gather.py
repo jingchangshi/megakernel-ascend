@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Row tiling for column-concat all_gather over a symmetric local shard."""
+"""Row tiling for column-concat all_gather (push + counting flags)."""
 
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -15,6 +15,9 @@ from ..types import (
 )
 from ._base import RowTilingSpec
 from ._contracts import row_contract
+
+# int32 words per flag/epoch slot (mirrors kernels/all_gather.py).
+SYNC_FLAG_STRIDE = 16
 
 
 def _world_size(problem) -> int:
@@ -33,24 +36,43 @@ def _world_size(problem) -> int:
     return world_size
 
 
+def _resident_tile_limit(problem) -> int:
+    """Tiles that can sit on AIVs at once (same budget as row-candidate waves)."""
+    aiv = problem.hardware.aiv_count if problem.hardware else None
+    return max(
+        min(
+            problem.intended_block_dim,
+            aiv or problem.intended_block_dim,
+        ),
+        1,
+    )
+
+
+def _sync_words(world_size: int, tilecnt: int) -> int:
+    return (world_size + tilecnt) * SYNC_FLAG_STRIDE
+
+
 @dataclass(frozen=True)
 class AllGatherSpec(RowTilingSpec):
     key = "all_gather.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
     fixed_inner_block = MappingProxyType({"BLOCK_M": 32, "BLOCK_N": 256})
-    # Row splits are only for world_size=1. Multi-rank stays one tile: each
-    # tile calls barrier_all() and tile ids are not synced across ranks.
+    # Default is one tile (TILE_ROWS=M). Multi-rank may split rows only
+    # while tilecnt stays within the resident AIV budget: each tile
+    # waits for generation * tilecnt, so extra tiles never get a core.
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)
     _include_default_candidate = True
 
     def _shape(self, problem):
-        if len(problem.inputs) != 1 or len(problem.outputs) != 1:
-            raise ValueError("all_gather expects 1 input and 1 output")
-        (local,) = problem.inputs
+        if len(problem.inputs) != 3 or len(problem.outputs) != 1:
+            raise ValueError(
+                "all_gather expects local, stage_shmem, sync_shmem and 1 output"
+            )
+        local, stage, sync = problem.inputs
         (output,) = problem.outputs
         if local.ndim != 2 or output.ndim != 2:
             raise ValueError(
@@ -67,40 +89,62 @@ class AllGatherSpec(RowTilingSpec):
             )
         if local.dtype not in (torch.bfloat16, torch.float16, torch.float32):
             raise ValueError("all_gather local must be BF16, FP16, or FP32")
-        if output.dtype != local.dtype:
-            raise ValueError("all_gather output dtype must match local")
-        if local.device != output.device:
+        if output.dtype != local.dtype or stage.dtype != local.dtype:
+            raise ValueError("all_gather stage/output dtype must match local")
+        if sync.dtype != torch.int32:
+            raise ValueError("all_gather sync_shmem must be int32")
+        if stage.numel() < world_size * m * n:
+            raise ValueError(
+                "all_gather stage_shmem needs >= WORLD_SIZE * M * N "
+                f"= {world_size * m * n} elements, got {stage.numel()}"
+            )
+        if local.device != output.device or local.device != stage.device:
             raise ValueError("all_gather tensors must be on the same device")
+        if sync.device != local.device:
+            raise ValueError("all_gather sync_shmem must be on the same device")
         if local.device.type not in ("cpu", "npu"):
             raise ValueError("all_gather expects CPU metadata or NPU tensors")
-        if not local.is_contiguous() or not output.is_contiguous():
+        if not all(t.is_contiguous() for t in (local, stage, sync, output)):
             raise ValueError("all_gather tensors must be contiguous")
         return m, n
 
     def _default_geometry(self, problem):
-        """One tile owns the full local row count so barrier_all runs once."""
+        """One tile owns the full local row count unless the caller splits."""
         m, _ = self._shape(problem)
         return {"TILE_ROWS": max(m, 1)}
 
     def _geometry_candidates(self, problem, inner_block):
-        """Multi-rank has no tile-level sync, so only TILE_ROWS=M is valid."""
-        if _world_size(problem) > 1:
-            return (self._default_geometry(problem),)
-        return super()._geometry_candidates(problem, inner_block)
+        """Drop multi-rank splits that cannot all reside on AIVs at once."""
+        world_size = _world_size(problem)
+        m, _ = self._shape(problem)
+        limit = _resident_tile_limit(problem) if world_size > 1 else None
+        for geom in super()._geometry_candidates(problem, inner_block):
+            if limit is None or cdiv(m, int(geom["TILE_ROWS"])) <= limit:
+                yield geom
 
     def resolve(self, problem, selection):
-        """Dispatch one tile when ranks must share a single barrier_all()."""
         m, n = self._shape(problem)
         tile_rows = int(selection.tile_geometry["TILE_ROWS"])
         if tile_rows <= 0:
             raise ValueError(f"TILE_ROWS must be positive, got {tile_rows}")
-        world_size = _world_size(problem)
         tilecnt = cdiv(m, tile_rows)
-        if world_size > 1 and tilecnt != 1:
+        world_size = _world_size(problem)
+        if world_size > 1:
+            limit = _resident_tile_limit(problem)
+            if tilecnt > limit:
+                raise ValueError(
+                    "all_gather tilecnt must be <= resident AIV count "
+                    f"({limit}) when world_size>1: each tile waits for "
+                    f"generation*tilecnt, so {tilecnt} tiles deadlock. "
+                    "Use a larger TILE_ROWS or keep the default one-tile path."
+                )
+        sync = problem.inputs[2]
+        need = _sync_words(world_size, tilecnt)
+        if sync.numel() < need:
             raise ValueError(
-                "multi-rank all_gather must use one tile (TILE_ROWS >= M) "
-                "until tiles can synchronize across ranks; "
-                f"got TILE_ROWS={tile_rows} for M={m}"
+                "all_gather sync_shmem needs >= (world_size + tilecnt) * "
+                f"{SYNC_FLAG_STRIDE} = {need} words for tilecnt={tilecnt}, "
+                f"got {sync.numel()}"
             )
         return RuntimeTiling(
             args={"M": m, "N": n, "TILE_ROWS": tile_rows},
@@ -108,9 +152,22 @@ class AllGatherSpec(RowTilingSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
+        """Bill the BLOCK_M x BLOCK_N vectors the kernel actually stages.
+
+        world_size=1 copies local->output and never touches stage/sync.
+        Multi-rank DMA-pushes local and tile-loads stage into output; sync
+        is a few int32 flags, not a tile. Charging all four tensors as
+        tiles doubled the FP32 estimate to 256 KiB and pruned every 910B
+        candidate (192 KiB UB).
+        """
         rows = int(inner_block["BLOCK_M"])
         cols = int(inner_block["BLOCK_N"])
-        sizes = [int(t.element_size()) for t in (*problem.inputs, *problem.outputs)]
+        local, stage, _sync = problem.inputs
+        (output,) = problem.outputs
+        if _world_size(problem) == 1:
+            sizes = [int(local.element_size()), int(output.element_size())]
+        else:
+            sizes = [int(stage.element_size()), int(output.element_size())]
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=rows * cols * sum(sizes) * self.buffer_depths["ub"],
@@ -140,7 +197,10 @@ class AllGatherSpec(RowTilingSpec):
         )
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
-        """local is the row window; output is the same rows across world*N."""
+        """local/output are the row window; stage and sync are whole-tensor."""
+        if role == "input" and index != 0:
+            del resolved, tile_id
+            return TileFootprint.whole(tensor)
         rows = int(resolved.runtime.args["TILE_ROWS"])
         start = int(tile_id) * rows
         n = int(resolved.runtime.args["N"])

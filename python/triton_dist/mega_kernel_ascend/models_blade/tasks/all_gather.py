@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Blade registration for column-concat all_gather over symmetric memory."""
+"""Blade registration for column-concat all_gather (push + counting flags)."""
 
 import torch
 
@@ -23,8 +23,9 @@ def codegen_all_gather(task: OpTask) -> str:
         "\nall_gather_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
-        f"WORLD_SIZE={int(extra['world_size'])}, "
-        f"DATA_DTYPE={_data_dtype(local)})\n"
+        f"WORLD_SIZE={int(extra.get('world_size', 1))}, "
+        f"DATA_DTYPE={_data_dtype(local)}, "
+        f"ELEM_BYTES={int(local.element_size())})\n"
     )
 
 

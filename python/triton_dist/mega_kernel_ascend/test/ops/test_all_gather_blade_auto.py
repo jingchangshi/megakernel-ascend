@@ -21,12 +21,18 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.all_gather import AL
 from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import resolve_request
 
 M, N, WORLD_SIZE = 128, 256, 4
+SYNC_STRIDE = 16
 
 
-def make_tensors(m=M, n=N, world_size=WORLD_SIZE, dtype=torch.bfloat16):
+def make_tensors(m=M, n=N, world_size=WORLD_SIZE, dtype=torch.bfloat16, tile_rows=None):
     local = torch.empty((m, n), dtype=dtype, device="cpu")
     out = torch.empty((m, n * world_size), dtype=dtype, device="cpu")
-    return local, out
+    stage = torch.empty((world_size * m * n,), dtype=dtype, device="cpu")
+    # Oversized when TILE_ROWS is unpinned so prune=True can still split.
+    rows = 1 if tile_rows is None else tile_rows
+    tilecnt = (m + rows - 1) // rows
+    sync = torch.zeros((world_size + tilecnt) * SYNC_STRIDE, dtype=torch.int32)
+    return local, out, stage, sync
 
 
 class AllGatherAutoTilingTests(unittest.TestCase):
@@ -41,30 +47,37 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         return builder
 
     def test_resolved_args_and_column_concat_footprint(self):
-        local, out = make_tensors()
+        local, out, stage, sync = make_tensors()
         builder = self.make_builder()
-        op_id = builder.make_all_gather(local, out)
+        op_id = builder.make_all_gather(local, out, stage, sync)
         resolved = builder.tiling_table()[op_id]
         decision = builder.tiling_report()[op_id]
 
         self.assertEqual(decision.origin, "provisional")
         self.assertIsNone(decision.fallback_reason)
         self.assertEqual(resolved.inner_block, {"BLOCK_M": 32, "BLOCK_N": 256})
-        self.assertEqual(resolved.tile_geometry["TILE_ROWS"], M)
-        self.assertEqual(struct.unpack("<3i", resolved.packed_args), (M, N, M))
-        self.assertEqual(resolved.tilecnt, 1)
+        tile_rows = resolved.tile_geometry["TILE_ROWS"]
+        self.assertGreater(tile_rows, 0)
+        self.assertEqual(struct.unpack("<3i", resolved.packed_args), (M, N, tile_rows))
+        self.assertEqual(resolved.tilecnt, (M + tile_rows - 1) // tile_rows)
 
         local_fp = builder._tile_footprint(op_id, 0, local, role="input", index=0)
+        stage_fp = builder._tile_footprint(op_id, 0, stage, role="input", index=1)
+        sync_fp = builder._tile_footprint(op_id, 0, sync, role="input", index=2)
         out_fp = builder._tile_footprint(op_id, 0, out, role="output", index=0)
-        self.assertEqual(local_fp, TileFootprint((0, 0), (M, N)))
-        self.assertEqual(out_fp, TileFootprint((0, 0), (M, N * WORLD_SIZE)))
+        self.assertEqual(local_fp, TileFootprint((0, 0), (tile_rows, N)))
+        self.assertEqual(stage_fp, TileFootprint.whole(stage))
+        self.assertEqual(sync_fp, TileFootprint.whole(sync))
+        self.assertEqual(out_fp, TileFootprint((0, 0), (tile_rows, N * WORLD_SIZE)))
 
     def test_builtin_default_is_one_tile(self):
         builder = self.make_builder()
-        local, out = make_tensors()
+        local, out, stage, sync = make_tensors()
         op_id = builder.make_all_gather(
             local,
             out,
+            stage,
+            sync,
             tiling_options=TilingOptions(prune=False),
         )
         resolved = builder.tiling_table()[op_id]
@@ -72,24 +85,59 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(resolved.tilecnt, 1)
         self.assertEqual(builder.tiling_report()[op_id].origin, "builtin")
 
-    def test_multi_rank_rejects_split_tiles(self):
+    def test_unpinned_default_accepts_one_tile_sync(self):
+        """Default path is one tile: (world_size + 1) * 16 words is enough."""
+        local, out, stage, _ = make_tensors()
+        sync = torch.zeros((WORLD_SIZE + 1) * SYNC_STRIDE, dtype=torch.int32)
         builder = self.make_builder()
-        local, out = make_tensors()
+        op_id = builder.make_all_gather(
+            local,
+            out,
+            stage,
+            sync,
+            tiling_options=TilingOptions(prune=False),
+        )
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
+        self.assertEqual(sync.numel(), 80)
+
+    def test_multi_rank_can_split_rows(self):
+        builder = self.make_builder()
+        local, out, stage, sync = make_tensors(tile_rows=8)
+        op_id = builder.make_all_gather(
+            local,
+            out,
+            stage,
+            sync,
+            tiling=TilingRequest(tile_geometry={"TILE_ROWS": 8}),
+            tiling_options=TilingOptions(prune=False),
+        )
+        resolved = builder.tiling_table()[op_id]
+        self.assertEqual(resolved.tile_geometry["TILE_ROWS"], 8)
+        self.assertEqual(resolved.tilecnt, 16)
+
+    def test_multi_rank_rejects_oversubscribed_tiles(self):
+        """tilecnt > resident AIVs deadlocks: each tile waits for all tiles."""
+        builder = self.make_builder()
+        local, out, stage, sync = make_tensors(tile_rows=1)
         with self.assertRaises(ValueError) as ctx:
             builder.make_all_gather(
                 local,
                 out,
-                tiling=TilingRequest(tile_geometry={"TILE_ROWS": 8}),
+                stage,
+                sync,
+                tiling=TilingRequest(tile_geometry={"TILE_ROWS": 1}),
                 tiling_options=TilingOptions(prune=False),
             )
-        self.assertIn("one tile", str(ctx.exception))
+        self.assertIn("resident AIV", str(ctx.exception))
 
     def test_world_size_one_can_split_rows(self):
         builder = self.make_builder(world_size=1)
-        local, out = make_tensors(world_size=1)
+        local, out, stage, sync = make_tensors(world_size=1, tile_rows=8)
         op_id = builder.make_all_gather(
             local,
             out,
+            stage,
+            sync,
             tiling=TilingRequest(tile_geometry={"TILE_ROWS": 8}),
             tiling_options=TilingOptions(prune=False),
         )
@@ -99,29 +147,52 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(builder.tiling_report()[op_id].origin, "builtin")
 
     def test_requires_contiguous_same_device(self):
-        local, out = make_tensors()
+        local, out, stage, sync = make_tensors()
         builder = self.make_builder()
         noncontig = torch.empty((M, N + 1), dtype=torch.bfloat16)[:, :N]
         self.assertFalse(noncontig.is_contiguous())
         with self.assertRaises(AssertionError):
-            builder.make_all_gather(noncontig, out)
+            builder.make_all_gather(noncontig, out, stage, sync)
         out_nc = torch.empty((M, WORLD_SIZE * N + 1), dtype=torch.bfloat16)[
             :, : WORLD_SIZE * N
         ]
         with self.assertRaises(AssertionError):
-            builder.make_all_gather(local, out_nc)
+            builder.make_all_gather(local, out_nc, stage, sync)
 
     def test_rejects_wrong_gathered_shape(self):
-        local, out = make_tensors()
+        local, out, stage, sync = make_tensors()
         builder = self.make_builder()
         bad = torch.empty((WORLD_SIZE * M, N), dtype=torch.bfloat16, device="cpu")
         with self.assertRaises(ValueError):
-            builder.make_all_gather(local, bad)
+            builder.make_all_gather(local, bad, stage, sync)
+
+    def test_rejects_small_stage_or_sync(self):
+        local, out, stage, sync = make_tensors()
+        builder = self.make_builder()
+        tiny_stage = torch.empty((8,), dtype=torch.bfloat16)
+        with self.assertRaises(AssertionError):
+            builder.make_all_gather(local, out, tiny_stage, sync)
+        tiny_sync = torch.zeros((4,), dtype=torch.int32)
+        with self.assertRaises(AssertionError):
+            builder.make_all_gather(local, out, stage, tiny_sync)
+
+    def test_rejects_workspace_reuse(self):
+        local, out, stage, sync = make_tensors()
+        local2, out2, _, _ = make_tensors()
+        builder = self.make_builder()
+        builder.make_all_gather(local, out, stage, sync)
+        with self.assertRaises(ValueError) as ctx:
+            builder.make_all_gather(local2, out2, stage, sync)
+        msg = str(ctx.exception)
+        self.assertTrue(
+            "cannot be reused" in msg or "overlaps a workspace" in msg,
+            msg,
+        )
 
     def test_make_overrides_builder_world_size(self):
-        local, out = make_tensors(world_size=2)
+        local, out, stage, sync = make_tensors(world_size=2)
         builder = self.make_builder(world_size=8)
-        op_id = builder.make_all_gather(local, out, world_size=2, rank=1)
+        op_id = builder.make_all_gather(local, out, stage, sync, world_size=2, rank=1)
         extra = builder._op_table[op_id].extra_params
         self.assertEqual(extra["rank"], 1)
         self.assertEqual(extra["world_size"], 2)
@@ -135,10 +206,10 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         )
         for m, n, rows, world_size, expected in cases:
             with self.subTest(m=m, n=n, tile_rows=rows, world_size=world_size):
-                local, out = make_tensors(m, n, world_size)
+                local, out, stage, sync = make_tensors(m, n, world_size, tile_rows=rows)
                 problem = TilingProblem(
                     op_type="all_gather",
-                    inputs=(local,),
+                    inputs=(local, stage, sync),
                     outputs=(out,),
                     hardware=HardwareProfile.pinned("950"),
                     intended_block_dim=24,
@@ -153,6 +224,85 @@ class AllGatherAutoTilingTests(unittest.TestCase):
                     problem, resolved.selection, resolved.runtime
                 )
                 self.assertEqual(work, expected)
+
+    def test_estimate_resources_excludes_workspace_tiles(self):
+        """stage/sync are not UB tiles; FP32 32x256 stays at 128 KiB."""
+        inner = {"BLOCK_M": 32, "BLOCK_N": 256}
+        for world_size in (1, 4):
+            with self.subTest(world_size=world_size):
+                local, out, stage, sync = make_tensors(
+                    world_size=world_size, dtype=torch.float32
+                )
+                problem = TilingProblem(
+                    op_type="all_gather",
+                    inputs=(local, stage, sync),
+                    outputs=(out,),
+                    hardware=HardwareProfile.pinned("910B"),
+                    intended_block_dim=24,
+                    semantic_attrs={"rank": 0, "world_size": world_size},
+                )
+                resources = ALL_GATHER.estimate_resources(problem, inner)
+                self.assertEqual(resources.ub_bytes, 128 * 1024)
+
+    def test_fp32_910b_prune_fits_without_workspace_ub(self):
+        """910B prune=True used to reject FP32 once stage/sync were billed."""
+        local, out, stage, sync = make_tensors(world_size=1, dtype=torch.float32)
+        builder = ModelBuilder(
+            rank=0,
+            world_size=1,
+            tiling_options=TilingOptions(prune=True),
+            hardware=HardwareProfile.pinned("910B"),
+        )
+        self.addCleanup(builder.finalize)
+        op_id = builder.make_all_gather(local, out, stage, sync)
+        resolved = builder.tiling_table()[op_id]
+        self.assertEqual(resolved.inner_block, {"BLOCK_M": 32, "BLOCK_N": 256})
+        self.assertEqual(builder.tiling_report()[op_id].origin, "provisional")
+
+
+class AllGatherAdapterTests(unittest.TestCase):
+    def test_td_adapter_allocates_zeroed_symmetric_workspaces(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import (
+            ShapeOnlyContext,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import (
+            ShapeTensor,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import (
+            RuntimeProviderBuilder,
+        )
+
+        ctx = ShapeOnlyContext()
+        ctx.symmetric_allocator = object()
+        m, n, world_size = 128, 256, 4
+        with ctx.activate():
+            builder = RuntimeProviderBuilder(
+                rank=0,
+                world_size=world_size,
+                hardware=HardwareProfile.pinned("950"),
+                op_backends={"all_gather": "td"},
+            )
+            self.addCleanup(builder.finalize)
+            local = ShapeTensor((m, n), torch.bfloat16)
+            output = builder.make_all_gather(local)
+
+        op_id = next(iter(builder._op_table))
+        inputs, outputs = builder._op_table[op_id].io_tensors
+        self.assertEqual(len(inputs), 3)
+        self.assertEqual(len(outputs), 1)
+        registered_local, stage, sync = inputs
+        self.assertIs(registered_local, local)
+        self.assertEqual(tuple(output.shape), (m, world_size * n))
+        self.assertEqual(stage.numel(), world_size * m * n)
+        self.assertEqual(stage.dtype, local.dtype)
+        self.assertEqual(sync.dtype, torch.int32)
+        self.assertEqual(sync.numel(), (world_size + 1) * SYNC_STRIDE)
+        self.assertEqual(sync._value, 0)
+        marked = {ptr for ptr in builder._shared}
+        self.assertIn(local.data_ptr(), marked)
+        self.assertIn(stage.data_ptr(), marked)
+        self.assertIn(sync.data_ptr(), marked)
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
 
 
 if __name__ == "__main__":
