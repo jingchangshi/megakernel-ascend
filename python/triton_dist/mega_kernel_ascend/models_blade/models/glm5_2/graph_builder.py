@@ -389,19 +389,14 @@ class ReferenceModelBuilder(ModelBuilder):
     def make_moe_sort_expertidx_and_token_count(self, *args, **kwargs):
         return super().make_ascendc_moe_sort_expertidx_and_token_count(*args, **kwargs)
 
-    def make_moe_init_routing(self, x, ids, scratch, num_experts):
-        if num_experts != 256:
-            raise ValueError("reference vendor routing currently requires 256 experts")
-        total = ids.numel()
-        sort = tensor((2 * total + 2 * num_experts,), torch.int32)
-        row_idx = tensor((total,), torch.int32)
-        cumulative = tensor((num_experts,), torch.int64)
-        active = tensor((num_experts + 1,), torch.int32)
-        self.make_moe_sort_expertidx_and_token_count(ids, sort, row_idx, cumulative, active)
-        expanded = tensor((total, x.shape[1]), torch.float8_e4m3fn)
-        scale = tensor((total, (x.shape[1] + 63) // 64, 2), torch.uint8)
-        super().make_ascendc_moe_init_routing_v3(x, ids, row_idx, sort, expanded, scale)
-        return expanded, row_idx, cumulative, scale, active, active
+    def make_moe_init_routing_v3(
+        self, x, expert_idx, expanded_row_idx, sort_expert_and_token_count,
+        expanded_x, expanded_scale, **kwargs,
+    ):
+        """Register the native six-port gather/quantization op and return its ID."""
+        return super().make_ascendc_moe_init_routing_v3(
+            x, expert_idx, expanded_row_idx, sort_expert_and_token_count,
+            expanded_x, expanded_scale, **kwargs)
 
     def make_grouped_matmul_w4a8(self, x, weight, group_list, xs, ws, *,
                                  active_experts, expert_depend, expert_tile_count=None):

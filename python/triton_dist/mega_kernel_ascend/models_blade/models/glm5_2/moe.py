@@ -21,9 +21,30 @@ class MoeInitRouting:
         self.builder, self.num_experts = builder, int(num_experts)
 
     def __call__(self, x: ShapeTensor, expert_idx: ShapeTensor):
-        """Register token expansion and return expanded routing metadata."""
-        return self.builder.make_moe_init_routing(
-            x, expert_idx, tensor((1,), torch.int32), self.num_experts)
+        """Compose sort/count and v3, returning the six tensors used by MoE."""
+        from ...tiling.ops.moe_init_routing_v3 import validate_quantized_routing
+
+        if self.num_experts != 256:
+            raise ValueError("quantized model routing requires 256 experts")
+        # Both v3 providers consume the native workspace layout. Check the
+        # producer here, before either op is registered, rather than in v3.
+        provider = getattr(self.builder, "provider", None)
+        if provider is not None and provider("moe_sort_expertidx_and_token_count") != "ascendc":
+            raise NotImplementedError("moe_init_routing_v3 requires the AscendC sort/count provider")
+        if x.ndim != 2:
+            raise ValueError("quantized model routing requires x [T,H]")
+        total = expert_idx.numel()
+        aligned = (total + 7) // 8 * 8
+        order = tensor((2 * aligned + 512,), torch.int32)
+        inverse = tensor((total,), torch.int32)
+        cumulative = tensor((self.num_experts,), torch.int64)
+        active = tensor((self.num_experts + 1,), torch.int32)
+        expanded = tensor((total, x.shape[1]), torch.float8_e4m3fn)
+        scale = tensor((total, x.shape[1] // 64, 2), torch.uint8)
+        validate_quantized_routing(x, expert_idx, inverse, order, expanded, scale)
+        self.builder.make_moe_sort_expertidx_and_token_count(expert_idx, order, inverse, cumulative, active)
+        self.builder.make_moe_init_routing_v3(x, expert_idx, inverse, order, expanded, scale)
+        return expanded, inverse, cumulative, scale, active, active
 
 
 class MoeGating:

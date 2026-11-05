@@ -46,8 +46,13 @@ class DynamicQuantV2Spec(RowTilingSpec):
         x, = problem.inputs
         y, scale, offset = problem.outputs
         tensors = (x, y, scale, offset)
-        if not all(isinstance(t, torch.Tensor) for t in tensors):
-            raise ValueError("dynamic_quant_v2 requires four tensors")
+        if not all(
+            all(hasattr(t, name) for name in ("shape", "dtype", "device"))
+            and all(callable(getattr(t, name, None))
+                    for name in ("numel", "element_size", "is_contiguous", "data_ptr"))
+            for t in tensors
+        ):
+            raise ValueError("dynamic_quant_v2 requires four tensor descriptors")
         if x.ndim != 2:
             raise ValueError("dynamic_quant_v2 requires 2-D x [M, N]")
         m, n = map(int, x.shape)
