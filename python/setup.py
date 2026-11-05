@@ -639,7 +639,15 @@ class CMakeClean(clean):
 class CMakeBuildPy(build_py):
 
     def run(self) -> None:
-        self.run_command('build_ext')
+        # `pip install -e` runs a custom build_py inside
+        # editable_wheel._safely_run, which turns any exception into a
+        # SetuptoolsDeprecationWarning and then runs build_ext itself.
+        # Compiling here therefore fails once, gets swallowed, and the
+        # whole cmake configure + ninja is repeated before pip exits.
+        # Leave the compile to that later build_ext. A normal wheel or
+        # `setup.py build` still builds the extension from build_py.
+        if "editable_wheel" not in self.distribution.command_obj:
+            self.run_command("build_ext")
         return super().run()
 
 
