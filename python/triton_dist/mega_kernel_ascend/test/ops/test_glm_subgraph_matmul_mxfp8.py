@@ -23,22 +23,26 @@ def build_graph(builder, device):
     def values(shape):
         return torch.randint(-4, 5, shape).float().div(16).bfloat16()
 
+    def nz_weight(n, k):
+        logical = values((n, k)).to(torch.float8_e4m3fn)
+        return logical.reshape(n // 32, 32, k // 16, 16).permute(
+            0, 2, 3, 1).contiguous().to(device)
+
     data, scale = empty((8, 6144), torch.float8_e4m3fn), empty((8, 96, 2), torch.uint8)
     builder.make_dynamic_mx_quant(values((8, 6144)).to(device), data, scale)
-    weight = values((6144, 2048)).to(torch.float8_e4m3fn).to(device)
+    weight = nz_weight(2048, 6144)
     weight_scale = torch.full((2048, 192), 127, dtype=torch.uint8, device=device)
-    q_a = empty((8, 2048))
+    q_a = empty((8, 2048), torch.float32)
     builder.make_matmul_mxfp8(data, weight, scale.reshape(8, -1), weight_scale, q_a)
-    # Native TD Q-A outputs BF16; the norm requires FP32. Keep independent
-    # initialized inputs rather than pretending that removing a cast is an alias.
+    # Keep the norm input as an independent initialized fixture.
     q_a_fp32 = values(q_a.shape).float().to(device)
     data, scale = empty((8, 2048), torch.float8_e4m3fn), empty((8, 64), torch.uint8)
     builder.make_rms_norm_dynamic_mxfp8(
         q_a_fp32, torch.ones(2048, dtype=torch.bfloat16, device=device),
         data, scale, epsilon=1e-5)
-    weight = values((2048, 16384)).to(torch.float8_e4m3fn).to(device)
+    weight = nz_weight(16384, 2048)
     weight_scale = torch.full((16384, 64), 127, dtype=torch.uint8, device=device)
-    q_b = empty((8, 16384))
+    q_b = empty((8, 16384), torch.float32)
     builder.make_matmul_mxfp8(data, weight, scale, weight_scale, q_b)
     weight = values((64, 192, 512)).to(device)
     # The native MLA branch likewise consumes an explicit FP32 fixture.

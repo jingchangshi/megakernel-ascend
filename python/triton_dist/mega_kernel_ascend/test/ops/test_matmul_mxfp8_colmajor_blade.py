@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Fixed-tiling NPU smoke for model-side [N,K] MXFP8 weight."""
 
+import argparse
 import struct
 
 import torch
@@ -43,8 +44,10 @@ def _inputs(device):
 def check_codegen(builder: ModelBuilder, src: str) -> None:
     """Check the model-layout specialization and packed runtime values."""
     resolved = builder.tiling_table()[0]
-    assert "matmul_mxfp8_compute(ios, args, tileid, tilecnt," in src
-    assert "WEIGHT_NK=True" in src
+    assert "matmul_mxfp8_colmajor_compute(ios, args, tileid, tilecnt," in src
+    assert "WEIGHT_NK=" not in src
+    assert "WEIGHT_NZ=" not in src
+    assert "OUTPUT_BF16=True" in src
     assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in src
     assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in src
     assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in src
@@ -56,11 +59,14 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
 
 def main() -> None:
     """Compile, launch, and compare the direct model-weight variant."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compile-only", action="store_true")
+    options = parser.parse_args()
     device_id = 0
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
     a, weight, a_scale, weight_scale, expected = _inputs(device)
-    output = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+    output = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device=device)
 
     builder = ModelBuilder(platform="950")
     builder.make_matmul_mxfp8_colmajor(
@@ -75,10 +81,14 @@ def main() -> None:
         TILE_M=TILE_M,
         TILE_N=TILE_N,
     )
-    src = builder.compile()
-    check_codegen(builder, src)
     try:
+        src = builder.compile()
+        check_codegen(builder, src)
+        if options.compile_only:
+            print("[PASS] matmul_mxfp8_colmajor compile only", flush=True)
+            return
         builder.run(device_id=device_id)
+        assert torch.isfinite(output).all().item(), "nonfinite or unwritten MXFP8 output"
         torch.testing.assert_close(
             output, expected, atol=0.125, rtol=0.125, equal_nan=True)
     finally:
