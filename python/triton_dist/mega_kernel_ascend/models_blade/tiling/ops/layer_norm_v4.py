@@ -19,7 +19,7 @@ class LayerNormV4Spec(RowTilingSpec):
     default_configs = ()
     fixed_inner_block = MappingProxyType(
         {
-            "BLOCK_M": 8,
+            "BLOCK_M": 1,
             "BLOCK_N": 256,
         }
     )
@@ -29,10 +29,12 @@ class LayerNormV4Spec(RowTilingSpec):
     def _shape(self, problem):
         x, _, _, _ = problem.inputs
         m, n = map(int, x.shape)
+        if n <= 0:
+            raise ValueError("LayerNormV4 requires N > 0")
         return m, n
 
     def _default_geometry(self, problem):
-        """With this setup the TILE_ROWS is at least 8 """
+        """Round scheduler row tiles to the compiled row block."""
         rows = super()._default_geometry(problem)["TILE_ROWS"]
         block_m = int(self.fixed_inner_block["BLOCK_M"])
         return {"TILE_ROWS": cdiv(rows, block_m) * block_m}
@@ -43,7 +45,7 @@ class LayerNormV4Spec(RowTilingSpec):
         # largest reasonable auto solution
         max_rows = cdiv(m, block_m) * block_m
         for candidate in super()._geometry_candidates(problem, inner_block):
-            # Round the candidate to at least 8
+            # Round to a complete compiled row block.
             rows = cdiv(candidate["TILE_ROWS"], block_m) * block_m
             # Cap the candidate to at most max_rows
             yield {"TILE_ROWS": min(rows, max_rows)}
