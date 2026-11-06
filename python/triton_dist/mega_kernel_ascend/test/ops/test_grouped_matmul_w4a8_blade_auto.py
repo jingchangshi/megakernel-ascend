@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Host contract checks for the four-uint64 W4A8 ABI and MK integration."""
+"""Host contract checks for W4A8 argument packing and graph integration."""
 
 import struct
 import unittest
@@ -25,7 +25,10 @@ def tensors(m=21, n=80, k=96, g=6):
         torch.empty(g, dtype=torch.int64),
         torch.empty(m, pairs, 2, dtype=torch.uint8),
         torch.empty(g, n, pairs, 2, dtype=torch.uint8),
-        torch.empty(m, n, dtype=torch.float16),
+        torch.empty(g + 1, dtype=torch.int32),
+        torch.empty(g, dtype=torch.int64),
+        torch.empty(m, n, dtype=torch.bfloat16),
+        torch.empty(g, dtype=torch.int64),
     )
 
 
@@ -40,18 +43,18 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
         b = self.builder()
         op = b.make_grouped_matmul_w4a8(*inputs)
         r = b.tiling_table()[op]
-        self.assertEqual(struct.unpack("<4Q", r.packed_args), (21, 80, 96, 6))
+        self.assertEqual(struct.unpack("<5Q", r.packed_args), (21, 80, 96, 6, 6))
         self.assertEqual(r.tilecnt, 6)
         self.assertEqual(dict(r.tile_geometry), {})
         for tid in range(6):
-            for i, tensor in enumerate(inputs[:-1]):
+            for i, tensor in enumerate(inputs[:-2]):
                 self.assertEqual(
                     b._tile_footprint(op, tid, tensor, role="input", index=i),
                     TileFootprint.whole(tensor),
                 )
             self.assertEqual(
-                b._tile_footprint(op, tid, inputs[-1], role="output", index=0),
-                TileFootprint.whole(inputs[-1]),
+                b._tile_footprint(op, tid, inputs[-2], role="output", index=0),
+                TileFootprint.whole(inputs[-2]),
             )
         self.assertTrue(b.build_opgraph())
         self.assertTrue(b.build_tilegraph())
@@ -61,7 +64,9 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
         inputs[0] = inputs[0].reshape(6, 4, 96)
         b = self.builder()
         op = b.make_grouped_matmul_w4a8(*inputs)
-        self.assertEqual(struct.unpack("<4Q", b.tiling_table()[op].packed_args), (24, 80, 96, 6))
+        self.assertEqual(
+            struct.unpack("<5Q", b.tiling_table()[op].packed_args), (24, 80, 96, 6, 6)
+        )
 
     def test_auto_keeps_native_dispatch(self):
         b = self.builder(auto=True)
@@ -84,8 +89,8 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
             (3, torch.empty(21, 3, dtype=torch.uint8)),
             (3, torch.empty(21, 2, 2, dtype=torch.float32)),
             (4, torch.empty(6, 80, 3, dtype=torch.uint8)),
-            (5, torch.empty(21, 80, dtype=torch.bfloat16)),
-            (5, torch.empty(22, 80, dtype=torch.float16)),
+            (7, torch.empty(21, 80, dtype=torch.float16)),
+            (7, torch.empty(22, 80, dtype=torch.bfloat16)),
         ]
         for index, replacement in mutations:
             with self.subTest(index=index, shape=replacement.shape):
@@ -93,7 +98,7 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
                 ts = list(tensors())
                 ts[index] = replacement
                 with self.assertRaises(ValueError):
-                    b.make_op("grouped_matmul_w4a8", ts[:-1], [ts[-1]])
+                    b.make_op("grouped_matmul_w4a8", ts[:-2], ts[-2:])
                 self.assertFalse(b._op_table)
         with self.assertRaises(ValueError):
             self.builder().make_grouped_matmul_w4a8(
@@ -105,7 +110,7 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
             )
 
     def test_quantizer_producer_dependencies(self):
-        x, w, counts, sa, sb, y = tensors(k=128)
+        x, w, endpoints, sa, sb, active, depend, y, expert = tensors(k=128)
         b = self.builder()
         # At K divisible by 64, the quantizer's [M,K/32] bytes have the
         # same physical row stride as the native paired scale layout.
@@ -117,11 +122,15 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
             torch.empty(21, 128, dtype=torch.bfloat16),
             TILE_ROWS=8,
         )
-        gmm = b.make_grouped_matmul_w4a8(x, w, counts, sa, sb, y)
+        gmm = b.make_grouped_matmul_w4a8(
+            x, w, endpoints, sa, sb, active, depend, y, expert
+        )
         table = b.tiling_table()
         nodes = {
             pair: i
-            for i, pair in enumerate((op, t) for op, r in table.items() for t in range(r.tilecnt))
+            for i, pair in enumerate(
+                (op, t) for op, r in table.items() for t in range(r.tilecnt)
+            )
         }
         expected = {
             (nodes[producer, a], nodes[gmm, z])
