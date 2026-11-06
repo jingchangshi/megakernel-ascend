@@ -69,11 +69,17 @@ def rms_norm_dynamic_mxfp8_compute(
             rows = row_base + tl.arange(0, BLOCK_M)
             row_mask = (tileid < tilecnt) & (rows < row_end)
             row_offsets = rows[:, None] * N
-            sum_sq = tl.zeros([BLOCK_M], dtype=tl.float32)
-
             # Pass 1: reproduce the q_a BF16 materialization boundary, then
             # reduce the complete row before any normalized value is emitted.
-            for col in tl.range(0, N, BLOCK_N):
+            # Seed inside the task: a hoisted zero tensor can be clobbered by
+            # native operators sharing UB before this RMS task executes.
+            cols = tl.arange(0, BLOCK_N)
+            mask = row_mask[:, None] & (cols < N)[None, :]
+            x = tl.load(x_ptr + row_offsets + cols[None, :], mask=mask, other=0.0)
+            x_boundary = x.to(tl.bfloat16).to(tl.float32)
+            sum_sq = tl.sum(x_boundary * x_boundary, axis=1)
+
+            for col in tl.range(BLOCK_N, N, BLOCK_N):
                 cols = col + tl.arange(0, BLOCK_N)
                 col_mask = cols < N
                 mask = row_mask[:, None] & col_mask[None, :]
