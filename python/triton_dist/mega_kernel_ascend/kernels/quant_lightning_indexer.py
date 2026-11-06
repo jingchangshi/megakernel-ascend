@@ -215,21 +215,14 @@ def quant_lightning_indexer_compute(
             with al.scope(core_mode="vector"):
                 al.sync_block_wait("cube", "vector", 2, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2)
                 if al.sub_vec_id() == 0:
-                    # Initialize the output in bounded vector blocks so
-                    # visible_s2 < sparse_count retains the ABI's -1 sentinel.
-                    output_padding = tl.full((BLOCK_S2,), -1, tl.int32)
-                    al.compile_hint(output_padding, "hivm.multi_buffer", 1)
-                    for out_start in tl.range(0, SPARSE_COUNT, BLOCK_S2):
-                        out_col = out_start + tl.arange(0, BLOCK_S2)
-                        tl.store(
-                            output_ptr + row * SPARSE_COUNT + out_col,
-                            output_padding,
-                            mask=row_valid & (out_col < SPARSE_COUNT),
-                        )
-
-                    wanted = tl.minimum(SPARSE_COUNT, visible_s2)
-
-                    if wanted > 0:
+                    if visible_s2 < SPARSE_COUNT:
+                        # Match AscendC CreateVecIndex for rows shorter than K.
+                        for out_start in tl.range(0, SPARSE_COUNT, BLOCK_S2):
+                            out_col = out_start + tl.arange(0, BLOCK_S2)
+                            indices = tl.where(out_col < visible_s2, out_col, -1)
+                            tl.store(output_ptr + row * SPARSE_COUNT + out_col, indices,
+                                     mask=out_col < SPARSE_COUNT)
+                    else:
                         # As in moe_gating_topk, retain only the previous selection boundary.
                         # Local FP32 lane IDs are exact; absolute indices remain INT64 so long
                         # sequences do not inherit FP32's integer precision limit.
@@ -238,7 +231,7 @@ def quant_lightning_indexer_compute(
                         previous_score = tl.full((), float("inf"), tl.float32)
                         previous_index = tl.full((), -1, tl.int64)
                         index_limit = tl.full((), 2147483647, tl.int64)
-                        for rank in tl.range(0, wanted):
+                        for rank in tl.range(0, SPARSE_COUNT):
                             best_score = tl.full((), -float("inf"), tl.float32)
                             best_index = index_limit
                             for topk_start in tl.range(tl.full((), 0, tl.int64),
