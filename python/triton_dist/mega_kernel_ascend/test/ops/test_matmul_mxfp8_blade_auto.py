@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Analytical auto-tiling NPU smoke for contiguous KN MXFP8 matmul."""
+"""Analytical auto-tiling NPU smoke for Cube-NZ MXFP8 matmul."""
 
 import struct
 
@@ -29,6 +29,8 @@ def check_auto(builder: ModelBuilder, src: str) -> None:
     tile_m = resolved.tile_geometry["TILE_M"]
     tile_n = resolved.tile_geometry["TILE_N"]
     assert "WEIGHT_NK=False" in src
+    assert "WEIGHT_NZ=True" in src
+    assert "OUTPUT_BF16=False" in src
     assert f"BLOCK_SIZE_M={block_m}" in src
     assert f"BLOCK_SIZE_N={block_n}" in src
     assert f"BLOCK_SIZE_K={block_k}" in src
@@ -43,7 +45,7 @@ def check_auto(builder: ModelBuilder, src: str) -> None:
 
 
 def main() -> None:
-    """Select analytically, compile, launch, and compare the KN layout."""
+    """Select analytically, compile, launch, and compare the NZ layout."""
     device_id = 0
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
@@ -73,7 +75,7 @@ def main() -> None:
             output, expected, atol=0.125, rtol=0.125, equal_nan=True)
     finally:
         builder.finalize()
-    print("[PASS] matmul_mxfp8 KN analytical auto tiling", flush=True)
+    print("[PASS] matmul_mxfp8 NZ analytical auto tiling", flush=True)
 
 
 if __name__ == "__main__":

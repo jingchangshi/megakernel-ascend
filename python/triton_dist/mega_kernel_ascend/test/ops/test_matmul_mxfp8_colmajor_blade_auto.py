@@ -28,7 +28,10 @@ def check_auto(builder: ModelBuilder, src: str) -> None:
     block_k = resolved.inner_block["BLOCK_SIZE_K"]
     tile_m = resolved.tile_geometry["TILE_M"]
     tile_n = resolved.tile_geometry["TILE_N"]
-    assert "WEIGHT_NK=True" in src
+    assert "matmul_mxfp8_colmajor_compute(ios, args, tileid, tilecnt," in src
+    assert "WEIGHT_NK=" not in src
+    assert "WEIGHT_NZ=" not in src
+    assert "OUTPUT_BF16=True" in src
     assert f"BLOCK_SIZE_M={block_m}" in src
     assert f"BLOCK_SIZE_N={block_n}" in src
     assert f"BLOCK_SIZE_K={block_k}" in src
