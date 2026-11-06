@@ -19,7 +19,7 @@ def codegen_layer_norm_v4(task: OpTask) -> str:
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"EPSILON={epsilon!r}, DTYPE={dtype}, "
-        f"AFFINE_DTYPE={affine_dtype})\n"
+        f"AFFINE_DTYPE={affine_dtype}, ROW_WIDTH={int(x.shape[1])})\n"
     )
 
 

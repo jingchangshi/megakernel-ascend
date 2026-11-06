@@ -1981,32 +1981,50 @@ class ModelBuilder:
         self,
         x: torch.Tensor,
         weight: torch.Tensor,
-        group_counts: torch.Tensor,
+        group_list: torch.Tensor,
         scale_a: torch.Tensor,
         scale_b: torch.Tensor,
+        active_experts: torch.Tensor,
+        expert_depend: torch.Tensor,
         output: torch.Tensor,
+        expert: torch.Tensor,
         *,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Ascend C MX W4A8: E4M3 X x Weight4BitnZ E2M1 W -> FP16 Y.
+        """MX W4A8: E4M3 X x Weight4BitnZ E2M1 W -> BF16 Y.
 
         X is [M,K] or a contiguous 3D buffer flattened into rows. W is a
-        raw-byte view [G,K/32,N/16,16,16], with even K in the low nibble.
+        raw-byte view [G,K/32,N/16,16,16] or [G,K/64,N/16,16,32].
+        Both have logical FP4 shape [G,K/32,N/16,16,32]; even K is the low nibble.
         N is aligned to 16 and K to 32. E8M0 scales are stored as
         [M,ceil(K/64),2] and [G,N,ceil(K/64),2] (flattened pairs also work).
-        INT64 group_counts[G] are nonnegative counts whose sum is at most
-        the flattened X row capacity. Y is [flattened_X_rows,N]; unused
-        trailing rows are untouched. Output must not overlap inputs.
+        INT64 group_list[G] holds nondecreasing cumulative endpoints, with
+        the final endpoint at most the flattened X row capacity. Active experts
+        are INT32 [count, expert_id...] in a [G+1] buffer, without duplicate IDs.
+        Y is [flattened_X_rows,N]; inactive/trailing rows stay untouched.
+        INT64 expert_depend[G] and expert[G] carry scheduler dependencies.
+        Outputs must not overlap other buffers.
 
-        Uses four uint64 args [M,N,K,numGroups], with M equal to the total
-        flattened row capacity, and G repeated workers. Workers distribute
-        fixed output blocks using tId/tCnt; no extra runtime fields are added.
+        Uses five uint64 args [M,N,K,numGroups,expertTileCount]. Up to 32 lanes
+        process strided active-expert ordinals. Whole-buffer dependencies wait
+        for all producer tasks.
         """
         return self._register_op(
             "grouped_matmul_w4a8",
-            [[x, weight, group_counts, scale_a, scale_b], [output]],
+            [
+                [
+                    x,
+                    weight,
+                    group_list,
+                    scale_a,
+                    scale_b,
+                    active_experts,
+                    expert_depend,
+                ],
+                [output, expert],
+            ],
             tiling=tiling,
             tiling_options=tiling_options, configs=configs,
         )
