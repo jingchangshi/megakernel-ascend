@@ -48,10 +48,13 @@ def make_inputs(counts, n, k):
     w = (nz[..., 0::2] | (nz[..., 1::2] << 4)).contiguous()
     sa = torch.randint(123, 130, (m, pairs, 2), dtype=torch.uint8)
     sb = torch.randint(123, 130, (g, n, pairs, 2), dtype=torch.uint8)
-    return x, w, torch.tensor(counts, dtype=torch.int64), sa, sb
+    endpoints = torch.tensor(counts, dtype=torch.int64).cumsum(0)
+    active = torch.tensor([g, *range(g)], dtype=torch.int32)
+    depend = torch.empty(g, dtype=torch.int64)
+    return x, w, endpoints, sa, sb, active, depend
 
 
-def reference(x, w, counts, sa, sb):
+def reference(x, w, endpoints, sa, sb, active, depend):
     """Independent CPU decode and scaled matmul in FP64."""
     m, k = x.shape
     g, _, nb, _, _ = w.shape
@@ -65,10 +68,10 @@ def reference(x, w, counts, sa, sb):
     b = weights * b_scale
     out = torch.empty(m, n, dtype=torch.float64)
     start = 0
-    for expert, count in enumerate(counts.tolist()):
-        out[start : start + count] = a[start : start + count] @ b[expert].T
-        start += count
-    return out.to(torch.float16)
+    for expert, end in enumerate(endpoints.tolist()):
+        out[start:end] = a[start:end] @ b[expert].T
+        start = end
+    return out.to(torch.bfloat16)
 
 
 def run_case(case="balanced", *, auto=False, device=1):
@@ -79,12 +82,15 @@ def run_case(case="balanced", *, auto=False, device=1):
     cpu = make_inputs(counts, n, k)
     ref = reference(*cpu)
     inputs = [t.to(f"npu:{device}") for t in cpu]
-    guarded = torch.full((sum(counts) + 2, n), 17.0, dtype=torch.float16, device=f"npu:{device}")
+    guarded = torch.full(
+        (sum(counts) + 2, n), 17.0, dtype=torch.bfloat16, device=f"npu:{device}"
+    )
     y = guarded[1:-1]
     y.fill_(float("nan"))
+    expert = torch.empty(len(counts), dtype=torch.int64, device=y.device)
     builder = ModelBuilder(prune=auto, hardware=HardwareProfile.pinned("950"))
     try:
-        op = builder.make_grouped_matmul_w4a8(*inputs, y)
+        op = builder.make_grouped_matmul_w4a8(*inputs, y, expert)
         resolved = builder.tiling_table()[op]
         if auto:
             decision = builder.tiling_report()[op]

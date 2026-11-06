@@ -17,6 +17,7 @@ def layer_norm_v4_compute(
     EPSILON: tl.constexpr,
     DTYPE: tl.constexpr,
     AFFINE_DTYPE: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
 ):
     """Normalize complete rows owned by one scheduler task.
 
@@ -42,61 +43,41 @@ def layer_norm_v4_compute(
         row_start = tileid.to(tl.int64) * tile_rows
         row_end = tl.minimum(row_start + tile_rows, M)
         lanes = tl.arange(0, BLOCK_N)
+        coefficient = tl.full((), 1.0 / ROW_WIDTH, tl.float32)
 
-        for row_base in tl.range(row_start, row_end, BLOCK_M):
-            rows = row_base + tl.arange(0, BLOCK_M)
-            row_mask = rows < row_end
-            row_offsets = rows[:, None] * N
-            # First pass: accumulate the mean over all columns of each row.
-            sums = tl.zeros((BLOCK_M,), tl.float32)
+        tl.static_assert(BLOCK_M == 1)
+        for row in range(row_start, row_end):
+            row_offset = row * N
+            mean = tl.full((), 0.0, tl.float32)
             for start in tl.range(0, N, BLOCK_N):
                 cols = start + lanes
-                mask = row_mask[:, None] & (cols[None, :] < N)
                 x = tl.load(
-                    x_ptr + row_offsets + cols[None, :],
-                    mask=mask,
-                    other=0.0,
+                    x_ptr + row_offset + cols, mask=cols < N, other=0.0
                 ).to(tl.float32)
-                sums += tl.sum(x, axis=1)
-            mean = sums / N
+                mean += tl.sum(x * coefficient, axis=0)
 
-            # Second pass: variance (avoids E[x*x] - E[x]**2 for)
-            squares = tl.zeros((BLOCK_M,), tl.float32)
+            squares = tl.full((), 0.0, tl.float32)
             for start in tl.range(0, N, BLOCK_N):
                 cols = start + lanes
-                mask = row_mask[:, None] & (cols[None, :] < N)
+                mask = cols < N
                 x = tl.load(
-                    x_ptr + row_offsets + cols[None, :],
-                    mask=mask,
-                    other=0.0,
+                    x_ptr + row_offset + cols, mask=mask, other=0.0
                 ).to(tl.float32)
-                centered = tl.where(mask, x - mean[:, None], 0.0)
-                squares += tl.sum(centered * centered, axis=1)
-            variance = squares / N
+                centered = tl.where(mask, x - mean, 0.0)
+                squares += tl.sum(centered * centered, axis=0)
+            variance = squares * coefficient
             rstd = 1.0 / tl.sqrt(variance + EPSILON)
 
-            tl.store(mean_ptr + rows, mean, mask=row_mask)
-            tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+            tl.store(mean_ptr + row, mean)
+            tl.store(rstd_ptr + row, rstd)
 
             for start in tl.range(0, N, BLOCK_N):
                 cols = start + lanes
-                col_mask = cols < N
-                mask = row_mask[:, None] & col_mask[None, :]
-                x = tl.load(
-                    x_ptr + row_offsets + cols[None, :],
-                    mask=mask,
-                    other=0.0,
-                ).to(tl.float32)
-                gamma = tl.load(
-                    gamma_ptr + cols,
-                    mask=col_mask,
-                    other=0.0,
-                ).to(tl.float32)
-                beta = tl.load(
-                    beta_ptr + cols,
-                    mask=col_mask,
-                    other=0.0,
-                ).to(tl.float32)
-                centered = x - mean[:, None]
-                y = centered * rstd[:, None] * gamma[None, :] + beta[None, :]
-                tl.store(y_ptr + row_offsets + cols[None, :], y.to(DTYPE), mask=mask)
+                mask = cols < N
+                x = tl.load(x_ptr + row_offset + cols, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+                gamma = tl.load(gamma_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                beta = tl.load(beta_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                y = (x - mean) * rstd * gamma + beta
+                tl.store(y_ptr + row_offset + cols, y.to(DTYPE), mask=mask)
