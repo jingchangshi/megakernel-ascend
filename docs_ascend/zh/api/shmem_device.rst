@@ -190,51 +190,96 @@ SHMEM 设备端接口
 
    从 ``pe`` 上的对称内存中读取一个标量。返回值的类型与源指针的元素类型相同。支持下文列出的 RMA 数据类型。
 
+   :param source: 对称内存中的源指针
+   :param pe: 源 PE 编号（转换为 int32）
+   :returns: 源指针元素类型的标量值
+
 标量原子操作接收对称内存目标指针和远程 PE 编号。值和比较操作数会转换为目标指针的元素类型；PE 参数会转换为 ``int32``。
 
-.. list-table::
-   :header-rows: 1
+.. py:function:: atomic_op(dest, value, pe: int32, op, transport=AUTO)
 
-   * - API
-     - 返回值
-   * - ``atomic_op(dest, value, pe, op, transport=AUTO)``
-     - ``op=shmem.ACLSHMEM_AMO_SWAP`` 返回旧值；其他操作无返回值
-   * - ``atomic_fetch_op(dest, value, pe, op, transport=AUTO)``
-     - 返回目标元素类型的旧值
-   * - ``atomic_compare_swap(dest, cond, value, pe)``
-     - 返回旧值；仅当旧值等于 ``cond`` 时执行替换
+   对远程 PE 上的对称内存执行标量原子操作。
+
+   :param dest: 对称内存中的目标指针
+   :param value: 转换为目标元素类型的操作数；``shmem.ACLSHMEM_AMO_INC`` 使用 ``None``
+   :param pe: 目标 PE 编号（转换为 int32）
+   :param op: 编译期 ``ACLSHMEMAtomicOp`` 枚举成员
+   :param transport: 仅 Ascend API 支持的编译期传输方式选择器：AUTO（默认）、MTE、UDMA 或 ROCE。共享 API 不暴露此参数。
+   :returns: ``op=shmem.ACLSHMEM_AMO_SWAP`` 返回目标元素类型的旧值；其他操作无返回值
+
+.. py:function:: atomic_fetch_op(dest, value, pe: int32, op, transport=AUTO)
+
+   执行标量原子操作并返回目标的旧值。
+
+   :param dest: 对称内存中的目标指针
+   :param value: 转换为目标元素类型的操作数；``shmem.ACLSHMEM_AMO_INC`` 和 ``shmem.ACLSHMEM_AMO_NONE`` 使用 ``None``
+   :param pe: 目标 PE 编号（转换为 int32）
+   :param op: 编译期 ``ACLSHMEMAtomicOp`` 枚举成员
+   :param transport: 仅 Ascend API 支持的编译期传输方式选择器：AUTO（默认）、MTE、UDMA 或 ROCE。共享 API 不暴露此参数。
+   :returns: 目标元素类型的旧值
+
+.. py:function:: atomic_compare_swap(dest, cond, value, pe: int32, transport=AUTO)
+
+   仅当目标值等于 ``cond`` 时，以原子方式替换目标值。
+
+   :param dest: 对称内存中的目标指针
+   :param cond: 转换为目标元素类型的比较操作数
+   :param value: 转换为目标元素类型的替换值
+   :param pe: 目标 PE 编号（转换为 int32）
+   :param transport: 仅 Ascend API 支持的编译期传输方式选择器：AUTO（默认）、MTE、UDMA 或 ROCE。共享 API 不暴露此参数。
+   :returns: 目标元素类型的旧值
+
+操作选择
+~~~~~~~~~~~~~~~~
 
 ``op`` 必须是编译期 ``ACLSHMEMAtomicOp`` 枚举成员，通过 ``shmem.ACLSHMEM_AMO_*`` 暴露。不接受普通整数、布尔值、字符串或其他枚举类型。
 
-- ``atomic_op`` 支持：``shmem.ACLSHMEM_AMO_ADD``、``shmem.ACLSHMEM_AMO_AND``、``shmem.ACLSHMEM_AMO_OR``、``shmem.ACLSHMEM_AMO_XOR``、``shmem.ACLSHMEM_AMO_INC``、``shmem.ACLSHMEM_AMO_SET``、``shmem.ACLSHMEM_AMO_SWAP``
-- ``atomic_fetch_op`` 支持：``shmem.ACLSHMEM_AMO_ADD``、``shmem.ACLSHMEM_AMO_AND``、``shmem.ACLSHMEM_AMO_OR``、``shmem.ACLSHMEM_AMO_XOR``、``shmem.ACLSHMEM_AMO_INC``、``shmem.ACLSHMEM_AMO_NONE``
+- ``atomic_op`` 支持：``shmem.ACLSHMEM_AMO_ADD``、``shmem.ACLSHMEM_AMO_AND``、``shmem.ACLSHMEM_AMO_OR``、``shmem.ACLSHMEM_AMO_XOR``、``shmem.ACLSHMEM_AMO_INC``、``shmem.ACLSHMEM_AMO_SET``、``shmem.ACLSHMEM_AMO_SWAP``。
+- ``atomic_fetch_op`` 支持：``shmem.ACLSHMEM_AMO_ADD``、``shmem.ACLSHMEM_AMO_AND``、``shmem.ACLSHMEM_AMO_OR``、``shmem.ACLSHMEM_AMO_XOR``、``shmem.ACLSHMEM_AMO_INC``、``shmem.ACLSHMEM_AMO_NONE``。
 
-当操作为 ``shmem.ACLSHMEM_AMO_INC`` 和 ``shmem.ACLSHMEM_AMO_NONE`` 时，``value`` 必须为 ``None``，且不会传递到底层包装器。``shmem.ACLSHMEM_AMO_NONE`` 仅原子读取，不修改目标。运行时选择器遇到不支持的操作，会在生成外部调用前报错。
+当操作为 ``shmem.ACLSHMEM_AMO_INC`` 和 ``shmem.ACLSHMEM_AMO_NONE`` 时，``value`` 必须为 ``None``，且不会传递到底层包装器。``shmem.ACLSHMEM_AMO_NONE`` 仅原子读取，不修改目标。运行时选择器和不支持的操作选择会在生成外部调用前被拒绝。
 
-数据类型支持：
+数据类型与操作数限制
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- 全部操作支持：``int32``、``uint32``、``int64``、``uint64``
-- ``atomic_op`` 额外支持：
+- 全部操作支持：``int32``、``uint32``、``int64``、``uint64``。
+- ``atomic_op`` 的 ``shmem.ACLSHMEM_AMO_ADD`` 额外支持：``int8``、``int16``、``bf16``、``fp16``、``fp32``。
+- ``atomic_op`` 的 ``shmem.ACLSHMEM_AMO_SET`` 和 ``shmem.ACLSHMEM_AMO_SWAP`` 额外支持：``fp32``。
+- fetch-add 不支持上述小类型或浮点类型。
 
-  - ``shmem.ACLSHMEM_AMO_ADD``：``int8``、``int16``、``bf16``、``fp16``、``fp32``
-  - ``shmem.ACLSHMEM_AMO_SET``、``shmem.ACLSHMEM_AMO_SWAP``：``fp32``
+仅支持标量操作，不支持张量操作数或掩码。硬件必须支持对应的底层 ACLSHMEM 包装器。
 
-- fetch-add 不支持上述小类型或浮点类型
+使用示例
+~~~~~~~~~~~~~~~~
 
-约束：仅支持标量操作，不支持张量操作数或掩码；硬件必须支持对应的底层 ACLSHMEM 包装器。
+以下调用由通用 SHMEM 在运行时选择传输方式：
 
-所有选择均支持 ``int32``、``uint32``、``int64`` 和 ``uint64``。``atomic_op`` 的 ``op=shmem.ACLSHMEM_AMO_ADD`` 还支持 ``int8``、``int16``、``bf16``、``fp16`` 和 ``fp32``；``op=shmem.ACLSHMEM_AMO_SET`` 和 ``op=shmem.ACLSHMEM_AMO_SWAP`` 还支持 ``fp32``。fetch-add 不支持上述小类型或浮点类型。仅支持标量操作，不支持张量操作数或掩码。硬件必须支持对应的底层 ACLSHMEM 包装器。
-
-原子操作由通用 SHMEM 在运行时选择传输方式。例如::
+.. code-block:: python
 
     shmem.atomic_op(dest, 1, pe, shmem.ACLSHMEM_AMO_ADD)
     old = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_INC)
     current = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_NONE)
     old = shmem.atomic_op(dest, value, pe, shmem.ACLSHMEM_AMO_SWAP)
 
-fetch 类操作和 swap 同步返回结果。无返回值的更新在依赖读取或缓冲区复用前，必须根据运行时所选传输方式的完成协议等待完成。在当前 ACLSHMEM 运行时中，``quiet`` 和 ``fence`` 会等待调用方 PE 发起的操作完成，但不会同步各个 PE。在多 PE 场景中，如果依赖其他 PE 的更新，每个参与的 PE 都必须先调用 ``quiet`` 或 ``fence``，再调用相互匹配的 ``sync``，之后才能读取这些更新。仅调用 ``sync`` 不会等待未完成的远程内存操作完成。
+操作完成与同步
+~~~~~~~~~~~~~~~~~~~~
 
-原子操作分发在生成调用前检查 ``is_compile_on_910_95()``。在 Ascend950 之前的设备上，仅接受 AUTO/MTE ``add`` 的 int8、int16、int32、float16、bfloat16 和 float32 类型。其他操作、类型和传输方式组合要求 Ascend950 或更新设备，在旧设备上会于编译期被拒绝。
+fetch 类操作和 swap 同步返回结果。无返回值的更新在依赖读取或缓冲区复用前，必须根据运行时所选传输方式的完成协议等待完成。
+
+在当前 ACLSHMEM 运行时中，``quiet`` 和 ``fence`` 会等待调用方 PE 发起的操作完成，但不会同步各个 PE。如果依赖其他 PE 的更新，每个参与的 PE 都必须：
+
+1. 调用 ``quiet`` 或 ``fence``，等待其未完成的操作完成。
+2. 调用相互匹配的 ``sync``，之后才能读取这些更新。
+
+仅调用 ``sync`` 不会等待未完成的远程内存操作完成。
+
+硬件要求
+~~~~~~~~~~~~~~~~
+
+原子操作分发在生成调用前检查 ``is_compile_on_910_95()``。
+
+- 在 Ascend950 之前的设备上，仅接受 AUTO/MTE ``add`` 的 ``int8``、``int16``、``int32``、``float16``、``bfloat16`` 和 ``float32`` 类型。
+- 其他操作、类型和传输方式组合要求 Ascend950 或更新设备，在旧设备上会于编译期被拒绝。
 
 原子操作的传输方式选择
 ----------------------------
