@@ -3498,7 +3498,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Register A[M,K] times a contiguous logical weight [K,N]."""
+        """Register A[M,K] times Cube-NZ B[N/32,K/16,16,32] -> FP32."""
         del layer_id
         _assert_same_npu(
             "matmul_mxfp8", (a, weight, a_scale, weight_scale, output))
