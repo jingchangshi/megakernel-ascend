@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 OpTable = Mapping[int, OpTask]
 
 _DISPATCH_PLACEHOLDER = "{dispatch_code}"
-_SYNC_PLACEHOLDER = "{post_dispatch_sync}"
 
 _MEGA_KERNEL_TEMPLATE = """
 import triton
@@ -40,6 +39,17 @@ from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
 )
 from triton_dist.mega_kernel_ascend.kernels import *
 import triton.language.extra.cann.extension as al
+
+@triton_dist.jit
+def mix_task_sync():
+    # Must drain local pipelines before joining the cube and vectors.
+    tl.debug_barrier()
+    with al.scope(core_mode="vector"):
+        al.sync_block_set("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+        al.sync_block_wait("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+    with al.scope(core_mode="cube"):
+        al.sync_block_wait("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+        al.sync_block_set("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
 
 @triton_dist.jit
 def kernel(ctxData):
@@ -101,7 +111,6 @@ def kernel(ctxData):
 
                 # === notify wrapper for A3 ===
                 # lctx.release_tile(scoreboard, tile_id)
-                {post_dispatch_sync}
 
                 al.set_cond(last_cond + 1)
                 last_cond = last_cond + 1
@@ -173,28 +182,6 @@ def _dispatch_guard(ids: List[int]) -> str:
     return " | ".join(f"(op_id == {op_id})" for op_id in ids)
 
 
-def _generate_post_dispatch_sync(
-    op_table: OpTable, exported_calls: Mapping[int, PrebuiltCall] | None
-) -> str:
-    # Drain every task's local pipelines;
-    pipe_all = "tl.debug_barrier()"
-    # if we have at least one mix op, then we need to join cube and vec
-    # before fetching next task
-    mixed_ids = [op_id for op_id in sorted(op_table)
-                 if exported_calls and op_id in exported_calls
-                 and exported_calls[op_id].function.mode == "mix"]
-    if not mixed_ids:
-        return pipe_all
-    return f"""{pipe_all}
-if {_dispatch_guard(mixed_ids)}:
-    with al.scope(core_mode="vector"):
-        al.sync_block_set("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
-        al.sync_block_wait("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
-    with al.scope(core_mode="cube"):
-        al.sync_block_wait("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
-        al.sync_block_set("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)"""
-
-
 def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
     """Merge nodes with identical branch bodies, then bound AST depth.
 
@@ -219,14 +206,22 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping
     groups: Dict[str, List[int]] = {}
     for op_id in sorted(op_table):
         task = op_table[op_id]
+        is_mix = False
         if exported_calls is not None and op_id in exported_calls:
             call = exported_calls[op_id]
+            is_mix = call.function.mode == "mix"
             body = (
                 f"dl.ascend.extern_call_prebuilt_ta(_export_{call.function.symbol}, "
                 f"[ios, args, tileid, tilecnt], bind_sub_block={call.bind_sub_block})"
             )
         else:
+            #TODO: We should remove support for inling op task in dispatch arms.
             body = _generate_for_each_task(task)
+        if is_mix:
+            body = f"mix_task_sync()\n{body}\nmix_task_sync()"
+        else:
+            # Every task must finish its local work before publishing COND.
+            body = f"{body}\ntl.debug_barrier()"
         groups.setdefault(body, []).append(op_id)
     parts = sorted(groups.items(), key=lambda item: item[1][0])
     contiguous = all(ids[-1] - ids[0] + 1 == len(ids) for _, ids in parts)
@@ -256,15 +251,9 @@ def make_mega_kernel_src(op_table: Union[OpTable, list], *, exported_calls: Mapp
     table = _normalize_op_table(op_table)
     indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
     # Replace the whole placeholder line so multi-line dispatch keeps one indent source.
-    source = _MEGA_KERNEL_TEMPLATE.replace(
+    return _MEGA_KERNEL_TEMPLATE.replace(
         f"{indent}{_DISPATCH_PLACEHOLDER}",
         _generate_dispatch_code(table, exported_calls),
-        1,
-    )
-    indent = _placeholder_indent(source, _SYNC_PLACEHOLDER)
-    return source.replace(
-        f"{indent}{_SYNC_PLACEHOLDER}",
-        textwrap.indent(_generate_post_dispatch_sync(table, exported_calls), indent),
         1,
     )
 
