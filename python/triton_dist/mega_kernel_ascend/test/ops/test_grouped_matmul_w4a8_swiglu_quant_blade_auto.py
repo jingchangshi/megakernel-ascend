@@ -1,4 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_grouped_matmul_w4a8_swiglu_quant_blade_auto
 """Device-free contract, auto-tiling, codegen and dependency checks.
 
 NPU numerical auto cases are in test_grouped_matmul_w4a8_swiglu_quant_blade
@@ -35,15 +36,20 @@ def tensors(m=21, n=160, k=96, g=6):
         torch.empty(g, dtype=torch.int64),
         torch.empty(m, pairs, 2, dtype=torch.uint8),
         torch.empty(g, n, pairs, 2, dtype=torch.uint8),
+        torch.empty(g + 1, dtype=torch.int32),
+        torch.empty(g, dtype=torch.int64),
+        torch.empty(m, n, dtype=torch.bfloat16),
         torch.empty(m, n // 2, dtype=torch.float8_e4m3fn),
         torch.empty(m, out_pairs, 2, dtype=torch.uint8),
+        torch.empty(m, n // 2, dtype=torch.bfloat16),
+        torch.empty(g, dtype=torch.int64),
     )
 
 
 def plan_op(builder, args, **kwargs):
     """Exercise host planning through the generic registration path."""
     return builder.make_op(
-        "grouped_matmul_w4a8_swiglu_quant", args[:5], args[5:], **kwargs)
+        "grouped_matmul_w4a8_swiglu_quant", args[:7], args[7:], **kwargs)
 
 
 class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
@@ -80,7 +86,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
             "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128,
         })
         for tid in range(resolved.tilecnt):
-            for role, values in (("input", args[:5]), ("output", args[5:])):
+            for role, values in (("input", args[:7]), ("output", args[7:])):
                 for index, tensor in enumerate(values):
                     self.assertEqual(
                         builder._tile_footprint(op, tid, tensor, role=role, index=index),
@@ -95,11 +101,44 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         args[1] = args[1].view(torch.int8)
         args[3] = args[3].reshape(24, 4)
         args[4] = args[4].reshape(6, 160, 4)
-        args[5] = args[5].view(torch.int8)
-        args[6] = args[6].reshape(24, 4)
+        args[8] = args[8].view(torch.int8)
+        args[9] = args[9].reshape(24, 4)
         builder = self.builder()
         op = plan_op(builder, args)
         self.assertEqual(struct.unpack("<4Q", builder.tiling_table()[op].packed_args), (24, 160, 96, 6))
+
+    def test_ascendc_packed_weight_and_native_scale_dtypes(self):
+        args = list(tensors(n=256, k=128))
+        args[1] = args[1].reshape(6, 2, 16, 16, 32)
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0 is not None:
+            for index in (3, 4, 9):
+                args[index] = args[index].view(e8m0)
+        builder = self.builder()
+        op = plan_op(builder, args)
+        self.assertEqual(
+            struct.unpack("<4Q", builder.tiling_table()[op].packed_args),
+            (21, 256, 128, 6))
+        self.assertIn("WEIGHT_PACKED_K=16",
+                      codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op]))
+
+    def test_genuine_k64_layout_is_explicit(self):
+        args = list(tensors(n=256, k=128))
+        args[1] = args[1].reshape(6, 2, 16, 16, 32)
+        builder = self.builder()
+        op = plan_op(builder, args, attrs={"weight_layout": "k64"})
+        self.assertIn("WEIGHT_PACKED_K=32",
+                      codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op]))
+        for inputs, layout in ((tensors(), "k64"), (args, "unknown")):
+            with self.subTest(layout=layout), self.assertRaises(ValueError):
+                plan_op(self.builder(), inputs, attrs={"weight_layout": layout})
+
+    def test_legacy_port_count_is_rejected(self):
+        args = tensors()
+        builder = self.builder()
+        with self.assertRaises(ValueError):
+            builder.make_op("grouped_matmul_w4a8_swiglu_quant", args[:5], args[8:10])
+        self.assertFalse(builder._op_table)
 
     def test_auto_dispatch_matches_static_tiling_and_codegen(self):
         builder = self.builder(auto=True)
@@ -121,6 +160,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         self.assertIn("BLOCK_SIZE_M=16", source)
         self.assertIn("BLOCK_SIZE_N=64", source)
         self.assertIn("BLOCK_SIZE_K=128", source)
+        self.assertIn("WEIGHT_PACKED_K=16", source)
 
     def test_invalid_metadata_is_rejected_before_registration(self):
         mutations = [
@@ -133,10 +173,20 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
             (3, torch.empty(21, 3, dtype=torch.uint8)),
             (3, torch.empty(21, 2, 2, dtype=torch.float32)),
             (4, torch.empty(6, 160, 3, dtype=torch.uint8)),
-            (5, torch.empty(21, 80, dtype=torch.bfloat16)),
-            (5, torch.empty(22, 80, dtype=torch.float8_e4m3fn)),
-            (6, torch.empty(21, 3, dtype=torch.uint8)),
-            (6, torch.empty(21, 2, 2, dtype=torch.float32)),
+            (5, torch.empty(7, dtype=torch.int64)),
+            (5, torch.empty(6, dtype=torch.int32)),
+            (6, torch.empty(6, dtype=torch.int32)),
+            (6, torch.empty(7, dtype=torch.int64)),
+            (7, torch.empty(21, 160, dtype=torch.float32)),
+            (7, torch.empty(21, 80, dtype=torch.bfloat16)),
+            (8, torch.empty(21, 80, dtype=torch.bfloat16)),
+            (8, torch.empty(22, 80, dtype=torch.float8_e4m3fn)),
+            (9, torch.empty(21, 3, dtype=torch.uint8)),
+            (9, torch.empty(21, 2, 2, dtype=torch.float32)),
+            (10, torch.empty(21, 80, dtype=torch.float32)),
+            (10, torch.empty(22, 80, dtype=torch.bfloat16)),
+            (11, torch.empty(6, dtype=torch.int32)),
+            (11, torch.empty(7, dtype=torch.int64)),
         ]
         for index, replacement in mutations:
             with self.subTest(index=index, shape=replacement.shape, dtype=replacement.dtype):
@@ -148,22 +198,26 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
                 self.assertFalse(builder._op_table)
 
     def test_overlapping_buffers_are_rejected_before_registration(self):
-        names = ("X", "weight", "group_counts", "scale_a", "scale_b", "Y", "Y_scale")
+        names = ("X", "weight", "group_list", "scale_a", "scale_b",
+                 "active_experts", "expert_depend", "gate_up", "Y", "Y_scale",
+                 "y_origin", "expert")
         for auto in (False, True):
-            for output_index in (5, 6):
+            for output_index in range(7, 12):
                 for other_index in range(output_index):
                     for layout in ("same_start", "output_at_tail", "output_before"):
                         with self.subTest(auto=auto, output=names[output_index],
                                           other=names[other_index], layout=layout):
                             args = list(tensors())
                             output, other = args[output_index], args[other_index]
-                            # Keep the INT64 counts view aligned. The tail case
-                            # overlaps only the last byte, including for counts.
+                            # Keep every typed view aligned while testing both
+                            # ends of the overlapping byte intervals.
                             other_start = 8
+                            alignment = output.element_size()
                             output_start = {
                                 "same_start": other_start,
-                                "output_at_tail": other_start + other.nbytes - 1,
-                                "output_before": other_start - 1,
+                                "output_at_tail": ((other_start + other.nbytes - 1)
+                                                   // alignment * alignment),
+                                "output_before": other_start - alignment,
                             }[layout]
                             storage = torch.empty(
                                 max(output_start + output.nbytes, other_start + other.nbytes),
@@ -211,7 +265,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         args = tuple(t.to("meta") for t in tensors())
         problem = TilingProblem(
             op_type="grouped_matmul_w4a8_swiglu_quant",
-            inputs=args[:5], outputs=args[5:],
+            inputs=args[:7], outputs=args[7:],
             hardware=None, intended_block_dim=1)
         spec = get_tiling_spec("grouped_matmul_w4a8_swiglu_quant.workers")
         runtime = spec.resolve(problem, None)
@@ -229,29 +283,32 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
             with self.subTest(n=n, k=k), self.assertRaises(ValueError):
                 plan_op(self.builder(), tensors(n=n, k=k))
 
-    def test_both_outputs_create_all_worker_dependencies(self):
-        # A second fused op can consume the first one's FP8 and paired MX
-        # scales directly. Counts are device data, so each consumer worker
-        # conservatively waits for every producer worker.
-        builder = self.builder()
-        first = tensors(n=256)
-        second = list(tensors(k=128))
-        second[0], second[3] = first[5:]
-        producer = plan_op(builder, first)
-        consumer = plan_op(builder, second)
-        table = builder.tiling_table()
-        nodes = {
-            pair: node
-            for node, pair in enumerate((op, tid) for op, r in table.items() for tid in range(r.tilecnt))
-        }
-        expected = {
-            (nodes[producer, p], nodes[consumer, c])
-            for p in range(table[producer].tilecnt)
-            for c in range(table[consumer].tilecnt)
-        }
-        self.assertEqual({(edge.src, edge.dst) for edge in builder._tile_edges(nodes)}, expected)
-        self.assertTrue(builder.build_opgraph())
-        self.assertTrue(builder.build_tilegraph())
+    def test_data_and_expert_outputs_create_all_worker_dependencies(self):
+        # Check each dependency separately so data edges cannot hide a missing
+        # expert token edge. Device-resident groups require whole-tensor waits.
+        for producer_index, consumer_index in ((8, 0), (9, 3), (11, 6)):
+            with self.subTest(output=producer_index, input=consumer_index):
+                builder = self.builder()
+                first = tensors(n=256)
+                second = list(tensors(k=128))
+                second[consumer_index] = first[producer_index]
+                producer = plan_op(builder, first)
+                consumer = plan_op(builder, second)
+                table = builder.tiling_table()
+                nodes = {
+                    pair: node
+                    for node, pair in enumerate(
+                        (op, tid) for op, r in table.items() for tid in range(r.tilecnt))
+                }
+                expected = {
+                    (nodes[producer, p], nodes[consumer, c])
+                    for p in range(table[producer].tilecnt)
+                    for c in range(table[consumer].tilecnt)
+                }
+                self.assertEqual(
+                    {(edge.src, edge.dst) for edge in builder._tile_edges(nodes)}, expected)
+                self.assertTrue(builder.build_opgraph())
+                self.assertTrue(builder.build_tilegraph())
 
 
 if __name__ == "__main__":
