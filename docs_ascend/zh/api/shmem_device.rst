@@ -443,7 +443,7 @@ Relay 前端测试位于 ``test_rma_relay.py``，同时带有 ``ci`` 和 ``dist`
    :param pe: 目标 PE 编号
    :param qp_id: 可选的显式 UDMA QP 索引
 
-   此 API 的 ``transport`` 参数默认且仅支持 UDMA，其他传输方式均会被拒绝。它要求使用 ``uint64*`` 信号地址和 uint64 信号值，且仅接受编译期 ``ACLSHMEM_SIGNAL_SET``（带通知的写入 API 没有 ADD 选择器）。两类信号指针均不会被隐式重解释。可选的 QP 索引用于选择 UDMA-QP put-signal。使用匹配的 ``quiet_lowlevel`` 等待完成。
+   此 API 的 ``transport`` 参数默认且仅支持 UDMA，其他传输方式均会被拒绝。它要求使用 ``uint64*`` 信号地址和 uint64 信号值，且仅接受编译期 ``ACLSHMEM_SIGNAL_SET``\ （带通知的写入 API 没有 ADD 选择器）。两类信号指针均不会被隐式重解释。可选的 QP 索引用于选择 UDMA-QP put-signal。使用匹配的 ``quiet_lowlevel`` 等待完成。
 
 .. py:function:: signal_op(sig_addr, signal: int32, sig_op: int32, pe: int32) -> void
 
