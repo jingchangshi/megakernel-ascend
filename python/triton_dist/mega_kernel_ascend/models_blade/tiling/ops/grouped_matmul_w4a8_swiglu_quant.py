@@ -40,15 +40,18 @@ class _GroupedArgsLayout(PackedLayout):
 
 @dataclass(frozen=True)
 class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
-    """Schedule repeated workers without reading device-resident row counts.
+    """Schedule repeated workers without reading device-resident group data.
 
-    Every worker may visit any expert. Group counts define the actual row
+    Every worker may visit any expert. Cumulative row ends define the actual row
     ranges at runtime, so dependency footprints conservatively cover complete
     tensors. ``BLOCK_SIZE_N`` covers each gate/up half of the projection.
+    The weight_layout attribute selects a physical 16- or 32-byte NZ row.
+    Default K/32 bytes also support AscendC's K/64-shaped descriptor;
+    genuine K/64 bytes require an explicit attribute, without repacking data.
     """
 
     key = "grouped_matmul_w4a8_swiglu_quant.workers"
-    policy_version = "v1"
+    policy_version = "v4"
     engine = "aic"
     contract = TilingContract(
         packed_layout=_GroupedArgsLayout(("M", "N", "K", "numGroups")),
@@ -66,26 +69,32 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
     })
 
     def _shape(self, problem):
-        if len(problem.inputs) != 5 or len(problem.outputs) != 2:
+        if len(problem.inputs) != 7 or len(problem.outputs) != 5:
             raise ValueError(
-                f"{_OP} expects X, weight, group_counts, scale_a, scale_b "
-                "and outputs Y, Y_scale")
-        if problem.semantic_attrs:
-            raise ValueError(f"{_OP} has no semantic attributes")
-        x, weight, counts, scale_a, scale_b = problem.inputs
-        y, y_scale = problem.outputs
+                f"{_OP} expects X, weight, group_list, scale_a, scale_b, "
+                "active_experts, expert_depend and outputs gate_up, Y, "
+                "Y_scale, y_origin, expert")
+        if set(problem.semantic_attrs) - {"weight_layout"}:
+            raise ValueError(f"{_OP} only accepts the weight_layout attribute")
+        weight_layout = problem.semantic_attrs.get("weight_layout", "k32")
+        if weight_layout not in ("k32", "k64"):
+            raise ValueError(f"{_OP} weight_layout must be 'k32' or 'k64'")
+        x, weight, group_list, scale_a, scale_b, active_experts, expert_depend = problem.inputs
+        gate_up, y, y_scale, y_origin, expert = problem.outputs
         if (
             x.ndim not in (2, 3) or weight.ndim != 5
-            or counts.ndim != 1 or y.ndim != 2
+            or group_list.ndim != 1 or y.ndim != 2
         ):
             raise ValueError(
                 f"{_OP} expects 2D/3D X, 5D Weight4BitnZ bytes, "
-                "1D group_counts and 2D Y")
+                "1D group_list and 2D Y")
 
         tensors = (
-            ("X", x), ("weight", weight), ("group_counts", counts),
+            ("X", x), ("weight", weight), ("group_list", group_list),
             ("scale_a", scale_a), ("scale_b", scale_b),
-            ("Y", y), ("Y_scale", y_scale),
+            ("active_experts", active_experts), ("expert_depend", expert_depend),
+            ("gate_up", gate_up), ("Y", y), ("Y_scale", y_scale),
+            ("y_origin", y_origin), ("expert", expert),
         )
         for name, tensor in tensors:
             if not tensor.is_contiguous():
@@ -103,11 +112,16 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
         dtype_contracts = (
             ("X", x, fp8_dtypes, "E4M3/raw bytes"),
             ("weight", weight, raw_bytes, "raw bytes"),
-            ("group_counts", counts, (torch.int64,), "INT64"),
+            ("group_list", group_list, (torch.int64,), "INT64"),
             ("scale_a", scale_a, scale_dtypes, "E8M0/raw bytes"),
             ("scale_b", scale_b, scale_dtypes, "E8M0/raw bytes"),
+            ("active_experts", active_experts, (torch.int32,), "INT32"),
+            ("expert_depend", expert_depend, (torch.int64, torch.int32), "INT64/INT32"),
+            ("gate_up", gate_up, (torch.bfloat16,), "BF16"),
             ("Y", y, fp8_dtypes, "E4M3/raw bytes"),
             ("Y_scale", y_scale, scale_dtypes, "E8M0/raw bytes"),
+            ("y_origin", y_origin, (torch.bfloat16,), "BF16"),
+            ("expert", expert, (torch.int64,), "INT64"),
         )
         for name, tensor, allowed, expected in dtype_contracts:
             if tensor.dtype not in allowed:
@@ -122,17 +136,37 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
             raise ValueError(f"{_OP} requires positive uint32 dimensions")
         if groups > 65535:
             raise ValueError(f"{_OP} supports at most 65535 groups")
-        if k % 32 or (k_blocks, inner_n, packed_k) != (k // 32, 16, 16):
+        if k % 32 or inner_n != 16 or not (
+            (k_blocks, packed_k) == (k // 32, 16)
+            or (k % 64 == 0 and (k_blocks, packed_k) == (k // 64, 32))
+        ):
             raise ValueError(
                 f"{_OP} Weight4BitnZ bytes must have shape "
-                "[G,K/32,N/16,16,16] with K divisible by 32")
+                "[G,K/32,N/16,16,16] or [G,K/64,N/16,16,32] "
+                "with K divisible by 32")
+        if weight_layout == "k64" and (k % 64 or packed_k != 32):
+            raise ValueError(
+                f"{_OP} weight_layout='k64' requires physical "
+                "[G,K/64,N/16,16,32] bytes")
         if n % 32:
             raise ValueError(f"{_OP} full matmul N must be divisible by 32")
-        if tuple(counts.shape) != (groups,):
-            raise ValueError(f"{_OP} group_counts must have shape [G]")
+        if tuple(group_list.shape) != (groups,):
+            raise ValueError(f"{_OP} group_list must have shape [G]")
+        if tuple(active_experts.shape) != (groups + 1,):
+            raise ValueError(f"{_OP} active_experts must have shape [G+1]")
+        # GLM routing uses its compact active list as a graph-only signal.
+        depend_shape = (groups + 1,) if expert_depend.dtype == torch.int32 else (groups,)
+        if tuple(expert_depend.shape) != depend_shape:
+            raise ValueError(f"{_OP} expert_depend must be INT64 [G] or INT32 [G+1]")
+        if tuple(expert.shape) != (groups,):
+            raise ValueError(f"{_OP} expert must have shape [G]")
+        if tuple(gate_up.shape) != (m, n):
+            raise ValueError(f"{_OP} gate_up must have shape [flattened_X_rows,N]")
         half_n = n // 2
         if tuple(y.shape) != (m, half_n):
             raise ValueError(f"{_OP} Y must have shape [flattened_X_rows,N/2]")
+        if tuple(y_origin.shape) != (m, half_n):
+            raise ValueError(f"{_OP} y_origin must have shape [flattened_X_rows,N/2]")
 
         # E8M0 storage pads the number of MX32 groups to an even count.
         k_pairs = cdiv(k, 64)
@@ -168,8 +202,8 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
                         raise ValueError(
                             f"{_OP} {name} must not overlap {other_name}")
 
-        # Nonnegative counts with sum <= M are a runtime input contract. Do
-        # not copy counts to the host or synchronize the device for tiling.
+        # Cumulative ends in [0,M] and the compact active-expert list are a
+        # runtime input contract. Do not synchronize device data for tiling.
         return m, n, k, groups
 
     def _default_geometry(self, problem):

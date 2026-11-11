@@ -51,11 +51,11 @@ class RuntimePlan:
             tuple(self.fusion_groups),
         )
 
-    def for_graph(self, *, has_moe):
+    def for_graph(self, *, has_moe, native_expert_lanes=True):
         """Fix the callback ABI before configuring graph dependencies/storage."""
         if self.callback is not None:
             return self
-        callback = ("libskip_inactive_callback.so" if has_moe
+        callback = ("libskip_inactive_callback.so" if has_moe and native_expert_lanes
                     else "libdefault_callback.so")
         return replace(self, callback=callback)
 
@@ -96,6 +96,7 @@ class RuntimePlan:
 
 
 _ROUTING_REFRESH_OPS = ("ascendc_moe_init_routing_v3",
+                        "grouped_matmul_w4a8_swiglu_quant",
                         "ascendc_moe_sort_expertidx_and_token_count",
                         "ascendc_grouped_matmul_down", "ascendc_grouped_matmul_gateup_swiglu",
                         "ascendc_moe_finalize_routing_v2")
@@ -147,7 +148,12 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         if self._compiled:
             return
         self.runtime_plan = self.runtime_plan.for_graph(
-            has_moe=bool(self._inactive_expert_groups))
+            has_moe=bool(self._inactive_expert_groups),
+            native_expert_lanes=all(
+                self._op_table[op].op_type.startswith("ascendc_")
+                for _, up, down in self._inactive_expert_groups
+                for op in range(up, down + 1)),
+        )
         self._callback_metadata = self.configure_inactive_expert_dispatch(
             Path(self.runtime_plan.callback).name == "libskip_inactive_callback.so")
         if self._inactive_experts_enabled:

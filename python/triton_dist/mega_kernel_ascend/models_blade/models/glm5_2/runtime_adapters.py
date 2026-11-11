@@ -27,7 +27,6 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
 # satisfied without conversions or fabricated completion outputs.
 TD_CONTRACT_DEFERRED = {
     "grouped_matmul_w4a8": "TD FP16 output versus reference BF16 output",
-    "grouped_matmul_gateup_swiglu_quant": "TD fused output lacks reference gate_up/origin/ready outputs",
     "index_3d": "TD gathers two indexed axes; the model requires selection of the leading axis only",
 }
 
@@ -119,6 +118,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         "add", "abs", "select_v2", "concat_d", "arg_max_v2",
         "rms_norm", "swiglu", "moe_gating_topk", "equal_scalar_1d",
         "index_rows", "zeros_like", "swiglu_group_quant",
+        "grouped_matmul_gateup_swiglu_quant",
         "scatter_update_scalar", "allreduce", "all_gather",
     ))
 
@@ -380,6 +380,22 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         ModelBuilder.make_batchmatmul(self, x.reshape(1, m, k), weight,
             xs.reshape(1, m, -1), ws.reshape(1, n, -1), y.reshape(1, m, n))
         return y
+
+    @routed("grouped_matmul_gateup_swiglu_quant")
+    def make_grouped_matmul_gateup_swiglu_quant(
+            self, x, weight, group_list, xs, ws, active_experts, expert_depend):
+        width = int(weight.shape[2]) * 16
+        gate_up = tensor((x.shape[0], width), torch.bfloat16)
+        y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)
+        scale = tensor((x.shape[0], (width // 2 + 63) // 64, 2), torch.uint8)
+        origin = tensor(y.shape, torch.bfloat16)
+        # Both kernels use this port only for graph ordering. The ordinary
+        # callback waits for every TD worker before releasing the down stage.
+        ready = tensor((int(weight.shape[0]),), torch.int64)
+        ModelBuilder.make_grouped_matmul_w4a8_swiglu_quant(
+            self, x, weight, group_list, xs, ws, active_experts, expert_depend,
+            gate_up, y, scale, origin, ready)
+        return gate_up, y, scale, origin, ready
 
     @routed("quant_lightning_indexer")
     def make_quant_lightning_indexer(self, q, key, weights, qs, ks, sq, sk, table, topk, mode):

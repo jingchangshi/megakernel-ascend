@@ -10,11 +10,15 @@ from ...kernels.grouped_matmul_w4a8_swiglu_quant import (
 
 def codegen_grouped_matmul_w4a8_swiglu_quant(task: OpTask) -> str:
     """Compile inner blocks while keeping grouped geometry in runtime args."""
+    # AscendC's K/64-shaped descriptor can alias physical K/32 bytes.
+    # The explicit storage contract, not that descriptor, selects the loader.
+    packed_k = 32 if task.extra_params.get("weight_layout", "k32") == "k64" else 16
     return (
         "\ngrouped_matmul_w4a8_swiglu_quant_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_SIZE_M={task.inner_block['BLOCK_SIZE_M']}, "
         f"BLOCK_SIZE_N={task.inner_block['BLOCK_SIZE_N']}, "
-        f"BLOCK_SIZE_K={task.inner_block['BLOCK_SIZE_K']})\n"
+        f"BLOCK_SIZE_K={task.inner_block['BLOCK_SIZE_K']}, "
+        f"WEIGHT_PACKED_K={packed_k})\n"
     )
 
 

@@ -3910,52 +3910,73 @@ class ModelBuilder:
     def make_grouped_matmul_w4a8_swiglu_quant(
         self,
         x: torch.Tensor,
-        weight: torch.Tensor,
-        group_counts: torch.Tensor,
+        w: torch.Tensor,
+        group_list: torch.Tensor,
         scale_a: torch.Tensor,
         scale_b: torch.Tensor,
+        active_experts: torch.Tensor,
+        expert_depend: torch.Tensor,
+        gate_up: torch.Tensor,
         y: torch.Tensor,
         y_scale: torch.Tensor,
+        y_origin: torch.Tensor,
+        expert: torch.Tensor,
         *,
+        weight_layout: str = "k32",
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Register MX W4A8 grouped matmul, SwiGLU and MX32 E4M3 quantization.
+        """Register MX W4A8 SwiGLU quantization with the AscendC tensor ports.
 
         ``x`` is E4M3 ``[M,K]`` or a contiguous 3D tensor flattened into
-        rows. ``weight`` is raw Weight4BitnZ bytes
-        ``[G,K/32,N/16,16,16]``, with even K in the low nibble. K and the
-        complete matmul width N must be divisible by 32. Input E8M0 scales
+        rows. ``w`` is raw Weight4BitnZ bytes
+        ``[G,K/32,N/16,16,16]`` or ``[G,K/64,N/16,16,32]``, with even K
+        in the low nibble. ``weight_layout="k32"`` (default) reads physical
+        16-byte NZ rows, including AscendC's K/64-shaped descriptor over
+        K/32 bytes. Genuine physical 32-byte NZ rows require
+        ``weight_layout="k64"`` and the K/64 shape. Shape alone cannot
+        distinguish the byte orders; reshape never converts them. K and
+        the complete matmul width N must be divisible by 32. Input E8M0 scales
         are ``[M,ceil(K/64),2]`` and ``[G,N,ceil(K/64),2]``; flattened
         pairs are also accepted. FP8 and E8M0 tensors may use raw byte views.
 
-        The first N/2 columns form the SiLU gate and the second N/2 columns
-        the up projection. Their FP32 SwiGLU result is rounded to BF16 before
-        MX32 quantization, matching CANN grouped_matmul_swiglu_quant_v2's MX
-        path. ``y`` is E4M3 ``[M,N/2]`` and ``y_scale`` is E8M0
+        ``gate_up`` is BF16 ``[M,N]``: the first N/2 columns form the SiLU
+        gate and the second N/2 columns the up projection. SwiGLU consumes
+        these BF16-rounded projections, promoted to FP32 for its arithmetic.
+        ``y_origin`` is BF16 ``[M,N/2]`` and stores the SwiGLU result before
+        MX32 quantization.
+        ``y`` is E4M3 ``[M,N/2]`` and ``y_scale`` is E8M0
         ``[M,ceil((N/2)/64),2]`` (or flattened pairs). Each scale encodes
         the group's maximum BF16 exponent minus 8; zero groups use byte 0
         and nonfinite groups use byte 255. Unused groups in the last pair
         have scale byte 0.
 
-        INT64 ``group_counts[G]`` contains nonnegative expert row counts
-        whose sum is at most M. Trailing rows beyond that sum are untouched.
+        INT64 ``group_list[G]`` contains nondecreasing cumulative row ends
+        in ``[0,M]``. INT32 ``active_experts[G+1]`` stores the active count
+        followed by distinct expert IDs in ``[0,G)``. ``expert_depend`` and
+        ``expert`` are INT64 ``[G]`` graph dependency placeholders;
+        ``expert_depend`` also accepts the routing INT32 ``[G+1]`` active list.
+        The kernel neither reads their values nor writes ``expert``. Rows belonging to
+        inactive experts and trailing rows beyond the final row end are untouched.
         All tensors must be contiguous and on the same NPU; outputs must
         not overlap inputs or each other. Tiling validates metadata without
-        reading counts or synchronizing the device. Runtime arguments are
+        reading device tensor values or synchronizing. Runtime arguments are
         four uint64 values ``[M,N,K,numGroups]`` with G repeated workers.
         """
         _assert_same_npu(
             "grouped_matmul_w4a8_swiglu_quant",
-            (x, weight, group_counts, scale_a, scale_b, y, y_scale),
+            (x, w, group_list, scale_a, scale_b, active_experts,
+             expert_depend, gate_up, y, y_scale, y_origin, expert),
         )
         return self._register_op(
             "grouped_matmul_w4a8_swiglu_quant",
-            [[x, weight, group_counts, scale_a, scale_b], [y, y_scale]],
+            [[x, w, group_list, scale_a, scale_b, active_experts, expert_depend],
+             [gate_up, y, y_scale, y_origin, expert]],
             tiling=tiling,
             tiling_options=tiling_options,
             configs=configs,
+            extra_params={"weight_layout": weight_layout},
         )
 
     def make_swiglu_group_quant(
