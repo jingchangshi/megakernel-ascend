@@ -205,64 +205,125 @@ Scalar Get and Atomics
    Read one scalar from symmetric memory on ``pe``. The result has the
    source pointer's element type. Supports the RMA data types listed below.
 
+   :param source: Pointer to source in symmetric memory
+   :param pe: Source PE number (cast to int32)
+   :returns: Scalar value in the source pointer's element type
+
 The scalar atomic operations take a symmetric destination pointer and a
 remote PE. Values and comparison operands are cast to the destination
 pointer's element type; PE arguments are cast to ``int32``.
 
-.. list-table::
-   :header-rows: 1
+.. py:function:: atomic_op(dest, value, pe: int32, op, transport=AUTO)
 
-   * - API
-     - Result
-   * - ``atomic_op(dest, value, pe, op, transport=AUTO)``
-     - Old value for ``op=shmem.ACLSHMEM_AMO_SWAP``; void otherwise
-   * - ``atomic_fetch_op(dest, value, pe, op, transport=AUTO)``
-     - Old value in the destination element type
-   * - ``atomic_compare_swap(dest, cond, value, pe)``
-     - Old value; replacement occurs only when it equals ``cond``
+   Perform a scalar atomic operation on symmetric memory on a remote PE.
+
+   :param dest: Pointer to destination in symmetric memory
+   :param value: Operand cast to the destination element type; ``None`` for
+                 ``shmem.ACLSHMEM_AMO_INC``
+   :param pe: Target PE number (cast to int32)
+   :param op: Compile-time ``ACLSHMEMAtomicOp`` enum member
+   :param transport: Ascend-only compile-time transport selector: AUTO (default),
+                     MTE, UDMA or ROCE. The shared API omits this parameter.
+   :returns: Old value in the destination element type for
+             ``op=shmem.ACLSHMEM_AMO_SWAP``; void otherwise
+
+.. py:function:: atomic_fetch_op(dest, value, pe: int32, op, transport=AUTO)
+
+   Perform a scalar atomic operation and return the old destination value.
+
+   :param dest: Pointer to destination in symmetric memory
+   :param value: Operand cast to the destination element type; ``None`` for
+                 ``shmem.ACLSHMEM_AMO_INC`` and ``shmem.ACLSHMEM_AMO_NONE``
+   :param pe: Target PE number (cast to int32)
+   :param op: Compile-time ``ACLSHMEMAtomicOp`` enum member
+   :param transport: Ascend-only compile-time transport selector: AUTO (default),
+                     MTE, UDMA or ROCE. The shared API omits this parameter.
+   :returns: Old value in the destination element type
+
+.. py:function:: atomic_compare_swap(dest, cond, value, pe: int32, transport=AUTO)
+
+   Atomically replace the destination value only when it equals ``cond``.
+
+   :param dest: Pointer to destination in symmetric memory
+   :param cond: Comparison operand cast to the destination element type
+   :param value: Replacement value cast to the destination element type
+   :param pe: Target PE number (cast to int32)
+   :param transport: Ascend-only compile-time transport selector: AUTO (default),
+                     MTE, UDMA or ROCE. The shared API omits this parameter.
+   :returns: Old value in the destination element type
+
+Operation Selection
+~~~~~~~~~~~~~~~~~~~
 
 ``op`` must be a compile-time ``ACLSHMEMAtomicOp`` enum member, exposed as
 ``shmem.ACLSHMEM_AMO_*``. Plain integers, booleans, strings and members of other
-enum classes are rejected. ``atomic_op`` accepts ``shmem.ACLSHMEM_AMO_ADD``,
-``shmem.ACLSHMEM_AMO_AND``, ``shmem.ACLSHMEM_AMO_OR``,
-``shmem.ACLSHMEM_AMO_XOR``, ``shmem.ACLSHMEM_AMO_INC``,
-``shmem.ACLSHMEM_AMO_SET`` and ``shmem.ACLSHMEM_AMO_SWAP``. ``atomic_fetch_op``
-accepts ``shmem.ACLSHMEM_AMO_ADD``, ``shmem.ACLSHMEM_AMO_AND``,
-``shmem.ACLSHMEM_AMO_OR``, ``shmem.ACLSHMEM_AMO_XOR``,
-``shmem.ACLSHMEM_AMO_INC`` and ``shmem.ACLSHMEM_AMO_NONE``. Pass ``None`` as
-``value`` for ``shmem.ACLSHMEM_AMO_INC`` and ``shmem.ACLSHMEM_AMO_NONE``; no
-placeholder operand is emitted. ``shmem.ACLSHMEM_AMO_NONE`` performs an atomic
-read without updating the destination. Runtime selectors and unsupported
-selections are rejected before emitting an external call.
+enum classes are rejected.
 
-All selections support ``int32``, ``uint32``, ``int64`` and ``uint64``.
-``atomic_op`` with ``op=shmem.ACLSHMEM_AMO_ADD`` additionally supports ``int8``,
-``int16``, ``bf16``, ``fp16`` and ``fp32``; ``op=shmem.ACLSHMEM_AMO_SET`` and
-``op=shmem.ACLSHMEM_AMO_SWAP`` additionally support ``fp32``. Fetch-add does not
-inherit add's small or floating types. These are scalar operations; tensor
-operands and masks are not supported. Hardware support must match the underlying
-ACLSHMEM wrapper.
+- ``atomic_op`` accepts ``shmem.ACLSHMEM_AMO_ADD``, ``shmem.ACLSHMEM_AMO_AND``,
+  ``shmem.ACLSHMEM_AMO_OR``, ``shmem.ACLSHMEM_AMO_XOR``,
+  ``shmem.ACLSHMEM_AMO_INC``, ``shmem.ACLSHMEM_AMO_SET`` and
+  ``shmem.ACLSHMEM_AMO_SWAP``.
+- ``atomic_fetch_op`` accepts ``shmem.ACLSHMEM_AMO_ADD``,
+  ``shmem.ACLSHMEM_AMO_AND``, ``shmem.ACLSHMEM_AMO_OR``,
+  ``shmem.ACLSHMEM_AMO_XOR``, ``shmem.ACLSHMEM_AMO_INC`` and
+  ``shmem.ACLSHMEM_AMO_NONE``.
 
-Atomic operations use generic SHMEM runtime routing. For example::
+Pass ``None`` as ``value`` for ``shmem.ACLSHMEM_AMO_INC`` and
+``shmem.ACLSHMEM_AMO_NONE``; no placeholder operand is emitted.
+``shmem.ACLSHMEM_AMO_NONE`` performs an atomic read without updating the
+destination. Runtime selectors and unsupported selections are rejected before
+emitting an external call.
+
+Data Types and Operand Restrictions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- All selections support ``int32``, ``uint32``, ``int64`` and ``uint64``.
+- ``atomic_op`` with ``op=shmem.ACLSHMEM_AMO_ADD`` additionally supports
+  ``int8``, ``int16``, ``bf16``, ``fp16`` and ``fp32``.
+- ``atomic_op`` with ``op=shmem.ACLSHMEM_AMO_SET`` or
+  ``op=shmem.ACLSHMEM_AMO_SWAP`` additionally supports ``fp32``.
+- Fetch-add does not inherit add's small or floating types.
+
+These are scalar operations; tensor operands and masks are not supported.
+Hardware support must match the underlying ACLSHMEM wrapper.
+
+Usage Examples
+~~~~~~~~~~~~~~
+
+The following calls use generic SHMEM runtime routing:
+
+.. code-block:: python
 
     shmem.atomic_op(dest, 1, pe, shmem.ACLSHMEM_AMO_ADD)
     old = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_INC)
     current = shmem.atomic_fetch_op(dest, None, pe, shmem.ACLSHMEM_AMO_NONE)
     old = shmem.atomic_op(dest, value, pe, shmem.ACLSHMEM_AMO_SWAP)
 
+Completion and Synchronization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 Fetching operations and swap return synchronously. Void updates require
 completion before dependent reads or buffer reuse, according to the selected
-runtime transport's completion contract. In the current ACLSHMEM runtime,
-``quiet`` and ``fence`` complete operations issued by the calling rank; they
-do not synchronize ranks. In a multi-rank scenario, when ranks depend on
-updates from other ranks, each participating rank must call ``quiet`` or
-``fence`` followed by a matching ``sync`` before consuming those updates.
+runtime transport's completion contract.
+
+In the current ACLSHMEM runtime, ``quiet`` and ``fence`` complete operations
+issued by the calling rank; they do not synchronize ranks. When ranks depend
+on updates from other ranks, each participating rank must:
+
+1. Call ``quiet`` or ``fence`` to complete its outstanding operations.
+2. Call a matching ``sync`` before consuming those updates.
+
 ``sync`` alone does not complete outstanding remote memory operations.
 
+Hardware Requirements
+~~~~~~~~~~~~~~~~~~~~~
+
 Atomic dispatch checks ``is_compile_on_910_95()`` before emitting a call.
-On pre-950 devices, only AUTO/MTE ``add`` on int8, int16, int32, float16,
-bfloat16 and float32 is accepted. Other operation/type/transport combinations
-require Ascend950 or later and are rejected at compile time on older targets.
+
+- On pre-950 devices, only AUTO/MTE ``add`` on ``int8``, ``int16``, ``int32``,
+  ``float16``, ``bfloat16`` and ``float32`` is accepted.
+- Other operation/type/transport combinations require Ascend950 or later and
+  are rejected at compile time on older targets.
 
 Atomic Transport Selection
 --------------------------
