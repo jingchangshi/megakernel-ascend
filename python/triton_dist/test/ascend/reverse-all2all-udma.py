@@ -45,15 +45,25 @@ def main():
     )
     H_list = [3, 6, 8, 12, 16, 24, 28, 32, 40, 48, 56]
     D = 128
-    COMM_BLOCK_S = 128
+    COMM_BLOCK_S = 512
     COMM_BLOCK_D = D
-    buffer_num = 2
+    buffer_num = 4
+
+    # Multi-QP runs must create the UDMA queue pairs before the aclshmem
+    # session starts; the launch path resolves the same env knobs.
+    tut.set_udma_qp_num()
+    vec_num = driver.active.utils.get_aivector_core_num()
+    cfg = tut._resolve_udma_config(pe, world_size, vec_num)
 
     if pe == 0:
         print(
             f"CONFIG engine=reverse-a2a-event ranks={world_size} "
+            f"qp_num={cfg.qp_num} "
+            f"tier_qp_num=intra:{cfg.intra_node_qp_num}"
+            f"/node:{cfg.inter_node_qp_num}"
+            f"/frame:{cfg.inter_frame_qp_num} "
             f"aicore_num={driver.active.utils.get_aicore_num()} "
-            f"vector_cores={driver.active.utils.get_aivector_core_num()} "
+            f"vector_cores={vec_num} "
             f"block_s={COMM_BLOCK_S} block_d={COMM_BLOCK_D} "
             f"buffer_num={buffer_num} cases={len(S_ranges) * len(H_list)}",
             flush=True,
@@ -63,22 +73,27 @@ def main():
     init_aclshmem(
         pe,
         world_size,
-        tut.ash_pool_bytes(world_size, S_ranges, H_list),
+        tut.ash_pool_bytes(
+            world_size,
+            S_ranges,
+            H_list,
+            head_dim=D,
+            comm_block_s=COMM_BLOCK_S,
+            comm_block_d=COMM_BLOCK_D,
+            buffer_num=buffer_num,
+        ),
         ash.OpEngineType.UDMA,
     )
 
     try:
         for S, H in select_cases(((S, H) for S in S_ranges for H in H_list)):
             S_total = S * world_size
-            peer_mem_size = world_size * S * H * D
+            peer_mem_size, signal_mem_size = tut.workspace_sizes(
+                world_size, H, D, COMM_BLOCK_S, COMM_BLOCK_D, buffer_num
+            )
             peer_mem = ash.aclshmem_create_tensor(
                 [peer_mem_size], dtype=torch.bfloat16, device_id=local_pe
             )
-            num_blocks_s = -(-S // COMM_BLOCK_S)
-            num_blocks_d = -(-D // COMM_BLOCK_D)
-            signal_mem_size = (
-                num_blocks_s * world_size + buffer_num * num_blocks_d * H
-            ) * 8
             signal_mem = ash.aclshmem_create_tensor(
                 [signal_mem_size], dtype=torch.int64, device_id=local_pe
             )
