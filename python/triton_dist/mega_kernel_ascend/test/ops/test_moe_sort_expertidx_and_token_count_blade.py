@@ -8,10 +8,11 @@ tiling space, expertStart=0 / expertEnd=256):
     values, indices = stable_sort(flat expert_idx)
     counts = bincount(flat, minlength=256); tokens_count = counts.cumsum()
     row_map = K-major src->dst slot map (source_row_to_dst)
-    ios1 doubles as the AscendC workspace: [0, Align(N,4)) sorted ids,
-    [Align(N,4), 2*Align(N,4)) token-major dst->src row map
-    (expandDstToSrcRow), then expertTotalCount = N after
-    Align(N,4)*2 + Align(activeCount,4) (activeCount = active_experts[0]).
+    ios1 doubles as the AscendC workspace: [0, Align8(N)) sorted ids,
+    [Align8(N), 2*Align8(N)) token-major dst->src row map
+    (expandDstToSrcRow), then expertTotalCount = N at
+    Align8(N)*2 + 256 and Align8(N)*2 + Align(activeCount,4).
+    Align8 rounds int32 element counts to a 32-byte block.
 
 Cases cover a ragged-tail N with random routing over the expert space,
 a second runtime TOP_K through the same kernel shape (TOP_K rides
@@ -24,18 +25,10 @@ import os
 import struct
 
 import torch
-import torch_npu  # noqa: F401
-
-from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
-from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-from triton_dist.mega_kernel_ascend.models_blade.tiling import (
-    HardwareProfile,
-    TilingOptions,
-)
 
 # (N, mode, TOP_K); N = tokens * topK rides args[0], TOP_K rides args[1].
 # Each case pins one distinct behavior: n2050 exercises every pad lane
-# (tl.sort 2050 -> 4096 and the workspace Align(N,4) ragged tail) under
+# (tl.sort 2050 -> 4096 and the workspace Align8(N) ragged tail) under
 # random full-space routing; n3072 runs a second TOP_K through the same
 # BLOCK_SORT=4096 kernel shape (K is runtime args[1], not constexpr);
 # single/top pin every token to one expert at each end of the id range
@@ -44,6 +37,11 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
 # n65_single_k1 runs BLOCK_SORT=128 with pad lanes leaking nowhere into
 # the histogram/active list.
 CASES = {
+    "n64_k8": (64, "random", 8),
+    "n64_expert10_k8": (64, "expert10", 8),
+    "n64_ties_k8": (64, "ties", 8),
+    "n64_single_k8": (64, "single", 8),
+    "n64_top_k8": (64, "top", 8),
     "n2050_k2": (2050, "random", 2),
     "n3072_k6": (3072, "random", 6),
     "single_k2": (512, "single", 2),
@@ -88,54 +86,129 @@ def golden_moe_sort(expert_idx_cpu: torch.Tensor):
     row_map[k_of_src * num_tokens + tokens_of_src] = slot_of_src
     active_ids = torch.nonzero(counts > 0).flatten().to(torch.int32)
     active_count = int(active_ids.numel())
-    align_n = _align(n, 4)
-    ws = torch.zeros(align_n * 2 + _align(E_LOCAL, 4) + 1,
-                     dtype=torch.int32)
+    align_n = _align(n, 8)
+    ws = torch.zeros(align_n * 2 + E_LOCAL + 1, dtype=torch.int32)
     ws[:n] = values
     ws[align_n:align_n + n] = indices.to(torch.int32)
     ws[align_n * 2 + _align(active_count, 4)] = n
+    # Routing v3 reads this slot regardless of the active-expert count.
+    ws[align_n * 2 + E_LOCAL] = n
     return row_map.to(torch.int32), tokens_count, active_ids, active_count, ws
 
 
-def run_case(case, device_id=0):
+def validate_expert_idx(value):
+    """Reject malformed replay inputs instead of silently casting/reshaping."""
+    if not isinstance(value, torch.Tensor):
+        raise ValueError("expert_idx file must contain a tensor")
+    if value.ndim != 2 or min(value.shape) <= 0:
+        raise ValueError("expert_idx must have nonempty [tokens, top_k] shape")
+    if value.dtype not in (torch.int32, torch.int64):
+        raise ValueError("expert_idx must have int32 or int64 dtype")
+    if bool(((value < 0) | (value >= E_LOCAL)).any()):
+        raise ValueError("expert_idx IDs must lie in [0, 256)")
+    return value.detach().to(device="cpu", dtype=torch.int32).contiguous()
+
+
+def make_expert_idx(case):
+    """Deterministic CPU fixtures, also usable without torch_npu."""
+    n, mode, top_k = CASES[case]
+    shape = (n // top_k, top_k)
+    if mode == "random":
+        gen = torch.Generator().manual_seed(7 + n + top_k)
+        return torch.randint(0, E_LOCAL, shape, dtype=torch.int32, generator=gen)
+    if mode == "expert10":
+        # Exactly one route at expert 10: losing it shifts all 246
+        # cumulative entries from 10 onward by one. Not a captured GLM input.
+        result = torch.full((n,), 255, dtype=torch.int32)
+        result[::2] = 0
+        result[n // 2] = 10
+        return result.reshape(shape)
+    if mode == "ties":
+        return (
+            torch.tensor([255, 10, 0, 10, 255, 1, 10, 0], dtype=torch.int32)
+            .repeat(n // 8)
+            .reshape(shape)
+        )
+    return torch.full(shape, 0 if mode == "single" else 255, dtype=torch.int32)
+
+
+def check_metadata(expert_idx_cpu, workspace, row_map, counts, active):
+    """Compare all metadata components, including the raw (pre-Abs) map."""
+    row_ref, counts_ref, ids_ref, active_count, ws_ref = golden_moe_sort(expert_idx_cpu)
+    n = expert_idx_cpu.numel()
+    aligned = _align(n, 8)
+    checks = {
+        "sorted_expert_ids": (workspace[:n], ws_ref[:n]),
+        "forward_rows": (
+            workspace[aligned : aligned + n],
+            ws_ref[aligned : aligned + n],
+        ),
+        "cumulative_counts": (counts, counts_ref),
+        "raw_k_major_inverse": (row_map, row_ref),
+        "active_count": (active[:1], torch.tensor([active_count], dtype=torch.int32)),
+        "active_ids": (active[1 : active_count + 1], ids_ref),
+        "workspace_padding_and_totals": (workspace, ws_ref),
+    }
+    failures = []
+    for name, (actual, expected) in checks.items():
+        try:
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        except AssertionError as error:
+            failures.append(f"{name}: {error}")
+    if failures:
+        legacy_slot = aligned * 2 + _align(active_count, 4)
+        fixed_slot = aligned * 2 + E_LOCAL
+        diagnostics = [
+            f"active_count: actual={active[0].item()} expected={active_count}",
+            f"active_ids (expected-count slice): "
+            f"actual={active[1:active_count + 1].tolist()} expected={ids_ref.tolist()}",
+        ]
+        for slot in dict.fromkeys((legacy_slot, fixed_slot)):
+            diagnostics.append(
+                f"workspace[{slot}]: actual={workspace[slot].item()} "
+                f"expected={ws_ref[slot].item()}"
+            )
+        mismatches = torch.nonzero(workspace != ws_ref).flatten()
+        diagnostics.append(f"workspace mismatch count: {mismatches.numel()}")
+        for slot in mismatches[:16].tolist():
+            diagnostics.append(
+                f"workspace mismatch [{slot}]: actual={workspace[slot].item()} "
+                f"expected={ws_ref[slot].item()}"
+            )
+        failures.extend(diagnostics)
+        raise AssertionError("Routing metadata mismatch:\n" + "\n".join(failures))
+
+
+def run_case(case, device_id=0, expert_idx_cpu=None, repeat=1):
+    import torch_npu  # noqa: F401
+
+    from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
+    from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+    from triton_dist.mega_kernel_ascend.models_blade.tiling import (
+        HardwareProfile,
+        TilingOptions,
+    )
+
     os.environ["TRITON_MEGAKERNEL"] = "1"
     torch.npu.set_device(device_id)
     device = f"npu:{device_id}"
-    n, mode, top_k = CASES[case]
-    assert n % top_k == 0
-    num_tokens = n // top_k
-
-    gen = torch.Generator(device=device).manual_seed(7 + n + top_k)
-    if mode == "random":
-        expert_idx = torch.randint(
-            0, E_LOCAL, (num_tokens, top_k), dtype=torch.int32,
-            device=device, generator=gen)
-    elif mode == "single":
-        # Every element routes to expert 0: active_count == 1 edge.
-        expert_idx = torch.zeros(
-            num_tokens, top_k, dtype=torch.int32, device=device)
-    else:  # "top"
-        # All elements route to the last expert: the highest legal key in
-        # the fp32 negated-descending sort (MIN_FP32 pads still sort last).
-        expert_idx = torch.full(
-            (num_tokens, top_k), E_LOCAL - 1, dtype=torch.int32,
-            device=device)
+    expert_idx_cpu = validate_expert_idx(
+        make_expert_idx(case) if expert_idx_cpu is None else expert_idx_cpu
+    )
+    n = expert_idx_cpu.numel()
+    top_k = expert_idx_cpu.shape[1]
+    expert_idx = expert_idx_cpu.to(device)
 
     # ios1 doubles as the AscendC workspace: sorted ids | token-major
     # dst->src map | expertTotalCount. Zero-filled so unwritten pad lanes
     # and a missed total-count write cannot alias expected values.
+    workspace_size = _align(n, 8) * 2 + E_LOCAL + 1
     sort_expert_and_token_count = torch.zeros(
-        _align(n, 4) * 2 + _align(E_LOCAL, 4) + 1,
-        dtype=torch.int32, device=device)
-    source_row_to_dst = torch.full(
-        (n,), -1, dtype=torch.int32, device=device)
-    expert_tokens_count = torch.zeros(
-        E_LOCAL, dtype=torch.int64, device=device)
-    active_experts = torch.full(
-        (E_LOCAL + 1,), -1, dtype=torch.int32, device=device)
-
-    row_map_ref, tokens_count_ref, active_ids_ref, active_count, ws_ref = \
-        golden_moe_sort(expert_idx.cpu())
+        workspace_size, dtype=torch.int32, device=device
+    )
+    source_row_to_dst = torch.full((n,), -1, dtype=torch.int32, device=device)
+    expert_tokens_count = torch.zeros(E_LOCAL, dtype=torch.int64, device=device)
+    active_experts = torch.full((E_LOCAL + 1,), -1, dtype=torch.int32, device=device)
 
     builder = ModelBuilder(
         tiling_options=TilingOptions(prune=True),
@@ -163,29 +236,54 @@ def run_case(case, device_id=0):
         assert struct.unpack("<13i", resolved.packed_args) == (
             n, top_k, 0, 256, 1, n, 1, n, n, n, 1, n, n)
 
-        src, op_src = compile_exported(builder)
+        _, op_src = compile_exported(builder)
         assert (
             "moe_sort_expertidx_and_token_count_compute(ios, args, tileid, "
             f"tilecnt, BLOCK_SORT={block_sort}, BLOCK_E={block_e})"
         ) in op_src
         torch.npu.synchronize()
-        builder.run(device_id=device_id)
-        torch.npu.synchronize()
-
-        # ios1 = the full AscendC layout: sorted ids, token-major dst->src
-        # map and expertTotalCount, bit-exact including pad lanes.
-        torch.testing.assert_close(
-            ws_ref, sort_expert_and_token_count.cpu(), atol=0, rtol=0)
-        torch.testing.assert_close(
-            row_map_ref, source_row_to_dst.cpu(), atol=0, rtol=0)
-        torch.testing.assert_close(
-            tokens_count_ref, expert_tokens_count.cpu(), atol=0, rtol=0)
-        # Only the written prefix is defined (AscendC DataCopyPad semantics).
-        active_got = active_experts.cpu()
-        torch.testing.assert_close(
-            active_ids_ref, active_got[:active_count + 1][1:], atol=0, rtol=0)
-        assert int(active_got[0].item()) == active_count
-        print(f"[PASS] {case}: n={n} k={top_k} mode={mode} bit-exact")
+        failed_runs = []
+        metadata_start = 2 * _align(n, 8)
+        print(
+            f"[INIT] workspace[{metadata_start}:] = -1 before every launch", flush=True
+        )
+        for iteration in range(repeat):
+            # Poison the entire allocation to expose missing metadata writes.
+            # Preserve the existing zero initialization of sort/map and padding.
+            sort_expert_and_token_count.fill_(-1)
+            sort_expert_and_token_count[:metadata_start].zero_()
+            source_row_to_dst.fill_(-1)
+            expert_tokens_count.fill_(-1)
+            active_experts.fill_(-1)
+            torch.npu.synchronize()
+            builder.run(device_id=device_id)
+            torch.npu.synchronize()
+            workspace_cpu = sort_expert_and_token_count.cpu()
+            errors = []
+            try:
+                check_metadata(
+                    expert_idx_cpu,
+                    workspace_cpu,
+                    source_row_to_dst.cpu(),
+                    expert_tokens_count.cpu(),
+                    active_experts.cpu(),
+                )
+            except AssertionError as error:
+                errors.append(str(error))
+            if errors:
+                failed_runs.append(iteration + 1)
+                print(
+                    f"[FAIL] {case}: n={n} k={top_k} run={iteration + 1}\n"
+                    + "\n".join(errors),
+                    flush=True,
+                )
+                continue
+            print(f"[PASS] {case}: n={n} k={top_k} run={iteration + 1} bit-exact")
+        if failed_runs:
+            raise AssertionError(
+                f"{case}: {len(failed_runs)}/{repeat} launches failed; "
+                f"failed runs={failed_runs}"
+            )
     finally:
         builder.finalize()
 
@@ -194,10 +292,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=("all", *CASES), default="all")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument(
+        "--expert-idx", help="Replay a saved [tokens, top_k] integer tensor (.pt)"
+    )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Number of launches per compiled case, resetting outputs",
+    )
     options = parser.parse_args()
+    if options.repeat < 1:
+        parser.error("--repeat must be positive")
+    if options.expert_idx:
+        value = validate_expert_idx(
+            torch.load(options.expert_idx, map_location="cpu", weights_only=True)
+        )
+        run_case("replay", options.device, value, options.repeat)
+        return
     cases = CASES if options.case == "all" else {options.case: CASES[options.case]}
     for name in cases:
-        run_case(name, options.device)
+        run_case(name, options.device, repeat=options.repeat)
 
 
 if __name__ == "__main__":
