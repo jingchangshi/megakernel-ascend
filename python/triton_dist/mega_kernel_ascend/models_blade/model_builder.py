@@ -5661,11 +5661,17 @@ class ModelBuilder:
         # OpTask also carries consumer-entry cache maintenance ranges.
         self._dsl_src = self._code_generator.generate_code(self._op_table, exported_calls=exported_calls)
         compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
-        if export_dir:
-            compile_options["mk_export_dir"] = str(export_dir)
+        target = mega_target()
+        if exported_calls:
+            from triton_dist.tools.ascend_exports import link_options
+            compile_options = link_options(
+                *(call.function for call in exported_calls.values()),
+                options=compile_options,
+                target=_dataclass_replace(target, backend="npu"),
+            )
         with self._load_kernel_module(self._dsl_src, exported_calls) as module:
             compiled = triton.compile(ASTSource(fn=module.kernel, signature={"ctxData": "i64"}),
-                                      target=mega_target(), options=compile_options)
+                                      target=target, options=compile_options)
 
         o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
         print(f"[DEBUG] megakernel .o: {o_path}")

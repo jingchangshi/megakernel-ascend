@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401 -- register the NPU backend
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade import driver
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
@@ -42,7 +43,7 @@ def run_case(label, values, dtype, scalar, *, auto=False, repeat=False):
         kwargs["tiling_options"] = TilingOptions(prune=True)
     builder = ModelBuilder(**kwargs)
     builder.make_equal_scalar_1d(x, output, scalar_value=scalar)
-    builder.compile()
+    compile_exported(builder)
     resolved = builder.tiling_table()[0]
     print(
         f"[CASE] {label}: dtype={dtype}, N={host.numel()}, scalar={scalar}, "

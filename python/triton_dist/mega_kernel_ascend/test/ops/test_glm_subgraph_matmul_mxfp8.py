@@ -8,6 +8,7 @@ import os
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 
@@ -72,8 +73,15 @@ def compile_graph(builder, sync_mode):
 
     def compile_with_sync(*values, **kwargs):
         kwargs["options"] = {**kwargs.get("options", {}), **overrides}
-        print("[SYNC_COMPILE] " + json.dumps({"mode": sync_mode,
-              "options": kwargs["options"]}, sort_keys=True), flush=True)
+        print(
+            "[SYNC_COMPILE] "
+            + json.dumps(
+                {"mode": sync_mode, "options": kwargs["options"]},
+                sort_keys=True,
+                default=str,
+            ),
+            flush=True,
+        )
         compiled = original_compile(*values, **kwargs)
         for key, expected in overrides.items():
             if getattr(compiled.metadata, key, None) != expected:
@@ -81,7 +89,7 @@ def compile_graph(builder, sync_mode):
         return compiled
 
     with patch.object(triton, "compile", side_effect=compile_with_sync):
-        return builder.compile()
+        return compile_exported(builder, options={"*": overrides})[0]
 
 
 def main(argv=None):

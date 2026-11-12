@@ -19,6 +19,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile
 
@@ -49,12 +50,16 @@ def check_codegen(
     tiles: int,
     block: int,
     dtype=torch.int32,
+    *,
+    op_src=None,
 ) -> None:
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     assert (
         f"equal_scalar_1d_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_N={BLOCK_N}, DTYPE=tl.{str(dtype).removeprefix('torch.')})"
-    ) in src
+    ) in op_src
     assert resolved.inner_block == {"BLOCK_N": BLOCK_N}
     assert resolved.tile_geometry == {"BLOCK_SIZE": block}
     assert resolved.tilecnt == tiles
@@ -78,8 +83,8 @@ def run_single(x: torch.Tensor, scalar: int,
     out = torch.zeros(x.shape, dtype=torch.int8, device="npu")
     builder = make_builder()
     builder.make_equal_scalar_1d(x, out, scalar_value=scalar)
-    src = builder.compile()
-    check_codegen(builder, src, scalar, x.numel(), tiles, block, x.dtype)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, scalar, x.numel(), tiles, block, x.dtype, op_src=op_src)
     builder.run(device_id=0)
     builder.finalize()
     return out

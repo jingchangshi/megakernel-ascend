@@ -7,6 +7,7 @@ import os
 import struct
 
 import torch
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -16,12 +17,14 @@ BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 128, 128, 64
 TILE_N = 128
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
-    assert "matmul_lmhead_compute(ios, args, tileid, tilecnt," in src
-    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in src
-    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in src
-    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in src
+    assert "matmul_lmhead_compute(ios, args, tileid, tilecnt," in op_src
+    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in op_src
+    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
+    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
     assert resolved.inner_block == {
         "BLOCK_SIZE_M": BLOCK_SIZE_M,
         "BLOCK_SIZE_N": BLOCK_SIZE_N,
@@ -53,10 +56,10 @@ def main():
     builder.make_matmul_lmhead(a, b, output, TILE_N=TILE_N)
     print("make_matmul_lmhead: success")
 
-    builder.compile()
+    _, op_src = compile_exported(builder)
     print("compile: success")
     assert "if op_id == 0:" in builder._dsl_src
-    check_codegen(builder, builder._dsl_src)
+    check_codegen(builder, builder._dsl_src, op_src=op_src)
     print(builder._dsl_src)
 
     builder.run(device_id=device_id)

@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 
@@ -242,7 +243,7 @@ def run_case(case, *, device_id=0, mode=None, invalid=None):
         print(f"[TILING] {case}: {builder.tiling_report()}", flush=True)
         print(f"[routing single] {case}/{mode or default_mode}: compile.start", flush=True)
         record("compile")
-        source = builder.compile()
+        source, _ = compile_exported(builder)
         if artifact:
             Path(artifact, "kernel.source").write_text(source)
         for step in range(3):
@@ -559,7 +560,7 @@ def _quantized_worker(case, mode, backend, directory):
         assert not b.tile_dependency_gap()
         record.update(stage="compile", tiling=str(b.tiling_report()))
         save()
-        b.compile()
+        compile_exported(b)
         record["binary"] = b._megakernel_o_path
         for step, fresh in enumerate(_quantized_inputs(case)):
             for key, value in inputs.items():

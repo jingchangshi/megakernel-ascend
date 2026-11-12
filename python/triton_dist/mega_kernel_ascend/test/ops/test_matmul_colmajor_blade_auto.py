@@ -8,6 +8,7 @@ import os
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -39,12 +40,12 @@ def main():
         hardware=HardwareProfile.pinned(HARDWARE),
     )
     builder.make_matmul_colmajor(a, weight, output)
-    src = builder.compile()
+    src, op_src = compile_exported(builder)
 
     resolved = builder.tiling_table()[0]
     block = resolved.inner_block
-    assert "matmul_colmajor_compute(ios, args, tileid, tilecnt," in src
-    assert "linear_compute(" not in src
+    assert "matmul_colmajor_compute(ios, args, tileid, tilecnt," in op_src
+    assert "linear_compute(" not in op_src
     assert all(_is_pow2(block[name]) for name in (
         "BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))
     assert resolved.tilecnt == cdiv(M, resolved.tile_geometry["TILE_M"]) * cdiv(

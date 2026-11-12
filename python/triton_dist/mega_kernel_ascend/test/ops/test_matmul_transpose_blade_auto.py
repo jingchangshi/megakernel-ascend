@@ -12,6 +12,7 @@ import os
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -37,8 +38,10 @@ def make_builder() -> ModelBuilder:
                         hardware=HardwareProfile.pinned(HARDWARE))
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert generated source and resolved tiling without a device."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     block_m = resolved.inner_block["BLOCK_SIZE_M"]
     block_n = resolved.inner_block["BLOCK_SIZE_N"]
@@ -47,13 +50,13 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     tile_n = resolved.tile_geometry["TILE_N"]
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "matmul_transpose_compute(ios, args, tileid, tilecnt," in src
+    assert "matmul_transpose_compute(ios, args, tileid, tilecnt," in op_src
     assert "if op_id == 0:" in src
 
     # Codegen must inject what the search resolved, whatever it picked.
-    assert f"BLOCK_SIZE_M={block_m}" in src
-    assert f"BLOCK_SIZE_N={block_n}" in src
-    assert f"BLOCK_SIZE_K={block_k}" in src
+    assert f"BLOCK_SIZE_M={block_m}" in op_src
+    assert f"BLOCK_SIZE_N={block_n}" in op_src
+    assert f"BLOCK_SIZE_K={block_k}" in op_src
 
     # Contract invariants rather than one recorded winner: the inner blocks are
     # compiled, so they must be powers of two and divide the outer window.
@@ -85,8 +88,8 @@ def main():
 
     builder = make_builder()
     builder.make_matmul_transpose(a, b, out)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
 
     resolved = builder.tiling_table()[0]
     print(f"[OK] megakernel matmul_transpose auto tiling chose "

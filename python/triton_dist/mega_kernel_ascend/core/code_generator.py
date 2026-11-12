@@ -225,6 +225,9 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping
                 f"dl.ascend.extern_call_prebuilt_ta(_export_{call.function.symbol}, "
                 f"[ios, args, tileid, tilecnt], bind_sub_block={call.bind_sub_block})"
             )
+            refresh = _generate_cache_refresh(task)
+            if refresh:
+                body = f"{refresh}\n{body}"
         else:
             body = _generate_for_each_task(task)
         groups.setdefault(body, []).append(op_id)

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -111,15 +112,17 @@ def make_inputs(
     return x_cpu, gamma_cpu, x_cpu.to(device), gamma_cpu.to(device)
 
 
-def check_codegen(builder: ModelBuilder, src: str, cases=CASES) -> None:
+def check_codegen(builder: ModelBuilder, src: str, cases=CASES, *, op_src=None) -> None:
     """Validate every generated branch and its packed row-tiling ABI."""
+    if op_src is None:
+        op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     for op_id, case in enumerate(cases):
         assert (
             "rms_norm_dynamic_mxfp8_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_M={BLOCK_M}, BLOCK_N={BLOCK_N}, "
             f"EPSILON={case.epsilon!r})"
-        ) in src
+        ) in op_src
 
         resolved = builder.tiling_table()[op_id]
         assert resolved.inner_block == {
@@ -286,8 +289,8 @@ def main() -> None:
 
         first = runtime_cases[0]
         check_builder_validation(first[3], first[4], first[5], first[6])
-        src = builder.compile()
-        check_codegen(builder, src, CASES)
+        src, op_src = compile_exported(builder)
+        check_codegen(builder, src, CASES, op_src=op_src)
         builder.run(device_id=device_id)
         for case, x_cpu, gamma_cpu, _, _, y, y_scale in runtime_cases:
             check_outputs(

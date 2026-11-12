@@ -10,6 +10,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -56,12 +57,14 @@ def make_input(shape, dtype, label):
     return torch.randint(-100, 101, shape, dtype=dtype, device="npu")
 
 
-def check_codegen(builder: ModelBuilder, src: str, cases) -> None:
+def check_codegen(builder: ModelBuilder, src: str, cases, *, op_src=None) -> None:
     """Validate dtype specialization and the packed runtime ABI."""
+    if op_src is None:
+        op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "scatter_update_scalar_compute(ios, args, tileid, tilecnt" in src
+    assert "scatter_update_scalar_compute(ios, args, tileid, tilecnt" in op_src
     for dtype_expr in {case[3] for case in cases}:
-        assert f"DTYPE={dtype_expr}" in src
+        assert f"DTYPE={dtype_expr}" in op_src
 
     for op_id, (_, _, index, _) in enumerate(cases):
         resolved = builder.tiling_table()[op_id]
@@ -105,8 +108,8 @@ def main() -> None:
             TILE_ROWS=TILE_ROWS,
             BLOCK_N=BLOCK_N,
         )
-    src = builder.compile()
-    check_codegen(builder, src, cases_to_run)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, cases_to_run, op_src=op_src)
     builder.run(device_id=device_id)
 
     for label, _, _, output, expected, _ in cases:

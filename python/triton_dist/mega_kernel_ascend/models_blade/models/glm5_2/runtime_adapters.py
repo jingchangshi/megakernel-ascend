@@ -8,6 +8,7 @@ from functools import wraps
 import torch
 from .graph_builder import ReferenceModelBuilder, ShapeTensor, tensor
 from .context import current_context
+from .tiling import Glm52TDGroupedMatmulW4A8Spec
 from ...model_builder import ModelBuilder
 
 ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
@@ -26,7 +27,6 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
 # Keep these paths out of TD_ADAPTERS until their tensor contracts can be
 # satisfied without conversions or fabricated completion outputs.
 TD_CONTRACT_DEFERRED = {
-    "grouped_matmul_w4a8": "TD FP16 output versus reference BF16 output",
     "index_3d": "TD gathers two indexed axes; the model requires selection of the leading axis only",
 }
 
@@ -95,6 +95,15 @@ def _kv_sparse_td_compatible(
     return True
 
 
+def _grouped_matmul_w4a8_td_compatible(
+        x, weight, group_list, xs, ws, *, active_experts, expert_depend,
+        expert_tile_count=None):
+    return (x.ndim == 2 and weight.ndim == 5
+            and expert_depend.dtype == torch.int64
+            and expert_depend.shape == (weight.shape[0],)
+            and expert_tile_count in (None, min(weight.shape[0], 32)))
+
+
 def _swiglu_group_quant_td_compatible(x, group_list=None, expert_depend=None):
     if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 128:
         return False
@@ -111,7 +120,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         "gather_v2", "add_rms_norm", "matmul", "matmul_colmajor",
         "matmul_lmhead", "matmul_mxfp8", "matmul_mxfp8_colmajor",
         "matmul_f32_bf16", "router_projection", "matmul_rope", "scatter_update", "silu_mul_up",
-        "matmul_w4a8", "quant_lightning_indexer",
+        "matmul_w4a8", "grouped_matmul_w4a8", "quant_lightning_indexer",
         "dynamic_mx_quant", "dynamic_quant_v2", "rms_norm_dynamic_mxfp8", "rms_norm_rope_scatter", "layer_norm_v4",
         "matmul_transpose", "indexer_rope", "kv_quant_sparse_flash_attention",
         "moe_sort_expertidx_and_token_count", "moe_init_routing_v3", "moe_finalize_routing_v2",
@@ -124,6 +133,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     def __init__(self, *args, op_backends=None, world_size=1, rank=0, **kwargs):
         super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
+        self.set_tiling_spec("grouped_matmul_w4a8", Glm52TDGroupedMatmulW4A8Spec())
         self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS)
         self.provider_policy.update(op_backends or {})
         unknown = set(self.provider_policy) - set(ASCENDC_DEBUG_BACKENDS)
@@ -365,6 +375,23 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             self, x, y, scale, origin, group_list=group_list,
             expert_depend=expert_depend, expert=ready)
         return y, scale, origin, ready
+
+    @routed("grouped_matmul_w4a8", compatible=_grouped_matmul_w4a8_td_compatible)
+    def make_grouped_matmul_w4a8(self, x, weight, group_list, xs, ws, *,
+                                 active_experts, expert_depend, expert_tile_count=None):
+        if not _grouped_matmul_w4a8_td_compatible(
+                x, weight, group_list, xs, ws, active_experts=active_experts,
+                expert_depend=expert_depend, expert_tile_count=expert_tile_count):
+            raise NotImplementedError(
+                "TD grouped_matmul_w4a8 requires 2D X, 5D packed weights, "
+                "INT64 [experts] producer dependencies and the native worker count; "
+                "keep fused gate/up enabled for explicit TD down projection")
+        y = tensor((x.shape[0], weight.shape[2] * 16), torch.bfloat16)
+        ready = tensor((weight.shape[0],), torch.int64)
+        ModelBuilder.make_grouped_matmul_w4a8(
+            self, x, weight, group_list, xs, ws,
+            active_experts, expert_depend, y, ready)
+        return y, ready
 
     @routed("matmul_w4a8")
     def make_matmul_w4a8(self, x, weight, xs, ws):

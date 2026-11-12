@@ -6,6 +6,7 @@ import os
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 
@@ -66,7 +67,7 @@ def main():
         build_graph(builder, "npu:0")
         assert [op.op_type for op in builder._op_table.values()] == OPS
         print("[COMPILE]", OPS, flush=True)
-        builder.compile()
+        compile_exported(builder)
         torch.npu.synchronize()
         print("[RUN] indexer_rope", flush=True)
         builder.run(device_id=0)

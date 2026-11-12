@@ -9,6 +9,7 @@
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -41,7 +42,7 @@ def main():
         "BLOCK_SIZE_K": BLOCK_SIZE_K,
     }
     assert resolved.tile_geometry == {"TILE_M": TILE_M, "TILE_N": TILE_N}
-    builder.compile()
+    compile_exported(builder)
     print(builder._dsl_src)
 
     builder.run(device_id=device_id)

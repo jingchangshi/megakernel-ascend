@@ -8,14 +8,14 @@
 # waits are not wired into the generated kernel. Restore assert_close once the
 # runtime enforces the TileGraph edges.
 #
-# Run (``-p`` is required):
-#   python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul -p A3
+# Run:
 #   python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul -p 950
 import argparse
 import os
 import tempfile
 
 import torch
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_triton_kernel.core.op_graph import (
     MemoryPool,
@@ -25,10 +25,9 @@ from triton_dist.mega_triton_kernel.core.op_graph import (
 _OPS_DIR = os.path.dirname(__file__)
 # Per-platform checked-in goldens; compare with ``actual == expected`` only.
 _EXPECTED_OPGRAPH = {
-    "A3": os.path.join(_OPS_DIR, "two_matmul_opgraph.expected.bin"),
     "950": os.path.join(_OPS_DIR, "two_matmul_opgraph.950.expected.bin"),
 }
-_PLATFORM_OP_NAME = {"A3": "Matmul", "950": "matmulA5"}
+_PLATFORM_OP_NAME = {"950": "matmulA5"}
 # Fixed External device address of `weight` in the Ascend reference OpGraph dump.
 _WEIGHT_EXTERNAL_ADDR = 0x12C0C0013000
 
@@ -39,7 +38,7 @@ def parse_args():
         "-p", "--platform",
         default="950",
         choices=sorted(_PLATFORM_OP_NAME),
-        help="Ascend platform: A3 exports Matmul; 950 exports matmulA5",
+        help="Ascend platform: 950 exports matmulA5",
     )
     return parser.parse_args()
 
@@ -115,10 +114,12 @@ def check_opgraph(builder: ModelBuilder, platform: str) -> int:
     return len(actual)
 
 
-def check_codegen(src: str) -> None:
+def check_codegen(src: str, *, op_src=None) -> None:
+    if op_src is None:
+        op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert "if (op_id >= 0) & (op_id < 2):" in src
-    assert src.count("matmul_compute(") == 1
+    assert op_src.count("matmul_compute(") == 1
 
 
 def check_runtime_bindings(builder: ModelBuilder) -> None:
@@ -146,7 +147,8 @@ def main():
 
     builder = build(args.platform, device=f"npu:{device_id}", golden=False)
     check_runtime_bindings(builder)
-    check_codegen(builder.compile())
+    src, op_src = compile_exported(builder)
+    check_codegen(src, op_src=op_src)
     print(f"[OK] blade codegen: op_id 0/1 (Graph nodes) -> matmul_compute "
           f"(-p {args.platform})")
 
