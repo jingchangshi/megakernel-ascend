@@ -13,6 +13,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -38,9 +39,11 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert generated source and resolved tiling without a device."""
-    assert "moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt" in src
+    if op_src is None:
+        op_src = src
+    assert "moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt" in op_src
     assert "if op_id == 0:" in src
 
     resolved = builder.tiling_table()[0]
@@ -89,8 +92,8 @@ def main() -> None:
         expanded_x, src_to_dst, out,
         skip1=skip1, skip2=skip2, scales=scales,
         drop_pad_mode=0, round_routed_before_skip=False, moe_scale=MOE_SCALE)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
     builder.run(device_id=device_id)
     builder.finalize()
 

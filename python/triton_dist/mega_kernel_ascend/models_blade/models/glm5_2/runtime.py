@@ -4,8 +4,11 @@ from dataclasses import asdict, dataclass, fields, replace
 import json
 import os
 from pathlib import Path
+import tempfile
 
 import torch
+
+from ...compile_utils import compile_exported
 
 from .context import RuntimeContext
 from .runtime_adapters import RuntimeProviderBuilder, ASCENDC_DEBUG_BACKENDS
@@ -99,7 +102,7 @@ _ROUTING_REFRESH_OPS = ("ascendc_moe_init_routing_v3",
                         "grouped_matmul_w4a8_swiglu_quant",
                         "ascendc_moe_sort_expertidx_and_token_count",
                         "ascendc_grouped_matmul_down", "ascendc_grouped_matmul_gateup_swiglu",
-                        "ascendc_moe_finalize_routing_v2")
+                        "ascendc_moe_finalize_routing_v2", "grouped_matmul_w4a8")
 
 
 def load_model_args(checkpoint, *, layers=None, tp_size=1, tp_rank=0):
@@ -120,12 +123,15 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     """One captured graph, including provider-supplied communication nodes."""
 
     def __init__(self, *, context, communication, hardware="950", prune=True,
-                 op_backends=None, world_size=1, rank=0, runtime_plan=None):
+                 op_backends=None, world_size=1, rank=0, runtime_plan=None,
+                 export_root=None, export_options=None):
         super().__init__(auto_declare=False, hardware=HardwareProfile.pinned(hardware),
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
+        self.export_root = Path(export_root).resolve() if export_root is not None else None
+        self.export_options = dict(export_options or {})
         self.storage = None
         self._compiled = False
 
@@ -151,6 +157,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             has_moe=bool(self._inactive_expert_groups),
             native_expert_lanes=all(
                 self._op_table[op].op_type.startswith("ascendc_")
+                or (op == down and self._op_table[op].op_type == "grouped_matmul_w4a8")
                 for _, up, down in self._inactive_expert_groups
                 for op in range(up, down + 1)),
         )
@@ -183,7 +190,11 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
             (root / "memory.json").write_text(json.dumps(self.storage.report, indent=2), encoding="utf-8")
         try:
-            self.compile()
+            directory = None
+            if self.export_root is not None:
+                self.export_root.mkdir(parents=True, exist_ok=True)
+                directory = tempfile.mkdtemp(prefix="graph-", dir=self.export_root)
+            compile_exported(self, options=self.export_options, directory=directory)
             self._compiled = True
         except Exception:
             self.close()
@@ -389,7 +400,8 @@ class Glm52Runtime:
     def __init__(self, args, weights, *, device="npu:0", hardware="950", prune=True,
                  capacity=4096, cache_entries=16,
                  workspace_bytes=None, tp_group=None, rope_tables=None, op_backends=None,
-                 weights_rank_local=False, _mtp_only=False, runtime_plan=None):
+                 weights_rank_local=False, _mtp_only=False, runtime_plan=None,
+                 export_root=None, export_options=None):
         if args.tp_size > 1:
             import torch.distributed as dist
             if not dist.is_initialized() or (dist.get_world_size(tp_group), dist.get_rank(tp_group)) != (args.tp_size, args.tp_rank):
@@ -405,6 +417,8 @@ class Glm52Runtime:
             if self._mtp_only else None)
         self.args, self.hardware, self.prune, self.tp_group = args, hardware, prune, tp_group
         self.runtime_plan = runtime_plan or RuntimePlan()
+        self.export_root = Path(export_root).resolve() if export_root is not None else None
+        self.export_options = dict(export_options or {})
         if self.runtime_plan.static_fusion:
             raise NotImplementedError(
                 "static fusion is reserved in RuntimePlan but is not implemented "
@@ -470,7 +484,9 @@ class Glm52Runtime:
         return RuntimeModelBuilder(context=self.context, hardware=self.hardware, prune=self.prune,
                                    communication=self.communication, op_backends=self.op_backends,
                                    world_size=self.args.tp_size, rank=self.args.tp_rank,
-                                   runtime_plan=self.runtime_plan)
+                                   runtime_plan=self.runtime_plan,
+                                   export_root=self.export_root,
+                                   export_options=self.export_options)
 
     def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None):
         if self._mtp_only:

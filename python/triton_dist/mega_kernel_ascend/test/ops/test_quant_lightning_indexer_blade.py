@@ -8,6 +8,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -174,14 +175,14 @@ def run_cases(builder_factory=ModelBuilder, *, expect_auto=False):
             results.append((name, output, expected))
         # Like the abs tests, compile all dtype/layout cases into one graph
         # and launch once: the driver retains its first kernel per device.
-        source = builder.compile()
-        assert "quant_lightning_indexer_compute(" in source
+        source, op_src = compile_exported(builder)
+        assert "quant_lightning_indexer_compute(" in op_src
         for key_layout, _, qk_kind, *_ in CASES.values():
-            assert f"IS_INT8={int(qk_kind == 'int8')}" in source
-            assert f"IS_PA={int(key_layout == 'PA_BSND')}" in source
+            assert f"IS_INT8={int(qk_kind == 'int8')}" in op_src
+            assert f"IS_PA={int(key_layout == 'PA_BSND')}" in op_src
         for resolved in builder.tiling_table().values():
             for name, value in resolved.inner_block.items():
-                assert f"{name}={value}" in source
+                assert f"{name}={value}" in op_src
         assert builder.tile_dependency_gap() is None
         builder.run(device_id=device_id)
         for name, output, expected in results:

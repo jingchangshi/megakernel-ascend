@@ -5,6 +5,7 @@
 
 import os
 import torch
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -34,8 +35,8 @@ def main():
     builder = ModelBuilder()
     for input, output in zip(inputs, outputs):
         builder.make_abs(input, output)
-    builder.compile()
-    assert "abs_compute(ios, args, tileid, tilecnt" in builder._dsl_src
+    _, op_src = compile_exported(builder)
+    assert "abs_compute(ios, args, tileid, tilecnt" in op_src
     assert "if op_id == 0:" in builder._dsl_src
     assert "if op_id == 1:" in builder._dsl_src
     builder.run(device_id=device_id)

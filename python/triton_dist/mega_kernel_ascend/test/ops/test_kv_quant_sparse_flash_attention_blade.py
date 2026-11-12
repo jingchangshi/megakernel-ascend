@@ -253,6 +253,7 @@ def check_probabilities(probabilities, valid):
 def launch_blade(query, key, sparse, actual_kv, block_table, outputs,
                  sparse_mode, scale, key_name, layout_kv, block_size,
                  device_id, dump_dir, case_label):
+    from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
     from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
     from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions, cdiv
 
@@ -284,11 +285,11 @@ def launch_blade(query, key, sparse, actual_kv, block_table, outputs,
         )
         assert resolved.tilecnt == query.shape[0] * query.shape[1]
         assert len(builder._op_table) == 1
-        source = builder.compile()
-        assert "kv_quant_sparse_flash_attention_compute(" in source
-        assert f"SOFTMAX_SCALE={scale!r}" in source
+        source, op_src = compile_exported(builder)
+        assert "kv_quant_sparse_flash_attention_compute(" in op_src
+        assert f"SOFTMAX_SCALE={scale!r}" in op_src
         for field, value in block.items():
-            assert f"{field}={value}" in source
+            assert f"{field}={value}" in op_src
         if dump_dir:
             directory = Path(dump_dir) / case_label
             directory.mkdir(parents=True, exist_ok=True)

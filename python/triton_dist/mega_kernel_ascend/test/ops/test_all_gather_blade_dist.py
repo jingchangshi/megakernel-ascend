@@ -23,6 +23,7 @@ import torch.distributed as dist
 
 import shmem as ash
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.test.ascend.api.conftest import run_dist_test
 
@@ -75,11 +76,10 @@ def _worker(rank, world_size):
 
     builder = ModelBuilder(rank=rank, world_size=world_size)
     builder.make_all_gather(local, out, stage, sync, TILE_ROWS=TILE_ROWS)
-    # Same cache-key as allreduce: rank is not in the megakernel entry,
-    # so rank 0 compiles and the rest barrier in and hit the cache.
+    # Build rank 0 first; each rank uses a private export directory.
     if rank != 0:
         dist.barrier()
-    src = builder.compile()
+    src, op_src = compile_exported(builder)
     if rank == 0:
         dist.barrier()
 
@@ -87,7 +87,7 @@ def _worker(rank, world_size):
     assert (
         "all_gather_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M=32, BLOCK_N=256, WORLD_SIZE={world_size}, "
-        "DATA_DTYPE=tl.bfloat16, ELEM_BYTES=2)" in src
+        "DATA_DTYPE=tl.bfloat16, ELEM_BYTES=2)" in op_src
     )
     resolved = builder.tiling_table()[0]
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}

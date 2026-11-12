@@ -10,6 +10,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -27,10 +28,10 @@ def main() -> None:
 
     builder = ModelBuilder()
     builder.make_concat_d(x1, x2, output)
-    builder.compile()
-    assert "concat_d_compute(ios, args, tileid, tilecnt" in builder._dsl_src
+    _, op_src = compile_exported(builder)
+    assert "concat_d_compute(ios, args, tileid, tilecnt" in op_src
     assert "if op_id == 0:" in builder._dsl_src
-    assert "N1=" not in builder._dsl_src
+    assert "N1=" not in op_src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
     assert struct.unpack("<4i", resolved.packed_args) == (

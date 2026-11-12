@@ -12,6 +12,7 @@ import sys
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile
 
@@ -85,8 +86,11 @@ def check_codegen(
     index_dtype,
     support_negative,
     add_one,
+    op_src=None,
 ):
     """Cross-check the resolved tiling against the packed ABI and the emitted call."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[op_id]
     block_m = resolved.inner_block["BLOCK_M"]
     block_n = resolved.inner_block["BLOCK_N"]
@@ -97,7 +101,7 @@ def check_codegen(
         f"INDEX_DTYPE={'tl.int64' if index_dtype == torch.int64 else 'tl.int32'}, "
         f"ADD_ONE={int(add_one)}, SUPPORT_NEGATIVE={int(support_negative)})"
     )
-    assert call in src, src
+    assert call in op_src, op_src
     assert resolved.tile_geometry == {"TILE_ROWS": tile_rows}
     assert resolved.tilecnt == (m + tile_rows - 1) // tile_rows
     assert struct.unpack("<4i", resolved.packed_args) == (m, n, tile_rows, d)
@@ -148,7 +152,7 @@ def run_case(case, *, auto=False):
             f"tasks={resolved.tilecnt}",
             flush=True,
         )
-        src = builder.compile()
+        src, op_src = compile_exported(builder)
         if not auto:
             check_codegen(
                 builder,
@@ -162,6 +166,7 @@ def run_case(case, *, auto=False):
                 index_dtype=index_dtype,
                 support_negative=support_negative,
                 add_one=y_before is not None,
+                op_src=op_src,
             )
         torch.npu.synchronize()
         builder.run(device_id=x.device.index)

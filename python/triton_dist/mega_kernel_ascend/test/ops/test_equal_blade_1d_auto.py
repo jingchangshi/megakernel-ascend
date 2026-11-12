@@ -15,6 +15,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -35,11 +36,13 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Validate codegen and per-op auto decisions against resolved values."""
-    assert "equal_scalar_1d_compute(ios, args, tileid, tilecnt" in src
-    assert "BLOCK_N=256" in src
-    assert "SCALAR=" not in src  # scalar rides the args data path
+    if op_src is None:
+        op_src = src
+    assert "equal_scalar_1d_compute(ios, args, tileid, tilecnt" in op_src
+    assert "BLOCK_N=256" in op_src
+    assert "SCALAR=" not in op_src  # scalar rides the args data path
     resolved = builder.tiling_table()[0]
     block_size = resolved.tile_geometry["BLOCK_SIZE"]
     assert block_size > 0 and N % block_size != 0  # tail shape stays ragged
@@ -61,8 +64,8 @@ def main() -> None:
     out = torch.zeros(N, dtype=torch.int8, device="npu")
     builder = make_builder()
     builder.make_equal_scalar_1d(x, out, scalar_value=SCALAR)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
     builder.run(device_id=device_id)
     builder.finalize()
 

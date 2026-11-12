@@ -7,6 +7,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -62,16 +63,18 @@ def _inputs(device, case="random"):
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Check the NZ/FP32 specialization and six-int runtime ABI."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
-    assert "matmul_mxfp8_compute(ios, args, tileid, tilecnt," in src
-    assert "WEIGHT_NK=False" in src
-    assert "WEIGHT_NZ=True" in src
-    assert "OUTPUT_BF16=False" in src
-    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in src
-    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in src
-    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in src
+    assert "matmul_mxfp8_compute(ios, args, tileid, tilecnt," in op_src
+    assert "WEIGHT_NK=False" in op_src
+    assert "WEIGHT_NZ=True" in op_src
+    assert "OUTPUT_BF16=False" in op_src
+    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in op_src
+    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
+    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
     assert cdiv(M, TILE_M) > 1 and cdiv(N, TILE_N) > 1
     assert resolved.tilecnt == cdiv(M, TILE_M) * cdiv(N, TILE_N)
     assert struct.unpack("<6i", resolved.packed_args) == (
@@ -105,8 +108,8 @@ def main() -> None:
         TILE_N=TILE_N,
     )
     try:
-        src = builder.compile()
-        check_codegen(builder, src)
+        src, op_src = compile_exported(builder)
+        check_codegen(builder, src, op_src=op_src)
         if options.compile_only:
             print("[PASS] matmul_mxfp8 NZ compile only", flush=True)
             return

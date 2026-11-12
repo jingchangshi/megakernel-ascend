@@ -6,6 +6,7 @@
 import os
 import struct
 import torch
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -15,11 +16,13 @@ BLOCK_M = 32
 TILE_ROWS, TILECNT = 1, ROWS
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Validate both integer specializations and the row-tiling ABI."""
-    assert "cumsum_compute(ios, args, tileid, tilecnt" in src
-    assert "DTYPE=tl.int32" in src
-    assert "DTYPE=tl.int64" in src
+    if op_src is None:
+        op_src = src
+    assert "cumsum_compute(ios, args, tileid, tilecnt" in op_src
+    assert "DTYPE=tl.int32" in op_src
+    assert "DTYPE=tl.int64" in op_src
     assert "if op_id == 1:" in src
 
     for resolved in builder.tiling_table().values():
@@ -45,8 +48,8 @@ def main():
     builder = ModelBuilder()
     for input, output in cases:
         builder.make_cumsum(input, output, dim=-1)
-    builder.compile()
-    check_codegen(builder, builder._dsl_src)
+    _, op_src = compile_exported(builder)
+    check_codegen(builder, builder._dsl_src, op_src=op_src)
     builder.run(device_id=device_id)
     for input, output in cases:
         # Keep the reference dtype explicit: torch.cumsum otherwise promotes

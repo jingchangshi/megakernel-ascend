@@ -75,6 +75,9 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
         self.assertEqual(report.candidate_count, 1)
         self.assertIsNone(report.fallback_reason)
         other = b.make_grouped_matmul_w4a8(*tensors(m=1, n=272, k=288, g=2))
+        resolved = b.tiling_table()[other]
+        self.assertEqual(resolved.tilecnt, 1)
+        self.assertEqual(struct.unpack("<5Q", resolved.packed_args), (1, 272, 288, 2, 1))
         self.assertEqual(
             codegen_grouped_matmul_w4a8(b._op_table[op]),
             codegen_grouped_matmul_w4a8(b._op_table[other]),

@@ -98,9 +98,11 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.assertIsNone(builder.runtime_plan.callback)
         # Exercise real graph inspection, callback selection and CPU storage
         # planning. This host test does not invoke the device compiler/launch.
-        with patch.object(builder, "compile", return_value="") as compile_kernel:
+        with patch(
+                "triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime.compile_exported"
+        ) as compile_kernel:
             builder.compile_pipeline(outputs=(down,))
-        compile_kernel.assert_called_once_with()
+        compile_kernel.assert_called_once_with(builder, options={}, directory=None)
         self.assertTrue(builder._compiled)
         self.assertEqual(builder.runtime_plan.callback, "libdefault_callback.so")
         self.assertFalse(builder._inactive_experts_enabled)

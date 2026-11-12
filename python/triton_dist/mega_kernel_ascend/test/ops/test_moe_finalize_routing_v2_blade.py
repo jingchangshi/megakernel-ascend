@@ -21,6 +21,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 
@@ -118,18 +119,20 @@ def golden_moe_finalize_routing_v2(
     return acc.to(expanded_x.dtype)
 
 
-def check_codegen(builder, src, op_id, *, dtype):
+def check_codegen(builder, src, op_id, *, dtype, op_src=None):
     """Assert the generated dispatch and the compiled inner block.
 
     Kept device-free so the same checks run before the NPU numerical result is
     read back, mirroring the other *_blade tests.
     """
+    if op_src is None:
+        op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt" in src
+    assert "moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt" in op_src
     assert f"if op_id == {op_id}:" in src
     expected_dtype = (
         "tl.bfloat16" if dtype == torch.bfloat16 else "tl.float32")
-    assert f"DTYPE={expected_dtype}" in src
+    assert f"DTYPE={expected_dtype}" in op_src
     resolved = builder.tiling_table()[op_id]
     assert resolved.inner_block == {"BLOCK_M": 8, "BLOCK_H": 256}
 
@@ -336,8 +339,8 @@ def run_case(case="mixed", device_id=0, *, tile_rows=None):
             f"[TILING] TILE_ROWS={dict(resolved.tile_geometry)['TILE_ROWS']}, "
             f"tilecnt={resolved.tilecnt}"
         )
-        src = builder.compile()
-        check_codegen(builder, src, op_id, dtype=dtype)
+        src, op_src = compile_exported(builder)
+        check_codegen(builder, src, op_id, dtype=dtype, op_src=op_src)
         # Blade launches on its own stream; finish input preparation first.
         torch.npu.synchronize()
         builder.run(device_id=device_id)

@@ -9,6 +9,7 @@ import sys
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile
 
@@ -98,7 +99,7 @@ def run_case(case="balanced", *, auto=False, device=1):
         print(
             f"[TILING] {case}: {dict(resolved.runtime.args)}, tasks={resolved.tilecnt}", flush=True
         )
-        builder.compile()
+        compile_exported(builder)
         torch.npu.synchronize()
         builder.run(device_id=device)
         actual = y.cpu()

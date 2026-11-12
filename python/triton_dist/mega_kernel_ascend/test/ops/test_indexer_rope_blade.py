@@ -9,6 +9,7 @@ import sys
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 
@@ -61,7 +62,8 @@ def run_case(case, auto=False):
     kb, k = guarded_heads(m, kh, padding, 'npu', 13)
     qob, qo = guarded_heads(m, qh, 2*padding, 'npu', 37)
     kob, ko = guarded_heads(m, kh, 3*padding, 'npu', 41)
-    q.copy_(q_cpu); k.copy_(k_cpu)
+    q.copy_(q_cpu)
+    k.copy_(k_cpu)
     cb = torch.full((17, 64+padding), 7, dtype=torch.bfloat16, device='npu')
     cache = cb[:, :64]
     cache.copy_(cache_cpu)
@@ -84,8 +86,8 @@ def run_case(case, auto=False):
         else:
             assert chosen == rows
             assert m % rows != 0
-        src = builder.compile()
-        assert 'indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N=128)' in src
+        src, op_src = compile_exported(builder)
+        assert "indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N=128)" in op_src
         builder.run(device_id=q.device.index)
         torch.npu.synchronize()
         for actual, expected in ((qo, expected_q), (ko, expected_k)):

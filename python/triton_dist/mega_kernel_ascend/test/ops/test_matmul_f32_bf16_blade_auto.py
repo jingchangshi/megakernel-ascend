@@ -4,6 +4,7 @@
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -31,15 +32,15 @@ def main() -> None:
         hardware=HardwareProfile.pinned("950"),
     )
     builder.make_matmul_f32_bf16(a, b, output)
-    src = builder.compile()
+    src, op_src = compile_exported(builder)
     resolved = builder.tiling_table()[0]
     decision = builder.tiling_report()[0]
     block = resolved.inner_block
     tile = resolved.tile_geometry
-    assert "matmul_f32_bf16_compute(ios, args, tileid, tilecnt," in src
-    assert f"BLOCK_SIZE_M={block['BLOCK_SIZE_M']}" in src
-    assert f"BLOCK_SIZE_N={block['BLOCK_SIZE_N']}" in src
-    assert f"BLOCK_SIZE_K={block['BLOCK_SIZE_K']}" in src
+    assert "matmul_f32_bf16_compute(ios, args, tileid, tilecnt," in op_src
+    assert f"BLOCK_SIZE_M={block['BLOCK_SIZE_M']}" in op_src
+    assert f"BLOCK_SIZE_N={block['BLOCK_SIZE_N']}" in op_src
+    assert f"BLOCK_SIZE_K={block['BLOCK_SIZE_K']}" in op_src
     assert tile["TILE_M"] % block["BLOCK_SIZE_M"] == 0
     assert tile["TILE_N"] % block["BLOCK_SIZE_N"] == 0
     assert resolved.tilecnt == cdiv(M, tile["TILE_M"]) * cdiv(N, tile["TILE_N"])

@@ -11,6 +11,7 @@ import os
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -29,13 +30,15 @@ def make_builder() -> ModelBuilder:
                         hardware=HardwareProfile.pinned(HARDWARE))
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert generated source and resolved tiling without a device."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "add_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256)" in src
+    assert "add_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256)" in op_src
     assert "if op_id == 0:" in src
 
     # Every row must belong to a tile, including the tail.
@@ -61,8 +64,8 @@ def main():
 
     builder = make_builder()
     builder.make_add(lhs, rhs, out)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
 
     resolved = builder.tiling_table()[0]
     print(f"[OK] megakernel add auto tiling chose "

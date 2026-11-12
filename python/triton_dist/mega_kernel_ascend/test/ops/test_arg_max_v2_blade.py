@@ -6,6 +6,7 @@
 import os
 import struct
 import torch
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingRequest
 
@@ -15,12 +16,14 @@ BLOCK_M, BLOCK_N = 4, 256
 ROW_TILES = (1, 4, 7, 12)
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Validate generated dispatch and the packed row-tiling ABI."""
-    assert "arg_max_v2_compute(ios, args, tileid, tilecnt" in src
-    assert "BLOCK_N=256" in src
-    assert "BLOCK_M=4" in src
-    assert "VOCAB_SIZE=" not in src
+    if op_src is None:
+        op_src = src
+    assert "arg_max_v2_compute(ios, args, tileid, tilecnt" in op_src
+    assert "BLOCK_N=256" in op_src
+    assert "BLOCK_M=4" in op_src
+    assert "VOCAB_SIZE=" not in op_src
     assert "(op_id >= 0) & (op_id < 4):" in src
 
     for resolved in builder.tiling_table().values():
@@ -70,8 +73,8 @@ def main():
         builder.make_arg_max_v2(
             logits, workspace, token_ids,
             tiling=TilingRequest(tile_geometry={"TILE_ROWS": tile_rows}))
-    builder.compile()
-    check_codegen(builder, builder._dsl_src)
+    _, op_src = compile_exported(builder)
+    check_codegen(builder, builder._dsl_src, op_src=op_src)
     builder.run(device_id=device_id)
     for logits, _, token_ids, _ in cases:
         expected = torch.argmax(logits, dim=-1).to(torch.int32)

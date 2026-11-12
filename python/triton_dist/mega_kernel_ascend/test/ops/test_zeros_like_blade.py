@@ -11,6 +11,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -23,16 +24,20 @@ TILE_ROWS = 8
 TILECNT = cdiv(M, TILE_ROWS)
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert the generated source and packed-args ABI, which need no device."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     block_m = resolved.inner_block["BLOCK_M"]
     block_n = resolved.inner_block["BLOCK_N"]
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     # Derived from the resolved selection: codegen must inject what was chosen.
-    assert (f"zeros_like_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_M={block_m}, BLOCK_N={block_n})") in src
+    assert (
+        f"zeros_like_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M={block_m}, BLOCK_N={block_n})"
+    ) in op_src
     assert "if op_id == 0:" in src
 
     assert frozenset(resolved.inner_block) == {"BLOCK_M", "BLOCK_N"}
@@ -69,8 +74,8 @@ def main():
 
     builder = ModelBuilder()
     builder.make_zeros_like(input, output, TILE_ROWS=TILE_ROWS)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
 
     print(f"[OK] megakernel zeros_like codegen registered zeros_like_compute "
           f"({M}x{N}, int32, TILE_ROWS={TILE_ROWS} -> {TILECNT} tiles)")

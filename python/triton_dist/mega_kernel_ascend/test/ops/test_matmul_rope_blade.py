@@ -8,6 +8,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingRequest
 
@@ -87,7 +88,7 @@ def main():
             (x, weight, sin, cos), inputs_before, output, expected,
         ))
 
-    source = builder.compile()
+    source, _ = compile_exported(builder)
     for run in runs:
         index, _, m, heads, tile_m, tile_heads, *_ = run
         resolved = builder.tiling_table()[index]

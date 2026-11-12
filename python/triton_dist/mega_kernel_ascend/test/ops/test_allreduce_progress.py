@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 import shmem as ash
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.test.ops.test_allreduce import _init_aclshmem
 from triton_dist.test.ascend.api.conftest import run_dist_test
@@ -48,10 +49,10 @@ def _worker(rank, world_size):
                            intended_block_dim=LAUNCH_BLOCKS)
     try:
         builder.make_allreduce(x, output, stage, sync, block_size=BLOCK_SIZE)
-        # Compile rank 0 first so both processes can share the kernel cache.
+        # Build rank 0 first; each rank uses a private export directory.
         if rank != 0:
             dist.barrier()
-        builder.compile()
+        compile_exported(builder)
         if rank == 0:
             dist.barrier()
 

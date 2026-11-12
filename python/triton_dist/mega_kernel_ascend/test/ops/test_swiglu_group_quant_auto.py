@@ -10,6 +10,7 @@ import os
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -17,7 +18,6 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
 )
 from triton_dist.mega_kernel_ascend.test.ops import test_swiglu_group_quant
 from triton_dist.mega_kernel_ascend.test.ops.test_swiglu_group_quant import (
-    BLOCK_N,
     M,
     N,
 )
@@ -34,16 +34,20 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert auto's resolved row and column blocks without an NPU."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
     block_n = resolved.inner_block["BLOCK_N"]
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert ("swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_M=8, BLOCK_N={block_n}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-            "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)") in src
+    assert (
+        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M=8, BLOCK_N={block_n}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
+        "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)"
+    ) in op_src
     assert "if op_id == 0:" in src
 
     assert 0 < tile_rows <= M
@@ -71,8 +75,8 @@ def main():
 
     builder = make_builder()
     builder.make_swiglu_group_quant(x, y, y_scale, y_origin)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
 
     resolved = builder.tiling_table()[0]
     print(f"[OK] megakernel swiglu_group_quant auto tiling chose "

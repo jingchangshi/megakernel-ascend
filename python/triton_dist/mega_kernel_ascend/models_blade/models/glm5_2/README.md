@@ -48,7 +48,7 @@ The following calls do not satisfy the native TD contract:
 | matmul_mxfp8 | BF16 output versus reference FP32 output |
 | matmul_rope | BF16 input versus reference FP32 input |
 | scatter_update | BF16 data/INT32 indices versus reference FP8/FP32 caches and INT64 slots |
-| grouped_matmul_w4a8 | FP16 output versus reference BF16 output; also needs expert metadata adaptation |
+| grouped_matmul_w4a8 (unfused gate/up) | INT32 [G+1] dependency metadata versus TD INT64 [G]; down projection is supported |
 | grouped_matmul_gateup_swiglu_quant | Fused TD output lacks reference gate_up/origin/ready outputs |
 | router_projection | FP32 x FP32 -> BF16 versus reference BF16 x BF16 -> FP32 |
 | rms_norm_rope_scatter | TD quantizes FP32 directly; reference rounds to BF16 before quantization |
@@ -139,7 +139,7 @@ The callback is resolved under `MEGA_KERNEL_HOME`; use
 `RuntimePlan(callback="libdefault_callback.so")` to explicitly select ordinary
 full-tile dispatch. An explicit skip callback always uses the complete skip
 context, including for graphs with zero experts.
-Skip dispatch currently requires native AscendC expert-lane kernels. The TD
+Skip dispatch supports AscendC expert-lane kernels and TD grouped W4A8 down. The TD
 grouped SwiGLU entry uses one tile per expert rather than the AscendC chain's
 expert stripes. Such a mixed chain requires an explicitly selected ordinary
 callback; the skip callback rejects it. Static launch-plan fusion remains unsupported; the fused

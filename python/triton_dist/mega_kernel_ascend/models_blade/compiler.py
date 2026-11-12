@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import os
 from typing import Any
 
 from triton.backends.ascend.compiler import AscendBackend
@@ -74,8 +73,6 @@ class MegaKernelBackend(AscendBackend):
         return str(self.mega_target)
 
     def parse_options(self, opts) -> Any:
-        opts = dict(opts)
-        export_dir = opts.pop("mk_export_dir", os.environ.get("TRITON_ASCEND_EXPORT_DIR"))
         options = super().parse_options(opts)
         lib_dir = get_tritondist(options.arch)
 
@@ -89,12 +86,6 @@ class MegaKernelBackend(AscendBackend):
                            options.bisheng_options
                            + " ".join([f" -cce-link-aicore-ll-module {lib_dir}/{bc}" for bc in megakernel_bitcodes])
                            )
-        if export_dir:
-            # Link prebuilt exports alongside MK's bitcode.
-            from triton_dist.tools.ascend_exports import append_link_options, load_all
-            object.__setattr__(options, "bisheng_options",
-                               append_link_options(options.bisheng_options, load_all(export_dir),
-                                                   arch=options.arch))
         return options
 
     def add_stages(self, stages, options, language):
@@ -113,4 +104,3 @@ class MegaKernelBackend(AscendBackend):
             return result
 
         stages["ttadapter"] = ttadapter_megakernel
-

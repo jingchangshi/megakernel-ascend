@@ -25,6 +25,7 @@ import torch.distributed as dist
 
 import shmem as ash
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.test.ascend.api.conftest import run_dist_test
 
@@ -83,20 +84,25 @@ def _worker(rank, world_size):
     builder = ModelBuilder(rank=rank, world_size=world_size)
     reduce_id = builder.make_allreduce(x, out, stage, sync, block_size=BLOCK_SIZE)
     linear_id = builder.make_linear(out, gemm_weight, gemm_out)
-    # The megakernel entry is a single ctxData address: both ranks hash the
-    # same cache key (no rank-value specialization bucket to separate them),
-    # so rank 0 compiles alone and the rest barrier in and hit the cache.
+    # Keep the first rank's build separate to limit simultaneous compiler work.
+    # Each rank builds its own exports and links their private artifact paths.
     if rank != 0:
         dist.barrier()
-    src = builder.compile()
+    src, op_src = compile_exported(builder)
     if rank == 0:
         dist.barrier()
     # Codegen sanity before touching the device.
-    assert "allreduce_publish_compute(ios, args, tileid, tilecnt, " in src
+    assert "allreduce_publish_compute(ios, args, tileid, tilecnt, " in op_src
     assert f"elif op_id == {reduce_id}:" in src
-    assert "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=256, " \
-           f"WORLD_SIZE={world_size})" in src
-    assert "BLOCK_SIZE_M=" in src and "BLOCK_SIZE_N=" in src and "BLOCK_SIZE_K=" in src
+    assert (
+        "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=256, "
+        f"WORLD_SIZE={world_size})" in op_src
+    )
+    assert (
+        "BLOCK_SIZE_M=" in op_src
+        and "BLOCK_SIZE_N=" in op_src
+        and "BLOCK_SIZE_K=" in op_src
+    )
 
     # Structural check BEFORE launching: the allreduce -> linear tile edges
     # must exist -- they are what the AICPU readiness scheduler orders on.

@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -258,11 +259,11 @@ def test_matmul_rope_auto_npu_precision():
 
     builder = _builder()
     op_id = builder.make_matmul_rope(x, weight, sin, cos, output)
-    source = builder.compile()
+    source, op_src = compile_exported(builder)
     resolved = builder.tiling_table()[op_id]
     decision = builder.tiling_report()[op_id]
     _print_tile_mapping(resolved, int(x.shape[0]), int(weight.shape[0]))
-    assert "matmul_rope_compute(" in source
+    assert "matmul_rope_compute(" in op_src
     assert decision.origin == "provisional"
     assert decision.candidate_count > 1
     assert resolved.tilecnt > 1

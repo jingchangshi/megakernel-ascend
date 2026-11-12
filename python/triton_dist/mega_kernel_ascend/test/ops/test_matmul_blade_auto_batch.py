@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -42,8 +43,10 @@ def _make_builder() -> ModelBuilder:
 
 
 def _check_compile(
-    builder: ModelBuilder, src: str, op_id: int, m: int, k: int, n: int
+    builder: ModelBuilder, src: str, op_id: int, m: int, k: int, n: int, *, op_src=None
 ) -> None:
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[op_id]
     block_m = resolved.inner_block["BLOCK_SIZE_M"]
     block_n = resolved.inner_block["BLOCK_SIZE_N"]
@@ -51,9 +54,9 @@ def _check_compile(
     tile_m = resolved.tile_geometry["TILE_M"]
     tile_n = resolved.tile_geometry["TILE_N"]
 
-    assert f"BLOCK_SIZE_M={block_m}" in src
-    assert f"BLOCK_SIZE_N={block_n}" in src
-    assert f"BLOCK_SIZE_K={block_k}" in src
+    assert f"BLOCK_SIZE_M={block_m}" in op_src
+    assert f"BLOCK_SIZE_N={block_n}" in op_src
+    assert f"BLOCK_SIZE_K={block_k}" in op_src
     assert all(_is_pow2(value) for value in (block_m, block_n, block_k))
     assert resolved.tilecnt == cdiv(m, tile_m) * cdiv(n, tile_n)
 
@@ -81,14 +84,14 @@ def main() -> None:
         assert op_id == index, (op_id, index)
         runs.append((index, name, m, k, n, output, expected))
 
-    src = builder.compile()
+    src, op_src = compile_exported(builder)
     # Nodes with identical compile-time blocks share one dispatch body.
     inner_blocks = {
         tuple(resolved.inner_block[key]
               for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))
         for resolved in builder.tiling_table().values()
     }
-    assert src.count("matmul_compute(") == len(inner_blocks)
+    assert op_src.count("matmul_compute(") == len(inner_blocks)
 
     graph = build_opgraph_from_graph(builder._graph)
     for tensor in graph.tensors:
@@ -96,7 +99,7 @@ def main() -> None:
         assert tensor.desc.external_addr != 0, tensor.name
 
     for index, name, m, k, n, _, _ in runs:
-        _check_compile(builder, src, index, m, k, n)
+        _check_compile(builder, src, index, m, k, n, op_src=op_src)
         resolved = builder.tiling_table()[index]
         print(
             f"[CASE] {index}:{name} ({m}x{k}) @ ({k}x{n}) "

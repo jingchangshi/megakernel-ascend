@@ -10,6 +10,7 @@ import os
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -34,9 +35,11 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert auto's single-tile selection and decision records without an NPU."""
-    test_compact_active_experts_blade.check_codegen(builder, src)
+    if op_src is None:
+        op_src = src
+    test_compact_active_experts_blade.check_codegen(builder, src, op_src=op_src)
     report = builder.tiling_report()
     assert len(report) == 2 * len(CASE_SIZES)
     for op_id in builder.tiling_table():
@@ -59,8 +62,8 @@ def main():
     try:
         for counts, output in cases:
             builder.make_compact_active_experts(counts, output)
-        src = builder.compile()
-        check_codegen(builder, src)
+        src, op_src = compile_exported(builder)
+        check_codegen(builder, src, op_src=op_src)
 
         print(f"[OK] megakernel compact_active_experts auto tiling chose "
               f"BLOCK_N={BLOCK_N} -> {TILECNT} tile per op "

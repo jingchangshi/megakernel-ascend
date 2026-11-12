@@ -11,6 +11,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -35,14 +36,16 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Validate auto-tiling selection and generated compute parameters."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
     assert (
         "rms_norm_dynamic_mxfp8_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={BLOCK_M}, BLOCK_N={BLOCK_N}, EPSILON={EPSILON})"
-    ) in src
+    ) in op_src
     assert resolved.inner_block == {
         "BLOCK_M": BLOCK_M,
         "BLOCK_N": BLOCK_N,
@@ -75,8 +78,8 @@ def main() -> None:
         builder.make_rms_norm_dynamic_mxfp8(
             x, gamma, y, y_scale, epsilon=EPSILON
         )
-        src = builder.compile()
-        check_codegen(builder, src)
+        src, op_src = compile_exported(builder)
+        check_codegen(builder, src, op_src=op_src)
         builder.run(device_id=device_id)
         check_outputs(x_cpu, gamma_cpu, y, y_scale)
     finally:

@@ -8,6 +8,7 @@
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -43,8 +44,10 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert auto's resolved geometry and its search, without an NPU."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
     block_n = resolved.inner_block["BLOCK_N"]
@@ -52,9 +55,11 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
     block_t = resolved.inner_block["BLOCK_T"]
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert (f"rms_norm_rope_scatter_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_N={block_n}, BLOCK_R={block_r}, "
-            f"BLOCK_T={block_t}, EPSILON={RMS_EPS})") in src
+    assert (
+        f"rms_norm_rope_scatter_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_N={block_n}, BLOCK_R={block_r}, "
+        f"BLOCK_T={block_t}, EPSILON={RMS_EPS})"
+    ) in op_src
     assert "if op_id == 0:" in src
 
     # Invariants of whatever the search picked, not the value it picked.
@@ -91,8 +96,8 @@ def main():
     builder = make_builder()
     builder.make_rms_norm_rope_scatter(x, gamma, sin, cos, cache, cache_index,
                                        cache, rms_eps=RMS_EPS)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
 
     resolved = builder.tiling_table()[0]
     print(f"[OK] megakernel rms_norm_rope_scatter auto tiling chose "

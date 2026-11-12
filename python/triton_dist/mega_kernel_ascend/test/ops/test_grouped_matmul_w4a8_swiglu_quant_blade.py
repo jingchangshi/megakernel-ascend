@@ -192,6 +192,7 @@ def check_outputs(gate_up, y, scale, y_origin, expected):
 
 
 def run_case(case, *, auto=False, device=0):
+    from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
     import torch_npu  # noqa: F401
 
     from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
@@ -252,8 +253,8 @@ def run_case(case, *, auto=False, device=0):
                       (guards_scale, 0xA5), (guards_origin, -123))
             runs.append((cpu, inputs, guards, guards_expert,
                          (gate_up, y, scale, y_origin), expected))
-        source = builder.compile()
-        assert "grouped_matmul_w4a8_swiglu_quant_compute(" in source
+        source, op_src = compile_exported(builder)
+        assert "grouped_matmul_w4a8_swiglu_quant_compute(" in op_src
         torch.npu.synchronize()
         builder.run(device_id=device)
         for cpu, inputs, guards, guards_expert, outputs, expected in runs:

@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -355,17 +356,17 @@ def run_case(device_id=0, case_name="smoke"):
             )
             assert tile_counts == (32, 32, 1, 4)
             assert max(fan_in) <= 33
-        source = builder.compile()
-        assert "kv_quant_sparse_qk_cube_compute(" in source
-        assert "kv_quant_sparse_pv_cube_compute(" in source
+        source, op_src = compile_exported(builder)
+        assert "kv_quant_sparse_qk_cube_compute(" in op_src
+        assert "kv_quant_sparse_pv_cube_compute(" in op_src
         expected_kv_type = {
             "int8": "tl.int8",
             "float8_e4m3fn": "tl.float8e4nv",
             "hifloat8": "tl.uint8",
         }[CASES[case_name]["key_dtype"]]
-        assert f"KV_DTYPE={expected_kv_type}" in source
+        assert f"KV_DTYPE={expected_kv_type}" in op_src
         expected_hifloat8 = CASES[case_name]["key_dtype"] == "hifloat8"
-        assert f"KV_IS_HIFLOAT8={expected_hifloat8}" in source
+        assert f"KV_IS_HIFLOAT8={expected_hifloat8}" in op_src
         torch.npu.synchronize()
         builder.run(device_id=device_id)
         torch.npu.synchronize()

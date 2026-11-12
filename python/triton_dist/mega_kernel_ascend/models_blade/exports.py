@@ -1,7 +1,7 @@
 """Build manifests and dispatch calls for independently compiled MK operators."""
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 import textwrap
@@ -31,12 +31,8 @@ def _make_export_definition(op) -> ExportDefinition | None:
     # which we already have a different route for handling them
     if compute.__module__.endswith(".kernels.ascendc.ops"):
         return None
-    # Keep explicit cache maintenance in the existing inline path.
-    # TODO: Make the inline/export decision explicit instead of deriving it
-    # from cache_refresh_ranges.
-    if op.cache_refresh_ranges:
-        return None
-    code = _generate_for_each_task(op)
+    # Cache maintenance stays in the caller, before the exported compute.
+    code = _generate_for_each_task(replace(op, cache_refresh_ranges=()))
     tree = ast.parse(code)
     code = ast.unparse(tree)
     identity = f"{compute.__module__}\n{compute.cache_key}\n{code}"
@@ -53,7 +49,7 @@ def write_manifest(op_table, path, *, options: dict[str, dict[str, object]] | No
     """Write a Python manifest of the graph's unique TA operator specializations.
 
     CMake reads the file's EXPORTS mapping to build each specialization separately.
-    Ops with explicit cache refresh keep their inline implementation.
+    Explicit cache refresh runs in the caller before the exported operator.
 
     options maps op types to compiler option dictionaries.
     The "*" entry overrides registered operator defaults; per-op entries override
@@ -83,6 +79,7 @@ def write_manifest(op_table, path, *, options: dict[str, dict[str, object]] | No
         source = definition.source
         spec = registry.get_op_mapping(op_type)
         flags = {
+            "disable_auto_inject_block_sync": True,
             **spec.compiler_options,  # Operator defaults, lowest priority.
             **options.get("*", {}),  # Application defaults for all exported ops.
             **options.get(op_type, {}),  # Per-op overrides, highest priority.

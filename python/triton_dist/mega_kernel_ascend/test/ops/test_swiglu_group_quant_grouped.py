@@ -12,6 +12,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -20,11 +21,15 @@ N = N2 // 2
 GROUP_LIST = [64, 128, 192, 256]  # int64 cumulative lane boundaries
 
 
-def check_codegen(src: str) -> None:
+def check_codegen(src: str, *, op_src=None) -> None:
+    if op_src is None:
+        op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert ("swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-            "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-            "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=1)") in src
+    assert (
+        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
+        "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
+        "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=1)"
+    ) in op_src
     assert "if op_id == 0:" in src
 
 
@@ -48,9 +53,9 @@ def main():
         x, y, y_scale, y_origin,
         group_list=group_list, expert_depend=expert_depend, expert=expert)
     resolved = builder.tiling_table()[op_id]
-    src = builder.compile()
+    src, op_src = compile_exported(builder)
 
-    check_codegen(src)
+    check_codegen(src, op_src=op_src)
     assert dict(resolved.inner_block) == {"BLOCK_M": 8, "BLOCK_N": 256}
     assert dict(resolved.tile_geometry) == {}
     assert resolved.tilecnt == G, resolved.tilecnt

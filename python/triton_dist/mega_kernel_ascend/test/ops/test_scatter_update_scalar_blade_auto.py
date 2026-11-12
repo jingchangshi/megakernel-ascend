@@ -9,6 +9,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -29,10 +30,12 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Validate generated code and the selected provisional tiling."""
-    assert "scatter_update_scalar_compute(ios, args, tileid, tilecnt" in src
-    assert "DTYPE=tl.bfloat16" in src
+    if op_src is None:
+        op_src = src
+    assert "scatter_update_scalar_compute(ios, args, tileid, tilecnt" in op_src
+    assert "DTYPE=tl.bfloat16" in op_src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}
@@ -64,8 +67,8 @@ def main() -> None:
 
     builder = make_builder()
     builder.make_scatter_update_scalar(data, updates, output, index=INDEX)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
     builder.run(device_id=device_id)
 
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
@@ -78,4 +81,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
