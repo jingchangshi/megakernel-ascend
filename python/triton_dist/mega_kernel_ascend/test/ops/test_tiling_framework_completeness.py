@@ -207,10 +207,9 @@ def _problem_for(spec):
         outputs = (
             # ios1 doubles as the AscendC workspace: sorted ids |
             # token-major dst->src row map | expert_total_count, so the
-            # buffer holds Align(N,4)*2 + Align(actualExpertNum,4) + 1
+            # buffer holds Align8(N)*2 + actualExpertNum + 1
             # int32 elements.
-            _Tensor((((n + 3) // 4 * 4) * 2 + ((e + 3) // 4 * 4) + 1,),
-                    element_size=4, dtype="int32"),
+            _Tensor((((n + 7) // 8 * 8) * 2 + e + 1,), element_size=4, dtype="int32"),
             _Tensor((n,), element_size=4, dtype="int32"),
             _Tensor((e,), element_size=8, dtype="int64"),
             _Tensor((e + 1,), element_size=4, dtype="int32"),
