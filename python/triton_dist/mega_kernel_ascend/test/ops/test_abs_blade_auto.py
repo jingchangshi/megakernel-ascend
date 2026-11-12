@@ -9,6 +9,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -63,8 +64,8 @@ def main() -> None:
     builder = make_builder()
     for input_tensor, output in zip(inputs, outputs):
         builder.make_abs(input_tensor, output)
-    src = builder.compile()
-    check_codegen(builder, src)
+    _, op_src = compile_exported(builder)
+    check_codegen(builder, op_src)
     builder.run(device_id=device_id)
     builder.finalize()
 

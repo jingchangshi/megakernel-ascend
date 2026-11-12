@@ -6,6 +6,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -19,8 +20,10 @@ from triton_dist.mega_kernel_ascend.test.ops.test_matmul_mxfp8_blade import (
 )
 
 
-def check_auto(builder: ModelBuilder, src: str) -> None:
+def check_auto(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Check analytical selection, codegen, ABI, and dispatch consistency."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     decision = builder.tiling_report()[0]
     block_m = resolved.inner_block["BLOCK_SIZE_M"]
@@ -28,12 +31,12 @@ def check_auto(builder: ModelBuilder, src: str) -> None:
     block_k = resolved.inner_block["BLOCK_SIZE_K"]
     tile_m = resolved.tile_geometry["TILE_M"]
     tile_n = resolved.tile_geometry["TILE_N"]
-    assert "WEIGHT_NK=False" in src
-    assert "WEIGHT_NZ=True" in src
-    assert "OUTPUT_BF16=False" in src
-    assert f"BLOCK_SIZE_M={block_m}" in src
-    assert f"BLOCK_SIZE_N={block_n}" in src
-    assert f"BLOCK_SIZE_K={block_k}" in src
+    assert "WEIGHT_NK=False" in op_src
+    assert "WEIGHT_NZ=True" in op_src
+    assert "OUTPUT_BF16=False" in op_src
+    assert f"BLOCK_SIZE_M={block_m}" in op_src
+    assert f"BLOCK_SIZE_N={block_n}" in op_src
+    assert f"BLOCK_SIZE_K={block_k}" in op_src
     assert tile_m % block_m == 0 and tile_n % block_n == 0
     assert cdiv(M, tile_m) > 1 and cdiv(N, tile_n) > 1
     assert resolved.tilecnt == cdiv(M, tile_m) * cdiv(N, tile_n)
@@ -58,8 +61,8 @@ def main() -> None:
     )
     builder.make_matmul_mxfp8(
         a, weight, a_scale, weight_scale, output)
-    src = builder.compile()
-    check_auto(builder, src)
+    src, op_src = compile_exported(builder)
+    check_auto(builder, src, op_src=op_src)
     resolved = builder.tiling_table()[0]
     decision = builder.tiling_report()[0]
     print(

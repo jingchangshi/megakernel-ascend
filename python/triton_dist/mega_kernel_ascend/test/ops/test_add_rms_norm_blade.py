@@ -10,6 +10,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -18,12 +19,16 @@ TILE_ROWS, BLOCK_N = 32, 128
 TILECNT = (M + TILE_ROWS - 1) // TILE_ROWS
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert the static norm path without requiring an NPU."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert (f"add_rms_norm_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6})") in src
+    assert (
+        f"add_rms_norm_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6})"
+    ) in op_src
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": BLOCK_N}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
     assert resolved.tilecnt == TILECNT
@@ -46,8 +51,8 @@ def main():
     builder.make_add_rms_norm(
         x1, x2, gamma, y, x, rstd, rms_eps=1e-6,
         TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
 
     print(f"[OK] megakernel add_rms_norm codegen registered add_rms_norm_compute ({M}x{N}, bf16)")
     print(src)

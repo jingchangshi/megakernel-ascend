@@ -19,6 +19,7 @@ import torch
 import torch_npu  # noqa: F401
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -274,11 +275,11 @@ def check_device_auto(case):
         # Codegen derives from the resolved selection, not a hard-coded one.
         bm = resolved.inner_block["BLOCK_M"]
         bn = resolved.inner_block["BLOCK_N"]
-        src = builder.compile()
+        src, op_src = compile_exported(builder)
         expected_call = (
             "dynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_M={bm}, BLOCK_N={bn})")
-        assert expected_call in src, src
+        assert expected_call in op_src, op_src
         assert "if op_id == 0:" in src
 
         # Geometry covers the whole shape.

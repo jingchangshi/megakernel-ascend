@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 from triton_dist.mega_kernel_ascend.test.ops.test_moe_init_routing_blade import _compare_run_npu_case
@@ -250,7 +251,7 @@ def run_case(case, *, device_id=0, mode=None):
         assert not builder.tile_dependency_gap()
         print(f"[TILING] {case}: {builder.tiling_report()}", flush=True)
         print(f"[gating single] {case}/{mode or default_mode}: compile.start", flush=True)
-        builder.compile()
+        compile_exported(builder)
         for step in range(3):
             _, fresh, references, _ = make_case(case, dtype, step)
             for name, value in inputs.items():
@@ -362,7 +363,7 @@ def _gating_compare_worker(backend, directory):
                                   routed_scaling_factor=1.0, round_bf16_io=True)
         state.update(stage="compile", tiling=str(b.tiling_report()))
         save()
-        b.compile()
+        compile_exported(b)
         state["binary"] = b._megakernel_o_path
         for step in range(3):
             a, c = _gating_compare_inputs(step)

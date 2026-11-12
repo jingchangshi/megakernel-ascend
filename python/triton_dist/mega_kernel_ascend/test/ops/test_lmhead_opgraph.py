@@ -24,6 +24,7 @@ import tempfile
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_triton_kernel.core.op_graph import (
     DType,
@@ -236,10 +237,12 @@ def check_golden(builder, platform: str, write: bool = False) -> int:
     return len(actual)
 
 
-def check_codegen(src: str) -> None:
+def check_codegen(src: str, *, op_src=None) -> None:
+    if op_src is None:
+        op_src = src
     assert "if op_id == 0:" in src and "elif op_id == 1:" in src
-    assert "add_rms_norm_compute(" in src
-    assert "matmul_lmhead_compute(" in src
+    assert "add_rms_norm_compute(" in op_src
+    assert "matmul_lmhead_compute(" in op_src
 
 
 def check_precision(builder: ModelBuilder) -> None:
@@ -301,7 +304,8 @@ def main():
               f"({size} bytes)")
 
     dump_tilegraph(builder, args.platform)
-    check_codegen(builder.compile())
+    src, op_src = compile_exported(builder)
+    check_codegen(src, op_src=op_src)
     print("[OK] blade codegen: op_id 0 -> add_rms_norm_compute, "
           "op_id 1 -> matmul_lmhead_compute")
     if _uses_runtime_addresses(args.device):
