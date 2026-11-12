@@ -4540,11 +4540,12 @@ class ModelBuilder:
         the reserved single-core VBS work split). The
         five-slot ABI mirrors AscendC
         moe_init_routing_v2: ``sort_expert_and_token_count``
-        (int32[>= Align(N,4)*2 + Align(actualExpertNum,4) + 1]) is both
+        (int32[>= Align8(N)*2 + actualExpertNum + 1]) is both
         the sorted-ids output (segment [0, N)) and the workspace --
-        token-major dst->src row map at [Align(N,4), 2*Align(N,4)),
-        expert_total_count = N at Align(N,4)*2 +
-        Align(activeCount,4). ``source_row_to_dst`` (int32[N]) is the
+        token-major dst->src row map at [Align8(N), 2*Align8(N)),
+        expert_total_count = N at Align8(N)*2 + 256, also mirrored at
+        Align8(N)*2 + Align(activeCount,4). Align8 rounds int32 counts
+        to a 32-byte block. ``source_row_to_dst`` (int32[N]) is the
         K-major map: the sorted slot of element (token, k) at k*tokens +
         token (AscendC sourceRowGm). The expert space is the fixed
         tiling constant expertStart=0 / expertEnd=256 (actualExpertNum =
@@ -4570,10 +4571,10 @@ class ModelBuilder:
             "moe_sort_expertidx_and_token_count fixes the expert space at "
             f"256 (expertEnd - expertStart), got {e}")
         assert active_experts.numel() == e + 1
-        ws_min = ((n + 3) // 4 * 4) * 2 + ((e + 3) // 4 * 4) + 1
+        ws_min = ((n + 7) // 8 * 8) * 2 + e + 1
         assert sort_expert_and_token_count.numel() >= ws_min, (
             f"moe_sort_expertidx_and_token_count needs >= {ws_min} int32 "
-            f"elements (Align(N,4)*2 + Align(actualExpertNum,4) + 1), got "
+            f"elements (Align8(N)*2 + actualExpertNum + 1), got "
             f"{sort_expert_and_token_count.numel()}")
         # The sort is a whole-array op: contiguous layout on one NPU.
         assert expert_idx.is_contiguous() \

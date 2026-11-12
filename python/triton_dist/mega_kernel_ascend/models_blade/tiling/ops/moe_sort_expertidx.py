@@ -26,6 +26,7 @@ contract ready without changing behavior.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -111,9 +112,9 @@ def _next_pow2(value: int) -> int:
     return 1 << (int(value) - 1).bit_length()
 
 
-def _align4(value: int) -> int:
-    """Round up to a multiple of four (the AscendC workspace Align(v, 4))."""
-    return (int(value) + 3) // 4 * 4
+def _align8(value: int) -> int:
+    """Round int32 element counts up to a native 32-byte block."""
+    return (int(value) + 7) // 8 * 8
 
 
 @dataclass(frozen=True)
@@ -158,12 +159,13 @@ class MoeSortExpertIdxSpec:
 
         ios 0: expert_idx int32[tokens, topK]  ios 3: expert_tokens_count int64[E_LOCAL]
                1: sort_expert_and_token_count         4: active_experts int32[E_LOCAL+1]
-                  int32[>= Align(N,4)*2 + Align(actualExpertNum,4) + 1]
+                        int32[>= Align8(N)*2 + actualExpertNum + 1]
                2: source_row_to_dst int32[N]
-        ios1 doubles as the AscendC workspace: [0, Align(N,4)) sorted
-        ids, [Align(N,4), 2*Align(N,4)) token-major dst->src row map,
-        expert_total_count = N at element offset Align(N,4)*2 +
-        Align(activeCount,4). Output shapes must match the fixed
+          ios1 doubles as the AscendC workspace: [0, Align8(N)) sorted
+          ids, [Align8(N), 2*Align8(N)) token-major dst->src row map,
+          expert_total_count = N at element offset Align8(N)*2 + 256,
+          mirrored at Align8(N)*2 + Align(activeCount,4).
+          Output shapes must match the fixed
         expert space E_LOCAL = expertEnd - expertStart = 256, never
         define it.
         v2: AscendC GetWorkspaceSize reserves 6N + 4N + coreNum*64 +
@@ -207,12 +209,13 @@ class MoeSortExpertIdxSpec:
                 raise ValueError(
                     f"{self.key} ABI mismatch: expected {want} elements, got "
                     f"{tuple(tensor.shape)}")
-        ws_min = _align4(n) * 2 + _align4(_ACTUAL_EXPERT_NUM) + 1
+        ws_min = _align8(n) * 2 + _ACTUAL_EXPERT_NUM + 1
         if int(outputs[0].numel()) < ws_min:
             raise ValueError(
                 f"{self.key} sort_expert_and_token_count buffer too small: "
-                f"needs >= {ws_min} int32 elements (Align(N,4)*2 + "
-                f"Align(actualExpertNum,4) + 1), got {int(outputs[0].numel())}")
+                f"needs >= {ws_min} int32 elements (Align8(N)*2 + "
+                f"actualExpertNum + 1), got {int(outputs[0].numel())}"
+            )
         return n
 
     def _top_k(self, problem: TilingProblem) -> int:

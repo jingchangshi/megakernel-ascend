@@ -24,6 +24,12 @@ def moe_sort_expertidx_and_token_count_compute(
         EXPERT_START = tl.load(arg_ptr + 2)
         EXPERT_END = tl.load(arg_ptr + 3)
 
+        # Validated tiling requires N > 32, so this is zero for every
+        # supported invocation. Keep initialization dependent on this
+        # dispatch's args load: constant zero tensors can be hoisted to
+        # megakernel entry and their UB storage clobbered by native ops.
+        dispatch_zero = tl.minimum(N, 0)
+
         # ios1 (sortExpertAndTokenCount) is both the sorted-ids output
         # and the workspace.
         pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
@@ -35,7 +41,7 @@ def moe_sort_expertidx_and_token_count_compute(
 
         rows = tl.arange(0, BLOCK_SORT)
         lane_mask = (tileid < tilecnt) & (rows < N)
-        expert_idx = tl.load(expert_idx_ptr + rows, mask=lane_mask, other=0)
+        expert_idx = tl.load(expert_idx_ptr + rows, mask=lane_mask, other=dispatch_zero)
 
         # Descending keys (inverted expert, inverted row) sort to
         # expert-asc / row-asc. The expert field spans the fixed
@@ -46,7 +52,10 @@ def moe_sort_expertidx_and_token_count_compute(
         key = tl.where(
             lane_mask,
             (expert_num - 1 - (expert_idx - EXPERT_START)) * BLOCK_SORT
-            + ((BLOCK_SORT - 1) - rows) + 1, 0)
+            + ((BLOCK_SORT - 1) - rows)
+            + 1,
+            dispatch_zero,
+        )
         tl.store(meta_ptr + rows, key, mask=lane_mask)
 
         sorted_key = al.sort(key, dim=-1, descending=True)
@@ -63,42 +72,56 @@ def moe_sort_expertidx_and_token_count_compute(
             EXPERT_END)
         sorted_row = (BLOCK_SORT - 1) - dec % BLOCK_SORT
 
-        # ios1 layout: [0, Align(N,4)) sorted ids, [Align(N,4),
-        # 2*Align(N,4)) token-major dst->src row map, then
-        # expertTotalCount = N at Align(N,4)*2 + Align(activeCount,4).
-        align_n = (N + 3) // 4 * 4
+        # Native workspace segments are aligned to 32 bytes (eight int32s).
+        # Keep the legacy active-count slot and the fixed v3 total slot.
+        align_n = (N + 7) // 8 * 8
         tl.store(meta_ptr + rows, sorted_expert, mask=lane_mask)
         tl.store(meta_ptr + align_n + rows, sorted_row, mask=lane_mask)
 
-        # Per-expert histogram + inclusive cumsum + active-list keys,
-        # before the inverse-permutation sorts: any value crossing an
-        # al.sort gets clobbered by its UB scratch. tl.histogram is
-        # dead on 950; the match indicator is the pure-int one-hot
-        # max(1-|diff|,0) reduced by the 2D form (1D reductions return
-        # garbage).
-        running = tl.zeros((1,), dtype=tl.float32)
-        e_vec = tl.zeros((1,), dtype=tl.int32)
-        active_count = tl.zeros((1,), dtype=tl.int32)
-        # Register active-list keys: slot r = (E-1-r)*E + expert, dead
-        # slots 0; ordered by the sort below (scatter stores are dead).
-        active_keys = tl.zeros((BLOCK_E,), dtype=tl.int32)
+        # Consume the forward map before another independent sort. No
+        # sorted_row value needs to survive the inverse sort's scratch.
+        token_num = N // TOP_K
+        token = sorted_row // TOP_K
+        dst = (sorted_row - token * TOP_K) * token_num + token
+        inv_key = tl.where(
+            lane_mask, (BLOCK_SORT - 1 - dst) * BLOCK_SORT + rows, dispatch_zero
+        )
+        inv_sorted = al.sort(inv_key, dim=-1, descending=True)
+        tl.store(sorted_row_ptr + rows, inv_sorted % BLOCK_SORT, mask=lane_mask)
+
+        # Count original routes independently of the sorted/decode path.
+        # Reload after the inverse sort rather than keeping input vectors
+        # live across it; explicitly exclude padding from the histogram.
+        count_experts = tl.load(expert_idx_ptr + rows, mask=lane_mask, other=EXPERT_END)
+        expert_lanes = tl.arange(0, BLOCK_E)
+        running = tl.full((1,), dispatch_zero, tl.float32)
+        e_vec = tl.full((1,), dispatch_zero, tl.int32)
+        active_count = tl.full((1,), dispatch_zero, tl.int32)
+        # Experts are visited in ascending order. Append each live expert
+        # to its rank with a vector one-hot, avoiding dynamic scatter and
+        # a final sort with metadata vectors live across its scratch use.
+        active_ids = tl.full((BLOCK_E,), dispatch_zero, tl.int32)
         for _ in tl.range(0, BLOCK_E):
-            diff = sorted_expert - e_vec
-            hit = tl.maximum(1 - tl.maximum(diff, -diff), 0)
-            hit2d = tl.reshape(hit.to(tl.float32),
-                               (BLOCK_SORT // 64, 64))
+            diff = count_experts - (EXPERT_START + e_vec)
+            hit = tl.where(
+                lane_mask, tl.maximum(1 - tl.maximum(diff, -diff), 0), dispatch_zero
+            )
+            hit2d = tl.reshape(hit.to(tl.float32), (BLOCK_SORT // 64, 64))
             cnt = tl.sum(
                 tl.reshape(tl.sum(hit2d, axis=1),
                            (1, BLOCK_SORT // 64)), axis=1)
             running += cnt
+            # Keep the original per-expert int64 publication path. The
+            # vector accumulator/store rewrite regressed on the GLM run;
+            # its device-side failure mechanism has not been established.
             tl.store(tokens_count_ptr + e_vec, running.to(tl.int64))
             live = tl.minimum(tl.cast(cnt, tl.int32), 1)
-            key_e = live * ((BLOCK_E - 1 - active_count) * BLOCK_E
-                            + e_vec)
             ind = tl.maximum(
-                1 - tl.maximum(tl.arange(0, BLOCK_E) - e_vec,
-                               e_vec - tl.arange(0, BLOCK_E)), 0)
-            active_keys += key_e * ind
+                1
+                - tl.maximum(expert_lanes - active_count, active_count - expert_lanes),
+                0,
+            )
+            active_ids += live * e_vec * ind
             active_count += live
             e_vec += 1
         tl.store(active_experts_ptr + tl.arange(0, 1), active_count)
@@ -107,32 +130,16 @@ def moe_sort_expertidx_and_token_count_compute(
         # single-address stores are broken on the backend); slot =
         # Align(active_count,4).
         align_slot = (active_count + 3) & -4
-        n1 = N + tl.zeros((1,), dtype=tl.int32)
+        n1 = tl.full((1,), N, tl.int32)
         lane_a = tl.arange(0, BLOCK_E)
         ind_a = tl.maximum(
             1 - tl.maximum(lane_a - align_slot,
                            align_slot - lane_a), 0)
-        tl.store(meta_ptr + align_n * 2 + lane_a, ind_a * n1)
-        ind_b = tl.maximum(
-            1 - tl.maximum(align_slot - BLOCK_E,
-                           BLOCK_E - align_slot), 0)
-        tl.store(meta_ptr + align_n * 2 + BLOCK_E
-                 + tl.arange(0, 1), ind_b * n1)
+        total = ind_a * n1
+        tl.store(meta_ptr + align_n * 2 + lane_a, total)
+        # Routing v3 always reads this fixed slot, even when fewer than
+        # BLOCK_E experts are active. Do not gate it on active_count.
+        tl.store(meta_ptr + align_n * 2 + BLOCK_E + tl.arange(0, 1), n1)
 
-        # Descending rank-coded keys put rank r at position r; the low
-        # bits stored at 1+r are the active list.
-        sorted_keys = al.sort(active_keys, dim=-1, descending=True)
-        tl.store(active_experts_ptr + 1 + tl.arange(0, BLOCK_E),
-                 sorted_keys % BLOCK_E)
-
-        # K-major row map: row_map[k*tokenNum + token] = slot of row
-        # token*TOP_K + k, via the inverse permutation (dst-keyed keys
-        # put dst=d at position d).
-        token_num = N // TOP_K
-        token = sorted_row // TOP_K
-        dst = (sorted_row - token * TOP_K) * token_num + token
-        inv_key = tl.where(lane_mask,
-                           (BLOCK_SORT - 1 - dst) * BLOCK_SORT + rows, 0)
-        inv_sorted = al.sort(inv_key, dim=-1, descending=True)
-        tl.store(sorted_row_ptr + rows, inv_sorted % BLOCK_SORT,
-                 mask=rows < N)
+        # Publish the already compacted list; unused lanes remain zero.
+        tl.store(active_experts_ptr + 1 + tl.arange(0, BLOCK_E), active_ids)

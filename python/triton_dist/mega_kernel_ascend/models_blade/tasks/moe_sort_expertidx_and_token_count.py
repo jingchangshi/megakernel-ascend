@@ -24,6 +24,7 @@ def codegen_moe_sort_expertidx_and_token_count(task: OpTask) -> str:
     Runtime tiling state (N, TOP_K and the expert shard) stays in packed
     args of the moe_sort_expertidx.1d contract; no TOP_K or shard-width
     recompilation exists.
+
     """
     inner = task.inner_block
     return (

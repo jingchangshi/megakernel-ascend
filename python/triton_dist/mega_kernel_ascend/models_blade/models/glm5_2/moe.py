@@ -26,11 +26,6 @@ class MoeInitRouting:
 
         if self.num_experts != 256:
             raise ValueError("quantized model routing requires 256 experts")
-        # Both v3 providers consume the native workspace layout. Check the
-        # producer here, before either op is registered, rather than in v3.
-        provider = getattr(self.builder, "provider", None)
-        if provider is not None and provider("moe_sort_expertidx_and_token_count") != "ascendc":
-            raise NotImplementedError("moe_init_routing_v3 requires the AscendC sort/count provider")
         if x.ndim != 2:
             raise ValueError("quantized model routing requires x [T,H]")
         total = expert_idx.numel()
