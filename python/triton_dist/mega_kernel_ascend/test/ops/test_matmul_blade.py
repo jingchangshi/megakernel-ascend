@@ -9,6 +9,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -18,13 +19,15 @@ TILE_M, TILE_N = 64, 128
 TILECNT = cdiv(M, TILE_M) * cdiv(N, TILE_N)
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "matmul_compute(ios, args, tileid, tilecnt," in src
-    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in src
-    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in src
-    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in src
+    assert "matmul_compute(ios, args, tileid, tilecnt," in op_src
+    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in op_src
+    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
+    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
     assert "if op_id == 0:" in src
     assert resolved.inner_block == {
         "BLOCK_SIZE_M": BLOCK_SIZE_M,
@@ -58,8 +61,8 @@ def main():
         TILE_M=TILE_M,
         TILE_N=TILE_N,
     )
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
     print(src)
 
     builder.run(device_id=device_id)

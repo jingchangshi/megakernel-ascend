@@ -9,6 +9,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -17,13 +18,17 @@ TILE_ROWS = 2
 TILECNT = (K + TILE_ROWS - 1) // TILE_ROWS
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Check the call and update-row tiling without requiring an NPU."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert ("scatter_update_compute(ios, args, tileid, tilecnt, "
-            "BLOCK_M=8, BLOCK_N=128, DATA_DTYPE=tl.bfloat16, "
-            "INDEX_DTYPE=tl.int32)") in src
+    assert (
+        "scatter_update_compute(ios, args, tileid, tilecnt, "
+        "BLOCK_M=8, BLOCK_N=128, DATA_DTYPE=tl.bfloat16, "
+        "INDEX_DTYPE=tl.int32)"
+    ) in op_src
     assert "if op_id == 0:" in src
     assert resolved.inner_block == {"BLOCK_M": 8, "BLOCK_N": 128}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
@@ -57,8 +62,8 @@ def main():
 
     builder = ModelBuilder()
     builder.make_scatter_update(data, indices, updates, TILE_ROWS=TILE_ROWS)
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
     builder.run(device_id=device_id)
 
     ref = data_before.clone()

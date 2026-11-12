@@ -8,6 +8,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -77,11 +78,11 @@ def main() -> None:
         BLOCK_SIZE_M=BLOCK_M, BLOCK_SIZE_N=BLOCK_N,
         BLOCK_SIZE_K=BLOCK_K, TILE_M=TILE_M, TILE_N=TILE_N,
     )
-    source = builder.compile()
-    assert "batchmatmul_compute(" in source
-    assert f"BLOCK_SIZE_M={BLOCK_M}" in source
-    assert f"BLOCK_SIZE_N={BLOCK_N}" in source
-    assert f"BLOCK_SIZE_K={BLOCK_K}" in source
+    source, op_src = compile_exported(builder)
+    assert "batchmatmul_compute(" in op_src
+    assert f"BLOCK_SIZE_M={BLOCK_M}" in op_src
+    assert f"BLOCK_SIZE_N={BLOCK_N}" in op_src
+    assert f"BLOCK_SIZE_K={BLOCK_K}" in op_src
     resolved = builder.tiling_table()[op_id]
     assert builder.tile_dependency_gap() is None
     assert struct.unpack("<11i", resolved.packed_args) == (

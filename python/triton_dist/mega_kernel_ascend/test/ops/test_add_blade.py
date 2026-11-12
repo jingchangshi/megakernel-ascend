@@ -10,6 +10,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -18,14 +19,16 @@ M, N = 128, 256
 TILE_ROWS, TILECNT = 6, 22
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert the generated source, which needs no device.
 
     Kept separate from the NPU numerical check so device-free callers can
     validate generated source and the packed-args ABI.
     """
+    if op_src is None:
+        op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "add_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256)" in src
+    assert "add_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256)" in op_src
     assert "if op_id == 0:" in src
     resolved = builder.tiling_table()[0]
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}
@@ -45,8 +48,8 @@ def main():
 
     builder = ModelBuilder()
     builder.make_add(lhs, rhs, out)
-    builder.compile()
-    check_codegen(builder, builder._dsl_src)
+    _, op_src = compile_exported(builder)
+    check_codegen(builder, builder._dsl_src, op_src=op_src)
 
     print(f"[OK] megakernel add codegen registered add_compute ({M}x{N}, bf16)")
     print(builder._dsl_src)

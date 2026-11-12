@@ -8,6 +8,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -31,16 +32,18 @@ def make_builder() -> ModelBuilder:
     )
 
 
-def check_codegen(builder: ModelBuilder, src: str, op_id: int) -> None:
+def check_codegen(builder: ModelBuilder, src: str, op_id: int, *, op_src=None) -> None:
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[op_id]
     decision = builder.tiling_report()[op_id]
-    assert "batchmatmul_compute(" in src
+    assert "batchmatmul_compute(" in op_src
     assert decision.origin == "provisional"
     assert decision.candidate_count > 1
     assert decision.rationale
     assert decision.hardware_source == "pinned"
     for name, value in resolved.inner_block.items():
-        assert f"{name}={value}" in src
+        assert f"{name}={value}" in op_src
     tile_m = resolved.tile_geometry["TILE_M"]
     tile_n = resolved.tile_geometry["TILE_N"]
     assert tile_m > 0 and tile_m % resolved.inner_block["BLOCK_SIZE_M"] == 0
@@ -62,9 +65,9 @@ def main() -> None:
     (a, b, scale_a, scale_b, output), cpu_inputs = make_inputs()
     builder = make_builder()
     op_id = builder.make_batchmatmul(a, b, scale_a, scale_b, output)
-    source = builder.compile()
+    source, op_src = compile_exported(builder)
     resolved = builder.tiling_table()[op_id]
-    check_codegen(builder, source, op_id)
+    check_codegen(builder, source, op_id, op_src=op_src)
 
     builder.run(device_id=device_id)
     check_result(output, cpu_inputs)

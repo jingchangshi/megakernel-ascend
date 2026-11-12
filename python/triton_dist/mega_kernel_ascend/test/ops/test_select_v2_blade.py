@@ -12,6 +12,7 @@ import sys
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile
 
@@ -68,7 +69,7 @@ def run_case(case="bf16", *, use_auto_config=True):
             f"tasks={resolved.tilecnt}",
             flush=True,
         )
-        builder.compile()
+        compile_exported(builder)
         torch.npu.synchronize()
         builder.run(device_id=0)
         bit_dtype = torch.int16 if dtype == torch.bfloat16 else torch.int32

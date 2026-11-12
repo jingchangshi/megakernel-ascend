@@ -863,6 +863,7 @@ def _worker(args):
                 capacity=conditions["capacity"],
                 rope_tables=request["rope"],
                 op_backends=json.loads(args.op_backends) if args.op_backends else None,
+                export_root=output / "exports",
             )
         batch_request = {
             "input_ids": request["input_ids"],

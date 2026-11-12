@@ -9,6 +9,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -80,7 +81,7 @@ def run_case(case="mixed", device_id=0, *, use_auto_config=True):
             print(f"[AUTO] considered {decision.candidate_count} candidates")
         tile_rows = resolved.tile_geometry["TILE_ROWS"]
         print(f"[TILING] TILE_ROWS={tile_rows}, tasks={resolved.tilecnt}")
-        builder.compile()
+        compile_exported(builder)
         # Blade launches on its own stream; finish input preparation first.
         torch.npu.synchronize()
         builder.run(device_id=device_id)

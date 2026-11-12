@@ -21,11 +21,11 @@ def callback_metadata(builder):
         tasks = builder._op_table
         if tasks[producer].op_type not in ("ascendc_moe_init_routing_v3", "moe_init_routing_v3"):
             raise ValueError("skip callback requires full-output quantized init-routing completion")
-        expected = (("ascendc_grouped_matmul_gateup_swiglu", "ascendc_grouped_matmul_down")
+        expected = (("ascendc_grouped_matmul_gateup_swiglu",)
                     if down - up == 1 else
-                    ("ascendc_grouped_matmul_down", "ascendc_swiglu_group_quant",
-                     "ascendc_grouped_matmul_down"))
-        if tuple(tasks[i].op_type for i in chain) != expected:
+                    ("ascendc_grouped_matmul_down", "ascendc_swiglu_group_quant"))
+        if (tuple(tasks[i].op_type for i in chain[:-1]) != expected
+                or tasks[down].op_type not in ("ascendc_grouped_matmul_down", "grouped_matmul_w4a8")):
             raise ValueError("skip callback requires a native fused or unfused expert-lane chain; "
                              "select libdefault_callback.so for other providers")
         inputs = tasks[up].io_tensors[0]

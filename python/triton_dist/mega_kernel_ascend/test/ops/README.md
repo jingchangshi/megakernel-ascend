@@ -6,19 +6,19 @@
 
 - **`mega_kernel_ascend` 目录本身不需要单独编译**，它是 Python 适配层（stub CUDA/nvshmem、把 `ModelBuilder` 接到 NPU）。
 - 需要先按仓库根目录 [README](../../../../../README.md) 装好 **CANN + torch_npu + 本仓 `./python`（含 triton-ascend / shmem）**。
-- 测试里的 `builder.compile()` 是**运行时** codegen + Triton JIT，不是预编译 `mega_kernel_ascend` 包。
+- TA Blade 设备测试先分别编译算子，再调用 `builder.compile(export_dir=...)` 生成和链接 MK.
 - 完整用例需要 **Ascend NPU**；仅 OpGraph 字节比对可在有 stub/假设备的环境做（见文末）。
 
 ## 依赖
 
 | 项 | 要求 |
 |----|------|
-| 硬件 | Ascend NPU（如 910B/910C） |
+| 硬件 | Ascend A5 NPU（950） |
 | CANN | ≥ 8.5（仓库 README 亦写 9.1+）；需 `source set_env.sh` |
 | Python | ≥ 3.8 |
 | PyTorch + torch_npu | 与 CANN 匹配；根目录 `requirements.txt` 含 `torch-npu==2.7.1.post4` |
 | 本仓 | `pip install` / `-e` 安装 `./python` |
-| 本用例文件 | 同目录 `two_matmul_opgraph.expected.bin`（已入库） |
+| 本用例文件 | 同目录 `two_matmul_opgraph.950.expected.bin`（已入库） |
 
 `test_two_matmul` 额外只用到：`torch`、`triton`（随本仓）、`triton_dist.mega_kernel_ascend`、`mega_triton_kernel.core.op_graph`。
 
@@ -62,30 +62,65 @@ python -c "from triton_dist.mega_kernel_ascend import ModelBuilder; print(ModelB
 
 ## 运行 test_two_matmul
 
+### TA 算子独立编译
+
+TA Blade 设备测试运行时会自动完成算子独立编译、MK 链接和测试，无需手动构建
+算子。直接使用下方运行命令即可；编写或修改测试时，用 `compile_exported()`
+完成编译：
+
+```python
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
+
+# make_* 构图后编译，再运行。
+compile_exported(builder, options={
+    # 指定编译选项
+    "*": {"num_stages": 1},
+    "add": {"num_stages": 2},
+})
+builder.run(device_id=device_id)
+```
+
+`options` 可省略。需要调整时，`"*"` 设置通用选项，算子名下的同名选项优先；
+例如上面的 `add` 使用 `num_stages=2`，其余算子使用 `1`。
+
+编译产物保存在系统临时目录的 `mk-exports-*` 下，排查失败时可结合
+终端日志查看。每次运行会创建新目录，检查后可手动清理。
+
+若只想检查编译流程、不运行设备 kernel，可执行：
+
+```bash
+# 编译算子和 MK，不启动设备 kernel；需要已安装的 Ascend 编译工具链
+python python/triton_dist/mega_kernel_ascend/test/ops/test_dynamic_quant_v2_compile.py --backend blade
+```
+
+AscendC、scoreboard 和仅在 host 上运行的测试仍按原命令运行。
+
+### 设备运行
+
 ```bash
 # 仓库根目录，且已 source CANN env
 python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul
 ```
 
-可选参数：
-
 ```bash
-python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul --intra_kernel_profile
-python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul --enable_runtime_scheduler
+python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul
+python -m triton_dist.mega_kernel_ascend.test.ops.test_two_matmul
 ```
 
-成功时大致输出：
+以 `-p 950` 为例，OpGraph 和编译检查通过后会输出以下信息，再启动设备执行：
 
 ```text
-[OK] OpGraph matches two_matmul_opgraph.expected.bin (422 bytes)
-[OK] test_two_matmul passed: mega-kernel (A@B)@weight matches torch on NPU (... SMs, 30 iters).
+[OK] OpGraph byte-identical to golden for -p 950 (op=matmulA5, 430 bytes)
+[OK] blade codegen: op_id 0/1 (Graph nodes) -> matmul_compute (-p 950)
 ```
 
 ### 用例在做什么
 
-1. `declare_tensor` + 两次 `make_matmul`（执行走 `matmul_compute`，导出 OpGraph 为 `Matmul`）。
-2. `build_opgraph()` 与 `two_matmul_opgraph.expected.bin` **字节一致**。
-3. `compile()` → `run()` × 30，与 `torch.matmul` 链式结果对比（`atol=0, rtol=0`）。
+1. 构建两个串联的矩阵乘法。
+2. 检查 OpGraph 与所选平台的参考文件**字节一致**。
+3. 分别编译算子、链接 MK，检查生成代码后运行一次。
+
+该用例目前不比较数值结果；需要数值检查时，可运行 `test_matmul_blade`。
 
 形状：`A[128,256] @ B[256,128] @ weight[128,256]`，`bfloat16`，device=`npu:0`。
 
@@ -107,7 +142,7 @@ python -m triton_dist.mega_kernel_ascend.test.ops.test_mlp_layer
 .venv-dump/Scripts/python.exe verify_two_matmul.py
 ```
 
-该脚本 stub 掉 `compile`，比对 `two_matmul_opgraph.expected.bin`（422 bytes）。**不能**替代 NPU 上的数值 / JIT 验证。
+该脚本需要比对 A5 的 `two_matmul_opgraph.950.expected.bin`（430 bytes）。**不能**替代 NPU 上的数值 / JIT 验证。
 
 
 ## Indexer RoPE (GLM-5.2 DSA)

@@ -81,6 +81,7 @@ def _make_outputs(torch, x_cpu, device):
 
 
 def run_case(name, *, automatic, device_id=0):
+    from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
     _configure_runtime()
 
     import torch
@@ -146,7 +147,7 @@ def run_case(name, *, automatic, device_id=0):
                 flush=True,
             )
 
-        builder.compile()
+        compile_exported(builder)
         torch.npu.synchronize()
         builder.run(device_id=device_id)
         torch.npu.synchronize()

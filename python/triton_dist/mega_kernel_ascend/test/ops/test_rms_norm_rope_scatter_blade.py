@@ -10,6 +10,7 @@ import struct
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -43,8 +44,10 @@ FP8_ULP = 1.0 / 8
 FP8_SUBNORMAL_STEP = 2.0 ** -9
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert the generated source and packed-args ABI, which need no device."""
+    if op_src is None:
+        op_src = src
     resolved = builder.tiling_table()[0]
     block_n = resolved.inner_block["BLOCK_N"]
     block_r = resolved.inner_block["BLOCK_R"]
@@ -52,9 +55,11 @@ def check_codegen(builder: ModelBuilder, src: str) -> None:
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     # Derived from the resolved selection: codegen must inject what was chosen.
-    assert (f"rms_norm_rope_scatter_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_N={block_n}, BLOCK_R={block_r}, "
-            f"BLOCK_T={block_t}, EPSILON={RMS_EPS})") in src
+    assert (
+        f"rms_norm_rope_scatter_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_N={block_n}, BLOCK_R={block_r}, "
+        f"BLOCK_T={block_t}, EPSILON={RMS_EPS})"
+    ) in op_src
     assert "if op_id == 0:" in src
 
     assert frozenset(resolved.inner_block) == {
@@ -155,8 +160,8 @@ def run_case(storage_dtype=torch.uint8):
         rms_eps=RMS_EPS,
         TILE_ROWS=TILE_ROWS,
     )
-    src = builder.compile()
-    check_codegen(builder, src)
+    src, op_src = compile_exported(builder)
+    check_codegen(builder, src, op_src=op_src)
 
     print(f"[OK] megakernel rms_norm_rope_scatter codegen registered "
           f"rms_norm_rope_scatter_compute ({ROW}x{KV_HEAD + ROPE_HEAD}, fp32, "

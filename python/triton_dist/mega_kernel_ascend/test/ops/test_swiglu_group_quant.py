@@ -21,6 +21,7 @@ import sys
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -102,7 +103,6 @@ def check_outputs(tag, y, y_scale, y_origin, ref):
                   f"|y_k|max={float(yk.abs().max())} "
                   f"|y_ref|max={float(yr.abs().max())}")
     assert scale_gap <= 1, f"{tag}: scale byte gap {scale_gap}"
-    groups = s_k.shape[1]
     per_elem_k = torch.exp2((s_k - 127).to(torch.float32))
     per_elem_r = torch.exp2((s_r - 127).to(torch.float32))
     dec_k = y.cpu().to(torch.float32) * per_elem_k.repeat_interleave(32, 1)[:, :y.shape[1]]
@@ -128,7 +128,7 @@ def run_case(tag, x, weight=None, clamp_limit=0.0, **make_kw):
         x, y, y_scale, y_origin, weight=weight, clamp_limit=clamp_limit,
         TILE_ROWS=make_kw.pop("TILE_ROWS", TILE_ROWS),
         BLOCK_N=make_kw.pop("BLOCK_N", BLOCK_N), **make_kw)
-    src = builder.compile()
+    src, op_src = compile_exported(builder)
     resolved = builder.tiling_table()[0]
     print(f"[{tag}] inner_block={dict(resolved.inner_block)} "
           f"tile_geometry={dict(resolved.tile_geometry)} "
@@ -139,7 +139,7 @@ def run_case(tag, x, weight=None, clamp_limit=0.0, **make_kw):
     ref = swiglu_group_quant_ref(x, weight=weight, clamp_limit=clamp_limit)
     check_outputs(tag, y, y_scale, y_origin, ref)
     print(f"[OK] {tag}")
-    return src
+    return src, op_src
 
 
 def case_basic():
@@ -147,10 +147,12 @@ def case_basic():
 
     # The C++ example configuration (no weight, no clamp).
     x = torch.randn(M, 2 * N, dtype=torch.bfloat16, device="npu")
-    src = run_case("basic", x, TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
-    assert ("swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-            "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-            "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)") in src
+    src, op_src = run_case("basic", x, TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
+    assert (
+        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
+        "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
+        "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)"
+    ) in op_src
     assert "if op_id == 0:" in src
     builder = ModelBuilder()
     builder.make_swiglu_group_quant(
@@ -171,11 +173,19 @@ def case_weight_clamp():
     # Per-row weight + clamp (HAS_WEIGHT=1 / HAS_CLAMP=1 codegen).
     x2 = torch.randn(M, 2 * N, dtype=torch.bfloat16, device="npu") * 3.0
     weight = torch.rand(M, dtype=torch.float32, device="npu") + 0.5
-    src2 = run_case("weight+clamp", x2, weight=weight, clamp_limit=7.5,
-                    TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
-    assert ("swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-            "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=7.5, HAS_CLAMP=1, "
-            "HAS_WEIGHT=1, WRITE_ORIGIN=1, HAS_GROUPS=0)") in src2
+    _, op_src = run_case(
+        "weight+clamp",
+        x2,
+        weight=weight,
+        clamp_limit=7.5,
+        TILE_ROWS=TILE_ROWS,
+        BLOCK_N=BLOCK_N,
+    )
+    assert (
+        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
+        "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=7.5, HAS_CLAMP=1, "
+        "HAS_WEIGHT=1, WRITE_ORIGIN=1, HAS_GROUPS=0)"
+    ) in op_src
 
 
 def case_unaligned():

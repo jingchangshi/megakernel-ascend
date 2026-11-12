@@ -233,7 +233,7 @@ def main():
         selected = {args.op: exports[args.op]}
     else:
         selected = {name: spec for name, spec in exports.items() if spec.group == args.op}
-    if not selected:
+    if args.op is not None and not selected:
         parser.error(f"Unknown export {args.op!r}")
     target = None
     if args.arch:

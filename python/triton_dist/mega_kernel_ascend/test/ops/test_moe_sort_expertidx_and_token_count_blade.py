@@ -26,6 +26,7 @@ import struct
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -162,9 +163,11 @@ def run_case(case, device_id=0):
         assert struct.unpack("<13i", resolved.packed_args) == (
             n, top_k, 0, 256, 1, n, 1, n, n, n, 1, n, n)
 
-        src = builder.compile()
-        assert ("moe_sort_expertidx_and_token_count_compute(ios, args, tileid, "
-                f"tilecnt, BLOCK_SORT={block_sort}, BLOCK_E={block_e})") in src
+        src, op_src = compile_exported(builder)
+        assert (
+            "moe_sort_expertidx_and_token_count_compute(ios, args, tileid, "
+            f"tilecnt, BLOCK_SORT={block_sort}, BLOCK_E={block_e})"
+        ) in op_src
         torch.npu.synchronize()
         builder.run(device_id=device_id)
         torch.npu.synchronize()

@@ -11,6 +11,7 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
@@ -20,14 +21,18 @@ CASE_SIZES = (N, 0, 1, BLOCK_N)
 SENTINEL = -12345
 
 
-def check_codegen(builder: ModelBuilder, src: str) -> None:
+def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     """Assert the static compaction ABI and dtype specializations without an NPU."""
+    if op_src is None:
+        op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     table = builder.tiling_table()
     assert len(table) == 2 * len(CASE_SIZES)
     for dtype_index, dtype_name in enumerate(("int32", "int64")):
-        assert (f"compact_active_experts_compute(ios, args, tileid, tilecnt, "
-                f"BLOCK_N={BLOCK_N}, DTYPE=tl.{dtype_name})") in src
+        assert (
+            f"compact_active_experts_compute(ios, args, tileid, tilecnt, "
+            f"BLOCK_N={BLOCK_N}, DTYPE=tl.{dtype_name})"
+        ) in op_src
         for case_index, n in enumerate(CASE_SIZES):
             op_id = dtype_index * len(CASE_SIZES) + case_index
             resolved = table[op_id]
@@ -105,8 +110,8 @@ def main():
     try:
         for counts, output in cases:
             builder.make_compact_active_experts(counts, output, BLOCK_N=BLOCK_N)
-        src = builder.compile()
-        check_codegen(builder, src)
+        src, op_src = compile_exported(builder)
+        check_codegen(builder, src, op_src=op_src)
 
         print(f"[OK] megakernel compact_active_experts codegen registered "
               f"compact_active_experts_compute (sizes={CASE_SIZES}, int32/int64)")

@@ -25,6 +25,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
@@ -133,7 +134,7 @@ def run_case(case, device_id=0):
             f"[TILING] {resolved.tile_geometry}, "
             f"tasks={resolved.tilecnt}"
         )
-        builder.compile()
+        compile_exported(builder)
         torch.npu.synchronize()
         builder.run(device_id=device_id)
 

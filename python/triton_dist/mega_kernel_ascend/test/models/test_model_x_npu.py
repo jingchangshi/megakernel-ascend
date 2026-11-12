@@ -25,6 +25,7 @@ import os
 
 import torch
 import triton
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.test.models.model_x import load_expected
 
@@ -90,7 +91,7 @@ def main():
         print(f"[codegen-only] {len(builder._op_table)} op(s) registered, source length={len(src)}")
         return
 
-    src = builder.compile()
+    src, _ = compile_exported(builder)
     print("[DEBUG] generated megakernel src:")
     print(src)
     builder.run(block_dim=args.block_dim, device_id=args.device)

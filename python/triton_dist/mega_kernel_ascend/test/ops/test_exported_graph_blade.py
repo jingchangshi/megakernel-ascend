@@ -13,8 +13,8 @@ import sys
 import torch
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+from triton_dist.mega_kernel_ascend.models_blade.exports import load_exported_calls
 from triton_dist.mega_kernel_ascend.test.ops.test_matmul_rope_blade import reference as rope_reference
-from triton_dist.tools.ascend_exports import load_all
 
 
 COMPILER_OPTIONS = {
@@ -91,7 +91,10 @@ def main():
             f"-DTA_EXPORT_MANIFEST={manifest}", f"-DPython3_EXECUTABLE={sys.executable}",
         ], check=True)
         subprocess.run(["cmake", "--build", str(cmake), "--parallel", "2"], check=True)
-        functions = load_all(artifacts)
+        functions = {
+            call.function
+            for call in load_exported_calls(builder._op_table, artifacts).values()
+        }
         assert len(functions) == 4, "Five graph nodes should share four exports"
         assert {fn.mode for fn in functions} == {"aiv", "aic", "mix"}
 

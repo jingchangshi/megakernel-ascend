@@ -13,6 +13,7 @@ import sys
 import pytest
 import torch
 
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 
@@ -97,7 +98,7 @@ def run_case(case, *, device_id=0, mode=None):
         register_case(builder, inputs, outputs, attrs)
         assert not builder.tile_dependency_gap()
         print(f"[TILING] {case}: {builder.tiling_report()}", flush=True)
-        builder.compile()
+        compile_exported(builder)
         for step in range(3):
             _, fresh, references, _ = make_case(case, dtype, step)
             for name, value in inputs.items():
