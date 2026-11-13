@@ -464,9 +464,9 @@ def test_matmul_rope():
     H*(qc+qr)] F32 uniform(-1,1); w [H, qc, qn] BF16 uniform(-1,1)
     consumed NON-transposed per head as [K=qc, N=qn]; sin/cos [bs, qr]
     BF16. y [bs, H, qn+qr] bf16: first qn per head = bf16(x_qc) @ w[h]
-    (fp32 accumulate); last qr = RoPE of x's qr part (f32 values, no
-    pre-rounding) -- interleaved input pairs, INTERLEAVED output: the
-    kernel computes [lo|hi] internally then SplitHalfToInterleavedBf16
+    (fp32 accumulate); last qr = RoPE of x's qr part -- interleaved input
+    pairs, INTERLEAVED output: the kernel computes [lo|hi] internally then
+    SplitHalfToInterleavedBf16
     re-interleaves before the store (rope_scatter_impl.h; the
     cpu_simulator.h golden's [lo|hi] output is stale -- same story as
     rms_norm_rope_scatter). workspace [bs, H*qc] bf16 (uninitialized
@@ -477,6 +477,9 @@ def test_matmul_rope():
     w = ((torch.rand(H, qc, qn, device="npu") * 2 - 1)).to(torch.bfloat16)
     sin = ((torch.rand(bs, qr, device="npu") * 2 - 1)).to(torch.bfloat16)
     cos = ((torch.rand(bs, qr, device="npu") * 2 - 1)).to(torch.bfloat16)
+    x[0, qc:qc + 2] = torch.tensor([257.0, 256.0], device="npu")
+    sin[0, 0] = sin[0, qr // 2] = 1.0
+    cos[0, 0] = cos[0, qr // 2] = 1.0
     y = torch.empty(bs, H, qn + qr, dtype=torch.bfloat16, device="npu")
     workspace = torch.empty(bs, H * qc, dtype=torch.bfloat16, device="npu")
 
@@ -495,7 +498,7 @@ def test_matmul_rope():
     ref[0, :, :qn] = torch.einsum("hk,hkn->hn", x_qc, w_f)
     # rope half: interleaved pairs in, [lo|hi] computed, interleaved out
     half = qr // 2
-    x_qr = seg[:, qc:]
+    x_qr = seg[:, qc:].to(torch.bfloat16).float()
     even, odd = x_qr[:, 0::2], x_qr[:, 1::2]
     lo = even * c_f[0, :half] - odd * s_f[0, :half]
     hi = odd * c_f[0, half:] + even * s_f[0, half:]
@@ -504,6 +507,8 @@ def test_matmul_rope():
     rope_out[:, 1::2] = hi
     ref[0, :, qn:] = rope_out
     torch.testing.assert_close(ref.to(torch.bfloat16), y, atol=1e-2, rtol=1e-2)
+    assert y[0, 0, qn].item() == 0.0
+    assert y[0, 0, qn + 1].item() == 512.0
     print("[PASS] ascendc_matmul_rope (matmul + rope interleaved)")
 
 

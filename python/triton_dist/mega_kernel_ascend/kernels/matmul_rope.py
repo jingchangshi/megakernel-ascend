@@ -131,7 +131,7 @@ def matmul_rope_compute(
                             mask=head_mask & k_mask[:, None] & n_mask[None, :],
                             other=0.0,
                         )
-                        accumulator += tl.dot(x, weight)
+                        accumulator = tl.dot(x, weight, acc=accumulator)
                     tl.extra.cann.extension.compile_hint(
                         accumulator, "matmul_at_least_once")
                     output_offsets = (
@@ -196,6 +196,8 @@ def matmul_rope_compute(
                         x_ptr + input_base + 2 * pair[None, :] + 1,
                         mask=active_rows[:, None] & pair_mask[None, :],
                         other=0.0)
+                    even = even.to(tl.bfloat16).to(tl.float32)
+                    odd = odd.to(tl.bfloat16).to(tl.float32)
                     coeff_base = rows[:, None] * ROPE_K
                     cos_first = tl.load(
                         cos_ptr + coeff_base + pair[None, :],

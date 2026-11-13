@@ -4867,8 +4867,7 @@ class ModelBuilder:
         Shapes follow the Ascend-C operator exactly: X is FP32
         ``[M, H*(K+R)]``, W is ``[H, K, N]``, Sin/Cos are ``[M, R]``,
         and Y is ``[M, H, N+R]``. Vector casts Qc into a BF16 workspace
-        before Cube reads it; Qr remains FP32 until its interleaved BF16
-        output store.
+        before Cube reads it.
         The operator tiling spec owns semantic validation so this wrapper and
         the generic :meth:`make_op` entry accept and reject the same tensors.
         """
