@@ -5,8 +5,7 @@
 # Only generates source string; exec is done by ModelBuilder.
 # Dispatch selects op_id (Graph node index) and calls named compute fns.
 # Compute calls come from the op's own ``codegen_<op>`` (see
-# ``models_blade/tasks``); declared cache maintenance runs on the same core
-# before the compute call.
+# ``models_blade/tasks``); completion drains the local pipelines.
 from __future__ import annotations
 
 import textwrap
@@ -36,7 +35,7 @@ from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
     global_block_idx, query_ts_condition, wait_ts_ready,
     STAGE_START, STAGE_AICPU_HS, STAGE_READY, STAGE_START_LOOP,
     STAGE_QUIT, STAGE_QUIT_ACK,
-    QUIT_OPCODE, TASK_RING_SIZE, SINGLE_CACHE_LINE, CACHELINE_OUT,
+    QUIT_OPCODE, TASK_RING_SIZE,
 )
 from triton_dist.mega_kernel_ascend.kernels import *
 import triton.language.extra.cann.extension as al
@@ -142,21 +141,7 @@ def _generate_for_each_task(task: OpTask) -> str:
     name = getattr(compute, "__name__", None) or getattr(getattr(compute, "fn", compute), "__name__", "")
     if name and name not in code:
         raise ValueError(f"codegen for op_type={task.op_type!r} does not call {name!r}; emitted:\n{code}")
-    refresh = _generate_cache_refresh(task)
-    return f"{refresh}\n{code}" if refresh else code
-
-
-def _generate_cache_refresh(task: OpTask) -> str:
-    """Refresh selected IO cachelines before the compute on the same core."""
-    if not task.cache_refresh_ranges:
-        return ""
-    refresh = "\n".join(f'''cache_workspace = tl.load(ios.to(tl.pointer_type(tl.uint64)) + {slot})
-cache_first = cache_workspace - cache_workspace % 64
-cache_lines = tl.cdiv(cache_workspace % 64 + {nbytes}, 64).to(tl.int32)
-for cache_line in range(cache_lines):
-    cache_ptr = (cache_first + cache_line.to(tl.uint64) * 64).to(tl.pointer_type(tl.uint8))
-    dl.ascend.dcci(cache_ptr, SINGLE_CACHE_LINE, CACHELINE_OUT)''' for slot, nbytes in task.cache_refresh_ranges)
-    return refresh
+    return code
 
 
 def _dispatch_guard(ids: List[int]) -> str:
@@ -225,9 +210,6 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping
                 f"dl.ascend.extern_call_prebuilt_ta(_export_{call.function.symbol}, "
                 f"[ios, args, tileid, tilecnt], bind_sub_block={call.bind_sub_block})"
             )
-            refresh = _generate_cache_refresh(task)
-            if refresh:
-                body = f"{refresh}\n{body}"
         else:
             body = _generate_for_each_task(task)
         groups.setdefault(body, []).append(op_id)

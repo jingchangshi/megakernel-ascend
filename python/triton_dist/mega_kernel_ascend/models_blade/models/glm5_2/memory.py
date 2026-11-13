@@ -77,7 +77,13 @@ class GraphStorage:
             # Local DAG completion does not prove that remote peers have
             # finished reading a communication workspace. Keep each symmetric
             # allocation independent for the lifetime of this graph.
-            pinned = shared or key in retained or t._value is not None
+            # MoE routing metadata and expert-chain tensors can be consumed by
+            # scalar/vector work after the local DAG edge has completed.  The
+            # explicit ShapeTensor marker is the TD equivalent of keeping the
+            # corresponding Golden/BlockRT Session allocation distinct; it
+            # removes the stale scalar-cache dependency without a global DCCI.
+            no_reuse = bool(getattr(t._allocation, "_no_reuse", False))
+            pinned = shared or key in retained or t._value is not None or no_reuse
             self.report["logical_bytes"] += t.nbytes
             eligible = [s for s in slots if not pinned and not s["pinned"]
                         and s["shared"] == shared

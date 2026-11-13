@@ -18,6 +18,7 @@ class Glm52MTPDraftOutput:
     final_positions: torch.Tensor
     first_topk_indices: torch.Tensor | None
     step_logits: tuple | None = None
+    token_ids_storage: torch.Tensor | None = None
 
 
 @dataclass
@@ -207,7 +208,8 @@ class Glm52MTPProposer:
 
     @staticmethod
     def _select_rows(builder, value, indices):
-        return builder.make_select_rows(value, indices)
+        flattened = value.reshape(-1, *value.shape[2:]) if value.ndim >= 3 else value
+        return builder.make_select_rows(flattened, indices)
 
     def build_phase(self, batch_info, input_ids, positions,
                     previous_hidden_states, *, position_zero=None):
@@ -246,7 +248,7 @@ class Glm52MTPProposer:
                 self._select_rows(self.builder, target_hidden_states,
                                   token_indices_to_sample),
                 self._select_rows(self.builder, positions, token_indices_to_sample),
-                None, () if return_step_logits else None)
+                None, () if return_step_logits else None, draft_token_ids_tensor)
         if num_spec_steps > 1:
             if next_batch_infos is None or len(next_batch_infos) < num_spec_steps - 1:
                 raise ValueError("next_batch_infos must contain every later MTP step")
@@ -285,16 +287,16 @@ class Glm52MTPProposer:
                 next_pos, selected_pos = self.builder.make_index_rows(
                     pos.reshape(-1, 1), indices)
             if step == 0 and topk is not None:
-                first_topk = self._select_rows(
-                    self.builder, topk.reshape(topk.shape[0], -1), indices
-                ).reshape(batch_size, 1, topk.shape[-1])
+                selected_topk = self._select_rows(self.builder, topk, indices)
+                first_topk = selected_topk.reshape(
+                    batch_size, 1, *selected_topk.shape[1:])
             pos = (selected_pos.reshape(-1)
                    if step + 1 == num_spec_steps else next_pos.reshape(-1))
             ids, indices = token, (later_sample_indices
                                    if later_sample_indices is not None else indices)
         return Glm52MTPDraftOutput(
             draft_token_ids_tensor.swapaxes(0, 1), hidden, pos, first_topk,
-            tuple(step_logits) if return_step_logits else None)
+            tuple(step_logits) if return_step_logits else None, draft_token_ids_tensor)
 
     forward = __call__
 
@@ -346,6 +348,7 @@ class Glm52SGLangMTPProposer(Glm52MTPProposer):
         # Like BlockRT, one-step phase does not write the token buffer: only
         # final_hidden_states is consumed; SGLang performs logits/sampling.
         return Glm52MTPDraftOutput(draft_token_ids_tensor.swapaxes(0, 1),
-                                  selected, pos.reshape(-1), None, None)
+                                  selected, pos.reshape(-1), None, None,
+                                  draft_token_ids_tensor)
 
     forward = __call__

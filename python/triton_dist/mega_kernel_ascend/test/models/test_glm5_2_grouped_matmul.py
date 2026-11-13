@@ -2,7 +2,6 @@
 # Run: python -m triton_dist.mega_kernel_ascend.test.models.test_glm5_2_grouped_matmul
 """Host checks for the fused grouped-matmul GLM provider and callback policy."""
 import unittest
-from unittest.mock import patch
 
 import torch
 
@@ -48,7 +47,6 @@ class GroupedMatmulModelTests(unittest.TestCase):
              ((21, 2, 2), torch.uint8), ((21, 128), torch.bfloat16),
              ((6,), torch.int64)])
         self.assertEqual(builder.tiling_table()[0].tilecnt, 6)
-        self.assertEqual(task.cache_refresh_ranges, ((2, 48), (5, 28)))
 
     def test_downstream_waits_for_all_fused_workers(self):
         builder = self.builder()
@@ -63,7 +61,7 @@ class GroupedMatmulModelTests(unittest.TestCase):
             {(edge.src, edge.dst) for edge in edges},
             {(p, 6 + c) for p in range(6) for c in range(6)})
 
-    def test_compile_pipeline_selects_default_callback_for_mixed_expert_chain(self):
+    def test_compile_pipeline_rejects_mixed_expert_chain_for_skip_callback(self):
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.moe import MoeInitRouting
 
@@ -96,21 +94,15 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.assertIs(builder._op_table[down_op].io_tensors[0][6], ready)
         self.assertEqual(builder._inactive_expert_groups, [(routing_op, up_op, down_op)])
         self.assertIsNone(builder.runtime_plan.callback)
-        # Exercise real graph inspection, callback selection and CPU storage
-        # planning. This host test does not invoke the device compiler/launch.
-        with patch(
-                "triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime.compile_exported"
-        ) as compile_kernel:
+        # The original policy selects the skip-inactive callback whenever the
+        # graph contains MoE groups. A mixed TD/native expert chain is not a
+        # valid skip-callback contract and must be rejected during capture.
+        with self.assertRaisesRegex(ValueError, "skip callback requires"):
             builder.compile_pipeline(outputs=(down,))
-        compile_kernel.assert_called_once_with(builder, options={}, directory=None)
-        self.assertTrue(builder._compiled)
-        self.assertEqual(builder.runtime_plan.callback, "libdefault_callback.so")
-        self.assertFalse(builder._inactive_experts_enabled)
-        self.assertEqual(builder._callback_metadata, {})
 
     def test_explicit_callback_is_preserved_for_contract_validation(self):
         plan = RuntimePlan(callback="libskip_inactive_callback.so")
-        self.assertIs(plan.for_graph(has_moe=True, native_expert_lanes=False), plan)
+        self.assertIs(plan.for_graph(has_moe=True), plan)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,28 @@ Golden 和 TD 读取同一套已编译 runtime，不会在测试过程中调用 
 子进程保留已激活环境的 `PATH`、`LD_LIBRARY_PATH`、`PYTHONPATH`、临时目录和
 SHMEM 启动变量；仅传递显式选择的 runtime 目录。各 worker 在进程内选择对应的 Python 源码目录。
 
+## 将 TD dispatch 编译提前
+
+默认开启 `--precompile-dispatch`，可用 `--no-precompile-dispatch` 关闭。
+TD worker 在首次 forward 前按已保存的 Golden 请求布局预编译主模型、
+MTP phase 和 sequence；不创建 GraphStorage/Session，不执行模型或改写 KV。
+调用方的输入、batch/KV 缓冲需存在；权重可在建图时完成首次转换。
+编译按 PR360/PR418 分为 TA 算子导出、CMake 独立构建和 MK 调度链接。
+相同 manifest 的算子构建可在进程内复用；dispatch 缓存按实际链接的 bitcode
+内容判断，临时目录不同不会单独触发重编译。环境需要支持 `export_device`
+的 triton-ascend，旧版编译器无法运行这条导出路径。
+
+每个 rank 打印 `TD_PRECOMPILE_BEGIN/DONE/READY`，并在自身输出目录保存
+`precompile.json`。布局数不等于二进制编译次数：多个布局可以命中同一份
+dispatch。实际编译状态看报告中的 `whole_graph.cache_hit`，进程内 dispatch
+复用看 `whole_graph.dispatch_cache_hit`。
+
+`TD_PRECOMPILE_READY ... frozen=true` 表示已加载 driver 并调用
+`freeze_dispatch()`：后续缺失算子导出或调度二进制时，在进入 CMake 或
+`triton.compile` 前报错。
+首次执行仍需创建图、存储和 Session。SGLang 的 worker 启动接入方式见
+[模型侧接口](../../models_blade/models/glm5_2/README.md#preparing-dispatch-binaries-before-inference)。
+
 ## 真实权重与随机权重
 
 传入 `--model-path` 时加载指定 checkpoint；省略时生成固定种子的随机 checkpoint：

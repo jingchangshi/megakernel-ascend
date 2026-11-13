@@ -45,10 +45,11 @@ class ShapeOnlyContext:
         finally:
             _CURRENT.reset(token)
 
-    def tensor(self, shape, dtype, *, name="", value=None):
+    def tensor(self, shape, dtype, *, name="", value=None, no_reuse=False):
         """Allocate shape metadata, including explicitly known constants."""
         from .graph_builder import ShapeTensor
-        return ShapeTensor(shape, dtype, name=name, value=value)
+        return ShapeTensor(shape, dtype, name=name, value=value,
+                           no_reuse=no_reuse)
 
     def parameter(self, spec):
         """Register a unique checkpoint binding and create its metadata."""
@@ -100,11 +101,12 @@ class RuntimeContext(ShapeOnlyContext):
         finally:
             self.capturing = False
 
-    def tensor(self, shape, dtype, *, name="", value=None):
+    def tensor(self, shape, dtype, *, name="", value=None, no_reuse=False):
         """Allocate real storage and initialize constants instead of fake pointers."""
         if self.capturing:
             from .graph_builder import ShapeTensor
-            output = ShapeTensor(shape, dtype, name=name, value=value)
+            output = ShapeTensor(shape, dtype, name=name, value=value,
+                                 no_reuse=no_reuse)
             output._device = self.device
             self.allocations.append(output)
             return output
@@ -136,17 +138,21 @@ class RuntimeContext(ShapeOnlyContext):
         return self.bound[spec.name]
 
     def workspace(self, name, default):
-        """Allocate one explicit byte workspace for each semantic runtime slot.
+        """Declare private graph scratch or obtain a standalone runtime slot.
 
-        Workspace names are part of the graph/runtime contract.  Reusing a
-        name with a different size would otherwise silently create a second
-        allocation and let successive graphs disagree about the address used
-        for the same workspace.  Reject that situation instead of weakening
-        the lifetime and reuse guarantee.
+        During capture every call has its own logical allocation, even when
+        names match across layers. GraphStorage alone decides whether the
+        tile dependencies permit physical reuse. Never borrow a real cached
+        scratch buffer from another graph while capturing.
+
+        Outside capture, preserve the named real-buffer API for standalone
+        callers, including its size-consistency check.
         """
         size = int(self.workspace_bytes.get(name, default))
         if size <= 0:
             raise ValueError(f"workspace {name} must contain positive bytes")
+        if self.capturing:
+            return self.tensor((size,), torch.uint8, name=f"workspace.{name}")
         existing = self.scratch.get(name)
         if existing is not None:
             if existing.numel() != size:

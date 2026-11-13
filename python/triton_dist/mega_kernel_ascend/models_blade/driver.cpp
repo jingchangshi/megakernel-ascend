@@ -22,19 +22,28 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <dlfcn.h>
+#include <memory>
+#include <mutex>
 
 namespace py = pybind11;
+#ifdef ENABLE_TENSOR_DUMP
+inline constexpr bool kTensorDumpEnabled = true;
+#else
+inline constexpr bool kTensorDumpEnabled = false;
+#endif
+
+// Runtime errors must stop launch, including partial allocation failures.
+#undef MK_ASSERT
+#define MK_ASSERT(expr) do { if (!(expr)) throw std::runtime_error("Ascend runtime check failed: " #expr); } while (0)
 
 // ════════════════════════════════════════════════════════════════════════════
-// DevEnv + globals
+// GraphContext + globals
 // ════════════════════════════════════════════════════════════════════════════
 // Max devices this process can drive; real device count comes from
 // aclrtGetDeviceCount() and must not exceed this capacity.
@@ -46,55 +55,74 @@ struct tagRegBaseAddr {
 };
 tagRegBaseAddr regBaseAddrArray[kMaxDeviceNum];
 
-// Keep the image and the host stub alive until binary unregistration succeeds.
+// Resources are owned at the same levels as the source runtime. Graph state
+// stays resident; activation only selects an existing graph ID.
+struct GraphContext;
 struct RegisteredKernel {
-    std::vector<char> image;
+    std::string code;
     std::string stubName;
-    size_t stub = 0;
-    void *binary = nullptr;
-    int type = -1;
-    bool ready = false;
+    int kernelType = 0;
+    void *binaryHandle = nullptr;
+    size_t functionStub = 0; // address must remain stable until unregister
 };
-
-struct DevEnv {
+struct HostStaging {
+    void *data = nullptr;
+    size_t capacity = 0;
+    GraphContext *copyingGraph = nullptr; // cleared before graph destruction
+};
+struct DeviceResources {
+    uint32_t devId = 0;
     aclrtStream aicStream = nullptr;
-    std::unordered_set<std::string> cbMap;
-    struct OpInfo { void *addr; int64_t mix_aiv_offset; };
-    std::unordered_map<std::string, OpInfo> opMap;
-
-    aclrtEvent ev = nullptr;
-    aclrtEvent evPrevLaunch = nullptr;
-
-    void *aicHdl = nullptr;
-    std::unique_ptr<RegisteredKernel> kernel;
-    void *syncBlockLock = nullptr;
-    void *aicCtx = nullptr;
     void *aicLocal = nullptr;
+    void *syncBlockLock = nullptr;
+    int64_t aicDim = 0, aivDim = 0;
+    std::vector<uint64_t> registers;
+    bool registersCached = false;
+    std::unordered_map<uint64_t, GraphContext *> graphs;
+    std::unordered_multimap<size_t, std::shared_ptr<RegisteredKernel>> kernels;
+    std::shared_ptr<HostStaging> staging;
+    uint64_t activeGraphId = 0;
+    int (*unregisterBinary)(void *) = nullptr;
+    int (*abortStream)(aclrtStream) = nullptr;
+
+    void release();
+};
+struct GraphContext {
+    std::shared_ptr<DeviceResources> device;
+    std::shared_ptr<RegisteredKernel> kernel;
+    uint64_t graphId = 0;
+    aclrtEvent ev = nullptr;
+    aclrtEvent doneEv = nullptr;
+    aclrtEvent inputReadyEv = nullptr;
+    aclrtEvent uploadEv = nullptr;
+    bool uploadPending = false, uploadUntracked = false;
+    void *aicCtx = nullptr;
     void *cbData = nullptr;
+    std::string callbackIdentity;
+    uint32_t callbackContext = 0;
     uint64_t cbDependScoreBoardOffset = 0;
     uint64_t cbDependScoreBoardSize = 0;
-
     bool ctxCopied = false;
     bool cbDataCopied = false;
     bool scoreboardPreCleared = false;
     uint32_t ioTableOffset = 0;
     uint32_t tilingTableOffset = 0;
     size_t tilingTableBytes = 0;
-
-    int64_t aicDim = 0, aivDim = 0;
-    uint32_t devId = 0;
-    uint32_t cbDataCapacity = 0;
-    bool inited = false;
-    DevEnv() {}
+    size_t contextBytes = 0;
+    size_t cbDataCapacity = 0;
+    size_t contextUploads = 0, callbackUploads = 0;
 };
 
-static DevEnv g_devEnv[kMaxDeviceNum];
-static void *g_aicCopyBuf = nullptr;
-// The staging buffer and per-device runtime state are shared between launches.
-static std::mutex g_launchMutex;
+// Serialize graph activation, replay and teardown on each shared device runtime.
+static std::recursive_mutex g_launchMutex;
+static std::unordered_set<int> g_failedDevices;
+static std::unordered_map<int, std::shared_ptr<DeviceResources>> g_devices;
+static std::weak_ptr<HostStaging> g_hostStaging;
+// The device-side manager has no unload operation and outlives graph/device
+// buffers. Preserve its per-device load registry across the last graph close.
+static std::array<std::unordered_set<std::string>, kMaxDeviceNum> g_loadedCallbacks;
+static uint64_t g_nextGraphId = 1; // zero marks a device with no active graph
 static uint64_t g_kernelSerial = 0;
-static bool g_failedDevice[kMaxDeviceNum] = {};
-using StreamAbortFn = int (*)(aclrtStream);
 
 // ABI guards: these layouts must stay in lockstep with the aicpu runtime
 // (libaicpu_manager.so / libprint_callback.so) and with the Triton mirrors in
@@ -114,6 +142,15 @@ static_assert(offsetof(AicCtx, countersBase) == 72, "AicCtx ABI drift");
 // 64B boundary after countersBase (72+8=80 -> 128).
 static_assert(offsetof(AicCtx, opCtx) == 128, "AicCtx ABI drift");
 static_assert(sizeof(AicLocal) == 64 + TASK_RING_SIZE * 64, "AicLocal ABI drift");
+static_assert(sizeof(triton_dist::HostCounterSyncInfo) == sizeof(CounterSyncInfo), "counter ABI drift");
+#define CHECK_COUNTER_FIELD(field) static_assert(offsetof(triton_dist::HostCounterSyncInfo, field) == offsetof(CounterSyncInfo, field), "counter ABI drift: " #field)
+CHECK_COUNTER_FIELD(myCount);
+CHECK_COUNTER_FIELD(myCounter);
+CHECK_COUNTER_FIELD(depCount);
+CHECK_COUNTER_FIELD(skipPreDispatch);
+CHECK_COUNTER_FIELD(nextTileSkipPreDispatch);
+CHECK_COUNTER_FIELD(depListOffset);
+#undef CHECK_COUNTER_FIELD
 
 static uint32_t get_device_count()
 {
@@ -192,6 +229,7 @@ int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs
 
     auto halFunc = (int (*)(unsigned int devId, struct res_map_info *res_info, unsigned long *va,
         unsigned int *len))dlsym(nullptr, "halResMap");
+    if (!halFunc) return -1;
     unsigned int devId = deviceId; // GetLogDeviceId();
 
     struct res_map_info mapInfo;
@@ -205,7 +243,7 @@ int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs
         mapInfo.res_id = coreIndex;
         unsigned long mapAddr;
         unsigned int len = 0x300000;
-        halFunc(devId, &mapInfo, &mapAddr, &len);
+        if (halFunc(devId, &mapInfo, &mapAddr, &len)) return -1;
         uint32_t dieIdx = coreIndex / aicore_per_die;
         uint32_t localIdx = coreIndex % aicore_per_die;
         uint32_t dieBase = dieIdx * sub_core_per_die;
@@ -227,75 +265,50 @@ int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs
 // Custom functions
 // ════════════════════════════════════════════════════════════════════════════
 
-static int mega_register_kernel(DevEnv &env, const char *object_path, int kernel_type) {
-    std::ifstream file(object_path, std::ios::binary | std::ios::ate);
-    if (!file) {
-        printf("cannot load custom kernel .o: %s\n", object_path);
-        return -1;
-    }
-    const auto size = file.tellg();
-    if (size <= 0) {
-        printf("empty or unreadable custom kernel: %s\n", object_path);
-        return -1;
-    }
-    std::vector<char> image(static_cast<size_t>(size));
+static std::shared_ptr<RegisteredKernel> register_kernel(
+    DeviceResources &device, const std::string &objectPath, int kernelType) {
+    std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() <= 0)
+        throw std::runtime_error("cannot load custom kernel: " + objectPath);
+    std::string code(static_cast<size_t>(file.tellg()), '\0');
     file.seekg(0);
-    if (!file.read(image.data(), static_cast<std::streamsize>(image.size()))) {
-        printf("cannot read custom kernel: %s\n", object_path);
-        return -1;
+    if (!file.read(code.data(), code.size()))
+        throw std::runtime_error("cannot read custom kernel: " + objectPath);
+    const size_t hash = std::hash<std::string>{}(code);
+    auto range = device.kernels.equal_range(hash);
+    for (auto it = range.first; it != range.second;) {
+        auto registered = it->second;
+        // Hash narrows the lookup only. Never alias unequal code or launch ABI.
+        if (registered->kernelType == kernelType && registered->code == code)
+            return registered;
+        ++it;
     }
-    // Compare content as well as type: callers may replace a file in place.
-    if (env.kernel && env.kernel->ready && env.kernel->type == kernel_type &&
-        env.kernel->image == image) {
-        return 0;
-    }
-
-    // Allocate the next stub before freeing the previous one, so two successive
-    // registrations cannot accidentally share the same host stub address.
-    auto next = std::make_unique<RegisteredKernel>();
-    next->image = std::move(image);
-    next->type = kernel_type;
-    next->stubName = "kernel_mega_" + std::to_string(++g_kernelSerial);
-    if (env.kernel && env.kernel->binary) {
-        const int ret = rtDevBinaryUnRegister(env.kernel->binary);
-        if (ret) {
-            printf("rtDevBinaryUnRegister failed %d\n", ret);
-            return ret;  // Keep the old image and stub alive; do not launch.
+    auto kernel = std::make_shared<RegisteredKernel>();
+    kernel->code = std::move(code);
+    kernel->stubName = "kernel_mega_" + std::to_string(++g_kernelSerial);
+    kernel->kernelType = kernelType;
+    rtDevBinary_t binary{
+        .magic = static_cast<uint32_t>(kernelType == 1 ? RT_DEV_BINARY_MAGIC_ELF_AIVEC : RT_DEV_BINARY_MAGIC_ELF),
+        .version = 0, .data = kernel->code.data(), .length = kernel->code.size()};
+    try {
+        MK_ASSERT(0 == rtDevBinaryRegister(&binary, &kernel->binaryHandle));
+        MK_ASSERT(0 == rtFunctionRegister(kernel->binaryHandle, &kernel->functionStub,
+                                          kernel->stubName.c_str(), "kernel", 0));
+        device.kernels.emplace(hash, kernel);
+    } catch (...) {
+        if (kernel->binaryHandle && device.unregisterBinary(kernel->binaryHandle) != 0) {
+            g_failedDevices.insert(device.devId);
+            (void)new std::shared_ptr<RegisteredKernel>(kernel);
         }
+        throw;
     }
-    env.aicHdl = nullptr;
-    env.kernel = std::move(next);
-    auto &kernel = *env.kernel;
-    rtDevBinary_t binary{};
-    binary.magic = (kernel_type == 1) ? RT_DEV_BINARY_MAGIC_ELF_AIVEC : RT_DEV_BINARY_MAGIC_ELF;
-    binary.version = 0;
-    binary.data = kernel.image.data();
-    binary.length = kernel.image.size();
-    int ret = rtDevBinaryRegister(&binary, &kernel.binary);
-    if (ret) {
-        printf("rtDevBinaryRegister failed %d\n", ret);
-        return ret;
-    }
-    ret = rtFunctionRegister(kernel.binary, &kernel.stub, kernel.stubName.c_str(), "kernel", 0);
-    if (ret) {
-        printf("rtFunctionRegister failed %d\n", ret);
-        // Keep this partially registered binary owned by env. A later retry
-        // unregisters it before replacing its image/stub.
-        return ret;
-    }
-    kernel.ready = true;
-    env.aicHdl = &kernel.stub;
-    printf("[mega_register_kernel] devId=%u type=%d stub=%s object=%s\n",
-           env.devId, kernel_type, kernel.stubName.c_str(), object_path);
-    return 0;
+    return kernel;
 }
 
-static int mega_launch_aicore(const DevEnv &env, uint32_t blockDim) {
-    void *syncBlockLock = env.syncBlockLock;
-    int64_t lockInitVal = 0;
-    const int ret = aclrtMemcpy(syncBlockLock, sizeof(int64_t), &lockInitVal,
-                               sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE);
-    if (ret) return ret;
+static int mega_launch_aicore(const GraphContext &env, uint32_t blockDim) {
+    void *syncBlockLock = env.device->syncBlockLock;
+    MK_ASSERT(0 == aclrtMemsetAsync(syncBlockLock, sizeof(int64_t), 0,
+        sizeof(int64_t), env.device->aicStream));
     printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
     struct {
         void *syncBlockLock;
@@ -305,14 +318,14 @@ static int mega_launch_aicore(const DevEnv &env, uint32_t blockDim) {
         int32_t gridY;
         int32_t gridZ;
     } launch_args = {syncBlockLock, nullptr, (int64_t)env.aicCtx, (int32_t)blockDim, 1, 1};
-    return rtKernelLaunch(env.aicHdl, blockDim, &launch_args, sizeof(launch_args), NULL, (rtStream_t)env.aicStream);
+    return rtKernelLaunch(&env.kernel->functionStub, blockDim, &launch_args, sizeof(launch_args), NULL, (rtStream_t)env.device->aicStream);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
 // fill_op_ctx_table (simplified: only io pointers, no nm parsing)
 // ════════════════════════════════════════════════════════════════════════════
 
-static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, AicCtx *ctx,
+static int fill_op_ctx_table(GraphContext &env, triton_dist::OpHandle oh[], size_t opLen, AicCtx *ctx,
                               char *io_start, char *&args_start, size_t ioBytes,
                               const std::vector<std::string> &tiling_ops) {
     if (tiling_ops.size() != opLen) {
@@ -339,7 +352,7 @@ static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opL
         memcpy(args_start + cursor, payload.data(), payload.size());
         cursor += payload.size();
         OpCtx &y = ctx->opCtx[i];
-        y.addr = env.aicHdl;
+        y.addr = &env.kernel->functionStub;
         y.mix_aiv_offset = 0;
         char *io_ptr = io_start + i * ioBytes;
         memcpy(io_ptr, oh[i].io, ioBytes);
@@ -360,14 +373,14 @@ static int fill_op_ctx_table(DevEnv &env, triton_dist::OpHandle oh[], size_t opL
 // init_aic_ctx
 // ════════════════════════════════════════════════════════════════════════════
 
-static void fill_aic_ctx_meta(AicCtx *ctx, const DevEnv &env, size_t opLen,
+static void fill_aic_ctx_meta(AicCtx *ctx, const GraphContext &env, size_t opLen,
     uint32_t blockDim, const std::string &cbSoName) {
     ctx->opLen = opLen;
     ctx->cbHash = std::hash<std::string>()(cbSoName);
     ctx->blockDim = blockDim;
-    ctx->aicCnt = env.aicDim;
-    ctx->aivCnt = env.aivDim;
-    ctx->devId = env.devId;
+    ctx->aicCnt = env.device->aicDim;
+    ctx->aivCnt = env.device->aivDim;
+    ctx->devId = env.device->devId;
     ctx->ioCapacity = triton_dist::OpHandle::kIoCapacity;
     ctx->profileFlags = 0;
     ctx->profileFilterLevel = 0;
@@ -377,9 +390,9 @@ static void fill_aic_ctx_meta(AicCtx *ctx, const DevEnv &env, size_t opLen,
         reinterpret_cast<uintptr_t>(env.cbData) + env.cbDependScoreBoardOffset);
 }
 
-static void init_aic_ctx(AicCtx *ctx, const DevEnv &env, size_t opLen, uint32_t blockDim, const std::string &cb) {
+static void init_aic_ctx(AicCtx *ctx, const GraphContext &env, size_t opLen, uint32_t blockDim, const std::string &cb) {
     memset(ctx, 0, offsetof(AicCtx, opCtx));
-    ctx->local = static_cast<AicLocal*>(env.aicLocal);
+    ctx->local = static_cast<AicLocal*>(env.device->aicLocal);
     fill_aic_ctx_meta(ctx, env, opLen, blockDim, cb);
     uint64_t fftsAddr = 0;
     uint32_t fftsLen = 0;
@@ -391,95 +404,95 @@ static void init_aic_ctx(AicCtx *ctx, const DevEnv &env, size_t opLen, uint32_t 
 // mega_init_device
 // ════════════════════════════════════════════════════════════════════════════
 
-static int mega_init_device(uint32_t devId, const char *object_path, int kernel_type) {
-    MK_ASSERT(devId < get_device_count());
-    auto &env = g_devEnv[devId];
-    if (env.inited) {
-        // The preceding callback stream was synchronized before launch returned.
-        // Also finish all AIC work before replacing a binary or shared buffers.
-        const int ret = aclrtSynchronizeStream(env.aicStream);
-        if (ret) return ret;
-        return mega_register_kernel(env, object_path, kernel_type);
+void DeviceResources::release() {
+    for (auto &entry : kernels) {
+        if (entry.second->binaryHandle) {
+            MK_ASSERT(0 == unregisterBinary(entry.second->binaryHandle));
+            entry.second->binaryHandle = nullptr;
+        }
     }
-
-    // Retain one device reference for the lifetime of these cached resources.
-    // Each launch separately balances its own SetDevice/ResetDevice pair.
-    // Do not release this reference while env still owns streams and pointers.
-    const int retainRet = aclrtSetDevice(devId);
-    if (retainRet) return retainRet;
-    env.devId = devId;
-
-    const auto failInit = [&](int error) {
-        if (env.ev) aclrtDestroyEvent(env.ev);
-        if (env.syncBlockLock) aclrtFree(env.syncBlockLock);
-        if (env.cbData) aclrtFree(env.cbData);
-        if (env.aicLocal) aclrtFree(env.aicLocal);
-        if (env.aicCtx) aclrtFree(env.aicCtx);
-        if (env.aicStream) aclrtDestroyStream(env.aicStream);
-        env = DevEnv{};
-        aclrtResetDevice(devId);  // Balance only the failed persistent retain.
-        return error;
-    };
-    int ret = aclrtCreateStream(&env.aicStream);
-    if (ret) return failInit(ret);
-    ret = aclrtMalloc(&env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST);
-    if (ret) return failInit(ret);
-    ret = rtGetDeviceInfo(devId, RT_MODULE_TYPE_AICORE, INFO_TYPE_CORE_NUM, &env.aicDim);
-    if (ret) return failInit(ret);
-    ret = rtGetDeviceInfo(devId, RT_MODULE_TYPE_VECTOR_CORE, INFO_TYPE_CORE_NUM, &env.aivDim);
-    if (ret) return failInit(ret);
-    printf("[mega_init_device] devId=%u aicDim=%ld aivDim=%ld\n", devId, env.aicDim, env.aivDim);
-    ret = aclrtMalloc(&env.aicLocal, (env.aicDim + env.aivDim) * sizeof(AicLocal), ACL_MEM_MALLOC_HUGE_FIRST);
-    if (ret) return failInit(ret);
-    ret = aclrtMalloc(&env.cbData, MEGA_DEFAULT_CB_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST);
-    if (ret) return failInit(ret);
-    env.cbDataCapacity = MEGA_DEFAULT_CB_CTX_SIZE;
-    ret = aclrtCreateEventExWithFlag(&env.ev, ACL_EVENT_SYNC);
-    if (ret) return failInit(ret);
-    ret = aclrtMalloc(&env.syncBlockLock, sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST);
-    if (ret) return failInit(ret);
-    env.inited = true;
-    return mega_register_kernel(env, object_path, kernel_type);
+    kernels.clear();
+    for (void **ptr : {&aicLocal, &syncBlockLock}) {
+        if (*ptr) { MK_ASSERT(0 == aclrtFree(*ptr)); *ptr = nullptr; }
+    }
+    if (aicStream) { MK_ASSERT(0 == aclrtDestroyStream(aicStream)); aicStream = nullptr; }
+    if (staging && staging.use_count() == 1 && staging->data) {
+        MK_ASSERT(0 == aclrtFreeHost(staging->data)); staging->data = nullptr;
+    }
+    staging.reset();
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// dump_core_info
-// ════════════════════════════════════════════════════════════════════════════
+static void acquire_device(GraphContext &env, uint32_t devId) {
+    MK_ASSERT(devId < get_device_count());
+    auto existing = g_devices.find(devId);
+    env.device = existing == g_devices.end() ? nullptr : existing->second;
+    if (env.device) return;
+    // Publish only after complete initialization. The session owns even a
+    // partially initialized device, so its rollback can release every field.
+    auto device = env.device = std::make_shared<DeviceResources>();
+    device->devId = devId;
+    device->unregisterBinary = reinterpret_cast<int (*)(void *)>(dlsym(nullptr, "rtDevBinaryUnRegister"));
+    if (!device->unregisterBinary)
+        throw std::runtime_error("runtime lacks rtDevBinaryUnRegister required for owned kernel registration");
+    device->abortStream = reinterpret_cast<int (*)(aclrtStream)>(dlsym(nullptr, "aclrtStreamAbort"));
+    if (!device->abortStream)
+        throw std::runtime_error("runtime lacks aclrtStreamAbort required for safe launch cleanup");
+    MK_ASSERT(0 == aclrtCreateStream(&device->aicStream));
+    MK_ASSERT(0 == rtGetDeviceInfo(devId, RT_MODULE_TYPE_AICORE, INFO_TYPE_CORE_NUM, &device->aicDim));
+    MK_ASSERT(0 == rtGetDeviceInfo(devId, RT_MODULE_TYPE_VECTOR_CORE, INFO_TYPE_CORE_NUM, &device->aivDim));
+    MK_ASSERT(0 == aclrtMalloc(&device->aicLocal, std::max(device->aicDim + device->aivDim, 2 * device->aivDim) * sizeof(AicLocal), ACL_MEM_MALLOC_HUGE_FIRST));
+    MK_ASSERT(0 == aclrtMalloc(&device->syncBlockLock, sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST));
+    device->staging = g_hostStaging.lock();
+    if (!device->staging) {
+        device->staging = std::make_shared<HostStaging>();
+        device->staging->capacity = MEGA_MAX_AIC_CTX_SIZE + MEGA_DEFAULT_CB_CTX_SIZE;
+        MK_ASSERT(0 == aclrtMallocHost(&device->staging->data, device->staging->capacity));
+        g_hostStaging = device->staging;
+    }
+    g_devices[devId] = device;
+}
 
-static void dump_core_info(const DevEnv &env, uint32_t blockDim) {
-    printf("[mega_init_ctx] devId=%u aicDim=%ld aivDim=%ld vdc=%ld blockDim=%u\n",
-        env.devId, env.aicDim, env.aivDim, env.aivDim / std::max(env.aicDim, 1L), blockDim);
+static void init_graph(GraphContext &env, const std::string &objectPath, int kernelType) {
+    env.kernel = register_kernel(*env.device, objectPath, kernelType);
+    MK_ASSERT(0 == aclrtMalloc(&env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
+    MK_ASSERT(0 == aclrtMalloc(&env.cbData, MEGA_DEFAULT_CB_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
+    env.cbDataCapacity = MEGA_DEFAULT_CB_CTX_SIZE;
+    MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.ev, ACL_EVENT_SYNC));
+    MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.doneEv, ACL_EVENT_SYNC));
+    MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.inputReadyEv, ACL_EVENT_SYNC));
+    MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.uploadEv, ACL_EVENT_SYNC));
+    env.graphId = g_nextGraphId++;
+    env.device->graphs.emplace(env.graphId, &env);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
 // setup_cb_data
 // ════════════════════════════════════════════════════════════════════════════
 
-static int setup_cb_data(DevEnv &env, void *cbData, size_t cbDataSize) {
+static int setup_cb_data(GraphContext &env, void *cbData, size_t cbDataSize) {
     if (cbData != nullptr && !env.cbDataCopied) {
         env.cbDependScoreBoardOffset = *((uint64_t*)cbData);
         env.cbDependScoreBoardSize = (*((uint64_t*)cbData + 1)) * 64;
         printf("[setup_cb_data] scoreboard offset=%llu size=%llu\n",
             env.cbDependScoreBoardOffset, env.cbDependScoreBoardSize);
         if (cbDataSize > env.cbDataCapacity) {
-            // mega_init_device has synchronized the preceding launch. Allocate
-            // first so allocation failure cannot invalidate the existing buffer.
-            void *newCbData = nullptr;
-            int ret = aclrtMalloc(&newCbData, cbDataSize, ACL_MEM_MALLOC_HUGE_FIRST);
-            if (ret) return ret;
-            ret = aclrtFree(env.cbData);
+            void *next = nullptr;
+            MK_ASSERT(0 == aclrtMalloc(&next, cbDataSize, ACL_MEM_MALLOC_HUGE_FIRST));
+            const int ret = aclrtFree(env.cbData);
             if (ret) {
-                aclrtFree(newCbData);
+                (void)aclrtFree(next);
                 return ret;
             }
-            env.cbData = newCbData;
+            env.cbData = next;
             printf("[setup_cb_data] Reallocated cbData to %zu bytes\n", cbDataSize);
             env.cbDataCapacity = cbDataSize;
         }
-        const int ret = aclrtMemcpyAsync(env.cbData, env.cbDataCapacity, cbData, cbDataSize,
-                                        ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream);
-        if (ret) return ret;
+        auto *host = static_cast<char *>(env.device->staging->data) + MEGA_MAX_AIC_CTX_SIZE;
+        memcpy(host, cbData, cbDataSize);
+        MK_ASSERT(0 == aclrtMemcpyAsync(env.cbData, env.cbDataCapacity, host, cbDataSize,
+                                       ACL_MEMCPY_HOST_TO_DEVICE, env.device->aicStream));
         env.cbDataCopied = true;
+        ++env.callbackUploads;
     }
 
     return 0;
@@ -489,60 +502,31 @@ static int setup_cb_data(DevEnv &env, void *cbData, size_t cbDataSize) {
 // setup_or_update_ctx
 // ════════════════════════════════════════════════════════════════════════════
 
-static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
+static int setup_or_update_ctx(GraphContext &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
                         const std::string &cbSoName,
                         const std::vector<std::string> &tiling_ops,
                         bool refreshCtx) {
     if ((!env.ctxCopied) || refreshCtx) {
-        if (!g_aicCopyBuf) {
-            const int ret = aclrtMallocHost(&g_aicCopyBuf, MEGA_MAX_AIC_CTX_SIZE);
-            if (ret) return ret;
-        }
-        AicCtx *ctx = static_cast<AicCtx *>(g_aicCopyBuf);
+        AicCtx *ctx = static_cast<AicCtx *>(env.device->staging->data);
         init_aic_ctx(ctx, env, opLen, blockDim, cbSoName);
 
         const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
         char *io_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(&ctx->opCtx[opLen]), 8));
         char *args_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(io_start + opLen * ioBytes), 8));
+        if (static_cast<size_t>(args_start - reinterpret_cast<char *>(ctx)) > MEGA_MAX_AIC_CTX_SIZE)
+            throw std::invalid_argument("op and IO tables exceed AIC context capacity");
         int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes, tiling_ops);
         if (ret != 0) return ret;
 
         const size_t copyBytes = static_cast<size_t>(args_start -
             reinterpret_cast<char *>(ctx)) + env.tilingTableBytes;
-        ret = aclrtMemcpyAsync(env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ctx,
-            copyBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream);
-        if (ret) return ret;
+        MK_ASSERT(0 == aclrtMemcpyAsync(env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ctx,
+            copyBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.device->aicStream));
+        env.contextBytes = copyBytes;
         env.ctxCopied = true;
-    } else {
-        const size_t ioBytes = sizeof(void *) * triton_dist::OpHandle::kIoCapacity;
-        char *io_start = static_cast<char *>(g_aicCopyBuf) + env.ioTableOffset;
-        for (size_t i = 0; i < opLen; i++) {
-            memcpy(io_start + i * ioBytes, oh[i].io, ioBytes);
-        }
-        MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.ioTableOffset,
-            opLen * ioBytes, io_start, opLen * ioBytes, ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
-        size_t total = 0;
-        for (const auto &payload : tiling_ops) {
-            total = (total + 7) & ~size_t(7);
-            total += payload.size();
-        }
-        if (total != env.tilingTableBytes) {
-            printf("tiling table layout changed on refresh: bytes=%zu expected=%u\n",
-                   total, env.tilingTableBytes);
-            return -1;
-        }
-        size_t cursor = 0;
-        for (const auto &payload : tiling_ops) {
-            cursor = (cursor + 7) & ~size_t(7);
-            memcpy(static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset + cursor,
-                   payload.data(), payload.size());
-            cursor += payload.size();
-        }
-        MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicCtx) + env.tilingTableOffset,
-            env.tilingTableBytes, static_cast<char *>(g_aicCopyBuf) + env.tilingTableOffset,
-            env.tilingTableBytes,
-            ACL_MEMCPY_HOST_TO_DEVICE, env.aicStream));
+        ++env.contextUploads;
     }
+    // Stable session replay: IO addresses and tiling stay resident.
     return 0;
 }
 
@@ -550,7 +534,7 @@ static int setup_or_update_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t o
 // load_and_launch_callback
 // ════════════════════════════════════════════════════════════════════════════
 
-static int load_and_launch_callback(DevEnv &env, const std::string &cb, const std::string &cbSoName, aclrtStream aicpuStream) {
+static int load_and_launch_callback(GraphContext &env, const std::string &cb, const std::string &cbSoName, aclrtStream aicpuStream) {
     char resolved[PATH_MAX];
     if (!realpath(cb.c_str(), resolved)) {
         printf("cannot resolve callback path: %s\n", cb.c_str());
@@ -593,7 +577,6 @@ static int load_and_launch_callback(DevEnv &env, const std::string &cb, const st
         printf("callback launch error %d\n", ret);
     }
     free(args);
-    env.cbMap.insert(cb);
     return ret;
 }
 
@@ -601,26 +584,25 @@ static int load_and_launch_callback(DevEnv &env, const std::string &cb, const st
 // mega_init_ctx
 // ════════════════════════════════════════════════════════════════════════════
 
-static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
-                  const std::string &cb, void *cbData, size_t cbDataSize,
-                  aclrtStream aicpuStream, const std::vector<std::string> &tiling_data, bool refreshCtx) {
-    int ret;
-    const std::string cbSoName = cb + std::to_string(env.devId);
-    dump_core_info(env, blockDim);
-    if (refreshCtx) {
-        env.cbDataCopied = false;
-        env.scoreboardPreCleared = false;
-        env.ctxCopied = false;
-    }
-    ret = setup_cb_data(env, cbData, cbDataSize);
-    if (ret != 0) return ret;
-    ret = setup_or_update_ctx(env, oh, opLen, blockDim, cbSoName, tiling_data, refreshCtx);
-    if (ret != 0) return ret;
-    ret = aclrtRecordEvent(env.ev, env.aicStream);
-    if (ret) return ret;
-    if (env.cbMap.find(cb) == env.cbMap.end()) {
-        ret = load_and_launch_callback(env, cb, cbSoName, aicpuStream);
-        if (ret != 0) return ret;
+struct PlanData;
+static void prepare_context(GraphContext &env, PlanData &plan,
+                            uint32_t blockDim, const std::vector<std::string> &tilingData);
+
+static std::string callback_runtime_identity(const GraphContext &env) {
+    return env.callbackIdentity + ":ctx" + std::to_string(env.callbackContext) +
+           ":" + std::to_string(env.device->devId);
+}
+
+static int prepare_callback(GraphContext &env, const std::string &callback, aclrtStream caller) {
+    MK_ASSERT(env.ctxCopied && env.cbDataCopied);
+    const std::string identity = callback_runtime_identity(env);
+    const size_t localBytes = std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim) * sizeof(AicLocal);
+    MK_ASSERT(0 == aclrtMemsetAsync(env.device->aicLocal, localBytes, 0, localBytes, env.device->aicStream));
+    MK_ASSERT(0 == aclrtRecordEvent(env.ev, env.device->aicStream));
+    auto &callbacks = g_loadedCallbacks.at(env.device->devId);
+    if (!callbacks.count(identity)) {
+        MK_ASSERT(0 == load_and_launch_callback(env, callback, identity, caller));
+        callbacks.insert(identity);
     }
     return 0;
 }
@@ -629,9 +611,9 @@ static int mega_init_ctx(DevEnv &env, triton_dist::OpHandle oh[], size_t opLen, 
 // mega_launch_aicpu
 // ════════════════════════════════════════════════════════════════════════════
 
-static int mega_launch_aicpu(const DevEnv &env, uint32_t aicpuBlockDim, aclrtStream aicpuStream, void *cbData, uint32_t flags, int kernel_type) {
+static int mega_launch_aicpu(const GraphContext &env, uint32_t aicpuBlockDim, aclrtStream aicpuStream, void *cbData, uint32_t flags, int kernel_type) {
     MK_ASSERT(0 == aclrtStreamWaitEvent(aicpuStream, env.ev));
-    AicpuCtxArgs args;
+    AicpuCtxArgs args{};
     strcpy(args.kernelName, "testFunc"); // kernel name in aicpu_manger.cpp
     strcpy(args.soName, "libaicpu_manager.so"); // shared library compiled from aicpu_manger.cpp
     args.cbData = env.cbData;
@@ -640,13 +622,17 @@ static int mega_launch_aicpu(const DevEnv &env, uint32_t aicpuBlockDim, aclrtStr
     args.flags = flags;
     args.kernel_type = kernel_type;  // 0=cube, 1=aiv, 2=mix; 3=uninitialized
 #ifdef ENABLE_PLATFORM_A3
-    args.regBaseAddr = get_register_base_addr(static_cast<int32_t>(env.devId));
+    args.regBaseAddr = get_register_base_addr(static_cast<int32_t>(env.device->devId));
+    if (!args.regBaseAddr) return -1;
 #endif
 
 #ifdef ENABLE_PLATFORM_A5
     printf("ENABLE_PLATFORM_A5 \n");
-    std::vector<uint64_t> regs;
-    get_register_base_addr_dav3510((int32_t &)env.devId, regs);
+    auto &regs = env.device->registers;
+    if (!env.device->registersCached) {
+        if (get_register_base_addr_dav3510(static_cast<int32_t>(env.device->devId), regs)) return -1;
+        env.device->registersCached = true;
+    }
     printf("regs.size() = %d \n", (int)regs.size());
     if (0 < regs.size() && regs.size() <= DAV_3510::MAX_CORE * 3) {
         for (int i = 0; i < (int)regs.size(); ++i) {
@@ -675,7 +661,7 @@ static int mega_launch_aicpu(const DevEnv &env, uint32_t aicpuBlockDim, aclrtStr
 // launch_kernels_and_finish (with custom aicore)
 // ════════════════════════════════════════════════════════════════════════════
 
-static int launch_kernels_and_finish(DevEnv &env, int32_t devId, uint32_t blockDim,
+static int launch_kernels_and_finish(GraphContext &env, uint32_t blockDim,
                               uint32_t aicpuBlockDim, aclrtStream aicpuStream,
                               void *cbData, uint32_t flags, int kernel_type) {
     int ret;
@@ -683,7 +669,6 @@ static int launch_kernels_and_finish(DevEnv &env, int32_t devId, uint32_t blockD
         printf("mega launch aicore error\n");
         return ret;
     }
-    // Explicit fault injection for the partial-launch cleanup regression.
     const char *inject = std::getenv("TRITON_DIST_TEST_FAIL_AICPU_LAUNCH");
     if (inject && std::strcmp(inject, "1") == 0) {
         printf("[test] injected AICPU launch failure after AICore submission\n");
@@ -693,20 +678,16 @@ static int launch_kernels_and_finish(DevEnv &env, int32_t devId, uint32_t blockD
         printf("mega launch aicpu error\n");
         return ret;
     }
+#ifdef ENABLE_TENSOR_DUMP
+    // Match the source Dump build: both engines have completed when run returns.
+    MK_ASSERT(0 == aclrtSynchronizeStream(env.device->aicStream));
+    MK_ASSERT(0 == aclrtSynchronizeStream(aicpuStream));
+#else
     MK_ASSERT(0 == aclrtRecordEvent(env.ev, aicpuStream));
-    MK_ASSERT(0 == aclrtStreamWaitEvent(g_devEnv[devId].aicStream, env.ev));
-
-    // [DEV io] readback
-    {
-        const size_t opCtxOff = offsetof(AicCtx, opCtx);
-        const size_t argsOffInOpCtx = offsetof(OpCtx, args_offset);
-        const size_t argsOff = opCtxOff + argsOffInOpCtx;
-        size_t ioTableOff = env.ioTableOffset;
-        uint64_t devIo[4] = {0};
-        uint64_t devArgsOff = 0;
-        aclrtMemcpy(&devArgsOff, 4, (char*)env.aicCtx + argsOff, 4, ACL_MEMCPY_DEVICE_TO_HOST);
-        aclrtMemcpy(devIo, 24, (char*)env.aicCtx + ioTableOff, 24, ACL_MEMCPY_DEVICE_TO_HOST);
-    }
+    MK_ASSERT(0 == aclrtStreamWaitEvent(env.device->aicStream, env.ev));
+    MK_ASSERT(0 == aclrtRecordEvent(env.doneEv, env.device->aicStream));
+    MK_ASSERT(0 == aclrtStreamWaitEvent(aicpuStream, env.doneEv));
+#endif
     return 0;
 }
 
@@ -724,6 +705,13 @@ struct PlanData {
 // bind_op_handles: fill OpHandle.io[] from OpGraph external_addr
 // ════════════════════════════════════════════════════════════════════════════
 
+static std::vector<int> op_io_ids(const triton_dist::OpNode &op) {
+    std::vector<int> ids(op.inputs.begin(), op.inputs.end());
+    ids.insert(ids.end(), op.outputs.begin(), op.outputs.end());
+    ids.insert(ids.end(), op.workspaces.begin(), op.workspaces.end());
+    return ids;
+}
+
 static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
                             const triton_dist::OpGraph &graph, int kernel_type,
                             const std::vector<int> &op_kernel_types = {}) {
@@ -732,6 +720,9 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
         tensorAddrs[t.id] = t.desc.externalAddr;
 
     for (const auto &op : graph.ops) {
+        if (op.id < 0 || static_cast<size_t>(op.id) >= opHandles.size() ||
+            op.inputs.size() + op.outputs.size() + op.workspaces.size() > triton_dist::OpHandle::kIoCapacity)
+            throw std::runtime_error("invalid op ID or IO capacity");
         triton_dist::OpHandle &handle = opHandles[op.id];
         // Truncating would silently produce a different name, so refuse instead.
         if (op.type.size() >= triton_dist::OpHandle::kNameCapacity) {
@@ -745,17 +736,17 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
         if (static_cast<size_t>(op.id) < op_kernel_types.size() &&
             op_kernel_types[op.id] >= 0)
             kt = op_kernel_types[op.id];
+        if (kt < 0 || kt > 2 || (kernel_type != 2 && kt != kernel_type))
+            throw std::invalid_argument("operator core type is incompatible with the launched kernel lanes");
         handle.kernel_type = static_cast<MK_KernelType>(kt | TRITON_FLAG);
-        // No per-op syncMeta aggregation: the sentinel makes the aicpu
-        // side fall back to per-tile dependInfo reads.
+        // Filled from the source per-tile aggregation after building CbCtx.
         handle.unifiedSyncMeta = SYNC_META_SENTINEL;
         printf("[bind] op%d %-16s kernel_type=0x%x\n",
                op.id, op.type.c_str(), kt | TRITON_FLAG);
         size_t ioIdx = 0;
-        for (int tid : op.inputs)
-            if (ioIdx < triton_dist::OpHandle::kIoCapacity) handle.io[ioIdx++] = tensorAddrs[tid];
-        for (int tid : op.outputs)
-            if (ioIdx < triton_dist::OpHandle::kIoCapacity) handle.io[ioIdx++] = tensorAddrs[tid];
+        // Preserve the registered input/output/workspace order.
+        for (int tid : op_io_ids(op))
+            handle.io[ioIdx++] = tensorAddrs.at(tid);
     }
 }
 
@@ -821,12 +812,20 @@ static void adoptTileGraph(const triton_dist::TileGraph &tg, size_t opCount,
     edges = tg.edges;
 
     // Verify dense ids, per-op contiguity, and tile-id order.
+    if (opCount >= UINT16_MAX) {
+        throw std::runtime_error("op count collides with the virtual-node sentinel");
+    }
     opTileRanges.assign(opCount, {0u, 0u});
     std::vector<char> seen(opCount, 0);
     for (uint32_t i = 0; i < nodes.size(); ++i) {
         const auto &n = nodes[i];
         if (n.id != i) {
             throw std::runtime_error("tile graph node ids must be dense and in order");
+        }
+        if (n.opId == UINT16_MAX) {
+            if (n.tileId > 1 || n.outputIndex != 0)
+                throw std::runtime_error("invalid virtual node mode");
+            continue;
         }
         if (n.opId >= opCount) {
             throw std::runtime_error("tile graph references an op outside the op graph");
@@ -838,7 +837,7 @@ static void adoptTileGraph(const triton_dist::TileGraph &tg, size_t opCount,
         } else if (i != range.first + range.second) {
             throw std::runtime_error("tile graph tiles of one op are not contiguous");
         }
-        if (n.tileId != range.second) {
+        if (n.tileId != range.second || n.tileId >= UINT16_MAX) {
             throw std::runtime_error("tile graph tile ids must run 0..n-1 within an op");
         }
         range.second += 1;
@@ -848,11 +847,36 @@ static void adoptTileGraph(const triton_dist::TileGraph &tg, size_t opCount,
             throw std::runtime_error("tile graph has no tiles for op " + std::to_string(i));
         }
     }
+    std::vector<std::vector<uint32_t>> next(nodes.size()), prev(nodes.size());
     for (const auto &e : edges) {
         if (e.src >= nodes.size() || e.dst >= nodes.size()) {
             throw std::runtime_error("tile graph edge references a tile outside the graph");
         }
+        next[e.src].push_back(e.dst);
+        prev[e.dst].push_back(e.src);
+        if (nodes[e.src].opId == UINT16_MAX && nodes[e.dst].opId == UINT16_MAX)
+            throw std::runtime_error("nested virtual nodes are not supported by the star reducer");
     }
+    std::vector<uint32_t> pending(nodes.size()), ready;
+    for (uint32_t i = 0; i < nodes.size(); ++i) {
+        pending[i] = static_cast<uint32_t>(prev[i].size());
+        if (!pending[i]) ready.push_back(i);
+        if (nodes[i].opId != UINT16_MAX) continue;
+        if (prev[i].empty() || next[i].empty())
+            throw std::runtime_error("virtual node requires predecessors and successors");
+        if (nodes[i].tileId == 1) {
+            for (auto dst : next[i]) {
+                if (prev[dst].size() != 1)
+                    throw std::runtime_error("single-producer virtual node cannot bypass another dependency");
+            }
+        }
+    }
+    for (size_t cursor = 0; cursor < ready.size(); ++cursor) {
+        for (auto dst : next[ready[cursor]]) {
+            if (--pending[dst] == 0) ready.push_back(dst);
+        }
+    }
+    if (ready.size() != nodes.size()) throw std::runtime_error("cyclic TileGraph");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -874,7 +898,8 @@ struct BuiltCbCtxData {
 
 // ════════════════════════════════════════════════════════════════════════════
 // buildCbCtxData
-// Hardcoded: all ops are TRITON_MIX → counter decrement by 3
+// Real tiles contribute their kernel-type decrement; virtual tiles never
+// execute on AICore and have no outgoing device-counter contribution.
 // ════════════════════════════════════════════════════════════════════════════
 
 static BuiltCbCtxData buildCbCtxData(
@@ -882,6 +907,7 @@ static BuiltCbCtxData buildCbCtxData(
     const std::vector<triton_dist::TileNode> &nodes,
     const std::vector<triton_dist::TileEdge> &edges,
     const std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges,
+    const std::vector<triton_dist::OpHandle> &opHandles,
     const std::unordered_set<uint32_t> &skipPreDispatchOps = {}) {
 
     const uint32_t nodeCount = static_cast<uint32_t>(nodes.size());
@@ -937,16 +963,13 @@ static BuiltCbCtxData buildCbCtxData(
             storage.opTypesBuf.data() + static_cast<size_t>(op.id) * storage.opTypeStride);
     }
 
-    // counters[] (hardcoded opIsMix=all 1 → +3). One int32 per tile:
-    // on A5 COUNTER_INTERVAL == 4, so the serialized counters segment
-    // (totalTileCount * COUNTER_INTERVAL / sizeof(int32_t) int32s) is exactly
-    // this buffer, matching upstream launch_planner.
-    static_assert(COUNTER_INTERVAL == sizeof(int32_t),
-        "vendored driver is A5-only: counters buffers are sized one int32 "
-        "per tile (build with ENABLE_PLATFORM_A5)");
-    storage.countersBuf.assign(nodeCount, 0);
+    constexpr size_t counterStride = COUNTER_INTERVAL / sizeof(int32_t);
+    storage.countersBuf.assign(static_cast<size_t>(nodeCount) * counterStride, 0);
     for (const auto &e : edges) {
-        storage.countersBuf[e.dst] += 3;
+        // Virtual tiles run only on the scheduler. Successors wait on the
+        // virtual tile's counter, not on a fictitious AICore completion.
+        if (nodes[e.src].opId == UINT16_MAX) continue;
+        storage.countersBuf[e.dst * counterStride] += is_mix_op_type(opHandles[nodes[e.src].opId].kernel_type) ? 3 : 1;
     }
 
     // counterDepList[]: per-tile packed successor byte offsets, followed by
@@ -957,6 +980,7 @@ static BuiltCbCtxData buildCbCtxData(
     uint32_t depListCursor = 0;
     const uint32_t depListBaseOffset = 2U * nodeCount * COUNTER_INTERVAL;
     for (uint32_t i = 0; i < nodeCount; ++i) {
+        if (nodes[i].opId == UINT16_MAX) continue;
         auto &info = storage.counterSyncInfoBuf[i];
         info.depCount = 0;
         info.myCount = 0;
@@ -980,6 +1004,8 @@ static BuiltCbCtxData buildCbCtxData(
                     static_cast<uint32_t>(prev * COUNTER_INTERVAL);
             } else {
                 if (!hasMySelf) {
+                    if (info.myCount >= MY_COUNTER_MAX_NUM)
+                        throw std::runtime_error("tile counter dependency capacity exceeded");
                     info.myCounter[info.myCount++] =
                         static_cast<uint32_t>(i * COUNTER_INTERVAL);
                     hasMySelf = true;
@@ -987,7 +1013,12 @@ static BuiltCbCtxData buildCbCtxData(
             }
         }
         for (uint32_t post : tileToPostTiles[i]) {
-            if (skipPreDispatchOps.count(nodes[post].opId)) {
+            bool skipPost = skipPreDispatchOps.count(nodes[post].opId) != 0;
+            if (nodes[post].opId == UINT16_MAX) {
+                for (auto dst : tileToPostTiles[post])
+                    skipPost |= skipPreDispatchOps.count(nodes[dst].opId) != 0;
+            }
+            if (skipPost) {
                 info.nextTileSkipPreDispatch = 1;
                 continue;
             }
@@ -1158,6 +1189,18 @@ static void prepareInactiveExperts(
     }
 }
 
+static int callback_context_kind(const std::string &path, int context) {
+    if (context == -1) {
+        const auto name = path.substr(path.find_last_of("/\\") + 1);
+        if (name == "libdefault_callback.so") context = 0;
+        else if (name == "libskip_inactive_callback.so") context = 2;
+        else context = 1; // Existing TD callbacks use PrintCtx by default.
+    }
+    if (context < 0 || context > 2)
+        throw std::invalid_argument("callback requires an explicit supported metadata context");
+    return context;
+}
+
 static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
                                     const std::string &tilegraph_path,
                                     int kernel_type = 2,
@@ -1166,7 +1209,8 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
                                     uint32_t num_experts = 0, uint32_t skip_steps = 0,
                                     uint32_t expert_lanes = 1,
                                     const std::vector<std::array<uint32_t, 3>> &expert_groups = {},
-                                    const std::vector<uint32_t> &skip_pre_dispatch_ops = {}) {
+                                    const std::vector<uint32_t> &skip_pre_dispatch_ops = {},
+                                    int callback_context = -1) {
     PlanData plan;
 
     plan.opHandles.resize(graph.ops.size());
@@ -1205,17 +1249,47 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
         buildTileGraphEdges(graph, opTileRanges, edges);
     }
 
-    const auto callback = callback_path.substr(callback_path.find_last_of("/\\") + 1);
-    const bool skip = callback == "libskip_inactive_callback.so";
+    const int context = callback_context_kind(callback_path, callback_context);
+    const bool skip = context == 2;
     if (!skip && (num_experts || skip_steps || expert_lanes != 1 ||
                   !expert_groups.empty() || !skip_pre_dispatch_ops.empty())) {
-        throw std::runtime_error("expert metadata requires libskip_inactive_callback.so");
+        throw std::runtime_error("expert metadata requires the skip-inactive callback context");
     }
     std::unordered_set<uint32_t> skipOps(skip_pre_dispatch_ops.begin(), skip_pre_dispatch_ops.end());
     for (auto op : skipOps) {
         if (op >= graph.ops.size()) throw std::runtime_error("invalid skipPreDispatch op id");
     }
-    BuiltCbCtxData cbData = buildCbCtxData(graph, nodes, edges, opTileRanges, skipOps);
+    BuiltCbCtxData cbData = buildCbCtxData(graph, nodes, edges, opTileRanges, plan.opHandles, skipOps);
+    // Source LaunchPlanner aggregation: use one packed value only when every
+    // real tile of the op agrees; otherwise retain the per-tile fallback.
+    {
+        const uint32_t opCount = static_cast<uint32_t>(plan.opHandles.size());
+        const uint32_t tileCount = static_cast<uint32_t>(cbData.tilesBuf.size());
+        std::vector<uint32_t> firstMeta(opCount, 0);
+        std::vector<bool> seen(opCount, false);
+        std::vector<bool> uniform(opCount, true);
+        for (uint32_t i = 0; i < tileCount; ++i) {
+            const auto &tile = cbData.tilesBuf[i];
+            if (tile.opId == UINT16_MAX || tile.opId >= opCount) {
+                continue;
+            }
+            const auto &info = cbData.counterSyncInfoBuf[i];
+            const uint32_t meta = packSyncMeta(static_cast<uint32_t>(info.myCount),
+                                               static_cast<uint32_t>(info.depCount),
+                                               static_cast<uint32_t>(info.skipPreDispatch),
+                                               static_cast<uint32_t>(info.nextTileSkipPreDispatch));
+            if (!seen[tile.opId]) {
+                firstMeta[tile.opId] = meta;
+                seen[tile.opId] = true;
+            } else if (firstMeta[tile.opId] != meta) {
+                uniform[tile.opId] = false;
+            }
+        }
+        for (uint32_t opId = 0; opId < opCount; ++opId) {
+            plan.opHandles[opId].unifiedSyncMeta =
+                (seen[opId] && uniform[opId]) ? firstMeta[opId] : SYNC_META_SENTINEL;
+        }
+    }
     if (skip) {
         auto ctx = makeCbCtxView<triton_dist::callbacks::SkipInactiveCtx>(cbData);
         ctx.numExperts = num_experts;
@@ -1227,7 +1301,7 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
         ctx.activeExpertAddrs = active.data();
         ctx.gmmByProducer = producers.data();
         plan.serializedCbCtx.blob = ctx.serialize();
-    } else if (callback == "libdefault_callback.so") {
+    } else if (context == 0) {
         plan.serializedCbCtx.blob = makeCbCtxView<>(cbData).serialize();
     } else {
         plan.serializedCbCtx.blob = makeCbCtxView<triton_dist::callbacks::PrintCtx>(cbData).serialize();
@@ -1236,158 +1310,477 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
     return plan;
 }
 
+// Host-only cache payload: no device resources or borrowed Python owners.
+// Every instance copies it and resolves its own GM/External/SHMEM addresses.
+struct PlanTemplate {
+    PlanData plan;
+    std::vector<uint8_t> graphIdentity;
+    std::string tileIdentity;
+    int callbackContext;
+    int kernelType;
+    std::vector<int> opKernelTypes;
+    uint32_t numExperts, skipSteps, expertLanes;
+    std::vector<std::array<uint32_t, 3>> expertGroups;
+    std::vector<uint32_t> skipOps;
+};
+
+static std::vector<uint8_t> plan_graph_identity(triton_dist::OpGraph graph) {
+    for (auto &tensor : graph.tensors) tensor.desc.externalAddr = nullptr;
+    return triton_dist::serialize_opgraph(graph);
+}
+
+static std::string tile_file_identity(const std::string &path) {
+    if (path.empty()) return {};
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot read tile graph for plan cache");
+    return std::string(std::istreambuf_iterator<char>(file), {});
+}
+
+static void rebind_plan(PlanData &plan, const triton_dist::OpGraph &graph, bool skip) {
+    for (const auto &op : graph.ops) {
+        const auto ids = op_io_ids(op);
+        for (size_t i = 0; i < ids.size(); ++i)
+            plan.opHandles.at(op.id).io[i] = graph.tensors.at(ids[i]).desc.externalAddr;
+    }
+    if (skip) {
+        triton_dist::callbacks::SkipInactiveCtx ctx;
+        if (!ctx.deserialize(plan.serializedCbCtx.data()))
+            throw std::runtime_error("invalid cached skip callback context");
+        std::vector<uint64_t> active(ctx.opCount, 0);
+        for (uint32_t i = 0; i < ctx.opCount; ++i) {
+            uint32_t up = ctx.gmmByProducer[i];
+            if (up == UINT32_MAX) continue;
+            if (up >= ctx.opCount) throw std::runtime_error("invalid cached expert op");
+            active[up] = reinterpret_cast<uint64_t>(plan.opHandles.at(up).io[5]);
+        }
+        ctx.activeExpertAddrs = active.data();
+        plan.serializedCbCtx.blob = ctx.serialize();
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // launch
 // ════════════════════════════════════════════════════════════════════════════
 
-
-// Per-call stream/reference cleanup. The launch plan must outlive this scope.
-struct LaunchScope {
-    int deviceId;
-    aclrtStream stream = nullptr;
-    bool deviceAcquired = false;
-    aclrtStream aicStream = nullptr;
-    StreamAbortFn abortStream = nullptr;
-    bool launchPending = false;
-    bool streamCompleted = false;
-
-    int close() {
-        int firstError = 0;
-        if (launchPending) {
-            // AICore can be polling for an AICPU handshake forever. Waiting is
-            // not cancellation: stop BOTH mutually dependent streams first.
-            g_failedDevice[deviceId] = true;
-            const int aicError = abortStream(aicStream);
-            const int cpuError = abortStream(stream);
-            fprintf(stderr, "partial launch aborted: aic=%d aicpu=%d; restart process\n",
-                    aicError, cpuError);
-            launchPending = false;
-            if (aicError || cpuError) {
-                // Do not unwind/free host buffers still potentially in use.
-                fprintf(stderr, "cannot confirm device tasks stopped; terminating process\n");
-                std::abort();
-            }
-            // Synchronizing an aborted stream reports STREAM_ABORT; do not
-            // mistake it for another cleanup failure or wait on it again.
-        } else if (stream && !streamCompleted) {
-            firstError = aclrtSynchronizeStream(stream);
-            if (firstError) fprintf(stderr, "cleanup synchronize failed: %d\n", firstError);
+struct DeviceScope {
+    int32_t previous = -1;
+    bool switched = false;
+    explicit DeviceScope(int device) {
+        if (aclrtGetDevice(&previous) != 0) previous = -1;
+        if (previous != device) {
+            MK_ASSERT(0 == aclrtSetDevice(device));
+            switched = true;
         }
-        if (stream) {
-            const int ret = aclrtDestroyStream(stream);
-            if (ret) fprintf(stderr, "aclrtDestroyStream failed: %d\n", ret);
-            if (!firstError) firstError = ret;
-            stream = nullptr;
-        }
-        if (deviceAcquired) {
-            const int ret = aclrtResetDevice(deviceId);
-            if (ret) fprintf(stderr, "aclrtResetDevice failed: %d\n", ret);
-            if (!firstError) firstError = ret;
-            deviceAcquired = false;
-        }
-        return firstError;
     }
+    ~DeviceScope() { if (switched && previous >= 0) (void)aclrtSetDevice(previous); }
+};
 
-    ~LaunchScope() {
-        const int ret = close();
-        if (ret) printf("launch cleanup failed: %d\n", ret);
+
+// Called with the launch lock held. A copy event protects both pinned regions
+// across graphs/devices; no graph can destroy an outstanding copy's host source.
+static void wait_upload(GraphContext &env) {
+    if (!env.uploadPending) return;
+    DeviceScope device(env.device->devId);
+    if (env.uploadUntracked) MK_ASSERT(0 == aclrtSynchronizeStream(env.device->aicStream));
+    else MK_ASSERT(0 == aclrtSynchronizeEvent(env.uploadEv));
+    env.uploadPending = env.uploadUntracked = false;
+    if (env.device->staging->copyingGraph == &env)
+        env.device->staging->copyingGraph = nullptr;
+}
+
+static void prepare_context(GraphContext &env, PlanData &plan,
+                            uint32_t blockDim, const std::vector<std::string> &tilingData) {
+    auto &staging = *env.device->staging;
+    if (staging.copyingGraph) wait_upload(*staging.copyingGraph);
+    size_t required = MEGA_MAX_AIC_CTX_SIZE + plan.serializedCbCtx.size();
+    if (required > staging.capacity) {
+        // Allocate first: a failure leaves the previous usable staging intact.
+        void *next = nullptr;
+        MK_ASSERT(0 == aclrtMallocHost(&next, required));
+        if (aclrtFreeHost(staging.data) != 0) {
+            (void)aclrtFreeHost(next);
+            throw std::runtime_error("cannot replace Host staging");
+        }
+        staging.data = next;
+        staging.capacity = required;
+    }
+    env.uploadPending = env.uploadUntracked = true;
+    staging.copyingGraph = &env;
+    env.ctxCopied = false;
+    env.cbDataCopied = false;
+    env.scoreboardPreCleared = false;
+    const std::string identity = callback_runtime_identity(env);
+    MK_ASSERT(0 == setup_cb_data(env, plan.serializedCbCtx.data(), plan.serializedCbCtx.size()));
+    MK_ASSERT(0 == setup_or_update_ctx(env, plan.opHandles.data(), plan.opHandles.size(),
+                                       blockDim, identity, tilingData, true));
+    MK_ASSERT(0 == aclrtRecordEvent(env.uploadEv, env.device->aicStream));
+    env.uploadUntracked = false;
+}
+
+// A session pins its graph, borrowed owners and the device/binary shared by
+// live graphs. No graph owns a private scheduler stream or private staging.
+struct SessionResources {
+    GraphContext env;
+    PlanData plan;
+    py::tuple owners;
+    aclrtStream callerStream = nullptr; // borrowed; never destroy it
+    std::unordered_map<aclrtStream, aclrtEvent> consumerEvents;
+    std::unordered_set<aclrtStream> pendingConsumers;
+    bool doneRecorded = false;
+
+    void drain() {
+        if (doneRecorded) {
+            MK_ASSERT(0 == aclrtSynchronizeEvent(env.doneEv));
+            doneRecorded = false;
+        }
+        wait_upload(env);
+        for (auto stream : pendingConsumers)
+            MK_ASSERT(0 == aclrtSynchronizeEvent(consumerEvents.at(stream)));
+        pendingConsumers.clear();
+    }
+    void release() {
+        for (void **ptr : {&env.aicCtx, &env.cbData}) {
+            if (*ptr) { MK_ASSERT(0 == aclrtFree(*ptr)); *ptr = nullptr; }
+        }
+        for (auto *event : {&env.ev, &env.doneEv, &env.inputReadyEv, &env.uploadEv}) {
+            if (*event) { MK_ASSERT(0 == aclrtDestroyEvent(*event)); *event = nullptr; }
+        }
+        for (auto it = consumerEvents.begin(); it != consumerEvents.end();) {
+            MK_ASSERT(0 == aclrtDestroyEvent(it->second));
+            it = consumerEvents.erase(it);
+        }
+        env.kernel.reset(); // registrations belong to the device, not its last graph
+        if (env.device) {
+            env.device->graphs.erase(env.graphId);
+            if (env.device->activeGraphId == env.graphId) env.device->activeGraphId = 0;
+            if (!g_devices.count(env.device->devId)) {
+                // Only unpublished, partially constructed devices roll back here.
+                if (env.device->aicStream) MK_ASSERT(0 == aclrtSynchronizeStream(env.device->aicStream));
+                env.device->release();
+            }
+            env.device.reset();
+        }
     }
 };
 
-static int launch(int device_id, int block_dim, int aicpu_block_dim,
-                   std::string object_path, std::string graph_path,
-                   std::string tilegraph_path,
-                   std::string callback_path, int kernel_type,
-                   const std::vector<std::string> &tiling_data,
-                   std::vector<int> op_kernel_types,
-                   uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
-                   const std::vector<std::array<uint32_t, 3>> &expert_groups,
-                   const std::vector<uint32_t> &skip_pre_dispatch_ops) {
-    std::lock_guard<std::mutex> lock(g_launchMutex);
-    if (device_id < 0 || static_cast<uint32_t>(device_id) >= get_device_count()) {
-        printf("invalid device_id: %d\n", device_id);
-        return -1;
+class Session {
+    std::unique_ptr<SessionResources> state;
+    int deviceId = -1, blockDim = 0, aicpuBlockDim = 0, kernelType = 0;
+    std::string callbackPath, objectPath, graphPath;
+    std::vector<std::string> tilingData;
+    std::shared_ptr<PlanTemplate> planTemplate;
+    bool planCacheHit = false;
+    bool buildStarted = false;
+    bool built = false;
+    bool quarantined = false;
+
+    void requireOpen() const {
+        if (!state || !built) throw std::runtime_error("session is not built or is closed");
+        if (g_failedDevices.count(deviceId))
+            throw std::runtime_error("previous launch completion unknown; restart this process before using the device");
     }
-    if (g_failedDevice[device_id]) {
-        fprintf(stderr, "device launch state invalid after failure; restart process\n");
-        return -1;
+    void quarantine() {
+        // The scheduler may still touch every address in this context. Retain
+        // the complete ownership chain if execution/cleanup is unconfirmed.
+        g_failedDevices.insert(deviceId);
+        quarantined = true;
+        (void)state.release();
     }
-    // Resolve before submitting work; older runtimes must fail safely rather
-    // than enter a partial launch without a supported cancellation mechanism.
-    auto abortStream = reinterpret_cast<StreamAbortFn>(dlsym(RTLD_DEFAULT, "aclrtStreamAbort"));
-    if (!abortStream) {
-        fprintf(stderr, "aclrtStreamAbort is required for safe launch cleanup\n");
-        return -1;
-    }
-    triton_dist::OpGraph graph;
-    std::string err;
-    if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err)) {
-        printf("load_opgraph failed: %s\n", err.c_str());
-        return -1;
+public:
+    Session() = default;
+
+    void build(int device_id, int block_dim, int aicpu_block_dim,
+               const std::string &object_path, const std::string &graph_path,
+               const std::string &tilegraph_path, const std::string &callback_path,
+               int kernel_type, const std::vector<std::string> &tiling_data,
+               const std::vector<int> &op_kernel_types,
+               py::tuple owners, const std::string &callback_identity,
+               uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
+               const std::vector<std::array<uint32_t, 3>> &expert_groups,
+               const std::vector<uint32_t> &skip_pre_dispatch_ops,
+               std::shared_ptr<PlanTemplate> cached_plan, int callback_context) {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        if (buildStarted) throw std::runtime_error("session build already started or session is closed");
+        buildStarted = true;
+        deviceId = device_id;
+        blockDim = block_dim;
+        aicpuBlockDim = aicpu_block_dim;
+        kernelType = kernel_type;
+        callbackPath = callback_path;
+        objectPath = object_path;
+        graphPath = graph_path;
+        tilingData = tiling_data;
+        if (deviceId < 0 || deviceId >= int(kMaxDeviceNum) || blockDim <= 0 || aicpuBlockDim <= 0 || aicpuBlockDim > 6 || kernelType < 0 || kernelType > 2)
+            throw std::invalid_argument("invalid session device/dimensions");
+        if (g_failedDevices.count(deviceId))
+            throw std::runtime_error("previous launch completion unknown; restart this process before using the device");
+        const int context = callback_context_kind(callback_path, callback_context);
+        triton_dist::OpGraph graph;
+        std::string err;
+        if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err))
+            throw std::runtime_error("load_opgraph failed: " + err);
+        DeviceScope device(deviceId);
+        state = std::make_unique<SessionResources>();
+        try {
+            state->owners = std::move(owners);
+            const auto graphIdentity = plan_graph_identity(graph);
+            const auto tileIdentity = tile_file_identity(tilegraph_path);
+            if (cached_plan) {
+                const auto &p = *cached_plan;
+                if (p.graphIdentity != graphIdentity || p.tileIdentity != tileIdentity ||
+                    p.callbackContext != context || p.kernelType != kernelType || p.opKernelTypes != op_kernel_types ||
+                    p.numExperts != num_experts || p.skipSteps != skip_steps || p.expertLanes != expert_lanes ||
+                    p.expertGroups != expert_groups || p.skipOps != skip_pre_dispatch_ops)
+                    throw std::invalid_argument("cached launch plan construction conditions differ");
+                planTemplate = std::move(cached_plan);
+                state->plan = planTemplate->plan;
+                rebind_plan(state->plan, graph, context == 2);
+                planCacheHit = true;
+            } else {
+                state->plan = buildLaunchPlanBase(
+                    graph, tilegraph_path, kernelType, op_kernel_types, callbackPath,
+                    num_experts, skip_steps, expert_lanes, expert_groups, skip_pre_dispatch_ops, context);
+                planTemplate = std::make_shared<PlanTemplate>(PlanTemplate{
+                    state->plan, graphIdentity, tileIdentity, context, kernelType, op_kernel_types,
+                    num_experts, skip_steps, expert_lanes, expert_groups, skip_pre_dispatch_ops});
+                auto unbound = graph;
+                for (auto &tensor : unbound.tensors) tensor.desc.externalAddr = nullptr;
+                rebind_plan(planTemplate->plan, unbound, context == 2);
+            }
+            if (tilingData.size() != graph.ops.size())
+                throw std::invalid_argument("tiling table must cover every op");
+            for (size_t i = 0; i < graph.ops.size(); ++i) {
+                const auto &op = graph.ops[i];
+                const auto ids = op_io_ids(op);
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    const auto &shape = graph.tensors.at(ids[j]).desc.shape;
+                    if (!state->plan.opHandles[i].io[j] &&
+                        std::find(shape.begin(), shape.end(), 0) == shape.end())
+                        throw std::invalid_argument("unbound op IO; provide an External tensor");
+                }
+            }
+            state->env.callbackIdentity = callback_identity.empty() ? callbackPath : callback_identity;
+            state->env.callbackContext = context;
+            acquire_device(state->env, deviceId);
+            const auto &device = *state->env.device;
+            const int64_t maxBlocks = kernelType == 1 ? device.aivDim : device.aicDim;
+            if (blockDim > maxBlocks) throw std::invalid_argument("block_dim exceeds the launched core capacity");
+            init_graph(state->env, object_path, kernelType);
+            prepare_context(state->env, state->plan, blockDim, tilingData);
+            built = true;
+        } catch (...) {
+            try { state->drain(); state->release(); state.reset(); }
+            catch (...) { quarantine(); }
+            throw;
+        }
     }
 
-    // 2. Build plan manually
-    auto plan = buildLaunchPlanBase(graph, tilegraph_path, kernel_type, op_kernel_types,
-        callback_path, num_experts, skip_steps, expert_lanes, expert_groups, skip_pre_dispatch_ops);
-
-
-    LaunchScope call{device_id};
-    int ret = aclrtSetDevice(device_id);
-    if (ret) return ret;
-    call.deviceAcquired = true;
-    ret = aclrtCreateStream(&call.stream);
-    if (ret) return ret;
-
-    DevEnv &env = g_devEnv[device_id];
-    if ((ret = mega_init_device(device_id, object_path.c_str(), kernel_type))) {
-        printf("mega init device failed: %d\n", ret);
-        return ret;
+    void run(uint64_t stream_address) {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        DeviceScope device(deviceId);
+        auto &env = state->env;
+        state->callerStream = reinterpret_cast<aclrtStream>(stream_address);
+        bool computeStarted = false;
+        try {
+            env.device->activeGraphId = env.graphId;
+            // Input producers on the caller stream must finish before AICore
+            // occupies the cores, even when they are unrelated Torch kernels.
+            MK_ASSERT(0 == aclrtRecordEvent(env.inputReadyEv, state->callerStream));
+            MK_ASSERT(0 == aclrtStreamWaitEvent(env.device->aicStream, env.inputReadyEv));
+            MK_ASSERT(0 == prepare_callback(env, callbackPath, state->callerStream));
+            computeStarted = true;
+            MK_ASSERT(0 == launch_kernels_and_finish(env, blockDim, aicpuBlockDim,
+                state->callerStream, state->plan.serializedCbCtx.data(), 0, kernelType));
+            state->doneRecorded = !kTensorDumpEnabled;
+        } catch (...) {
+            if (!computeStarted) {
+                try {
+                    // A failed event/callback submission can leave joins queued
+                    // before compute starts. Drain them before destroying events.
+                    MK_ASSERT(0 == aclrtSynchronizeStream(env.device->aicStream));
+                    MK_ASSERT(0 == aclrtSynchronizeStream(state->callerStream));
+                    state->drain(); state->release(); state.reset();
+                }
+                catch (...) { computeStarted = true; }
+            }
+            if (computeStarted) {
+                // Stop both sides of a partial handshake before reporting failure.
+                const int aicError = env.device->abortStream(env.device->aicStream);
+                const int cpuError = env.device->abortStream(state->callerStream);
+                quarantine();
+                if (aicError || cpuError) {
+                    fprintf(stderr, "cannot confirm device tasks stopped: aic=%d aicpu=%d; terminating process\n",
+                            aicError, cpuError);
+                    std::abort();
+                }
+                throw std::runtime_error("MegaKernel launch failed on device " + std::to_string(deviceId) +
+                    ": object=" + objectPath + ", graph=" + graphPath +
+                    "; both streams aborted; resources retained, restart this process");
+            }
+            throw;
+        }
     }
-    // Always copy this launch's graph and rebuild its complete context. Model
-    // changes can alter tile counts, dependencies, op counts and payload sizes.
-    if ((ret = mega_init_ctx(env, plan.opHandles.data(), plan.opHandles.size(), block_dim,
-                      callback_path, plan.serializedCbCtx.data(), plan.serializedCbCtx.size(),
-                      call.stream, tiling_data, true))) {
-        // Host staging buffers and plan data must survive any enqueued copies.
-        aclrtSynchronizeStream(env.aicStream);
-        printf("mega_init_ctx failed: %d\n", ret);
-        return ret;
+
+    void recordConsumer(uint64_t stream_address) {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        DeviceScope device(deviceId);
+        auto stream = reinterpret_cast<aclrtStream>(stream_address);
+        auto &event = state->consumerEvents[stream];
+        try {
+            if (!event) MK_ASSERT(0 == aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC));
+            MK_ASSERT(0 == aclrtRecordEvent(event, stream));
+        }
+        catch (...) {
+            // Only this failed marker has no event boundary. Confirm its
+            // stream before allowing owner release, or retain the whole state.
+            if (!event) state->consumerEvents.erase(stream);
+            if (aclrtSynchronizeStream(stream) != 0) quarantine();
+            throw;
+        }
+        state->pendingConsumers.insert(stream);
     }
-    call.aicStream = env.aicStream;
-    call.abortStream = abortStream;
-    call.launchPending = true;
-    if ((ret = launch_kernels_and_finish(env, device_id, block_dim, aicpu_block_dim,
-                                  call.stream, plan.serializedCbCtx.data(), 0, kernel_type))) {
-        printf("launch_kernels_and_finish failed: %d\n", ret);
-        return ret;
+
+    std::shared_ptr<PlanTemplate> cachedPlan() const { return planTemplate; }
+
+    bool isQuarantined() const { return quarantined; }
+
+    py::dict runtimeReport() const {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        const auto &env = state->env;
+        const auto &device = *env.device;
+        const size_t binaries = device.kernels.size();
+        py::dict report;
+        report["graph_id"] = env.graphId;
+        report["active_graph_id"] = device.activeGraphId;
+        report["device_id"] = deviceId;
+        report["device_graphs"] = device.graphs.size();
+        report["device_binaries"] = binaries;
+        report["aic_stream"] = reinterpret_cast<uintptr_t>(device.aicStream);
+        report["aic_local"] = reinterpret_cast<uintptr_t>(device.aicLocal);
+        report["sync_block_lock"] = reinterpret_cast<uintptr_t>(device.syncBlockLock);
+        report["host_staging"] = reinterpret_cast<uintptr_t>(device.staging->data);
+        report["binary_handle"] = reinterpret_cast<uintptr_t>(env.kernel->binaryHandle);
+        report["function_stub"] = reinterpret_cast<uintptr_t>(&env.kernel->functionStub);
+        report["aic_context"] = reinterpret_cast<uintptr_t>(env.aicCtx);
+        report["callback_data"] = reinterpret_cast<uintptr_t>(env.cbData);
+        report["events"] = std::array<uintptr_t, 4>{reinterpret_cast<uintptr_t>(env.ev),
+            reinterpret_cast<uintptr_t>(env.doneEv), reinterpret_cast<uintptr_t>(env.inputReadyEv),
+            reinterpret_cast<uintptr_t>(env.uploadEv)};
+        report["upload_pending"] = env.uploadPending;
+        report["op_len"] = state->plan.opHandles.size();
+        report["block_dim"] = blockDim;
+        report["callback_bytes"] = state->plan.serializedCbCtx.size();
+        report["context_bytes"] = env.contextBytes;
+        report["callback_capacity"] = env.cbDataCapacity;
+        report["context_uploads"] = env.contextUploads;
+        report["callback_uploads"] = env.callbackUploads;
+        report["counter_interval"] = COUNTER_INTERVAL;
+        report["plan_cache_hit"] = planCacheHit;
+        report["tensor_dump_enabled"] = kTensorDumpEnabled;
+#if defined(ENABLE_PLATFORM_A5)
+        report["platform"] = "A5";
+#elif defined(ENABLE_PLATFORM_A3)
+        report["platform"] = "A3";
+#else
+        report["platform"] = "unspecified";
+#endif
+#ifdef ENABLE_PRE_DISPATCH
+        report["pre_dispatch_enabled"] = true;
+#else
+        report["pre_dispatch_enabled"] = false;
+#endif
+        return report;
     }
-    // Join both streams before the next graph can replace any runtime state.
-    ret = aclrtSynchronizeStream(call.stream);
-    if (ret) return ret;
-    ret = aclrtSynchronizeStream(env.aicStream);
-    if (ret) return ret;
-    call.launchPending = false;
-    call.streamCompleted = true;
-    ret = call.close();
-    if (ret) return ret;
-    printf("launch OK\n");
-    return 0;
+
+    void synchronize() {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        try { DeviceScope device(deviceId); state->drain(); }
+        catch (...) {
+            quarantine();
+            throw std::runtime_error("session completion unknown; resources retained, restart this process");
+        }
+    }
+
+    std::vector<std::vector<uint64_t>> ioAddresses() const {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        std::vector<std::vector<uint64_t>> result;
+        for (const auto &handle : state->plan.opHandles) {
+            std::vector<uint64_t> io;
+            for (const auto ptr : handle.io) io.push_back(reinterpret_cast<uint64_t>(ptr));
+            result.push_back(std::move(io));
+        }
+        return result;
+    }
+
+    void close() {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        buildStarted = true;
+        if (quarantined)
+            throw std::runtime_error("session completion unknown; resources retained, restart this process");
+        if (!state) return;
+        if (g_failedDevices.count(deviceId)) {
+            quarantine();
+            throw std::runtime_error("device completion unknown; session resources retained, restart this process");
+        }
+        try {
+            DeviceScope device(deviceId);
+            state->drain(); state->release(); state.reset();
+        }
+        catch (...) {
+            quarantine();
+            throw std::runtime_error("session cleanup unconfirmed; resources retained, restart this process");
+        }
+    }
+    ~Session() { try { close(); } catch (...) {} }
+};
+
+// Explicit process/device shutdown only. Closing the last graph does not call
+// this; registered code, scheduler memory/stream and staging stay resident.
+static void release_device(int deviceId) {
+    std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+    auto found = g_devices.find(deviceId);
+    if (found == g_devices.end()) return;
+    if (g_failedDevices.count(deviceId)) throw std::runtime_error("device completion unknown; restart this process");
+    if (!found->second->graphs.empty()) throw std::runtime_error("close all graphs before releasing the device");
+    DeviceScope device(deviceId);
+    try {
+        MK_ASSERT(0 == aclrtSynchronizeStream(found->second->aicStream));
+        found->second->release();
+        g_devices.erase(found);
+    } catch (...) { g_failedDevices.insert(deviceId); throw; }
 }
 
 PYBIND11_MODULE(megakernel_driver, m) {
     m.doc() = "Ascend megakernel runtime";
-    m.def("launch", &launch,
-          py::arg("device_id"), py::arg("block_dim"),
-          py::arg("aicpu_block_dim"),
-          py::arg("object_path"), py::arg("graph_path"),
-          py::arg("tilegraph_path") = std::string(),
-          py::arg("callback_path"), py::arg("kernel_type") = 2,
-          py::arg("tiling_data") = std::vector<std::string>(),
-          py::arg("op_kernel_types") = std::vector<int>{},
-          py::arg("num_experts") = 0, py::arg("skip_steps") = 0,
-          py::arg("moe_experts_per_tile") = 1,
-          py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
-          py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{});
+    m.attr("TENSOR_DUMP_ENABLED") = kTensorDumpEnabled;
+    m.def("release_device", &release_device, py::arg("device_id"));
+    py::class_<PlanTemplate, std::shared_ptr<PlanTemplate>>(m, "PlanTemplate");
+    py::class_<Session>(m, "Session")
+        .def("build", &Session::build,
+             py::arg("device_id"), py::arg("block_dim"), py::arg("aicpu_block_dim"),
+             py::arg("object_path"), py::arg("graph_path"), py::arg("tilegraph_path"),
+             py::arg("callback_path"), py::arg("kernel_type"), py::arg("tiling_data"),
+             py::arg("op_kernel_types"), py::arg("owners"),
+             py::arg("callback_identity"), py::arg("num_experts") = 0,
+             py::arg("skip_steps") = 0, py::arg("moe_experts_per_tile") = 1,
+             py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
+             py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{},
+             py::arg("cached_plan") = nullptr,
+             py::arg("callback_context") = -1)
+        .def("run", &Session::run, py::arg("stream_address"))
+        .def("io_addresses", &Session::ioAddresses)
+        .def("cached_plan", &Session::cachedPlan)
+        .def_property_readonly("quarantined", &Session::isQuarantined)
+        .def("runtime_report", &Session::runtimeReport)
+        .def("record_consumer", &Session::recordConsumer, py::arg("stream_address"))
+        .def("synchronize", &Session::synchronize)
+        .def("close", &Session::close);
+    m.def("create_session", [] { return std::make_unique<Session>(); });
 
     // Host-only launch-plan validation entrypoint.
     m.def("build_plan_simulated", [](const std::string &graph_path,
@@ -1396,13 +1789,13 @@ PYBIND11_MODULE(megakernel_driver, m) {
                                       int kernel_type, const std::string &callback_path,
                                       uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
                                       const std::vector<std::array<uint32_t, 3>> &expert_groups,
-                                      const std::vector<uint32_t> &skip_ops) {
+                                      const std::vector<uint32_t> &skip_ops, int callback_context) {
         triton_dist::OpGraph graph;
         std::string err;
         if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err))
             throw std::runtime_error("load_opgraph failed: " + err);
         auto plan = buildLaunchPlanBase(graph, tilegraph_path, kernel_type, {},
-            callback_path, num_experts, skip_steps, expert_lanes, expert_groups, skip_ops);
+            callback_path, num_experts, skip_steps, expert_lanes, expert_groups, skip_ops, callback_context);
         py::dict out;
         out["op_count"] = graph.ops.size();
         out["tensor_count"] = graph.tensors.size();
@@ -1423,5 +1816,5 @@ PYBIND11_MODULE(megakernel_driver, m) {
        py::arg("num_experts") = 0, py::arg("skip_steps") = 0,
        py::arg("moe_experts_per_tile") = 1,
        py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
-       py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{});
+       py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{}, py::arg("callback_context") = -1);
 }

@@ -13,6 +13,7 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     TilingRequest,
     TilingSelection,
 )
+from triton_dist.mega_kernel_ascend.models_blade.tiling.types import PackedLayout
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.add import (
     ADD_1D,
     ADD_ROWS,
@@ -96,6 +97,23 @@ def test_matmul_geometry_does_not_change_compilation_or_resources():
         estimate_resources(tiling_spec, problem, small.selection)
         == estimate_resources(tiling_spec, problem, large.selection)
     )
+
+
+def test_dispatch_signature_ignores_abi_padding_fields():
+    """ABI alignment bytes are packed zeros, not runtime arguments."""
+    builder = ModelBuilder.__new__(ModelBuilder)
+    builder._tiling = {
+        0: SimpleNamespace(
+            tile_geometry={"TILE_ROWS": 1},
+            contract=SimpleNamespace(
+                packed_layout=PackedLayout(("value", ":pad4")),
+            ),
+            runtime=SimpleNamespace(args={"value": 7}),
+            tilecnt=1,
+        ),
+    }
+    signature = builder._dispatch_signature()
+    assert signature[0][1] == (("value", 7),)
 
 
 def test_inner_block_changes_source_and_compile_signature():
@@ -201,6 +219,7 @@ def test_requests_require_canonical_names_and_config_aliases_are_isolated():
 def main():
     tests = (
         test_matmul_geometry_does_not_change_compilation_or_resources,
+        test_dispatch_signature_ignores_abi_padding_fields,
         test_inner_block_changes_source_and_compile_signature,
         test_builder_geometry_changes_tilegraph_without_changing_source,
         test_fixed_inner_strategies_resolve_geometry,

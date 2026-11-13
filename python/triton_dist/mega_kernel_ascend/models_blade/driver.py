@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 from triton.backends.driver import DriverBase
+from .runtime_artifacts import resolve_callback, driver_include_paths
 
 _dir = Path(__file__).parent
 _src_path = _dir / "driver.cpp"
@@ -38,11 +39,7 @@ def _build_npu_ext(obj_name, src_path, defines=None):
 
     cc_cmd = [cxx, src_path, "-w"]
     cc_cmd += [f"-I{py_include_dir}"]
-    cc_cmd += [f"-I{str(_include_dir)}"]
-    # The driver includes the repository-level TritonDistributed headers.
-    repo_include = _dir.parents[3] / "include"
-    if repo_include.exists():
-        cc_cmd += [f"-I{str(repo_include)}"]
+    cc_cmd += [f"-I{path}" for path in driver_include_paths()]
     if defines:
         for d in defines:
             cc_cmd.append(f"-D{d}")
@@ -84,7 +81,9 @@ class MegaKernelUtils:
         return cls._instance
 
     def __init__(self):
-        if hasattr(self, 'launch'):
+        if hasattr(self, 'create_session'):
+            if (os.environ.get("BLADE_TENSOR_DUMP") == "1") != self.tensor_dump_enabled:
+                raise RuntimeError("BLADE_TENSOR_DUMP changed after loading the driver; restart the process")
             return
         from triton.runtime.cache import get_cache_manager
         import importlib.util
@@ -97,20 +96,34 @@ class MegaKernelUtils:
             arch = driver.active.get_current_target().arch
 
         defines = []
-        if "Ascend950" in arch or "958" in arch:
+        if os.environ.get("BLADE_TENSOR_DUMP") == "1":
+            defines.append("ENABLE_TENSOR_DUMP")
+        if "Ascend950" in arch or "958" in arch or "910D" in arch:
             defines.append("ENABLE_PLATFORM_A5")
-        elif "910B" in arch or "910_" in arch:
-            defines.append("ENABLE_PLATFORM_A3")
+        else:
+            raise RuntimeError(f"mega_kernel_ascend sessions require A5, got {arch}")
 
-        src = _src_path.read_text()
-        digest = hashlib.sha256((src + str(defines)).encode("utf-8"))
-        # Rebuild when the compiler invocation or publication protocol changes.
+        # Local ABI headers change independently of driver.cpp. Do not reuse an
+        # extension compiled against another layout, SDK or Python ABI.
+        import pybind11
+        from triton.backends.ascend.utils import _get_cxx
+        digest = hashlib.sha256(_src_path.read_bytes())
+        # Keep upstream's build/publication protocol in the cache identity.
         digest.update(Path(__file__).read_bytes())
-        # Callback wire layouts live in headers; changing one must rebuild the
-        # host extension even if driver.cpp itself is unchanged.
-        for header in sorted(_include_dir.rglob("*.h")):
-            digest.update(str(header.relative_to(_include_dir)).encode("utf-8"))
-            digest.update(header.read_bytes())
+        include_paths = driver_include_paths()
+        header_roots = (_include_dir,) + tuple(path / "TritonDistributed" for path in include_paths[1:])
+        for root in header_roots:
+            for header in sorted(root.rglob("*.h")):
+                digest.update(str(header.relative_to(root)).encode())
+                digest.update(header.read_bytes())
+        asc = Path(_get_ascend_path()).resolve()
+        compiler = subprocess.run([_get_cxx(), "--version"], capture_output=True, text=True, check=True).stdout
+        digest.update(repr((defines, sysconfig.get_config_var("SOABI"),
+                            pybind11.__version__, str(asc), compiler)).encode())
+        for name in ("libruntime.so", "libascendcl.so"):
+            path = asc / "lib64" / name
+            stat = path.stat()
+            digest.update(repr((str(path.resolve()), stat.st_size, stat.st_mtime_ns)).encode())
         key = digest.hexdigest()
         cache = get_cache_manager(key)
         suffix = sysconfig.get_config_var("EXT_SUFFIX")
@@ -123,32 +136,50 @@ class MegaKernelUtils:
         spec = importlib.util.spec_from_file_location("megakernel_driver", cache_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.launch = mod.launch
+        self.tensor_dump_enabled = bool(mod.TENSOR_DUMP_ENABLED)
+        if self.tensor_dump_enabled != ("ENABLE_TENSOR_DUMP" in defines):
+            raise RuntimeError("loaded driver Dump capability differs from its build configuration; rebuild and restart")
+        self.module = mod
+        self.create_session = mod.create_session
+
+
+class SessionPreparationError(RuntimeError):
+    """Expose uncertain native cleanup even when build returns no Session."""
+
+    def __init__(self, message, *, quarantined=False):
+        super().__init__(message)
+        self.quarantined = bool(quarantined)
 
 
 class MegaKernelLauncher:
-    """Stores launch in __init__, calls it in __call__ (NPULauncher pattern)."""
+    """Create and build a native Session; run() takes a caller stream."""
 
     def __init__(self):
-        self.launch = MegaKernelUtils().launch
+        self.create_session = MegaKernelUtils().create_session
 
-    def __call__(self, device_id, block_dim, aicpu_block_dim,
-                 object_path, graph_path, callback_path, kernel_type=2,
-                 tilegraph_path="", tiling_data=(), op_kernel_types=(),
-                 num_experts=0, skip_steps=0, moe_experts_per_tile=1,
-                 inactive_expert_groups=(), skip_pre_dispatch_ops=()):
-        result = self.launch(device_id, block_dim, aicpu_block_dim,
-                    object_path, graph_path, tilegraph_path,
-                    callback_path, kernel_type, tiling_data,
-                    list(op_kernel_types), num_experts, skip_steps,
-                    moe_experts_per_tile, list(inactive_expert_groups),
-                    list(skip_pre_dispatch_ops))
-        if result:
-            raise RuntimeError(
-                f"MegaKernel launch failed on device {device_id}: status={result}, "
-                f"object={object_path}, graph={graph_path}"
-            )
-
+    def build(self, device_id, block_dim, aicpu_block_dim,
+                object_path, graph_path, callback_path, kernel_type=2,
+                tilegraph_path="", tiling_data=(), op_kernel_types=(),
+                owners=(), num_experts=0, skip_steps=0,
+                moe_experts_per_tile=1, inactive_expert_groups=(), skip_pre_dispatch_ops=(),
+                cached_plan=None):
+        callback = resolve_callback(callback_path)
+        session = None
+        try:
+            session = self.create_session()
+            session.build(device_id, block_dim, aicpu_block_dim,
+                          object_path, graph_path, tilegraph_path,
+                          callback.path, kernel_type, tiling_data,
+                          list(op_kernel_types), tuple(owners), callback.identity,
+                          num_experts, skip_steps, moe_experts_per_tile,
+                          list(inactive_expert_groups), list(skip_pre_dispatch_ops), cached_plan)
+            return session
+        except Exception as error:
+            raise SessionPreparationError(
+                f"MegaKernel preparation failed on device {device_id}: "
+                f"object={object_path}, graph={graph_path}; {error}",
+                quarantined=getattr(session, "quarantined", False),
+            ) from error
 
 
 class MegaKernelDriver(DriverBase):

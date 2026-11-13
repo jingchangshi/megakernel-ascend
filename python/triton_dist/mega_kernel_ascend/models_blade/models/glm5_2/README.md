@@ -71,8 +71,10 @@ stage of `tp_size * input.numel()` elements, and zero-initialized INT32
 flags/epochs of `(tp_size + tilecnt) * 16` words. One non-waiting task publishes
 every window before dependent reduction tasks run. The adapter grows the
 1024-element window in multiples of 256 when needed to stay within the
-upstream limit of 768 reduction tiles. Every collective owns its workspaces,
-and graph replay uses the runtime's host rendezvous. TD AllGather
+upstream limit of 768 reduction tiles. Every collective owns its workspaces.
+The runtime uses a host rendezvous when a graph is first captured, when its
+cache or persistent binding changes, and after invalidation; stable graph
+replays reuse the recorded collective key without another host wait. TD AllGather
 requires a graph-owned symbolic input: its original producer buffer is
 allocated directly in symmetric memory. The native kernel writes
 `[tokens, tp_size * local_width]` with publication/completion barriers. There
@@ -90,17 +92,26 @@ Target capture includes embedding, every requested decoder, final norm and
 vocabulary head. TP communication belongs inside this graph. MTP captures the
 entire requested recurrent chain; row selection precedes its shared head.
 
-The target cache has capacity 16 and FIFO eviction. Its key uses only batch
+The target cache has capacity 16 and FIFO eviction. Its shape key uses batch
 size, sequence size, block count, mask type and token count, matching the
-reference Golden cache. Callback policy, static-fusion and provider selection
+reference Golden cache. Target and MTP keys additionally distinguish persistent
+KV/index-cache pool bindings: on a single rank, a change of pool address
+captures a separate graph/Session. Under TP, all ranks must make the same cache
+lifecycle decision: a pool change with the same graph layout requires calling
+`clear_graph_cache()` collectively before capturing the new graph. This avoids
+one rank entering the host rendezvous while another rank replays a local hit;
+requests with a different graph layout can still create a separate entry after
+the collective preparation check. Persistent pools are never copied into one
+another during replay.
+Callback policy, static-fusion and provider selection
 belong to the facade instance rather than creating parallel graph entries. The
 default callback policy selects per captured graph; a callback override must
 resolve to that graph's selected callback. Dump mode is
 chosen when the graph is first captured, as in Golden's process-wide dump mode.
-KV length values do not cause per-token recompilation. External tensor
-addresses must remain stable on a hit: callers update the original buffers in
-place. Replacement buffers are rejected instead of silently executing stale
-bindings.
+KV length values do not cause per-token recompilation. On a hit, request inputs
+and batch metadata are copied into the captured buffers to preserve their
+addresses. Persistent KV/index-cache pools retain their original bindings and
+are never copied by replay. Request-buffer layouts must remain compatible.
 
 RuntimeContext binds and prepares parameters once. Consumed checkpoint tensors,
 including the original combined KV-B, are released from the runtime dictionary.
@@ -109,12 +120,64 @@ KV-B is dropped after both K and V derived tensors are ready.
 GraphStorage allocates symbolic intermediates only after graph capture and
 reuses a buffer only if all its old users precede the new producer in the DAG.
 Public outputs and initialized constants are retained. Dump capture additionally
-retains all intermediate allocations. Finalize scratch is shared across decoder layers.
+retains all intermediate allocations. Each workspace call declares independent
+symbolic scratch; physical reuse across layers is allowed only when the tile
+dependencies prove that every previous user has completed.
 
 The driver currently binds external addresses rather than using blockrt's
 Session allocator. GraphStorage supplies those addresses without changing the
 logical tensor identities or inferring dependencies from reused addresses.
 This is a model-side allocator, not a claim of identical Session optimization.
+Native Session owners retain materialized buffers and GraphStorage. Storage is
+released only after Session cleanup confirms completion. If completion is
+unknown, GraphStorage and the symmetric heap remain quarantined until process
+restart; repeated close calls cannot release them.
+
+## Preparing dispatch binaries before inference
+
+Each worker prepares the supported layouts after loading weights and before
+accepting requests. The facades expose these APIs through `model.runtime`:
+
+```python
+runtime.prepare_forward(prefill_ids, prefill_positions, info=prefill_info)
+runtime.prepare_forward(decode_ids, decode_positions, info=decode_info)
+runtime.prepare_mtp_sequence(
+    phase_info, phase_ids, phase_positions, phase_hidden, phase_indices, 1)
+runtime.prepare_mtp_sequence(
+    step_infos[0], draft_ids, draft_positions, target_hidden, draft_indices, 8,
+    next_batch_infos=step_infos[1:])
+runtime.freeze_dispatch()
+```
+
+Preparation exports the captured TA operators, builds their bitcode with
+CMake (PR360/PR418), then links the MK dispatch with `link_options`.
+Target and MTP use the same compiler entry, including normal first execution
+when preparation is disabled. The runtime does not import test helpers.
+`export_root` optionally selects the graph artifact root; `export_options`
+accepts `"*"` defaults and per-operator compiler overrides, as in PR418.
+Successful export builds are reused within the process for identical manifests,
+architecture and device bitcode. Dispatch identity checks the selected linked
+bitcode contents, so temporary artifact paths do not force recompilation.
+Keep artifact directories available while using the runtime.
+
+Preparation captures disposable symbolic graphs and caches binaries without
+GraphStorage, symmetric execution workspaces, Sessions or KV writes. Inputs,
+batch metadata and KV pools are caller-owned; weights may be converted/bound.
+One MTP step prepares hidden-only phase; multiple steps prepare greedy sequence.
+Different layouts may share a binary, but the three dispatch programs remain
+separate. The first execution still builds its graph/storage/Session.
+
+`freeze_dispatch()` loads the host driver and prohibits further preparation or
+dispatch compilation. A missing artifact raises `DispatchNotPreparedError`
+before CMake or `triton.compile`; route unsupported layouts to a prepared variant or
+prepare them on the next startup. Graph eviction and `clear_graph_cache()` do
+not clear the binary cache or lift this restriction. Keep compilation settings
+fixed while serving.
+
+The Golden pipeline prepares/freezes by default (`--no-precompile-dispatch`
+disables it). SGLang must call these APIs for its target/MTP runtimes during
+worker startup; the pipeline flag does not configure SGLang or control its
+other components' compilation.
 
 ## Remaining acceptance
 
