@@ -149,7 +149,7 @@ def _torch_reference(x, weight, sin, cos):
     for head in range(heads):
         base = head * head_stride
         q_c = x[:, base:base + qc].float()
-        q_r = x[:, base + qc:base + head_stride]
+        q_r = x[:, base + qc:base + head_stride].to(torch.bfloat16).float()
         result[:, head, :qn] = torch.matmul(
             q_c.to(torch.bfloat16).float(), weight[head].float()).to(torch.bfloat16)
 
@@ -253,6 +253,10 @@ def test_matmul_rope_auto_npu_precision():
     device = f"npu:{DEVICE_ID}"
 
     x, weight, sin, cos, output = _tensors(device=device, random=True)
+    qc, qn, qr = weight.shape[1], weight.shape[2], sin.shape[1]
+    x[0, qc:qc + 2] = torch.tensor([257.0, 256.0], device=device)
+    sin[0, 0] = sin[0, qr // 2] = 1.0
+    cos[0, 0] = cos[0, qr // 2] = 1.0
     expected = _torch_reference(x, weight, sin, cos)
     inputs = (x, weight, sin, cos)
     inputs_before = tuple(tensor.clone() for tensor in inputs)
@@ -275,6 +279,8 @@ def test_matmul_rope_auto_npu_precision():
         _print_cube_diagnostics(output, expected, weight.shape[2], resolved)
         torch.testing.assert_close(
             output, expected, atol=2e-2, rtol=2e-2)
+        assert output[0, 0, qn].item() == 0.0
+        assert output[0, 0, qn + 1].item() == 512.0
         for actual, before in zip(inputs, inputs_before):
             torch.testing.assert_close(actual, before, atol=0, rtol=0)
     finally:
