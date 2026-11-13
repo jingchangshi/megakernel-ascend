@@ -12,16 +12,22 @@ reference sources, runtime artifacts and checkpoint shards are read only.
 Golden and TD use the same runtime; no installer or runtime replacement is
 performed by this pipeline.
 Omitting --model-path creates one seeded random checkpoint for both loaders.
-Decode replays Golden token inputs. MTP fills separate caches through the
-hidden-only phase, then tests one-row recurrence with identical saved Golden
-token/hidden inputs. One-step MTP compares hidden/positions, not draft tokens.
+Decode replays Golden token inputs. When MTP is enabled, each target forward
+is followed by a hidden-only MTP phase and one-row recurrence, using saved
+Golden token/hidden inputs. Weights are loaded before capture; target and MTP
+keep separate KV caches and replay their own graphs/Sessions between rounds.
+This checks model calls, not SGLang's draft acceptance/rejection policy.
+One-step MTP compares hidden/positions, not draft tokens.
+TD dispatch binaries are prepared from the saved request layouts before the
+first forward, without allocating graph storage or creating Sessions. Use
+--no-precompile-dispatch to disable this startup preparation.
 """
 
 import argparse
+import copy
 from collections import deque
 from dataclasses import asdict, fields, is_dataclass, replace
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -31,13 +37,14 @@ import signal
 import socket
 import subprocess
 import shutil
+import struct
 import sys
 import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[5]
 TESTS = Path(__file__).resolve().parent
-FORMAT = "glm52-golden-pipeline-v2"
+FORMAT = "glm52-golden-pipeline-v3"
 
 # Direct file execution is the supported entry point.  The old shell wrapper
 # used to inject this path into PYTHONPATH; keep that behavior in Python so
@@ -105,10 +112,14 @@ def _parser():
     parser.add_argument("--capacity", type=int, default=4096)
     parser.add_argument("--decode-steps", type=int, default=0)
     parser.add_argument(
+        "--precompile-dispatch", action=argparse.BooleanOptionalAction, default=True,
+        help="precompile TD dispatch binaries before inference (default: enabled); no graph storage or Sessions",
+    )
+    parser.add_argument(
         "--mtp-steps",
         type=int,
         default=0,
-        help="hidden-only prefix phase followed by recurrence; 1 step has no sampled tokens",
+        help="MTP phase and recurrence after each target forward; 1 step has no sampled tokens",
     )
     parser.add_argument("--rope-tables", type=Path, help="BF16 .pt dictionary: sin, cos, index_rope")
     parser.add_argument("--op-backends", help="JSON TD operator routing overrides; does not change Golden")
@@ -129,7 +140,7 @@ def _parser():
         "--launch-timeout",
         type=float,
         default=20,
-        help="TD only: seconds from regs.size() to launch OK (default: 20); 0 disables this watchdog",
+        help="TD only: seconds from regs.size() to device completion (default: 20); 0 disables this watchdog",
     )
     parser.add_argument("--force-golden", action="store_true")
     parser.add_argument(
@@ -140,6 +151,7 @@ def _parser():
     parser.add_argument("--case-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--result-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--reference-case", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--mtp-model-path", type=Path, help=argparse.SUPPRESS)
     return parser
 
 
@@ -158,7 +170,7 @@ def _validate(args, checkpoint):
         raise ValueError("consecutive local devices must fit within device 0..7")
     if args.tokens < 1 or min(args.decode_steps, args.mtp_steps) < 0:
         raise ValueError("tokens must be positive; decode/MTP steps must be nonnegative")
-    if args.capacity < args.tokens + max(args.decode_steps, args.mtp_steps):
+    if args.capacity < args.tokens + args.decode_steps + args.mtp_steps:
         raise ValueError("--capacity is too small for prefill and appended decode/MTP tokens")
     if args.mtp_steps and int(checkpoint.get("num_nextn_predict_layers", 0)) < 1:
         raise ValueError("checkpoint has no MTP layers")
@@ -333,6 +345,13 @@ def _prepare_request(args, checkpoint, state, directory):
     )
 
 
+def _mtp_names(step):
+    prefix = "" if step == 0 else f"decode_{step - 1}."
+    phase = "mtp_prefill" if step == 0 else "mtp_decode"
+    request = "mtp_request.pt" if step == 0 else f"decode_{step - 1}_mtp_request.pt"
+    return prefix, phase, request
+
+
 def _valid_cache(directory, key, size):
     try:
         completion = json.loads((directory / "complete.json").read_text(encoding="utf-8"))
@@ -349,13 +368,18 @@ def _valid_cache(directory, key, size):
         for step in range(state["conditions"]["decode_steps"]):
             required.update((f"decode_{step}.logits", f"decode_{step}.final_hidden"))
         if state["conditions"]["mtp_steps"]:
-            required.update(("mtp_prefill_hidden", "mtp_final_hidden", "mtp_final_positions"))
-            if state["conditions"]["mtp_steps"] > 1:
-                required.add("mtp_tokens")
+            for step in range(state["conditions"]["decode_steps"] + 1):
+                prefix, phase, _ = _mtp_names(step)
+                required.update((prefix + phase + "_hidden", prefix + "mtp_final_hidden",
+                                 prefix + "mtp_final_positions"))
+                if state["conditions"]["mtp_steps"] > 1:
+                    required.add(prefix + "mtp_tokens")
         for rank in range(size):
             root = directory / f"rank_{rank}"
             manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
             if manifest["key"] != key or manifest["rank"] != rank:
+                return False
+            if _hash(root / "lifecycle.json") != manifest["lifecycle"]:
                 return False
             if not required <= set(manifest["outputs"]):
                 return False
@@ -370,7 +394,8 @@ def _valid_cache(directory, key, size):
             request_names = {f"decode_{step}_request.pt"
                              for step in range(state["conditions"]["decode_steps"])}
             if state["conditions"]["mtp_steps"]:
-                request_names.add("mtp_request.pt")
+                request_names.update(_mtp_names(step)[2]
+                                     for step in range(state["conditions"]["decode_steps"] + 1))
             if request_names != set(manifest.get("requests", {})):
                 return False
         return True
@@ -441,7 +466,9 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0):
                         # Native stdout from torchrun may have no rank prefix,
                         # or several messages may share a line. Each completed
                         # launch retires only one pending launch in that stream.
-                        for event in re.finditer(r"regs\.size\(\)\s*=\s*\d+|launch OK", line):
+                        for event in re.finditer(
+                            r"regs\.size\(\)\s*=\s*\d+|launch OK|\[TD_LAUNCH_COMPLETE\]", line
+                        ):
                             if event[0].startswith("regs"):
                                 pending_launches.setdefault(key, deque()).append(time.monotonic())
                             elif key in pending_launches:
@@ -556,6 +583,11 @@ def _worker_command(args, kind, case, result, reference=None):
         command += ["--reference-case", str(reference)]
     if args.op_backends:
         command += ["--op-backends", args.op_backends]
+    if args.mtp_model_path is not None:
+        command += ["--mtp-model-path", str(args.mtp_model_path)]
+    if kind == "td":
+        command += ["--precompile-dispatch" if args.precompile_dispatch
+                    else "--no-precompile-dispatch"]
     return command
 
 
@@ -678,6 +710,73 @@ def _mtp_request(ids, positions, hidden, logits):
     )
 
 
+def _mtp_graph(kind, runner, hidden):
+    """Locate the graph that returned these outputs, including cache hits."""
+    if kind == "td":
+        return runner.last_builder
+    native = runner._mtp_graph_runner
+    for key, output in native._outputs.items():
+        if (key in native.graph_cache._cache
+                and output.final_hidden_states.data_ptr() == hidden.data_ptr()):
+            return native.graph_cache._cache[key]
+    raise RuntimeError("MTP output has no matching live Golden graph")
+
+
+def _normalization_boundaries(kind, graph):
+    """Read each captured norm's live inputs/outputs without adding DAG nodes."""
+    if kind == "blockrt":
+        nodes = ((node.op_name, node.inputs, node.outputs) for node in graph._nodes)
+        resolve = lambda value: value
+    else:
+        nodes = ((node.op_type, *node.io_tensors) for node in graph._graph._nodes)
+        resolve = graph.resolve
+    result, index = {}, 0
+    for name, inputs, outputs in nodes:
+        if not name.endswith("rms_norm"):
+            continue
+        for role, values in (("input", inputs), ("output", outputs)):
+            for slot, value in enumerate(values):
+                result[f"normalization.{index}.{role}_{slot}"] = resolve(value)
+        index += 1
+    return result
+
+
+def _mtp_attention_boundaries(kind, runner, graph):
+    """Inspect every recurrent attention use, including its exact metadata.
+
+    Layer diagnostics point to the last invocation of a reused MTP layer.
+    Dump captures keep all intermediates alive, so read each captured node
+    to expose the earlier steps without adding computations to either graph.
+    """
+    if kind == "blockrt":
+        nodes = ((node.op_name, node.inputs, node.outputs)
+                 for node in graph._nodes)
+        resolve = lambda value: value
+    else:
+        builder = graph
+        nodes = ((node.op_type, *node.io_tensors)
+                 for node in builder._graph._nodes)
+        resolve = builder.resolve
+    result = {}
+    step = 0
+    for name, inputs, outputs in nodes:
+        if not name.endswith("kv_quant_sparse_flash_attention"):
+            continue
+        prefix = f"mtp_attention.step_{step}."
+        for label, index in (("query", 0), ("indices", 3), ("block_table", 4),
+                             ("query_lengths", 5), ("kv_lengths", 6)):
+            value = resolve(inputs[index])
+            if label == "query":
+                value = value.reshape(-1, *value.shape[-2:])
+            elif label == "indices":
+                value = value.reshape(-1, value.shape[-1])
+            result[prefix + label] = value
+        value = resolve(outputs[0])
+        result[prefix + "latent"] = value.reshape(-1, *value.shape[-2:])
+        step += 1
+    return result
+
+
 def _mtp_boundaries(kind, runner, bridge, args, count):
     """Read live Dump-build boundaries; never substitute TD data into Golden."""
     start = int(args.num_hidden_layers)
@@ -705,27 +804,104 @@ def _mtp_boundaries(kind, runner, bridge, args, count):
     return result
 
 
+def _batch_key(ids, info):
+    batch = int(getattr(info, "batch_size", None) or 1)
+    count = int(ids.shape[0])
+    return (batch, count // batch, int(info.num_blocks or 0),
+            int(info.mask_type or 0), count)
+
+
 class _ReplayInputs:
     """Caller-owned inputs for address-bound Golden and TD graph replays."""
 
+    _CACHE_BINDING_FIELDS = frozenset((
+        "k_cache", "v_cache", "index_k_buffer", "index_k_scale_buffer",
+    ))
+
     def __init__(self):
         self.buffers = {}
+        self.mtp_layouts = {}
+        self.binding_layouts = {}
 
-    def prepare(self, ids, positions, info):
-        batch = int(getattr(info, "batch_size", None) or 1)
-        count = int(ids.shape[0])
-        key = (batch, count // batch, int(info.num_blocks or 0),
-               int(info.mask_type or 0), count)
+    def prepare(self, ids, positions, info, *, invalidate=None):
+        key = _batch_key(ids, info)
+        # Only persistent KV/index pool addresses belong to the binding
+        # signature.  kv_seq_len, slot_mapping and RoPE metadata change on
+        # every decode step and must be copied into the captured buffers.
+        binding = tuple(
+            (name, self._cache_binding_layout(getattr(info, name, None)))
+            for name in self._CACHE_BINDING_FIELDS
+        )
+        if key in self.buffers and self.binding_layouts.get(key) != binding:
+            # KV/index caches are persistent graph bindings. Replaying a graph
+            # after the pool changed would write into the old pool, so retire
+            # the caller buffers before allowing the model to recapture it.
+            if invalidate is not None:
+                invalidate()
+            self.buffers.pop(key, None)
+            self.binding_layouts.pop(key, None)
         if key in self.buffers:
             fixed_ids, fixed_positions, fixed_info = self.buffers[key]
             ids = self._update(fixed_ids, ids)
             positions = self._update(fixed_positions, positions)
-            info = replace(fixed_info, **{
-                field.name: self._update(getattr(fixed_info, field.name), getattr(info, field.name))
-                for field in fields(info)
-            })
+            info = self._update(fixed_info, info)
         self.buffers[key] = (ids, positions, info)
+        self.binding_layouts[key] = binding
         return ids, positions, info
+
+    def prepare_mtp(self, ids, positions, hidden, infos, steps, *, invalidate=None):
+        # BlockRT's MTP capture key contains row counts and step count. Keep
+        # every external input (including recurrent metadata) stable for it.
+        key = ("mtp", ids.numel(), steps)
+        inputs = (ids, positions, hidden, tuple(infos))
+        layout = self._layout(inputs)
+        old_layout = self.mtp_layouts.get(key)
+        if old_layout is not None and old_layout != layout:
+            # A block-table layout or persistent-cache binding change needs a
+            # fresh Golden graph. Its MTP key does not encode those details,
+            # so use the public invalidation API instead of replaying stale
+            # bindings. Ordinary rounds with stable bindings reuse the graph.
+            if invalidate is not None:
+                invalidate()
+            self.buffers.pop(key, None)
+        if key in self.buffers:
+            inputs = self._update(self.buffers[key], inputs)
+        self.buffers[key], self.mtp_layouts[key] = inputs, layout
+        return inputs
+
+    @classmethod
+    def _layout(cls, value):
+        import torch
+
+        if isinstance(value, torch.Tensor):
+            return (tuple(value.shape), str(value.dtype), str(value.device), tuple(value.stride()))
+        if is_dataclass(value):
+            return tuple(
+                (field.name,
+                 cls._cache_binding_layout(getattr(value, field.name))
+                 if field.name in cls._CACHE_BINDING_FIELDS
+                 else cls._layout(getattr(value, field.name)))
+                for field in fields(value))
+        if isinstance(value, (list, tuple)):
+            return tuple(cls._layout(item) for item in value)
+        if isinstance(value, dict):
+            return tuple((name, cls._layout(item)) for name, item in sorted(value.items()))
+        return value
+
+    @classmethod
+    def _cache_binding_layout(cls, value):
+        """Describe persistent cache identity, including device addresses."""
+        import torch
+
+        if isinstance(value, torch.Tensor):
+            return ("tensor", int(value.data_ptr()), str(value.device),
+                    str(value.dtype), tuple(value.shape), tuple(value.stride()))
+        if isinstance(value, (list, tuple)):
+            return type(value)(cls._cache_binding_layout(item) for item in value)
+        if isinstance(value, dict):
+            return tuple((name, cls._cache_binding_layout(item))
+                         for name, item in sorted(value.items()))
+        return value
 
     @classmethod
     def _update(cls, target, source):
@@ -747,29 +923,290 @@ class _ReplayInputs:
             if not isinstance(target, dict) or target.keys() != source.keys():
                 raise ValueError("replay input mapping changed for the same graph cache key")
             return {key: cls._update(target[key], value) for key, value in source.items()}
+        if is_dataclass(source):
+            if type(target) is not type(source):
+                raise ValueError("replay input metadata type changed")
+            values = {}
+            for field in fields(source):
+                old = getattr(target, field.name)
+                new = getattr(source, field.name)
+                if field.name in cls._CACHE_BINDING_FIELDS:
+                    if cls._cache_binding_layout(old) != cls._cache_binding_layout(new):
+                        raise ValueError(
+                            f"persistent cache binding changed for replay field {field.name!r}")
+                    # The graph owns these addresses; only request metadata is
+                    # copied on replay.
+                    values[field.name] = old
+                else:
+                    values[field.name] = cls._update(old, new)
+            return replace(target, **values)
         return source
 
 
+class _LaunchHistory:
+    """Check graph/Session identity across switches, not just tensor values."""
+
+    def __init__(self, kind, rank, output):
+        self.kind, self.rank, self.output = kind, rank, output
+        self.events, self.invalidations = [], []
+        self.identities, self.boundaries = {}, {}
+
+    def invalidate_mtp(self):
+        self.identities = {key: value for key, value in self.identities.items() if key[0] != "mtp"}
+        self.boundaries.clear()
+        self.invalidations.append({"after_launch": len(self.events), "reason": "MTP input layout changed"})
+
+    def invalidate_target(self):
+        self.identities = {key: value for key, value in self.identities.items()
+                           if key[0] != "target"}
+        self.invalidations.append({"after_launch": len(self.events),
+                                   "reason": "target KV binding changed"})
+
+    def record(self, step, phase, key, graph):
+        event = dict(rank=self.rank, step=step, phase=phase, cache_key=key)
+        identity = (id(graph),)
+        if self.kind == "td":
+            report = graph.runtime_report()
+            # Keep compilation identity beside the phase/Session identity.
+            # Cache-hit flags describe this graph's initial preparation;
+            # cache_reused below distinguishes later Session replays.
+            event["compilation"] = graph.compilation_report()
+            event.update({name: report[name] for name in (
+                "graph_id", "aic_context", "aic_stream", "host_staging",
+                "context_uploads", "callback_uploads", "device_graphs",
+            )})
+            identity += tuple(event[name] for name in (
+                "graph_id", "aic_context", "aic_stream", "host_staging",
+                "context_uploads", "callback_uploads",
+            ))
+        previous = self.identities.get(key)
+        if previous is not None and previous != identity:
+            raise AssertionError(f"{self.kind} {phase}: cached graph/Session changed for {key}")
+        event["cache_reused"] = previous is not None
+        self.identities[key] = identity
+        self.events.append(event)
+        self.save()
+        label = "TD_LAUNCH_COMPLETE" if self.kind == "td" else "GOLDEN_LAUNCH_COMPLETE"
+        print(f"[{label}] " + json.dumps(event, sort_keys=True), flush=True)
+
+    def finish(self, conditions):
+        expected = []
+        for step in range(conditions["decode_steps"] + 1):
+            expected.append((step, "prefill" if step == 0 else "decode"))
+            if conditions["mtp_steps"]:
+                expected.extend(((step, _mtp_names(step)[1]), (step, "mtp_sequence")))
+        if [(event["step"], event["phase"]) for event in self.events] != expected:
+            raise AssertionError("target/MTP calls did not follow the interleaved public API order")
+        self.save()
+
+    def save(self):
+        _json(self.output / "lifecycle.json", dict(
+            kind=self.kind, rank=self.rank, launches=self.events, invalidations=self.invalidations))
+
+
 def _mtp_weight_loader(kind):
-    """Require a public MTP contract, without replacing loader internals."""
+    """Return the implementation's public checkpoint loader."""
     if kind == "blockrt":
         from blockrt.models.glm_5_2.weight_loader import load_glm5_2_weights
     else:
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.weight_loader import load_glm5_2_weights
-    if "include_mtp" not in inspect.signature(load_glm5_2_weights).parameters:
-        raise NotImplementedError(
-            "Golden's public checkpoint loader has no include_mtp interface; "
-            "MTP acceptance requires a public MTP weight-loading entry point. "
-            "The pipeline no longer replaces WeightLoader or remaps layers."
-        )
     return load_glm5_2_weights
 
 
+def _prepare_mtp_checkpoint(checkpoint, config, destination):
+    """Copy only NextN bytes, renumbered for the existing public loaders.
+
+    Both loaders select a prefix of layers. A small standalone checkpoint
+    lets them apply their own TP/layout transforms without reading target
+    layers again. Payload bytes are copied verbatim, without dtype conversion
+    or CPU tensor materialization; all ranks share this read-only fixture.
+    """
+    start = int(config["num_hidden_layers"])
+    count = int(config["num_nextn_predict_layers"])
+    index_path = checkpoint / "model.safetensors.index.json"
+    if index_path.is_file():
+        shards = sorted(set(json.loads(index_path.read_text(encoding="utf-8"))["weight_map"].values()))
+    else:
+        shards = sorted(path.name for path in checkpoint.glob("*.safetensors"))
+    selected = []
+    for name in shards:
+        path = checkpoint / name
+        with path.open("rb") as source:
+            header_size = struct.unpack("<Q", source.read(8))[0]
+            header = json.loads(source.read(header_size))
+        tensors = {}
+        for key, metadata in header.items():
+            if key.startswith("model.layers."):
+                _, _, layer, suffix = key.split(".", 3)
+                if start <= int(layer) < start + count:
+                    tensors[f"model.layers.{int(layer) - start}.{suffix}"] = metadata
+            elif key.startswith("lm_head."):
+                tensors[key] = metadata
+        if tensors:
+            selected.append((path, 8 + header_size, tensors))
+    keys = {key for _, _, tensors in selected for key in tensors}
+    for layer in range(count):
+        if not any(key.startswith(f"model.layers.{layer}.") for key in keys):
+            raise ValueError(f"checkpoint has no NextN weights for layer {start + layer}")
+    has_shared_head = any(key.startswith("model.layers.0.shared_head.head.") for key in keys)
+    destination.mkdir(parents=True, exist_ok=False)
+    weight_map, total_size = {}, 0
+    for path, data_start, tensors in selected:
+        if has_shared_head:
+            tensors = {key: value for key, value in tensors.items() if not key.startswith("lm_head.")}
+        if not tensors:
+            continue
+        header, offset = {}, 0
+        for key, metadata in tensors.items():
+            begin, end = metadata["data_offsets"]
+            header[key] = {**metadata, "data_offsets": [offset, offset + end - begin]}
+            offset += end - begin
+            weight_map[key] = path.name
+        encoded = json.dumps(header, separators=(",", ":")).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        with path.open("rb") as source, (destination / path.name).open("wb") as output:
+            output.write(struct.pack("<Q", len(encoded)))
+            output.write(encoded)
+            for metadata in tensors.values():
+                begin, end = metadata["data_offsets"]
+                source.seek(data_start + begin)
+                remaining = end - begin
+                while remaining:
+                    block = source.read(min(8 << 20, remaining))
+                    if not block:
+                        raise EOFError(f"truncated checkpoint tensor in {path}")
+                    output.write(block)
+                    remaining -= len(block)
+        total_size += offset
+    _json(destination / "model.safetensors.index.json",
+          {"metadata": {"total_size": total_size}, "weight_map": weight_map})
+    _json(destination / "config.json", {**config, "num_hidden_layers": count,
+                                       "num_nextn_predict_layers": 0, "first_k_dense_replace": 0})
+    print(f"[MTP_WEIGHTS] NextN-only checkpoint: layers={start}:{start + count} "
+          f"tensors={len(weight_map)} bytes={total_size}", flush=True)
+
+
 def _mtp_weights(kind, args, checkpoint, device):
-    return _mtp_weight_loader(kind)(
-        str(checkpoint), args, device=device, tp_size=args.tp_size,
-        tp_rank=args.tp_rank, include_mtp=True,
-    )
+    loader = _mtp_weight_loader(kind)
+    common = dict(device=device, tp_size=args.tp_size, tp_rank=args.tp_rank)
+    local_args = copy.copy(args)
+    local_args.num_hidden_layers = int(args.num_nextn_predict_layers)
+    local_args.num_nextn_predict_layers = 0
+    local_args.first_k_dense_replace = 0
+    weights = loader(str(checkpoint), local_args, **common)
+    weights = {
+        (f"model.layers.{int(args.num_hidden_layers) + int(name.split('.')[2])}."
+         + name.split(".", 3)[3] if name.startswith("model.layers.") else name): value
+        for name, value in weights.items()
+    }
+    mtp_head = f"model.layers.{int(args.num_hidden_layers)}.shared_head.head."
+    if any(name.startswith(mtp_head) for name in weights):
+        # Both names map to the same MTP parameter. Keep the NextN shared head
+        # and supply the rank-local slice expected by the public facade.
+        weights = {name: value for name, value in weights.items() if not name.startswith("lm_head.")}
+        for name, value in tuple(weights.items()):
+            if kind != "blockrt" or not name.startswith(mtp_head) or not hasattr(value, "shape"):
+                continue
+            if value.ndim == 0 or int(value.shape[0]) % int(args.tp_size):
+                raise ValueError(f"MTP head is not TP-shardable: {name} shape={tuple(value.shape)}")
+            part = int(value.shape[0]) // int(args.tp_size)
+            weights[name] = value.narrow(0, int(args.tp_rank) * part, part).contiguous()
+    return weights
+
+
+def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
+                   request, rope, device, bridge, output, outputs, replay, history):
+    """Exercise BlockRT's public phase/sequence ABI as a temporary caller.
+
+    Commit the current target rows to NextN before drafting. The next target
+    call uses Golden's target token, irrespective of these proposals; KV
+    lengths hide the previous speculative suffix until it is overwritten.
+    """
+    import torch
+
+    prefix, phase_name, _ = _mtp_names(step)
+    retain_storage = conditions["scope"] == "boundaries"
+    fixture = {name: value.to(device).contiguous() for name, value in request.items()}
+
+    def invalidate():
+        runner.clear_graph_cache()
+        history.invalidate_mtp()
+
+    def prepare(ids, positions, hidden, infos, steps):
+        fixed = replay.prepare_mtp(
+            ids, positions, hidden, infos, steps,
+            invalidate=invalidate if kind == "blockrt" else None)
+        ids, positions, hidden, infos = fixed
+        key = ("mtp", ids.numel(), steps,
+               tuple(_batch_key(info.index_rope_positions, info) for info in infos))
+        return ids, positions, hidden, infos, key
+
+    def snapshot(values):
+        outputs.update({prefix + name: value.detach().cpu().clone()
+                        for name, value in values.items()})
+
+    def boundaries(stage, key, graph, count, info):
+        if not retain_storage:
+            return
+        # Golden layer diagnostics describe the last capture. Save tensor
+        # views per graph so replay reads this graph's live storage instead.
+        boundary_key = (key, id(graph))
+        if boundary_key not in history.boundaries:
+            history.boundaries[boundary_key] = _mtp_boundaries(
+                kind, runner, bridge, mtp_args, count)
+        snapshot({stage + "." + name: value
+                  for name, value in history.boundaries[boundary_key].items()})
+        snapshot({stage + "." + name: value
+                  for name, value in _normalization_boundaries(kind, graph).items()})
+        for offset in range(int(mtp_args.num_nextn_predict_layers)):
+            layer = int(mtp_args.num_hidden_layers) + offset
+            snapshot({f"{stage}.model.layers.{layer}.kv_cache_bytes":
+                      info.k_cache[layer].view(torch.uint8)})
+
+    info = _step_info(cache_info, rope, fixture["prefill_positions"], device)
+    ids, positions, hidden, infos, key = prepare(
+        fixture["prefill_ids"], fixture["prefill_positions"], fixture["prefill_hidden"], (info,), 1)
+    options = ({"dump_dir": output / f"{prefix}{phase_name}_graphs"}
+               if kind == "td" and retain_storage else {})
+    print(f"[MTP_PHASE] kind={kind} rank={rank} round={step} rows={ids.numel()}", flush=True)
+    with torch.no_grad():
+        phase = runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **options)
+    torch.npu.synchronize()
+    graph = _mtp_graph(kind, runner, phase.hidden_states)
+    history.record(step, phase_name, key, graph)
+    snapshot({phase_name + "_hidden": phase.hidden_states})
+    boundaries(phase_name, key, graph, ids.numel(), infos[0])
+
+    infos = tuple(_step_info(cache_info, rope, fixture["positions"] + index, device)
+                  for index in range(conditions["mtp_steps"]))
+    ids, positions, hidden, infos, key = prepare(
+        fixture["input_ids"], fixture["positions"], fixture["previous_hidden_states"],
+        infos, conditions["mtp_steps"])
+    options = ({"dump_dir": output / f"{prefix}mtp_sequence_graphs"}
+               if kind == "td" and retain_storage else {})
+    print(f"[MTP_SEQUENCE] kind={kind} rank={rank} round={step} "
+          f"rows={ids.numel()} steps={conditions['mtp_steps']}", flush=True)
+    with torch.no_grad():
+        draft = runner.forward_mtp_sequence(
+            "mtp_decode", infos[0], ids, positions, hidden, conditions["mtp_steps"],
+            next_batch_infos=infos[1:], **options)
+    torch.npu.synchronize()
+    graph = _mtp_graph(kind, runner, draft.final_hidden_states)
+    history.record(step, "mtp_sequence", key, graph)
+    snapshot(dict(mtp_final_hidden=draft.final_hidden_states,
+                  mtp_final_positions=draft.final_positions))
+    # The one-step API returns unwritten token placeholders, not samples.
+    if conditions["mtp_steps"] > 1:
+        snapshot({"mtp_tokens": draft.token_ids})
+    if draft.first_topk_indices is not None:
+        snapshot({"mtp_first_topk": draft.first_topk_indices.reshape(1, 1, -1)})
+    if draft.step_logits is not None:
+        snapshot({f"mtp_logits_{index}": value for index, value in enumerate(draft.step_logits)})
+    boundaries("mtp_sequence", key, graph, ids.numel(), infos[0])
+    if retain_storage:
+        snapshot({"mtp_sequence.attention." + name: getattr(infos[0], name)
+                  for name in ("q_seq_len", "kv_seq_len", "block_tables")})
+        snapshot(_mtp_attention_boundaries(kind, runner, graph))
 
 
 def _save_outputs(root, key, rank, outputs, requests):
@@ -790,8 +1227,62 @@ def _save_outputs(root, key, rank, outputs, requests):
         "rank": rank,
         "outputs": metadata,
         "requests": {name: _hash(root / name) for name in requests},
+        "lifecycle": _hash(root / "lifecycle.json"),
     }
     _json(root / "manifest.json", manifest)
+
+def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions,
+                             info, mtp_info, rope, device):
+    """Compile each request layout without running target or NextN graphs.
+
+    Golden has already saved all inputs. Reading them here does not advance
+    either model's KV state or populate the execution/replay graph caches.
+    """
+    import torch
+
+    seen, reports = set(), []
+
+    def prepare(label, signature, build):
+        if signature in seen:
+            return
+        print(f"[TD_PRECOMPILE_BEGIN] rank={rank} kind={label}", flush=True)
+        report = build()
+        seen.add(signature)
+        reports.append(dict(kind=label, **report))
+        print("[TD_PRECOMPILE_DONE] " + json.dumps(dict(rank=rank, kind=label, **report)), flush=True)
+
+    rank_root = reference / f"rank_{rank}"
+    for step in range(conditions["decode_steps"] + 1):
+        if step:
+            request = torch.load(rank_root / f"decode_{step - 1}_request.pt",
+                                 map_location="cpu", weights_only=True)
+            ids, positions = (request[name].to(device) for name in ("input_ids", "positions"))
+            info = _step_info(info, rope, positions, device)
+        prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info)),
+                lambda: model.prepare_forward(ids, positions, info=info))
+        if not conditions["mtp_steps"]:
+            continue
+        _, _, name = _mtp_names(step)
+        request = torch.load(rank_root / name, map_location="cpu", weights_only=True)
+        for label, steps, names in (
+            ("mtp_phase", 1, ("prefill_ids", "prefill_positions", "prefill_hidden")),
+            ("mtp_sequence", conditions["mtp_steps"], ("input_ids", "positions", "previous_hidden_states")),
+        ):
+            mtp_ids, mtp_positions, hidden = (request[name].to(device) for name in names)
+            infos = tuple(_step_info(mtp_info, rope, mtp_positions + index, device)
+                          for index in range(steps))
+            signature = ("mtp", steps, str(mtp_ids.dtype), str(mtp_positions.dtype),
+                         tuple(_batch_key(i.index_rope_positions, i) for i in infos))
+
+            def build():
+                indices = torch.arange(mtp_ids.numel(), dtype=torch.int64, device=device)
+                return model.prepare_mtp_sequence(
+                    infos[0], mtp_ids, mtp_positions, hidden, indices, steps,
+                    next_batch_infos=infos[1:])
+
+            prepare(label, signature, build)
+    return reports
+
 
 def _worker(args):
     source = args.runtime_home if args.worker == "blockrt" else ROOT
@@ -875,58 +1366,11 @@ def _worker(args):
         config = _model_dict(model_args)
         info, ids, positions = bridge._batch(config, batch_request, ForwardBatchInfo, device)
         outputs, requests = {}, []
-        replay_inputs = _ReplayInputs()
-        mtp_request = None
-        for step in range(conditions["decode_steps"] + 1):
-            prefix = "" if step == 0 else f"decode_{step - 1}."
-            if step:
-                if kind == "blockrt":
-                    ids = logits[-1:].argmax(dim=-1).to(torch.int32)
-                    positions = torch.tensor([len(conditions["tokens"]) + step - 1], dtype=torch.int64, device=device)
-                else:
-                    saved = torch.load(
-                        args.reference_case / f"rank_{rank}/decode_{step - 1}_request.pt",
-                        map_location="cpu",
-                        weights_only=True,
-                    )
-                    ids, positions = saved["input_ids"].to(device), saved["positions"].to(device)
-                info = _step_info(info, device_rope, positions, device)
-                name = f"decode_{step - 1}_request.pt"
-                torch.save({"input_ids": ids.cpu(), "positions": positions.cpu()}, output / name)
-                requests.append(name)
-            ids, positions, info = replay_inputs.prepare(ids, positions, info)
-            print(f"[FORWARD] kind={kind} rank={rank}/{size} phase={prefix or 'prefill'}", flush=True)
-            retain_storage = conditions["scope"] == "boundaries"
-            graph_dump = output / f"{prefix or 'prefill'}graphs" if retain_storage else None
-            with torch.no_grad():
-                logits = (
-                    model.forward(info, ids, positions, None, None)
-                    if kind == "blockrt"
-                    else model.forward(ids, positions, info=info, dump_dir=graph_dump)
-                )
-            torch.npu.synchronize()
-            hidden = model.last_hidden_states if kind == "blockrt" else model.last_outputs["final_hidden"]
-            outputs[prefix + "logits"], outputs[prefix + "final_hidden"] = logits.detach().cpu(), hidden.detach().cpu()
-            if not step:
-                if conditions["mtp_steps"]:
-                    if kind == "blockrt":
-                        mtp_request = _mtp_request(ids, positions, hidden, logits)
-                    else:
-                        mtp_request = torch.load(
-                            args.reference_case / f"rank_{rank}/mtp_request.pt",
-                            map_location="cpu", weights_only=True)
-                    torch.save(mtp_request, output / "mtp_request.pt")
-                    requests.append("mtp_request.pt")
-            if conditions["scope"] == "boundaries":
-                boundaries = (
-                    bridge._semantic_tensors(model, {**config, "_tokens": ids.numel()})
-                    if kind == "blockrt"
-                    else model.last_outputs
-                )
-                outputs.update({prefix + name: value.detach().cpu() for name, value in boundaries.items()})
         if conditions["mtp_steps"]:
             mtp_args = _model_args(kind, checkpoint, conditions["checkpoint_layers"], size, rank)
-            mtp_weights = _mtp_weights(kind, mtp_args, args.model_path, device)
+            if args.mtp_model_path is None:
+                raise ValueError("MTP worker requires the NextN-only checkpoint prepared by its parent")
+            mtp_weights = _mtp_weights(kind, mtp_args, args.mtp_model_path, device)
             mtp_config = _model_dict(mtp_args)
             # Allocate only NextN caches; prepend empty slots for original
             # checkpoint layer indices, never reuse target-model cache storage.
@@ -948,67 +1392,82 @@ def _worker(args):
                 # allocator; use full checkpoint indices only for MTP capture.
                 draft_runner = model
                 model.mtp_load_weights(mtp_weights, model_args=mtp_args)
-            fixture = {name: value.to(device).contiguous() for name, value in mtp_request.items()}
-            first = _step_info(first, device_rope, fixture["prefill_positions"], device)
-            print(f"[MTP_PHASE] kind={kind} rank={rank} rows={fixture['prefill_ids'].numel()}", flush=True)
-            phase_options = ({"dump_dir": output / "mtp_prefill_graphs"}
-                             if kind == "td" and retain_storage else {})
+        if kind == "td" and args.precompile_dispatch:
             with torch.no_grad():
-                phase = draft_runner.forward_mtp_phase(
-                    "mtp_prefill", first, fixture["prefill_ids"],
-                    fixture["prefill_positions"], fixture["prefill_hidden"], **phase_options)
-            torch.npu.synchronize()
-            # A following graph may reuse temporaries: snapshot phase output
-            # before launching the recurrent graph.
-            outputs["mtp_prefill_hidden"] = phase.hidden_states.detach().cpu()
-            if retain_storage:
-                for offset in range(int(mtp_args.num_nextn_predict_layers)):
-                    layer = int(mtp_args.num_hidden_layers) + offset
-                    outputs[f"mtp_prefill.model.layers.{layer}.kv_cache_bytes"] = (
-                        first.k_cache[layer].view(torch.uint8).detach().cpu().clone())
-                outputs.update({"mtp_prefill." + name: value.detach().cpu()
-                                for name, value in _mtp_boundaries(
-                                    kind, draft_runner, bridge, mtp_args,
-                                    fixture["prefill_ids"].numel()).items()})
-            first_decode = _step_info(first, device_rope, fixture["positions"], device)
-            later = tuple(
-                _step_info(first, device_rope, fixture["positions"] + step, device)
-                for step in range(1, conditions["mtp_steps"])
-            )
-            print(f"[MTP_SEQUENCE] kind={kind} rank={rank} rows=1 steps={conditions['mtp_steps']}", flush=True)
-            sequence_options = ({"dump_dir": output / "mtp_sequence_graphs"}
-                                if kind == "td" and retain_storage else {})
+                reports = _precompile_td_dispatches(
+                    model, conditions, args.reference_case, rank, ids, positions,
+                    info, first if conditions["mtp_steps"] else None, device_rope, device)
+            model.freeze_dispatch()
+            _json(output / "precompile.json", reports)
+            print(f"[TD_PRECOMPILE_READY] rank={rank} layouts={len(reports)} frozen=true", flush=True)
+        replay_inputs = _ReplayInputs()
+        mtp_replay = _ReplayInputs()
+        history = _LaunchHistory(kind, rank, output)
+
+        def invalidate_target():
+            if kind == "blockrt":
+                model.clear_graph_cache()
+            history.invalidate_target()
+
+        for step in range(conditions["decode_steps"] + 1):
+            prefix = "" if step == 0 else f"decode_{step - 1}."
+            if step:
+                if kind == "blockrt":
+                    ids = logits[-1:].argmax(dim=-1).to(torch.int32)
+                    positions = torch.tensor([len(conditions["tokens"]) + step - 1], dtype=torch.int64, device=device)
+                else:
+                    saved = torch.load(
+                        args.reference_case / f"rank_{rank}/decode_{step - 1}_request.pt",
+                        map_location="cpu",
+                        weights_only=True,
+                    )
+                    ids, positions = saved["input_ids"].to(device), saved["positions"].to(device)
+                info = _step_info(info, device_rope, positions, device)
+                name = f"decode_{step - 1}_request.pt"
+                torch.save({"input_ids": ids.cpu(), "positions": positions.cpu()}, output / name)
+                requests.append(name)
+            ids, positions, info = replay_inputs.prepare(
+                ids, positions, info,
+                invalidate=invalidate_target if kind == "blockrt" else None)
+            print(f"[FORWARD] kind={kind} rank={rank}/{size} phase={prefix or 'prefill'}", flush=True)
+            retain_storage = conditions["scope"] == "boundaries"
+            graph_dump = output / f"{prefix or 'prefill'}graphs" if retain_storage else None
             with torch.no_grad():
-                draft = draft_runner.forward_mtp_sequence(
-                    "mtp_decode", first_decode, fixture["input_ids"], fixture["positions"],
-                    fixture["previous_hidden_states"], conditions["mtp_steps"],
-                    next_batch_infos=later, **sequence_options)
+                logits = (
+                    model.forward(info, ids, positions, None, None)
+                    if kind == "blockrt"
+                    else model.forward(ids, positions, info=info, dump_dir=graph_dump)
+                )
             torch.npu.synchronize()
-            if retain_storage:
-                for offset in range(int(mtp_args.num_nextn_predict_layers)):
-                    layer = int(mtp_args.num_hidden_layers) + offset
-                    outputs[f"mtp_sequence.model.layers.{layer}.kv_cache_bytes"] = (
-                        first.k_cache[layer].view(torch.uint8).detach().cpu().clone())
-                outputs["mtp_sequence.attention.q_seq_len"] = first_decode.q_seq_len.detach().cpu().clone()
-                outputs["mtp_sequence.attention.kv_seq_len"] = first_decode.kv_seq_len.detach().cpu().clone()
-                outputs["mtp_sequence.attention.block_tables"] = first_decode.block_tables.detach().cpu().clone()
-            if retain_storage:
-                outputs.update({"mtp_sequence." + name: value.detach().cpu()
-                                for name, value in _mtp_boundaries(
-                                    kind, draft_runner, bridge, mtp_args, 1).items()})
-            outputs.update(
-                mtp_final_hidden=draft.final_hidden_states,
-                mtp_final_positions=draft.final_positions,
-            )
-            # BlockRT's one-step API is hidden-only; token_ids is an unwritten
-            # placeholder, so treating it as a numerical output is invalid.
-            if conditions["mtp_steps"] > 1:
-                outputs["mtp_tokens"] = draft.token_ids
-            if draft.first_topk_indices is not None:
-                outputs["mtp_first_topk"] = draft.first_topk_indices.reshape(1, 1, -1)
-            if draft.step_logits is not None:
-                outputs.update({f"mtp_logits_{step}": value
-                                for step, value in enumerate(draft.step_logits)})
+            history.record(step, "prefill" if step == 0 else "decode",
+                           ("target", _batch_key(ids, info)),
+                           model.last_builder if kind == "td" else model._last_graph)
+            hidden = model.last_hidden_states if kind == "blockrt" else model.last_outputs["final_hidden"]
+            outputs[prefix + "logits"] = logits.detach().cpu().clone()
+            outputs[prefix + "final_hidden"] = hidden.detach().cpu().clone()
+            if conditions["scope"] == "boundaries":
+                boundaries = (
+                    bridge._semantic_tensors(model, {**config, "_tokens": ids.numel()})
+                    if kind == "blockrt"
+                    else model.last_outputs
+                )
+                outputs.update({prefix + name: value.detach().cpu().clone() for name, value in boundaries.items()})
+                graph = model.last_builder if kind == "td" else model._last_graph
+                outputs.update({prefix + name: value.detach().cpu().clone()
+                                for name, value in _normalization_boundaries(kind, graph).items()})
+            if conditions["mtp_steps"]:
+                _, _, request_name = _mtp_names(step)
+                mtp_request = (_mtp_request(ids, positions, hidden, logits)
+                               if kind == "blockrt" else torch.load(
+                                   args.reference_case / f"rank_{rank}" / request_name,
+                                   map_location="cpu", weights_only=True))
+                torch.save(mtp_request, output / request_name)
+                requests.append(request_name)
+                _run_mtp_round(
+                    kind, rank, step, conditions, draft_runner, mtp_args, first,
+                    mtp_request, device_rope, device, bridge, output, outputs,
+                    mtp_replay, history)
+        history.finish(conditions)
         _save_outputs(output, key, rank, outputs, requests)
         print(f"[OUTPUT_DONE] kind={kind} rank={rank} tensors={len(outputs)} output={output}", flush=True)
     finally:
@@ -1140,6 +1599,9 @@ def main(argv=None):
         run, args.model_path, args.runtime_home, cann, args.golden_root / "cases"
     )
     run.mkdir(parents=True, exist_ok=False)
+    if args.mtp_steps:
+        args.mtp_model_path = run / "mtp_checkpoint"
+        _prepare_mtp_checkpoint(args.model_path, checkpoint, args.mtp_model_path)
     _json(
         run / "state.json",
         {

@@ -193,15 +193,12 @@ def main():
         print("[DISPATCH_CHECK] production indexer_rope selected", flush=True)
         print("[COMPILED_MODE]", builder._compiled_mix_mode, flush=True)
         assert builder._compiled_mix_mode == "mix", "Expected actual compiled mix mode"
-        print(
-            "[SYNC_SOURCE] debug_barrier=",
-            "tl.debug_barrier()" in source,
-            "entire_cache_dcci=",
-            "dl.ascend.dcci(lctx.v_ref, ENTIRE_DATA_CACHE" in source,
-            "(source markers only; inspect generated code for device semantics)",
-            flush=True,
-        )
-        stage = "pre-run synchronize"
+        assert 'dl.ascend.dcci(lctx.v_ref, ENTIRE_DATA_CACHE' not in source, \
+            'model task-completion DCCI must remain removed'
+        print('[SYNC_SOURCE] debug_barrier=', 'tl.debug_barrier()' in source,
+              'entire_cache_dcci=', False,
+              '(control-plane DCCI remains in task context)', flush=True)
+        stage = 'pre-run synchronize'
         torch.npu.synchronize()
         stage = 'run'
         print('[RUN]', label, flush=True)

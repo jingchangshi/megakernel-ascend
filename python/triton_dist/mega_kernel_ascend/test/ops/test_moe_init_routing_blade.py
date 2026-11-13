@@ -575,7 +575,7 @@ def _quantized_worker(case, mode, backend, directory):
             written_rows = (n, n // 2, 1)[step] if case == "active_prefix" else n
             if case == "active_prefix":
                 # Consumer-only fixture: no sort kernel is changed or run.
-                # Replay updates the count in-place, exercising cache refresh.
+                # Replay updates the count in-place, exercising metadata replay.
                 ids = fresh["ids"].flatten().long()
                 perm = ids.argsort(stable=True)
                 inverse = torch.empty(n, dtype=torch.int32)

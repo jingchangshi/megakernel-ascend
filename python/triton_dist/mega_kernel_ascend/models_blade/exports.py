@@ -1,7 +1,7 @@
 """Build manifests and dispatch calls for independently compiled MK operators."""
 
 import ast
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import textwrap
@@ -31,8 +31,7 @@ def _make_export_definition(op) -> ExportDefinition | None:
     # which we already have a different route for handling them
     if compute.__module__.endswith(".kernels.ascendc.ops"):
         return None
-    # Cache maintenance stays in the caller, before the exported compute.
-    code = _generate_for_each_task(replace(op, cache_refresh_ranges=()))
+    code = _generate_for_each_task(op)
     tree = ast.parse(code)
     code = ast.unparse(tree)
     identity = f"{compute.__module__}\n{compute.cache_key}\n{code}"
@@ -49,7 +48,6 @@ def write_manifest(op_table, path, *, options: dict[str, dict[str, object]] | No
     """Write a Python manifest of the graph's unique TA operator specializations.
 
     CMake reads the file's EXPORTS mapping to build each specialization separately.
-    Explicit cache refresh runs in the caller before the exported operator.
 
     options maps op types to compiler option dictionaries.
     The "*" entry overrides registered operator defaults; per-op entries override
