@@ -57,7 +57,7 @@ class ShapeTensor:
     """Small tensor metadata object accepted by graph registration and tiling."""
 
     def __init__(self, shape: Sequence[int], dtype: torch.dtype = torch.bfloat16,
-                 *, name: str = "", value: Any = None):
+                 *, name: str = "", value: Any = None, no_reuse: bool = False):
         self.shape = tuple(int(x) for x in shape)
         self.dtype = dtype
         self.layout = "contiguous"
@@ -66,11 +66,20 @@ class ShapeTensor:
         self._ptr = _reserve_storage(self.nbytes)
         self._allocation = self
         self._device = torch.device("cpu")
+        # Some control/data paths must keep a distinct physical allocation
+        # even when the tile DAG proves a local lifetime gap.  The marker is
+        # stored on the allocation root so all metadata views share it.
+        self._no_reuse = bool(no_reuse)
         # Shape-only tensors carry metadata and synthetic addresses.  They
         # must never be mistaken for executable host tensors, but AscendC
         # host tiling is allowed to inspect their shape/dtype without a real
         # NPU allocation.
         self._shape_only = True
+
+    def mark_no_reuse(self) -> "ShapeTensor":
+        """Pin this logical allocation during graph storage planning."""
+        self._allocation._no_reuse = True
+        return self
 
     @property
     def ndim(self) -> int:
@@ -98,15 +107,32 @@ class ShapeTensor:
         return self._ptr
 
     def stride(self) -> Tuple[int, ...]:
-        """Return row-major strides."""
+        """Return contiguous strides or the strides of a transposed view."""
+        if hasattr(self, "_strides"):
+            return self._strides
         values, running = [], 1
         for extent in reversed(self.shape):
             values.append(running)
             running *= max(int(extent), 1)
         return tuple(reversed(values))
 
+    def swapaxes(self, axis0: int, axis1: int) -> "ShapeTensor":
+        """Describe a transposed output view without allocating a token buffer."""
+        if not -self.ndim <= axis0 < self.ndim or not -self.ndim <= axis1 < self.ndim:
+            raise IndexError("swapaxes axis out of range")
+        axis0, axis1 = axis0 % self.ndim, axis1 % self.ndim
+        shape, strides = list(self.shape), list(self.stride())
+        shape[axis0], shape[axis1] = shape[axis1], shape[axis0]
+        strides[axis0], strides[axis1] = strides[axis1], strides[axis0]
+        view = ShapeTensor(shape, self.dtype, name=self.name)
+        view._ptr, view._allocation, view._device = self._ptr, self._allocation, self._device
+        view._strides = tuple(strides)
+        return view
+
     def reshape(self, *shape) -> "ShapeTensor":
         """Return a metadata view with the same synthetic storage identity."""
+        if hasattr(self, "_strides"):
+            raise ValueError("reshape of a transposed ShapeTensor requires materialization")
         if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
             shape = tuple(shape[0])
         shape = tuple(int(value) for value in shape)
@@ -132,7 +158,14 @@ class ShapeTensor:
         return view
 
     def is_contiguous(self) -> bool:
-        """Shape tensors model contiguous storage."""
+        """Check layout metadata, including transposed output views."""
+        expected = 1
+        for extent, stride in zip(reversed(self.shape), reversed(self.stride())):
+            if extent == 0:
+                return True
+            if extent != 1 and stride != expected:
+                return False
+            expected *= extent
         return True
 
     def detach(self) -> "ShapeTensor":
@@ -178,13 +211,16 @@ class ShapeTensor:
 
 
 def tensor(shape: Sequence[int], dtype: torch.dtype = torch.bfloat16,
-           *, name: str = "", value: Any = None) -> ShapeTensor:
+           *, name: str = "", value: Any = None,
+           no_reuse: bool = False) -> ShapeTensor:
     """Allocate through the active model context, otherwise construct metadata."""
     from .context import current_context
     context = current_context()
     if context is not None:
-        return context.tensor(shape, dtype, name=name, value=value)
-    return ShapeTensor(shape, dtype=dtype, name=name, value=value)
+        return context.tensor(shape, dtype, name=name, value=value,
+                             no_reuse=no_reuse)
+    return ShapeTensor(shape, dtype=dtype, name=name, value=value,
+                       no_reuse=no_reuse)
 
 
 def rows(value: ShapeTensor) -> int:
@@ -208,6 +244,19 @@ MOE_FINALIZE_WORKSPACE_BYTES = 64 * 1024 * 1024 * 2
 
 class ReferenceModelBuilder(ModelBuilder):
     """Reference operator contracts implemented through native AscendC entries."""
+
+    _MOE_NO_REUSE_OP_TYPES = frozenset({
+        "moe_gating_topk", "ascendc_moe_gating_topk",
+        "moe_sort_expertidx_and_token_count",
+        "ascendc_moe_sort_expertidx_and_token_count",
+        "moe_init_routing", "ascendc_moe_init_routing",
+        "moe_init_routing_v3", "ascendc_moe_init_routing_v3",
+        "grouped_matmul_w4a8", "ascendc_grouped_matmul_down",
+        "grouped_matmul_w4a8_swiglu_quant",
+        "ascendc_grouped_matmul_gateup_swiglu",
+        "swiglu_group_quant", "ascendc_swiglu_group_quant",
+        "moe_finalize_routing_v2", "ascendc_moe_finalize_routing_v2",
+    })
 
     def __init__(self, *args, **kwargs):
         # Hidden operator workspaces must follow the same ShapeTensor/context
@@ -236,7 +285,18 @@ class ReferenceModelBuilder(ModelBuilder):
     def _register_op(self, op_type, io_tensors, **kwargs):
         if op_type.startswith("ascendc_") and kwargs.get("tiling_options") is None:
             kwargs["tiling_options"] = TilingOptions()
+        self._mark_moe_shape_tensors_no_reuse(op_type, io_tensors)
         return super()._register_op(op_type, io_tensors, **kwargs)
+
+    @classmethod
+    def _mark_moe_shape_tensors_no_reuse(cls, op_type, io_tensors):
+        """Pin GLM MoE graph allocations without changing generic builder rules."""
+        if op_type not in cls._MOE_NO_REUSE_OP_TYPES:
+            return
+        for group in io_tensors:
+            for value in group:
+                if getattr(value, "_shape_only", False):
+                    value.mark_no_reuse()
 
     def make_gather_v2(self, weight, indices, output=None, **kwargs):
         if output is None:

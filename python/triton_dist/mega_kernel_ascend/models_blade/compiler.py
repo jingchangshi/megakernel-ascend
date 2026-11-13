@@ -14,6 +14,12 @@
 # by passing ``target=`` explicitly to ``triton.compile``.
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
+import shlex
+import threading
+from .runtime_artifacts import device_bitcode_identity
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +33,81 @@ from triton.backends.compiler import GPUTarget
 # point would require hiding this import inside a function.
 
 MEGA_BACKEND = "npu-mega"
+_compile_observer = ContextVar("td_megakernel_compile_observer", default=None)
+
+# A model can capture separate prefill and decode graphs in one process.  Those
+# graphs may have different op/tile metadata while emitting the same dispatch
+# program.  Keep the completed Triton artifact in-process so the second graph
+# does not invoke the bishengir stage again.  The key includes the generated
+# source and all compile inputs; a different dispatch program or toolchain
+# identity still gets its own artifact.
+_DISPATCH_ARTIFACT_CACHE = {}
+_DISPATCH_ARTIFACT_LOCK = threading.RLock()
+
+
+def dispatch_artifact_key(source: str, target, options) -> str:
+    """Return the identity of a compiled megakernel dispatch artifact."""
+    options = dict(options)
+    if "bisheng_options" in options:
+        flags = shlex.split(options["bisheng_options"])
+        for i, flag in enumerate(flags[:-1]):
+            if flag == "-cce-link-aicore-ll-module":
+                # PR360 publishes each build under a fresh path. Reuse depends
+                # on selected bitcode contents, not that temporary directory.
+                flags[i + 1] = hashlib.sha256(Path(flags[i + 1]).read_bytes()).hexdigest()
+        options["bisheng_options"] = flags
+    options_repr = repr(sorted(options.items(), key=lambda item: str(item[0])))
+    payload = "\0".join((str(target), options_repr, device_bitcode_identity(), source))
+    digest = hashlib.sha256(payload.encode("utf-8"))
+    return digest.hexdigest()
+
+
+class DispatchNotPreparedError(RuntimeError):
+    """Inference requested a dispatch binary that startup did not prepare."""
+
+
+def compile_dispatch(source: str, target, options, compile_fn, *, require_cached=False):
+    """Compile once per dispatch identity and report whether it was reused.
+
+    ``compile_fn`` is called while holding the process-local lock.  This keeps
+    concurrent graph captures from racing into two identical bishengir
+    compilations.  The returned object is immutable for the purposes of
+    ``ModelBuilder`` and is retained until process exit. With ``require_cached``
+    a miss raises before calling ``compile_fn``, even if Triton's disk cache
+    might have contained the artifact.
+    """
+    key = dispatch_artifact_key(source, target, options)
+    with _DISPATCH_ARTIFACT_LOCK:
+        compiled = _DISPATCH_ARTIFACT_CACHE.get(key)
+        if compiled is not None:
+            return compiled, True
+        if require_cached:
+            raise DispatchNotPreparedError(
+                f"dispatch binary was not prepared (key={key}); inference compilation is disabled. "
+                "Prepare this layout/configuration before freeze_dispatch(), or route the request "
+                "to a prepared layout.")
+        compiled = compile_fn()
+        _DISPATCH_ARTIFACT_CACHE[key] = compiled
+        return compiled, False
+
+
+def clear_dispatch_artifact_cache() -> None:
+    """Clear process-local dispatch artifacts (primarily for isolated tests)."""
+    with _DISPATCH_ARTIFACT_LOCK:
+        _DISPATCH_ARTIFACT_CACHE.clear()
+
+
+@contextmanager
+def observe_compile():
+    """The npubin stage runs only on a whole-kernel compilation cache miss."""
+    observation = {"compiled": False}
+    token = _compile_observer.set(observation)
+    try:
+        yield observation
+    finally:
+        _compile_observer.reset(token)
+
+
 
 
 def get_tritondist(arch: str) -> str:
@@ -70,7 +151,7 @@ class MegaKernelBackend(AscendBackend):
         self.binary_extensions = {"npubin", "mlirbc"}
 
     def hash(self):
-        return str(self.mega_target)
+        return str(self.mega_target) + str(super().hash()) + device_bitcode_identity()
 
     def parse_options(self, opts) -> Any:
         options = super().parse_options(opts)
@@ -90,17 +171,21 @@ class MegaKernelBackend(AscendBackend):
 
     def add_stages(self, stages, options, language):
         super().add_stages(stages, options, language)
-        if "ttadapter" not in stages:  # pure-SIMT path skips ttadapter
-            return
-        orig = stages["ttadapter"]
+        if "ttadapter" in stages:
+            orig = stages["ttadapter"]
 
-        def ttadapter_megakernel(src, metadata):
-            result = orig(src, metadata)
-            # This triton-ascend has no explicit AutoBlockify off switch:
-            # TRITON_ALL_BLOCKS_PARALLEL is deprecated and ignored
-            # (_is_auto_map_parallel_blocks_enabled is hardcoded True), and
-            # auto_blockify_size only applies when that env var is set.
-            metadata["has_auto_blockify_blacklist_op"] = True
-            return result
+            def ttadapter_megakernel(src, metadata):
+                result = orig(src, metadata)
+                metadata["has_auto_blockify_blacklist_op"] = True
+                return result
 
-        stages["ttadapter"] = ttadapter_megakernel
+            stages["ttadapter"] = ttadapter_megakernel
+        stage = stages["npubin"]
+
+        def compile_binary(src, metadata):
+            observation = _compile_observer.get()
+            if observation is not None:
+                observation["compiled"] = True
+            return stage(src, metadata)
+
+        stages["npubin"] = compile_binary

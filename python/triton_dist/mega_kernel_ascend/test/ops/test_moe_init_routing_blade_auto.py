@@ -363,7 +363,6 @@ class QuantizedRoutingTests(unittest.TestCase):
                     task = b._op_table[0]
                     self.assertEqual(task.op_type, "moe_init_routing_v3")
                     self.assertTrue(all(a is c for a, c in zip(task.io_tensors[0], (x, ids, inverse, order))))
-                    self.assertEqual(task.cache_refresh_ranges, ((3, order.numel() * 4),))
 
     @patch(NPU_GUARD)
     def test_glm_v3_six_port_interface_returns_op_id(self, _npu_guard):
@@ -534,7 +533,7 @@ class QuantizedRoutingTests(unittest.TestCase):
         assert bool((out[2] == 256).all())
         assert bool(torch.isfinite(out[:3]).all())
 
-    def test_builder_registers_quantized_kernel_and_refreshes_permutation(self):
+    def test_builder_registers_quantized_kernel(self):
         from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
         class HostNPU(torch.Tensor):
             @property
@@ -551,7 +550,6 @@ class QuantizedRoutingTests(unittest.TestCase):
         assert _OP_KERNEL_TYPE[task.op_type] == 1
         assert dict(b.tiling_table()[op].inner_block) == {"BLOCK_H": 256}
         assert "quantized" not in task.extra_params
-        assert task.cache_refresh_ranges == ((3, args[3].numel() * 4),)
         assert "moe_init_routing_v3_compute(" in b._code_generator.generate_code(b._op_table)
         assert b.tiling_table()[op].runtime.args["T"] == 8
 
