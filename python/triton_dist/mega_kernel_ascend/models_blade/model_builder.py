@@ -19,6 +19,7 @@ import importlib.util
 from triton.compiler import ASTSource
 
 from .driver import MegaKernelDriver
+from .runtime_artifacts import resolve_callback, launch_plan_identity
 
 from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator
 from triton_dist.mega_kernel_ascend.models_blade.op_registry import (
@@ -42,7 +43,7 @@ from triton_dist.mega_kernel_ascend.core.registry import registry
 from triton_dist.mega_kernel_ascend.core.task_base import OpTask
 from triton_dist.mega_triton_kernel.core.graph import Graph
 from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool, _tensor_key
-from .compiler import mega_target
+from .compiler import mega_target, observe_compile, compile_dispatch
 from .tiling.plan import (
     PlanEntry, PlanError, PlanSelectionSource,
     build_plan, check_plan_hardware,
@@ -278,7 +279,16 @@ class ModelBuilder:
         mix_mode: Optional[str] = None,
         tiling_plan: Optional[str] = None,
         tensor_allocator: Optional[Callable[..., torch.Tensor]] = None,
+        plan_cache=None,
     ):
+        self._runtime_session = None
+        self._runtime_signature = None
+        self._session_closed = False
+        # Sticky when native cleanup cannot confirm completion.
+        # External graph storage must then remain owned until the process is
+        # restarted; freeing it could leave the device with dangling inputs.
+        self._session_quarantined = False
+        self._graph_plan_cache = plan_cache
         del local_world_size
         del enable_profiling, enable_dep_opt, enable_runtime_scheduler
         # rank/world_size are kept: allreduce/all_gather codegen bake them into
@@ -329,7 +339,6 @@ class ModelBuilder:
         # id(tensor) -> declaration metadata.
         self._declared: Dict[int, Tuple[str, int, int]] = {}
         self._compiled_tiling: Optional[Dict[int, tuple]] = None
-        self._compiled_cache_refresh: Optional[Dict[int, tuple]] = None
         self._compiled_intended_block_dim: Optional[int] = None
         self._dump_dir: Optional[str] = None
         # peer_mem is written in-place; the graph only tracks output producers.
@@ -459,20 +468,6 @@ class ModelBuilder:
     ) -> None:
         for tensor, name, pool, addr in plan:
             self.declare_tensor(tensor, name, pool_hint=pool, external_addr=addr)
-
-    def set_task_cache_refresh(self, op_id: int, ranges: Sequence[Tuple[int, int]]) -> None:
-        """Refresh IO ranges before this task's compute, on its executing core.
-
-        ``op_id`` is the stable registration ID returned by make_*(), even
-        after compile() compacts dispatch IDs. Each range is an IO slot
-        (inputs followed by outputs) and a byte count on a contiguous tensor.
-        This configures cache visibility; existing graph dependencies still
-        control producer completion and storage reuse.
-        """
-        ordered = self._registration_ordered_ids()
-        if type(op_id) is not int or not 0 <= op_id < len(ordered):
-            raise ValueError(f"cache refresh registration ID out of range: {op_id!r}")
-        self._op_table[ordered[op_id]].set_cache_refresh(ranges)
 
     def _register_op(
         self,
@@ -5240,9 +5235,7 @@ class ModelBuilder:
             extra_params=dict(layer_id=layer_id),
             tiling=tiling, tiling_options=tiling_options, configs=configs,
         )
-        self.set_task_cache_refresh(op_id, [(3, sort_expert_and_token_count.numel() * 4)])
         return op_id
-
 
     def make_barrier_all_intra_node(self, *args, **kwargs):
         return self._unsupported("barrier_all_intra_node")
@@ -5579,7 +5572,6 @@ class ModelBuilder:
                                            title=f"TileGraph  {path}",
                                            unmodelled=self._tile_edge_skipped))
 
-
     def _registration_ordered_ids(self) -> List[int]:
         """Op ids in original registration order, independent of compaction."""
         if self._op_original_order is not None:
@@ -5602,12 +5594,11 @@ class ModelBuilder:
             return
         if len(self._graph._nodes) < 2:
             return
-        bodies: Dict[Tuple[str, tuple], List[int]] = {}
+        bodies: Dict[str, List[int]] = {}
         for op_id in sorted(self._op_table):
             task = self._op_table[op_id]
             body = registry.get_codegen(task.op_type)(task).strip()
-            # Cache maintenance is part of the emitted branch body too.
-            bodies.setdefault((body, task.cache_refresh_ranges), []).append(op_id)
+            bodies.setdefault(body, []).append(op_id)
         ordered = sorted(bodies.values(), key=lambda ids: ids[0])
         if all(ids == list(range(ids[0], ids[0] + len(ids))) for ids in ordered):
             return  # already contiguous: nothing to relabel
@@ -5659,7 +5650,6 @@ class ModelBuilder:
             from .exports import load_exported_calls
             exported_calls = load_exported_calls(self._op_table, export_dir)
 
-        # OpTask also carries consumer-entry cache maintenance ranges.
         self._dsl_src = self._code_generator.generate_code(self._op_table, exported_calls=exported_calls)
         compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
         target = mega_target()
@@ -5670,9 +5660,18 @@ class ModelBuilder:
                 options=compile_options,
                 target=_dataclass_replace(target, backend="npu"),
             )
+        observation = {"compiled": False}
         with self._load_kernel_module(self._dsl_src, exported_calls) as module:
-            compiled = triton.compile(ASTSource(fn=module.kernel, signature={"ctxData": "i64"}),
-                                      target=target, options=compile_options)
+            def compile_one():
+                with observe_compile() as observed:
+                    compiled = triton.compile(ASTSource(fn=module.kernel, signature={"ctxData": "i64"}),
+                                              target=target, options=compile_options)
+                    observation.update(observed)
+                    return compiled
+
+            compiled, dispatch_cache_hit = compile_dispatch(
+                self._dsl_src, target, compile_options, compile_one,
+                require_cached=getattr(self, "_require_cached_dispatch", False))
 
         o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
         print(f"[DEBUG] megakernel .o: {o_path}")
@@ -5695,8 +5694,10 @@ class ModelBuilder:
             for op_id, call in exported_calls.items()
         }
         self._compiled_tiling = self._tiling_signature()
-        self._compiled_cache_refresh = self._cache_refresh_signature()
         self._compiled_intended_block_dim = self._intended_block_dim
+        self._compilation_report = dict(whole_graph=dict(
+            cache_hit=dispatch_cache_hit or not observation["compiled"],
+            dispatch_cache_hit=dispatch_cache_hit, object_file=o_path))
         return self._dsl_src
 
     @contextmanager
@@ -5739,6 +5740,12 @@ class ModelBuilder:
                 except OSError:
                     pass
 
+    def compilation_report(self):
+        """Report whether prefill/decode reused the compiled dispatch artifact."""
+        if not hasattr(self, "_compilation_report"):
+            raise RuntimeError("compile the builder before requesting a compilation report")
+        return self._compilation_report
+
     def _tiling_signature(self) -> Dict[int, tuple]:
         """Compile signature: only values embedded in generated source."""
         signature = {}
@@ -5750,16 +5757,13 @@ class ModelBuilder:
             )
         return signature
 
-    def _cache_refresh_signature(self) -> Dict[int, tuple]:
-        return {op_id: task.cache_refresh_ranges for op_id, task in self._op_table.items()}
-
     def _dispatch_signature(self) -> Dict[int, tuple]:
         """Runtime dispatch identity, intentionally separate from compilation."""
         return {
             op_id: (
                 tuple(sorted(r.tile_geometry.items())),
                 tuple((name, int(r.runtime.args[name]))
-                      for name in r.contract.packed_layout.fields),
+                      for name in r.contract.packed_layout.names),
                 r.tilecnt,
             )
             for op_id, r in self._tiling.items()
@@ -5769,8 +5773,6 @@ class ModelBuilder:
         """Reject a binary whose InnerBlock or cache maintenance policy changed."""
         if self._compiled_tiling is None:
             raise RuntimeError("call compile() before run()")
-        if self._compiled_cache_refresh != self._cache_refresh_signature():
-            raise RuntimeError("cache refresh policy changed after compile(); call compile() again")
         current = self._tiling_signature()
         if self._compiled_tiling != current:
             stale = sorted(
@@ -5800,17 +5802,56 @@ class ModelBuilder:
                 f"op id; graph ids={expected_ids}, tiling ids={op_ids}")
         return [bytes(self._tiling[op_id].packed_args) for op_id in op_ids]
 
+    def _session_structure(self):
+        """Check frozen graph/dispatch metadata without rebuilding tile edges."""
+        nodes = tuple((id(node), node.op_type,
+                       tuple(tuple(id(t) for t in group) for group in node.io_tensors),
+                       tuple(sorted((index, id(src), output) for index, (src, output)
+                                    in node.input_producers.items())),
+                       tuple(id(n) for n in getattr(node, "order_deps", ())),
+                       tuple(getattr(node, "input_ids", ())), tuple(getattr(node, "output_ids", ())),
+                       getattr(node, "io_policy", None),
+                       getattr(node, "extra_params", {}).get("opgraph_input_shapes", ()))
+                      for node in self._graph._nodes)
+        return (nodes, tuple(self._registration_ordered_ids()),
+                tuple(sorted(self._dispatch_signature().items())),
+                tuple((i, id(spec)) for i, spec in sorted(self._tiling_specs.items())),
+                tuple(self._pack_tiling_data()), self._inactive_experts_enabled,
+                tuple(self._inactive_expert_groups))
+
+    def _session_owners(self):
+        """Return objects whose storage must outlive the native Session."""
+        return tuple(
+            t for n in self._graph._nodes for group in n.io_tensors for t in group)
+
     def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
-            *, num_experts=0, skip_steps=0, moe_experts_per_tile=1,
-            inactive_expert_groups=()):
-        """Launch the compiled graph; BLADE_DUMP_GRAPH_SVG=1 also renders dump SVGs."""
+            *, stream=None, synchronize=False, num_experts=0, skip_steps=0,
+            moe_experts_per_tile=1, inactive_expert_groups=()):
+        """Submit on the caller's NPU stream; keep the prepared context for replay.
+
+        Input work must precede this call on that stream (or be joined by an
+        event). Outputs are ordered on the same stream. synchronize=True is an
+        explicit host wait; the default follows the source Session::run model.
+        """
+        if self._session_closed:
+            raise RuntimeError("builder is closed")
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
         self._check_compiled_tiling_is_current()
+        callback = resolve_callback(callback_path)
+        inactive_expert_groups = tuple(tuple(group) for group in inactive_expert_groups)
         registered = tuple(self._inactive_expert_groups)
         if self._inactive_experts_enabled:
             if tuple(inactive_expert_groups) != registered:
                 raise ValueError("launch expert groups differ from the compiled callback graph")
-            if os.path.basename(callback_path or "") != "libskip_inactive_callback.so":
-                raise ValueError("compiled skip graph requires libskip_inactive_callback.so")
+            if callback.context != 2:
+                raise ValueError("compiled skip graph requires the skip-inactive callback context")
+            from .inactive_experts import callback_metadata
+            metadata = callback_metadata(self)
+            if (num_experts, skip_steps, moe_experts_per_tile) != tuple(
+                    metadata[key] for key in ("num_experts", "skip_steps", "moe_experts_per_tile")):
+                raise ValueError("launch expert metadata differs from the compiled callback graph")
+            inactive_expert_groups = metadata["inactive_expert_groups"]
         elif inactive_expert_groups:
             raise ValueError("configure inactive expert dispatch before compile()")
         intended = self._compiled_intended_block_dim
@@ -5819,96 +5860,130 @@ class ModelBuilder:
         if block_dim is None:
             block_dim = intended
         elif int(block_dim) != intended:
-            raise ValueError(
-                f"block_dim={block_dim} differs from compiled intended_block_dim={intended}"
-            )
-        mega_home = os.environ.get("MEGA_KERNEL_HOME", "")
-        if callback_path is None:
-            callback_path = os.path.join(mega_home, "libprint_callback.so") if mega_home \
-                else "./libprint_callback.so"
+            raise ValueError(f"block_dim={block_dim} differs from compiled intended_block_dim={intended}")
+        if stream is None:
+            stream = torch.npu.current_stream(device_id)
+        if stream.device != torch.device(f"npu:{device_id}"):
+            raise ValueError("run stream must belong to device_id")
+        tensor_metadata = self._runtime_tensor_metadata(device_id)
+        object_path = self._megakernel_o_path
+        # The native session owns the loaded device copy. Keep its validated
+        # artifact identity and wire context stable across replay and templates.
+        files = (os.path.realpath(object_path), callback.identity, callback.context)
+        op_kernel_types = [self._compiled_op_kernel_types.get(i, _OP_KERNEL_TYPE.get(task.op_type, self._blade_kernel_type))
+                           for i, task in sorted(self._op_table.items())]
+        runtime_signature = (self._session_structure(), device_id, block_dim, aicpu_block_dim,
+                             self._blade_kernel_type, tuple(op_kernel_types), files, tuple(tensor_metadata),
+                             num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
+        if self._runtime_session is not None and runtime_signature != self._runtime_signature:
+            raise RuntimeError("prepared session graph/device/kernel/callback changed; rebuild the builder")
+        if self._runtime_session is None:
+            dep_gap = self.tile_dependency_gap()
+            if dep_gap:
+                if os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
+                    raise RuntimeError(dep_gap)
+                _LOGGER.warning("%s", dep_gap)
+            if self._dump_dir is None:
+                self._dump_dir = tempfile.mkdtemp(prefix="blade_megakernel_")
+            graph_path = os.path.join(self._dump_dir, "model_opgraph.bin")
+            tile_path = os.path.join(self._dump_dir, "model_tilegraph.bin")
+            dump_svg = os.environ.get("BLADE_DUMP_GRAPH_SVG") == "1"
+            self.save_opgraph(graph_path, svg=dump_svg)
+            self.save_tilegraph(tile_path, svg=dump_svg)
+            print(f"[DEBUG] opgraph .bin: {graph_path}")
+            print(f"[DEBUG] tilegraph .bin: {tile_path}")
+            if dump_svg:
+                from ..dev_tools.graph_svg import svg_path_for
+                print(f"[DEBUG] opgraph .svg: {svg_path_for(graph_path)}")
+                print(f"[DEBUG] tilegraph .svg: {svg_path_for(tile_path)}")
+            owners = self._session_owners()
+            skip_ops = ()
+            if inactive_expert_groups:
+                from .inactive_experts import skip_pre_dispatch_ops
+                skip_ops = skip_pre_dispatch_ops(self._tilegraph(), inactive_expert_groups)
+            launch_key = (self._blade_kernel_type, tuple(op_kernel_types), callback.identity, callback.context,
+                          num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups, tuple(skip_ops))
+            cached_plan = None
+            plan_cache_key = None
+            if self._graph_plan_cache is not None:
+                from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
+                plan_cache_key = (launch_plan_identity(
+                    build_opgraph_from_graph(self._graph), self._tilegraph(), self._pack_tiling_data()), launch_key)
+                cached_plan = self._graph_plan_cache.get(plan_cache_key)
+            try:
+                self._runtime_session = MegaKernelDriver().launcher_cls().build(
+                    device_id=device_id, block_dim=block_dim, aicpu_block_dim=aicpu_block_dim,
+                    object_path=object_path, graph_path=graph_path, tilegraph_path=tile_path,
+                    callback_path=callback, tiling_data=self._pack_tiling_data(),
+                    kernel_type=self._blade_kernel_type, op_kernel_types=op_kernel_types,
+                    owners=owners,
+                    num_experts=num_experts, skip_steps=skip_steps,
+                    moe_experts_per_tile=moe_experts_per_tile,
+                    inactive_expert_groups=inactive_expert_groups, skip_pre_dispatch_ops=skip_ops,
+                    **({"cached_plan": cached_plan} if cached_plan is not None else {}))
+            except RuntimeError as error:
+                self._session_quarantined = bool(getattr(error, "quarantined", False))
+                raise
+            if plan_cache_key is not None:
+                self._graph_plan_cache.put(plan_cache_key, self._runtime_session.cached_plan())
+            self._runtime_signature = runtime_signature
+        self._runtime_session.run(int(stream.npu_stream))
+        if synchronize:
+            self._runtime_session.synchronize()
 
-        megakernel_o_path = getattr(self, '_megakernel_o_path', None)
+    def _runtime_tensor_metadata(self, device_id):
+        result = []
+        for node in self._graph._nodes:
+            for group in node.io_tensors:
+                for tensor in group:
+                    address = int(tensor.data_ptr())
+                    declared = self._declared.get(id(tensor))
+                    if declared is not None and declared[2] and declared[2] != address:
+                        raise RuntimeError("declared tensor storage changed; rebuild the builder")
+                    if tensor.device != torch.device(f"npu:{device_id}"):
+                        raise ValueError("run tensors must belong to device_id")
+                    result.append((id(tensor), address, str(tensor.dtype), tuple(tensor.shape), tuple(tensor.stride())))
+        return result
 
-        # Dump OpGraph bytes to a temp file (PR101 wire format), plus the tile
-        # view, capturing the state used for this launch.
-        # One directory per builder, rewritten on every run: mkstemp per call
-        # left four files behind each time, including on a launch that raised.
-        # A stable path is also easier to keep open while iterating.
-        if self._dump_dir is None:
-            self._dump_dir = tempfile.mkdtemp(prefix="blade_megakernel_")
-        graph_path = os.path.join(self._dump_dir, "model_opgraph.bin")
-        tile_path = os.path.join(self._dump_dir, "model_tilegraph.bin")
-        # SVG rendering can delay large-model launches; enable it explicitly
-        # when inspecting graph dumps.
-        dump_svg = os.environ.get("BLADE_DUMP_GRAPH_SVG") == "1"
-        self.save_opgraph(graph_path, svg=dump_svg)
-        self.save_tilegraph(tile_path, svg=dump_svg)
-        print(f"[DEBUG] opgraph .bin: {graph_path}")
-        print(f"[DEBUG] tilegraph .bin: {tile_path}")
-        if dump_svg:
-            from ..dev_tools.graph_svg import svg_path_for
-            print(f"[DEBUG] opgraph .svg: {svg_path_for(graph_path)}")
-            print(f"[DEBUG] tilegraph .svg: {svg_path_for(tile_path)}")
+    def runtime_report(self):
+        """Report the native device/graph resources after the first run."""
+        if self._runtime_session is None:
+            raise RuntimeError("run the builder before requesting a runtime report")
+        return self._runtime_session.runtime_report()
 
-        # Retain the legacy diagnostic guard for graph builders that report
-        # unmodelled entries. Core pair construction warns on large edge counts
-        # but never truncates the dependency graph.
-        dep_gap = self.tile_dependency_gap()
-        if dep_gap:
-            if os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
-                raise RuntimeError(dep_gap)
-            _LOGGER.warning("%s", dep_gap)
+    def record_consumer(self, stream=None):
+        """After queueing consumers, protect their accesses during rebind/close.
 
-        print(f"[INFO] megakernel mode: {self._compiled_mix_mode}")
-        print(f"[INFO] megakernel type: {self._blade_kernel_type}")
-        print(f"[DEBUG] launching via MegaKernelDriver "
-              f"megakernel_o={megakernel_o_path}, "
-              f"graph_path={graph_path} tilegraph_path={tile_path}", flush=True)
+        run() joins its caller to graph completion. Work queued afterwards is
+        caller-owned: register its completion here (on every consumer stream),
+        or finish it before replacing owners/releasing managed graph storage.
+        Unrelated work queued after this marker is never waited by close.
+        """
+        if self._runtime_session is None:
+            raise RuntimeError("run the builder before recording consumers")
+        device_id = self._runtime_session.runtime_report()["device_id"]
+        stream = torch.npu.current_stream(device_id) if stream is None else stream
+        if stream.device != torch.device(f"npu:{device_id}"):
+            raise ValueError("consumer stream must belong to the graph device")
+        self._runtime_session.record_consumer(int(stream.npu_stream))
 
-        tiling_data = self._pack_tiling_data()
-
-        driver = MegaKernelDriver()
-        launcher = driver.launcher_cls()
-        # op_id == Graph node index == OpGraph op.id, so a list indexed by
-        # sorted op_id lines up with bind_op_handles' op_kernel_types[op.id].
-        op_kernel_types = [
-            self._compiled_op_kernel_types.get(
-                op_id, _OP_KERNEL_TYPE.get(self._op_table[op_id].op_type, self._blade_kernel_type))
-            for op_id in sorted(self._op_table)
-        ]
-        assert len(op_kernel_types) == len(self._graph._nodes)
-        print(f"[INFO] per-op kernel types: {op_kernel_types}")
-        from .inactive_experts import skip_pre_dispatch_ops
-        launcher(
-            device_id=device_id,
-            block_dim=block_dim,
-            aicpu_block_dim=aicpu_block_dim,
-            object_path=megakernel_o_path,
-            graph_path=graph_path,
-            tilegraph_path=tile_path,
-            callback_path=callback_path,
-            tiling_data=tiling_data,
-            kernel_type=self._blade_kernel_type,
-            op_kernel_types=op_kernel_types,
-            num_experts=num_experts,
-            skip_steps=skip_steps,
-            moe_experts_per_tile=moe_experts_per_tile,
-            inactive_expert_groups=inactive_expert_groups,
-            skip_pre_dispatch_ops=(skip_pre_dispatch_ops(self._tilegraph(), inactive_expert_groups)
-                                   if inactive_expert_groups else ()),
-        )
+    def synchronize(self):
+        """Wait for this builder's submitted work without releasing its session."""
+        if self._runtime_session is not None:
+            self._runtime_session.synchronize()
 
     def finalize(self) -> None:
-        """Teardown: drop the graph dump directory ``run()`` created.
-
-        Blade holds no symmetric/nvshmem allocations of its own, so this used to
-        be a no-op.  What it does own is the temp directory holding the OpGraph
-        and TileGraph bytes plus optional SVGs; the runtime has read them by the
-        time launchMegakernel returns, and leaving them behind means a long
-        running service or a repeated benchmark accumulates one directory per
-        builder.  ``BLADE_KEEP_GRAPH_DUMPS=1`` keeps them for inspection -- the
-        paths are printed by ``run()``.
-        """
+        """Drain the persistent session, then release graph dumps."""
+        self._session_closed = True
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
+        if self._runtime_session is not None:
+            try:
+                self._runtime_session.close()
+            except Exception:
+                self._session_quarantined = True
+                raise
+            self._runtime_session = None
         if self._dump_dir is None:
             return None
         if os.environ.get("BLADE_KEEP_GRAPH_DUMPS") == "1":
@@ -5917,3 +5992,10 @@ class ModelBuilder:
         shutil.rmtree(self._dump_dir, ignore_errors=True)
         self._dump_dir = None
         return None
+
+    def __del__(self):
+        # Cleanup belongs to the final owner of this builder.
+        try:
+            self.finalize()
+        except Exception:
+            pass  # The native session quarantines unconfirmed completion.

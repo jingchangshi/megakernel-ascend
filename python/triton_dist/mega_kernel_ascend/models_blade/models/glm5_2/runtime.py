@@ -1,14 +1,19 @@
 """GLM5.2 capture, FIFO graph ownership and reference external-buffer contract."""
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 
 import torch
 
 from ...compile_utils import compile_exported
+
+from ...compiler import DispatchNotPreparedError
+from ...runtime_artifacts import device_bitcode_identity
 
 from .context import RuntimeContext
 from .runtime_adapters import RuntimeProviderBuilder, ASCENDC_DEBUG_BACKENDS
@@ -20,10 +25,22 @@ from .model_args import ForwardBatchInfo, ModelArgsGLM5
 from .weight_loader import load_glm5_2_weights, infer_mlp_quantization, shard_weights
 from .mtp_weights import prepare_mtp_weights
 from .memory import GraphStorage
+from .graph_builder import ShapeTensor
+from ...graph_cache import GraphCache
 from ...tiling import HardwareProfile, TilingOptions
 
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
 DEFAULT_MODEL_PATH = os.environ.get("GLM52_MODEL_PATH")
+
+# A quarantined native Session deliberately detaches its ownership chain when
+# completion is unknown.  Keep the corresponding GraphStorage reachable too;
+# its SHMEM release callbacks must not run while the device may still touch
+# those addresses.  A process restart is required after this condition.
+_QUARANTINED_GRAPH_STORAGES = []
+_EXPORT_ARTIFACT_CACHE = {}
+_EXPORT_CACHE_MISS = object()
+_EMPTY_TA_ARTIFACTS = object()
+_EXPORT_ARTIFACT_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -54,11 +71,11 @@ class RuntimePlan:
             tuple(self.fusion_groups),
         )
 
-    def for_graph(self, *, has_moe, native_expert_lanes=True):
+    def for_graph(self, *, has_moe):
         """Fix the callback ABI before configuring graph dependencies/storage."""
         if self.callback is not None:
             return self
-        callback = ("libskip_inactive_callback.so" if has_moe and native_expert_lanes
+        callback = ("libskip_inactive_callback.so" if has_moe
                     else "libdefault_callback.so")
         return replace(self, callback=callback)
 
@@ -98,13 +115,6 @@ class RuntimePlan:
         return str(configured)
 
 
-_ROUTING_REFRESH_OPS = ("ascendc_moe_init_routing_v3",
-                        "grouped_matmul_w4a8_swiglu_quant",
-                        "ascendc_moe_sort_expertidx_and_token_count",
-                        "ascendc_grouped_matmul_down", "ascendc_grouped_matmul_gateup_swiglu",
-                        "ascendc_moe_finalize_routing_v2", "grouped_matmul_w4a8")
-
-
 def load_model_args(checkpoint, *, layers=None, tp_size=1, tp_rank=0):
     raw = json.loads((Path(checkpoint) / "config.json").read_text(encoding="utf-8"))
     names = {field.name for field in fields(ModelArgsGLM5)}
@@ -124,10 +134,10 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
 
     def __init__(self, *, context, communication, hardware="950", prune=True,
                  op_backends=None, world_size=1, rank=0, runtime_plan=None,
-                 export_root=None, export_options=None):
+                 plan_cache=None, export_root=None, export_options=None):
         super().__init__(auto_declare=False, hardware=HardwareProfile.pinned(hardware),
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
-                         world_size=world_size, rank=rank)
+                         world_size=world_size, rank=rank, plan_cache=plan_cache)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
@@ -135,32 +145,9 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         self.storage = None
         self._compiled = False
 
-    def _register_op(self, op_type, io_tensors, **kwargs):
-        op_id = super()._register_op(op_type, io_tensors, **kwargs)
-        if op_type in _ROUTING_REFRESH_OPS:
-            inputs, _ = io_tensors
-            if op_type == "ascendc_moe_sort_expertidx_and_token_count":
-                ranges = [(len(inputs), inputs[0].numel() * 4)]
-            elif "grouped_matmul" in op_type:
-                ranges = [(i, inputs[i].numel() * inputs[i].element_size()) for i in (2, 5)]
-            elif op_type == "ascendc_moe_finalize_routing_v2":
-                ranges = [(1, inputs[1].numel() * inputs[1].element_size())]
-            else:
-                ranges = [(3, inputs[3].numel() * inputs[3].element_size())]
-            self.set_task_cache_refresh(op_id, ranges)
-        return op_id
-
-    def compile_pipeline(self, dump_dir=None, *, outputs=()):
-        if self._compiled:
-            return
+    def _configure_dispatch(self):
         self.runtime_plan = self.runtime_plan.for_graph(
-            has_moe=bool(self._inactive_expert_groups),
-            native_expert_lanes=all(
-                self._op_table[op].op_type.startswith("ascendc_")
-                or (op == down and self._op_table[op].op_type == "grouped_matmul_w4a8")
-                for _, up, down in self._inactive_expert_groups
-                for op in range(up, down + 1)),
-        )
+            has_moe=bool(self._inactive_expert_groups))
         self._callback_metadata = self.configure_inactive_expert_dispatch(
             Path(self.runtime_plan.callback).name == "libskip_inactive_callback.so")
         if self._inactive_experts_enabled:
@@ -172,6 +159,52 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         elif (self.runtime_plan.num_experts or self.runtime_plan.skip_steps or
               self.runtime_plan.moe_experts_per_tile != 1):
             raise ValueError("expert callback metadata requires libskip_inactive_callback.so")
+
+    def compile_dispatch(self):
+        """Compile a symbolic capture without GraphStorage or a native Session.
+
+        Use a disposable builder: normal execution still plans storage before
+        compile(), preserving its registration-order lifetime analysis.
+        """
+        if self.storage is not None or self._runtime_session is not None:
+            raise RuntimeError("dispatch preparation requires an unmaterialized builder")
+        self._configure_dispatch()
+        self._compile_exported()
+        return self.compilation_report()
+
+    def _compile_exported(self):
+        from ... import model_builder
+
+        root = self.export_root or Path(__file__).resolve().parents[6] / "build" / "mk-export-tests"
+        root.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="graph-", dir=root))
+        manifest = self.export_ops(directory / "exports.py", options=self.export_options)
+        declarations = manifest.read_text()
+        key = (str(model_builder.mega_target().arch), device_bitcode_identity(), declarations)
+        # Cache only the model path; standalone tests retain PR418's build behavior.
+        with _EXPORT_ARTIFACT_LOCK:
+            artifacts = _EXPORT_ARTIFACT_CACHE.get(key, _EXPORT_CACHE_MISS)
+            if artifacts is _EXPORT_CACHE_MISS:
+                if getattr(self, "_require_cached_dispatch", False):
+                    raise DispatchNotPreparedError(
+                        "TA operator exports were not prepared; prepare this layout "
+                        "before freeze_dispatch()")
+                result = compile_exported(self, options=self.export_options, directory=directory)
+                candidate = directory / "artifacts"
+                # A graph containing only AscendC routes has no TA export
+                # targets, so CMake legitimately leaves this directory absent.
+                _EXPORT_ARTIFACT_CACHE[key] = (
+                    candidate if candidate.is_dir() else _EMPTY_TA_ARTIFACTS)
+                return result
+        export_dir = None if artifacts is _EMPTY_TA_ARTIFACTS or not artifacts.is_dir() else artifacts
+        source = self.compile(export_dir=export_dir)
+        (directory / "caller.py").write_text(source)
+        return source, declarations + "\n" + source
+
+    def compile_pipeline(self, dump_dir=None, *, outputs=()):
+        if self._compiled:
+            return
+        self._configure_dispatch()
         # Golden pins only explicit graph outputs in normal mode. Semantic
         # boundaries become retained storage only for a dump capture; keeping
         # every context output pinned during ordinary execution changes the
@@ -190,11 +223,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
             (root / "memory.json").write_text(json.dumps(self.storage.report, indent=2), encoding="utf-8")
         try:
-            directory = None
-            if self.export_root is not None:
-                self.export_root.mkdir(parents=True, exist_ok=True)
-                directory = tempfile.mkdtemp(prefix="graph-", dir=self.export_root)
-            compile_exported(self, options=self.export_options, directory=directory)
+            self._compile_exported()
             self._compiled = True
         except Exception:
             self.close()
@@ -205,6 +234,34 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             raise RuntimeError("graph storage has not been materialized")
         return self.storage.resolve(tensor)
 
+    def _session_owners(self):
+        """Pin materialized buffers, not only symbolic ShapeTensor metadata."""
+        owners = [self.storage, self.communication]
+        for node in self._graph._nodes:
+            for group in node.io_tensors:
+                for tensor in group:
+                    owners.append(self.resolve(tensor) if isinstance(tensor, ShapeTensor)
+                                  else tensor)
+        return tuple(owners)
+
+    def _runtime_tensor_metadata(self, device_id):
+        # GraphStorage binds synthetic graph identities to real NPU buffers.
+        # Validate those bindings, not ShapeTensor's synthetic data_ptr().
+        result = []
+        for node in self._graph._nodes:
+            for group in node.io_tensors:
+                for tensor in group:
+                    actual = self.resolve(tensor)
+                    address = int(actual.data_ptr())
+                    declared = self._declared.get(id(tensor))
+                    if declared is not None and declared[2] and declared[2] != address:
+                        raise RuntimeError("materialized tensor storage changed; rebuild the builder")
+                    if actual.device != torch.device(f"npu:{device_id}"):
+                        raise ValueError("run tensors must belong to device_id")
+                    result.append((id(tensor), address, str(actual.dtype),
+                                   tuple(actual.shape), tuple(actual.stride())))
+        return result
+
     def run_pipeline(self, *, device_id=0, callback_path=None):
         if not self._compiled:
             raise RuntimeError("compile the captured graph before running it")
@@ -213,14 +270,13 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         # Finish it before the rendezvous, not after peers start collectives.
         from ...driver import MegaKernelDriver
         MegaKernelDriver()
-        # The driver launches on its own stream. Finish Torch's input/weight
-        # initialization before that stream can read external addresses.
-        if self.context.device.type == "npu":
-            torch.npu.synchronize(self.context.device)
-        if self._world_size > 1:
+        if self._runtime_session is None and self._world_size > 1:
             # Compilation may finish at different times on each rank. Do not
             # start device-side collectives while a peer is still compiling.
             self.communication.barrier()
+        # PR370 records input-ready/completion events on the caller stream.
+        # Replay uses stream events, without a device-wide synchronize.
+        # TP cache agreement already happens before capture/replay selection.
         if self.runtime_plan.static_fusion:
             raise NotImplementedError(
                 "static fusion is reserved in RuntimePlan but is not implemented "
@@ -237,11 +293,20 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def close(self):
         try:
             self.finalize()
-        finally:
+        except Exception:
+            # Session::quarantine() has detached the native ownership chain;
+            # retain GraphStorage as well so ordinary and symmetric buffers
+            # cannot be freed while the device may still access them.
             if self.storage is not None:
-                self.storage.close()
+                _QUARANTINED_GRAPH_STORAGES.append((self.storage, self.communication))
                 self.storage = None
-            self._compiled = False
+            self.communication.quarantine()
+            self._session_quarantined = True
+            raise
+        storage, self.storage = self.storage, None
+        if storage is not None:
+            storage.close()
+        self._compiled = False
 
 
 def _tensor_signature(value):
@@ -256,12 +321,30 @@ def _tensor_signature(value):
     return value
 
 
+_CACHE_BINDING_FIELDS = (
+    "k_cache", "v_cache", "index_k_buffer", "index_k_scale_buffer",
+)
+
+
+def _cache_binding_signature(info):
+    """Identify persistent cache pools by their bound storage addresses."""
+    return tuple(
+        (name, _tensor_signature(getattr(info, name, None)))
+        for name in _CACHE_BINDING_FIELDS
+    )
+
+
 def graph_cache_key(ids, info):
-    """Same runtime fields as blockrt compute_graph_cache_key (no KV values)."""
+    """Return the shape key plus persistent KV-pool binding identity.
+
+    Request metadata can be copied into a captured graph, but KV/index cache
+    tensors are graph-bound storage.  Two equal-shape requests using different
+    pools must therefore create separate sessions.
+    """
     batch = int(getattr(info, "batch_size", None) or 1)
     count = int(ids.shape[0])
     return (batch, count // batch, int(info.num_blocks or 0),
-            int(info.mask_type or 0), count)
+            int(info.mask_type or 0), count, _cache_binding_signature(info))
 
 
 def external_signature(ids, positions, info):
@@ -272,8 +355,13 @@ def external_signature(ids, positions, info):
 
 
 class GraphEntry:
-    def __init__(self, builder, outputs, bindings):
+    def __init__(self, builder, outputs, bindings, *, model=None, owners=(),
+                 collective_key=None):
         self.builder, self.outputs, self.bindings = builder, outputs, bindings
+        self.model, self.owners = model, owners
+        # Assigned after all TP ranks agree during graph preparation. Stable
+        # replays use this key directly and skip host rendezvous.
+        self.collective_key = collective_key
 
     def close(self):
         # Golden's ModelCache owns the graph object until eviction.  Releasing
@@ -286,6 +374,7 @@ class GraphEntry:
         finally:
             self.outputs.clear()
             self.bindings = None
+            self.model, self.owners, self.collective_key = None, (), None
 
 
 class ModelCache:
@@ -305,10 +394,12 @@ class ModelCache:
         old = self.entries.pop(key, None)
         if old is not None and old is not entry:
             old.close()
+        evicted_key = None
         while len(self.entries) >= self.capacity:
-            _, evicted = self.entries.popitem(last=False)
+            evicted_key, evicted = self.entries.popitem(last=False)
             evicted.close()
         self.entries[key] = entry
+        return evicted_key
 
     def discard(self, key):
         entry = self.entries.pop(key, None)
@@ -322,6 +413,50 @@ class ModelCache:
         for entry in self.entries.values():
             entry.close()
         self.entries.clear()
+
+
+def _replay_input(target, source):
+    """Update a captured input buffer while preserving its device address.
+
+    Golden's graph cache keeps one caller-owned input object per shape key and
+    copies the next request into it before replay.  TD sessions bind external
+    addresses at capture time, so passing a freshly allocated tensor on a hit
+    would either use stale data or force a new graph.  Apply the same recursive
+    update to batch metadata, lists and dictionaries.
+    """
+    if isinstance(source, torch.Tensor):
+        if (not isinstance(target, torch.Tensor) or target.shape != source.shape
+                or target.dtype != source.dtype or target.device != source.device
+                or target.stride() != source.stride()):
+            raise ValueError("replay input layout changed for the same graph cache key")
+        if target.data_ptr() != source.data_ptr():
+            target.copy_(source)
+        return target
+    if isinstance(source, (list, tuple)):
+        if type(target) is not type(source) or len(target) != len(source):
+            raise ValueError("replay input structure changed for the same graph cache key")
+        return type(source)(_replay_input(old, new) for old, new in zip(target, source))
+    if isinstance(source, dict):
+        if not isinstance(target, dict) or target.keys() != source.keys():
+            raise ValueError("replay input mapping changed for the same graph cache key")
+        return {key: _replay_input(target[key], value) for key, value in source.items()}
+    if hasattr(source, "__dataclass_fields__"):
+        if type(target) is not type(source):
+            raise ValueError("replay input metadata type changed for the same graph cache key")
+        values = {}
+        for field in fields(source):
+            old, new = getattr(target, field.name), getattr(source, field.name)
+            if field.name in _CACHE_BINDING_FIELDS:
+                if _tensor_signature(old) != _tensor_signature(new):
+                    raise ValueError(
+                        f"persistent cache binding changed for replay field {field.name!r}")
+                # Keep the captured cache object and its address.  Its
+                # contents are produced/updated by the graph itself.
+                values[field.name] = old
+            else:
+                values[field.name] = _replay_input(old, new)
+        return replace(target, **values)
+    return source
 
 
 class PagedKVState:
@@ -425,6 +560,7 @@ class Glm52Runtime:
                 "by the TD driver"
             )
         self.op_backends = dict(op_backends or {})
+        self._dispatch_frozen = False
         self.communication = SymmetricMemory(args.tp_rank, args.tp_size, device, group=tp_group)
         try:
             if args.tp_size > 1:
@@ -435,6 +571,15 @@ class Glm52Runtime:
                                           workspace_bytes=workspace_bytes)
             self.context.symmetric_allocator = self.communication.allocate
             self.cache, self.mtp_cache = ModelCache(cache_entries), ModelCache(cache_entries)
+            self._replay_inputs = {}
+            # Local layout/binding -> collective key. This index is consulted
+            # only for an already captured graph; new layouts go through the
+            # collective preparation path below.
+            self._collective_keys = {}
+            # PR370 keeps launch-plan templates reusable across independent
+            # graph captures. The model still owns GraphStorage; only the
+            # immutable driver launch plan is shared here.
+            self.launch_plan_cache = GraphCache(max(64, int(cache_entries)))
             self._mtp_indices = {}
             self._mtp_proposer = None
             self._mtp_runner = None
@@ -481,14 +626,80 @@ class Glm52Runtime:
         return runtime
 
     def _builder(self):
-        return RuntimeModelBuilder(context=self.context, hardware=self.hardware, prune=self.prune,
-                                   communication=self.communication, op_backends=self.op_backends,
-                                   world_size=self.args.tp_size, rank=self.args.tp_rank,
-                                   runtime_plan=self.runtime_plan,
-                                   export_root=self.export_root,
-                                   export_options=self.export_options)
+        builder = RuntimeModelBuilder(context=self.context, hardware=self.hardware, prune=self.prune,
+                                      communication=self.communication, op_backends=self.op_backends,
+                                      world_size=self.args.tp_size, rank=self.args.tp_rank,
+                                      runtime_plan=self.runtime_plan,
+                                      plan_cache=self.launch_plan_cache,
+                                      export_root=self.export_root,
+                                      export_options=self.export_options)
+        builder._require_cached_dispatch = getattr(self, "_dispatch_frozen", False)
+        return builder
 
-    def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None):
+    def freeze_dispatch(self):
+        """End worker startup: subsequent graphs must use prepared binaries.
+
+        Call after prepare_forward/prepare_mtp_sequence, before accepting
+        requests. New graph/Session layouts remain allowed, but a dispatch
+        cache miss raises before invoking Triton or the backend compiler.
+        This policy survives graph-cache eviction and clear_graph_cache().
+        """
+        # Finish the driver's lazy host-extension build/load during startup,
+        # without creating a native Session or allocating execution storage.
+        from ...driver import MegaKernelDriver
+        MegaKernelDriver()
+        self._dispatch_frozen = True
+
+    @contextmanager
+    def _dispatch_preparation(self):
+        """Discard a temporary capture while retaining its compiled artifact.
+
+        Parameter bindings are shared with subsequent captures. Execution
+        outputs, graph caches, replay inputs and KV contents are not changed.
+        """
+        context = self.context
+        if getattr(self, "_dispatch_frozen", False):
+            raise RuntimeError("dispatch preparation is closed; prepare layouts before freeze_dispatch()")
+        if context.capturing:
+            raise RuntimeError("cannot prepare dispatch during model capture")
+        saved = (context.outputs, context.retained_outputs, context.allocations, context.dump)
+        builder = self._builder()
+        try:
+            yield builder
+        finally:
+            try:
+                builder.close()
+            finally:
+                (context.outputs, context.retained_outputs,
+                 context.allocations, context.dump) = saved
+
+    def _capture_forward(self, builder, input_ids, info, *, intermediate_tensors=None,
+                         inputs_embeds=None, dump=False):
+        with self.context.capture(dump=dump):
+            model = Glm52MegaModel(builder, self.args, run_attention=True)
+            logits = model(info, input_ids, intermediate_tensors=intermediate_tensors,
+                           inputs_embeds=inputs_embeds)
+        return model, logits
+
+    def prepare_forward(self, input_ids, positions, *, info,
+                        intermediate_tensors=None, inputs_embeds=None):
+        """Precompile target dispatch for this layout without executing it.
+
+        Supply caller-owned batch metadata, as for forward(). Input values
+        need not be inference results; shapes, dtypes and compile options must
+        match execution. Weights may be converted/bound, but graph temporaries,
+        symmetric workspaces and Sessions are not allocated here.
+        """
+        self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if info is None:
+            raise ValueError("dispatch preparation requires explicit batch metadata")
+        with self._dispatch_preparation() as builder:
+            self._capture_forward(builder, input_ids, info,
+                                  intermediate_tensors=intermediate_tensors,
+                                  inputs_embeds=inputs_embeds)
+            return builder.compile_dispatch()
+
+    def _validate_forward_inputs(self, input_ids, positions, intermediate_tensors, inputs_embeds):
         if self._mtp_only:
             raise RuntimeError("MTP-only runtime has no target forward; use forward_mtp_phase/sequence")
         if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
@@ -497,26 +708,76 @@ class Glm52Runtime:
             raise ValueError("positions must match input_ids")
         if input_ids.device != self.context.device or positions.device != self.context.device:
             raise ValueError("external inputs must already reside on the runtime device")
+        hidden_inputs = (intermediate_tensors if intermediate_tensors is not None
+                         else {"inputs_embeds": inputs_embeds} if inputs_embeds is not None else {})
+        for name, value in hidden_inputs.items():
+            if value is None and name == "residual":
+                continue
+            if (value.device != self.context.device or value.dtype != torch.bfloat16 or
+                    tuple(value.shape) != (input_ids.numel(), self.args.hidden_size)):
+                raise ValueError(f"{name} must be device-local BF16 [tokens,hidden_size]")
+
+    def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None,
+                intermediate_tensors=None, inputs_embeds=None):
+        self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
         automatic = info is None
         info = self.state.batch(positions) if automatic else info
-        key = graph_cache_key(input_ids, info)
-        bindings = external_signature(input_ids, positions, info)
-        # Keep the cache identity equal to Golden's graph_cache_key.  Dumping
+        local_key = graph_cache_key(input_ids, info)
+        key = self._collective_keys.get(local_key)
+        collective_layout = collective_binding = None
+        if self.args.tp_size > 1:
+            if key is None or key not in self.cache.entries:
+                if any(local[:-1] == local_key[:-1] for local in self._collective_keys):
+                    raise RuntimeError(
+                        "KV/index cache binding changed for an active graph; "
+                        "call clear_graph_cache() collectively on all TP ranks")
+                collective_layout, collective_binding = ("target", local_key[:-1]), local_key[-1]
+                key = self.communication.graph_cache_key(
+                    collective_layout, collective_binding, self.cache)
+        elif key is None:
+            key = local_key
+        replay = self._replay_inputs.get(key)
+        if replay is None:
+            self._replay_inputs[key] = (
+                input_ids, positions, info, intermediate_tensors, inputs_embeds)
+        else:
+            fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds = replay
+            input_ids = _replay_input(fixed_ids, input_ids)
+            positions = _replay_input(fixed_positions, positions)
+            info = _replay_input(fixed_info, info)
+            intermediate_tensors = _replay_input(fixed_intermediate, intermediate_tensors)
+            inputs_embeds = _replay_input(fixed_embeds, inputs_embeds)
+            self._replay_inputs[key] = (
+                input_ids, positions, info, intermediate_tensors, inputs_embeds)
+        bindings = (external_signature(input_ids, positions, info),
+                    _tensor_signature(intermediate_tensors), _tensor_signature(inputs_embeds))
+        # Preserve Golden's shape key within each KV pool.  Dumping
         # is a process-wide capture mode in Golden; it is not a second graph
         # configuration and must not create an aliasing cache entry here.
         entry = self.cache.get(key, bindings)
         if entry is None:
             builder = self._builder()
             try:
-                with self.context.capture(dump=bool(dump_dir)):
-                    model = Glm52MegaModel(builder, self.args, run_attention=True)
-                    logits = model(info, input_ids)
+                model, logits = self._capture_forward(
+                    builder, input_ids, info, intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds, dump=bool(dump_dir))
                 builder.compile_pipeline(dump_dir, outputs=(logits,))
                 outputs = {name: builder.resolve(value) for name, value in self.context.outputs.items()}
-                entry = GraphEntry(builder, outputs, bindings)
-                self.cache.put(key, entry)
+                entry = GraphEntry(
+                    builder, outputs, bindings, model=model,
+                    owners=(input_ids, positions, info, intermediate_tensors, inputs_embeds),
+                    collective_key=key if collective_layout is not None else None)
+                evicted_key = self.cache.put(key, entry)
+                if evicted_key is not None:
+                    self._replay_inputs.pop(evicted_key, None)
+                    for local, collective in tuple(self._collective_keys.items()):
+                        if collective == evicted_key:
+                            self._collective_keys.pop(local, None)
+                if collective_layout is not None:
+                    self._collective_keys[local_key] = key
                 self.model = model
             except Exception:
+                self._replay_inputs.pop(key, None)
                 builder.close()
                 raise
         try:
@@ -526,11 +787,20 @@ class Glm52Runtime:
             )
         except Exception:
             self.cache.discard(key)
+            self._collective_keys = {
+                local: collective for local, collective in self._collective_keys.items()
+                if collective != key
+            }
+            if self.args.tp_size > 1:
+                self.communication.invalidate_graph_cache_keys()
+            self._replay_inputs.pop(key, None)
             self.last_outputs, self.last_builder = {}, None
+            self.model = None
             raise
         if automatic:
             self.state.length += input_ids.numel()
         self.last_outputs, self.last_builder = entry.outputs, entry.builder
+        self.model = entry.model
         return entry.outputs["logits"]
 
     def dump_outputs(self, directory):
@@ -561,17 +831,23 @@ class Glm52Runtime:
         self.context.bound.clear()
         self.context.weights.clear()
         self.last_outputs, self.last_builder = {}, None
+        self.launch_plan_cache.clear()
 
     def clear_graph_cache(self):
         """Drop captured target and MTP graphs, matching BlockRT's API."""
         self.cache.clear()
+        self._collective_keys.clear()
         self.mtp_cache.clear()
+        self._replay_inputs.clear()
         self._mtp_indices.clear()
         for name in ("_mtp_runner", "_mtp_phase_runner"):
             runner = getattr(self, name, None)
             if runner is not None:
                 runner.clear()
+        if self.args.tp_size > 1:
+            self.communication.invalidate_graph_cache_keys()
         self.last_outputs, self.last_builder = {}, None
+        self.model = self.mtp_model = None
 
     def load_weights(self, weights, *, include_mtp=False):
         """Replace runtime parameters through the TD checkpoint contract.
@@ -648,7 +924,7 @@ class Glm52Runtime:
                 token_indices_to_sample.dtype != torch.int64 or
                 token_indices_to_sample.device != input_ids.device):
             raise ValueError("token_indices_to_sample must be a device-local int64 vector")
-        if set(kwargs) - {"dump_dir", "callback_path"}:
+        if set(kwargs) - {"dump_dir", "callback_path", "position_zero"}:
             raise TypeError(f"unsupported MTP options: {sorted(kwargs)}")
         if self._mtp_runner is None:
             from .modules.glm5_2_mtp_graph import Glm52MTPGraphRunner
@@ -659,8 +935,32 @@ class Glm52Runtime:
             token_indices_to_sample, num_spec_steps,
             next_batch_infos=next_batch_infos,
             return_step_logits=return_step_logits,
+            position_zero=kwargs.pop("position_zero", None),
             dump_dir=kwargs.pop("dump_dir", None),
             callback_path=kwargs.pop("callback_path", None))
+
+    def prepare_mtp_sequence(self, first_batch_info, input_ids, positions,
+                             target_hidden_states, token_indices_to_sample,
+                             num_spec_steps, *, next_batch_infos=None,
+                             return_step_logits=False, position_zero=None):
+        """Precompile hidden-only (1 step) or greedy (>1 steps) MTP dispatch.
+
+        This uses the same proposer as run_mtp_sequence(), with symbolic draft
+        and later-index buffers. No draft/KV computation or Session is run.
+        """
+        if self.mtp_args is None:
+            raise RuntimeError("call mtp_load_weights() before preparing MTP")
+        self._validate_mtp_inputs(input_ids, positions, target_hidden_states)
+        if (token_indices_to_sample.ndim != 1 or
+                token_indices_to_sample.dtype != torch.int64 or
+                token_indices_to_sample.device != input_ids.device):
+            raise ValueError("token_indices_to_sample must be a device-local int64 vector")
+        from .modules.glm5_2_mtp_graph import Glm52MTPGraphRunner
+        runner = Glm52MTPGraphRunner(None, runtime=self)
+        return runner.prepare(
+            first_batch_info, input_ids, positions, target_hidden_states,
+            token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
+            return_step_logits=return_step_logits, position_zero=position_zero)
 
     def _validate_mtp_inputs(self, input_ids, positions, hidden):
         if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
@@ -700,8 +1000,9 @@ class Glm52Runtime:
         del prev_dsa_topk_indices
         if capture_dsa_topk_indices:
             raise ValueError("TD MTP phase does not export DSA top-k indices")
-        if phase not in ("mtp_decode", "mtp_prefill"):
-            raise ValueError(f"unsupported MTP phase {phase!r}")
+        # Golden treats phase as scheduler metadata; single-step sequence
+        # defines the graph and returns every flattened input row.
+        del phase
         if previous_hidden_states.ndim != 2 or previous_hidden_states.shape[0] != input_ids.numel():
             raise ValueError("previous_hidden_states must match flattened input_ids")
         if self.mtp_args is None:
@@ -709,16 +1010,11 @@ class Glm52Runtime:
         self._validate_mtp_inputs(input_ids, positions, previous_hidden_states)
         if set(kwargs) - {"position_zero", "dump_dir", "callback_path"}:
             raise TypeError(f"unsupported MTP phase options: {sorted(kwargs)}")
-        from .modules.glm5_2_mtp_graph import Glm52MTPPhaseGraphRunner
-        if self._mtp_phase_runner is None:
-            self._mtp_phase_runner = Glm52MTPPhaseGraphRunner(
-                None, runtime=self,
-                cache_capacity=self.mtp_cache.capacity)
-        return self._mtp_phase_runner.forward(
-            batch_info, input_ids, positions, previous_hidden_states,
-            position_zero=kwargs.pop("position_zero", None),
-            dump_dir=kwargs.pop("dump_dir", None),
-            callback_path=kwargs.pop("callback_path", None))
+        from .modules.glm5_2_mtp import Glm52MTPPhaseOutput
+        output = self.forward_mtp_sequence(
+            "mtp_decode", batch_info, input_ids, positions,
+            previous_hidden_states, 1, **kwargs)
+        return Glm52MTPPhaseOutput(output.final_hidden_states[:input_ids.numel()], None)
 
     def propose(self, input_ids, positions, target_hidden, *, steps=1, sample_indices=None,
                 return_step_logits=False, dump_dir=None, callback_path=None,
@@ -726,7 +1022,7 @@ class Glm52Runtime:
         """Capture and cache the complete recurrent MTP chain, as in blockrt.
 
         Every metadata object is caller owned and must reference MTP caches.
-        Cache hits require updating those same input buffers in place.
+        Cache hits update the captured input buffers before replaying.
         """
         if steps < 0:
             raise ValueError("MTP steps must be nonnegative")

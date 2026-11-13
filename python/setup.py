@@ -695,7 +695,24 @@ class CMakeBuildPy(build_py):
 
     def run(self) -> None:
         self.run_command('build_ext')
-        return super().run()
+        super().run()
+        for source, target in self._megakernel_headers():
+            self.mkpath(os.path.dirname(target))
+            self.copy_file(source, target)
+
+    def _megakernel_headers(self):
+        # Keep one canonical copy in the checkout. Wheels must carry the wire
+        # headers beside driver.cpp, rather than refer back to that checkout.
+        package = "triton_dist/mega_kernel_ascend/models_blade"
+        if package not in [p.replace(".", "/") for p in self.packages or ()]:
+            return []
+        source = Path(get_base_dir()) / "include/TritonDistributed"
+        target = Path(self.build_lib) / package / "include/TritonDistributed"
+        return [(str(source / name), str(target / name))
+                for name in ("OpGraph.h", "TileGraph.h", "WireEndian.h")]
+
+    def get_outputs(self, include_bytecode=1):
+        return super().get_outputs(include_bytecode) + [target for _, target in self._megakernel_headers()]
 
 
 class CMakeExtension(Extension):
@@ -1246,6 +1263,7 @@ def get_package_data():
             for b in backends
         }, "triton/language/extra": sum(
             ([f"{os.path.relpath(p, b.language_dir)}/*" for p, _, _, in os.walk(b.language_dir)] for b in backends), []),
+        "triton_dist/mega_kernel_ascend/models_blade": ["driver.cpp", "include/*.h"],
         '': ['*.so*', '*.a']
     }
 

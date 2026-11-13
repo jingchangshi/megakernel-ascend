@@ -99,9 +99,17 @@ class Glm52MegaKernel:
 
     def forward(self, forward_batch_info, input_ids, positions,
                 intermediate_tensors=None, inputs_embeds=None):
-        if intermediate_tensors is not None or inputs_embeds is not None:
-            raise NotImplementedError("TD target runtime currently accepts input_ids only")
-        return self.runtime.forward(input_ids, positions, info=forward_batch_info)
+        return self.runtime.forward(
+            input_ids, positions, info=forward_batch_info,
+            intermediate_tensors=intermediate_tensors, inputs_embeds=inputs_embeds)
+
+    @property
+    def outs(self):
+        return self.runtime.last_outputs.get("logits")
+
+    @property
+    def last_hidden_states(self):
+        return self.runtime.last_outputs.get("final_hidden")
 
     def load_weights(self, weight_dict):
         return self.runtime.load_weights(weight_dict)
