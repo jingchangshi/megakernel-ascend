@@ -20,6 +20,7 @@ CASES = (
     ("all-axis-tail", 3, 5, 70, 130, 96, 2, 2),
     # Representative model shape from the original fixed-tiling smoke test.
     ("representative", 3, 32, 192, 512, 64, 2, 4),
+    ("rope-bf16-boundary", 1, 2, 192, 512, 64, 1, 1),
 )
 
 
@@ -34,7 +35,7 @@ def reference(x, weight, sin, cos, qc, qr):
         base = head * head_stride
         # The AscendC path casts FP32 X to BF16 before the Cube product.
         q_c = x[:, base:base + qc].float()
-        q_r = x[:, base + qc:base + head_stride]
+        q_r = x[:, base + qc:base + head_stride].to(torch.bfloat16).float()
         result[:, head, :qn] = torch.matmul(
             q_c.to(torch.bfloat16).float(), weight[head].float()).to(torch.bfloat16)
         even = q_r[:, 0::2].float()
@@ -69,9 +70,20 @@ def main():
             (heads, qc, qn), dtype=torch.bfloat16, device=device)
         sin = torch.randn((m, qr), dtype=torch.bfloat16, device=device)
         cos = torch.randn((m, qr), dtype=torch.bfloat16, device=device)
+        if name == "rope-bf16-boundary":
+            x.zero_()
+            rotary = x.reshape(m, heads, qc + qr)[..., qc:]
+            rotary[..., 0::2] = 257.0
+            rotary[..., 1::2] = 256.0
+            weight.zero_()
+            sin.fill_(1.0)
+            cos.fill_(1.0)
         output = torch.empty(
             (m, heads, qn + qr), dtype=torch.bfloat16, device=device)
         expected = reference(x, weight, sin, cos, qc, qr)
+        if name == "rope-bf16-boundary":
+            assert bool((expected[..., qn::2] == 0).all())
+            assert bool((expected[..., qn + 1::2] == 512).all())
         inputs_before = tuple(
             tensor.clone() for tensor in (x, weight, sin, cos))
 
@@ -109,6 +121,10 @@ def main():
             torch.testing.assert_close(
                 output, expected, atol=2e-2, rtol=2e-2,
                 msg=lambda msg: f"{index}:{name} precision mismatch: {msg}")
+            if name == "rope-bf16-boundary":
+                qn = inputs[1].shape[2]
+                assert bool((output[..., qn::2] == 0).all())
+                assert bool((output[..., qn + 1::2] == 512).all())
             for input_index, (actual, before) in enumerate(
                 zip(inputs, inputs_before)
             ):
