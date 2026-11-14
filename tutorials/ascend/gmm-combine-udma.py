@@ -11,7 +11,7 @@ Example for case002 (four NPUs):
     HCCL_NPU_SOCKET_PORT_RANGE=auto \
     torchrun --standalone --nproc-per-node=4 \
         tutorials/ascend/gmm-combine-udma.py \
-        --tokens-per-rank 2040 --hidden-size 1536 \
+        --M 2040 --hidden-size 1536 \
         --ffn-size 480 --topk 8 --num-experts 640
 """
 
@@ -67,7 +67,7 @@ def _aivector_core_num() -> int:
 
 class GmmCombineShape(NamedTuple):
     name: str
-    tokens_per_rank: int
+    M: int
     hidden_size: int
     ffn_size: int
     topk: int
@@ -295,7 +295,7 @@ def _build_case(
     generator.manual_seed(args.seed + rank)
     base_expert = torch.randint(
         args.num_experts,
-        (args.tokens_per_rank, 1),
+        (args.M, 1),
         generator=generator,
         dtype=torch.int64,
     )
@@ -317,7 +317,7 @@ def _build_case(
     hidden_generator = torch.Generator(device="cpu")
     hidden_generator.manual_seed(args.seed + 5_000 + rank)
     hidden_states = torch.randn(
-        (args.tokens_per_rank, args.hidden_size),
+        (args.M, args.hidden_size),
         generator=hidden_generator,
         dtype=torch.float32,
     ).to(dtype=torch.bfloat16, device=device)
@@ -387,15 +387,8 @@ def required_ash_size_mb(
 ) -> int:
     """Return the symmetric heap required by one shape."""
 
-    peer_bytes = (
-        2
-        * rank_size
-        * shape.tokens_per_rank
-        * shape.topk
-        * shape.hidden_size
-        * 2
-    )
-    slot = shape.tokens_per_rank * shape.topk
+    peer_bytes = 2 * rank_size * shape.M * shape.topk * shape.hidden_size * 2
+    slot = shape.M * shape.topk
     batches = (slot + PIPELINE_BATCH_ROWS - 1) // PIPELINE_BATCH_ROWS
     signal_bytes = (2 * rank_size * batches + rank_size) * SIG_STRIDE * 4
     MB = 1024 * 1024
@@ -441,7 +434,7 @@ def _select_gmm_blocks(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--num-experts", type=int, default=64)
-    parser.add_argument("--tokens-per-rank", type=int, default=512)
+    parser.add_argument("--M", "--tokens-per-rank", dest="M", type=int, default=512)
     parser.add_argument("--topk", type=int, default=8)
     parser.add_argument("--hidden-size", type=int, default=1536)
     parser.add_argument("--ffn-size", type=int, default=480)
@@ -451,7 +444,7 @@ def _parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     for name in (
         "num_experts",
-        "tokens_per_rank",
+        "M",
         "topk",
         "hidden_size",
         "ffn_size",
@@ -501,7 +494,7 @@ def run_case(
     if shape.topk > shape.num_experts:
         raise ValueError("topk must not exceed num_experts")
     args = argparse.Namespace(
-        tokens_per_rank=shape.tokens_per_rank,
+        M=shape.M,
         hidden_size=shape.hidden_size,
         ffn_size=shape.ffn_size,
         topk=shape.topk,
@@ -956,7 +949,7 @@ def _run_single_case(
     verify=True,
 ):
     case = _build_case(args, rank, ranks, device)
-    slot = args.tokens_per_rank * args.topk
+    slot = args.M * args.topk
     rows = PIPELINE_BATCH_ROWS
     local_rank = int(os.environ["LOCAL_RANK"])
     peer = ash.aclshmem_create_tensor(
@@ -989,7 +982,7 @@ def _run_single_case(
         dist.barrier()
         case_info = {
             "name": name,
-            "tokens_per_rank": args.tokens_per_rank,
+            "M": args.M,
             "hidden_size": args.hidden_size,
             "ffn_size": args.ffn_size,
             "topk": args.topk,
@@ -1038,7 +1031,7 @@ if __name__ == "__main__":
         run(
             GmmCombineShape(
                 "single",
-                cli_args.tokens_per_rank,
+                cli_args.M,
                 cli_args.hidden_size,
                 cli_args.ffn_size,
                 cli_args.topk,

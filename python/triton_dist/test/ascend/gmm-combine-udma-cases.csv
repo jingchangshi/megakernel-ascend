@@ -1,4 +1,4 @@
-name,tokens_per_rank,hidden_size,ffn_size,topk,num_experts
+name,M,hidden_size,ffn_size,topk,num_experts
 case001,4087,1536,480,8,640
 case002,2040,1536,480,8,640
 case003,2041,1536,480,8,640
