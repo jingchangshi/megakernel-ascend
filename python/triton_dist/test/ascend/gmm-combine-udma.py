@@ -47,7 +47,7 @@ def _load_cases(tutorial, case_file):
             cases.append(
                 tutorial.GmmCombineShape(
                     row["name"],
-                    int(row["tokens_per_rank"]),
+                    int(row["M"]),
                     int(row["hidden_size"]),
                     int(row["ffn_size"]),
                     int(row["topk"]),
@@ -92,7 +92,7 @@ def _make_case_executor(speedups, mode):
             print(
                 "EVENT_TIMING "
                 f"op=gmm_combine_udma case={case['name']} "
-                f"tokens={case['tokens_per_rank']} "
+                f"M={case['M']} "
                 f"hidden={case['hidden_size']} ffn={case['ffn_size']} "
                 f"topk={case['topk']} experts={case['num_experts']} "
                 f"ranks={case['rank_count']} "
@@ -153,7 +153,7 @@ def main():
                     print(
                         f"CASE {case_id + 1}/{len(cases)}: "
                         f"name={case.name} experts={case.num_experts} "
-                        f"tokens={case.tokens_per_rank} topk={case.topk} "
+                        f"M={case.M} topk={case.topk} "
                         f"hidden={case.hidden_size} ffn={case.ffn_size}",
                         flush=True,
                     )
