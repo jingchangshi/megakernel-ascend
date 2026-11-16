@@ -1560,7 +1560,8 @@ class ModelBuilder:
         """
         del layer_id
         assert input.shape == output.shape
-        assert input.dtype == output.dtype == torch.int32
+        assert input.ndim == output.ndim == 2
+        assert input.dtype == output.dtype and input.dtype in (torch.int32, torch.bfloat16)
         assert output.device.type == "npu", (
             "zeros_like output must be on an NPU, "
             f"got {output.device}")
