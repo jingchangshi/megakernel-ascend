@@ -8,7 +8,6 @@ and the same-semantics torch_npu reference, plus a fixed-shape self-test under
 python/triton_dist/test/ascend/gmm-alltoallv.py.
 """
 
-import json
 import os
 from dataclasses import dataclass
 
@@ -394,13 +393,6 @@ def grouped_matmul_scatter(
     )
 
 
-def host_store():
-    """Return the torchrun TCPStore without submitting an HCCL operation."""
-    from torch.distributed.distributed_c10d import _get_default_store
-
-    return _get_default_store()
-
-
 def build_gmm_metadata(
     token_counts: torch.Tensor,
     rank: int,
@@ -579,12 +571,12 @@ def _expert_ids(m: int, total_experts: int, rank: int, epoch: int, mode: str) ->
     raise ValueError(f"unsupported dynamic route mode: {mode}")
 
 
-def _exchange_counts(store, local_counts: torch.Tensor, epoch: int, rank: int, world_size: int) -> torch.Tensor:
-    """Exchange CPU count rows through the torchrun TCPStore."""
-    key_prefix = f"gmm_alltoallv/route/{epoch}"
-    store.set(f"{key_prefix}/{rank}", json.dumps(local_counts.tolist()))
-    rows = [json.loads(store.get(f"{key_prefix}/{peer}").decode("utf-8")) for peer in range(world_size)]
-    return torch.tensor(rows, dtype=torch.int32)
+def _exchange_counts(local_counts: torch.Tensor, world_size: int) -> torch.Tensor:
+    """Gather token counts through HCCL and return the CPU matrix in rank order."""
+    local = local_counts.npu()
+    rows = [torch.empty_like(local) for _ in range(world_size)]
+    dist.all_gather(rows, local)
+    return torch.stack(rows).cpu()
 
 
 def prepare_route(
@@ -595,7 +587,6 @@ def prepare_route(
     rank: int,
     epoch: int,
     mode: str,
-    store,
     sparse: bool,
 ) -> RouteSample:
     """Create one route epoch and return expert-major activations plus global counts."""
@@ -612,7 +603,7 @@ def prepare_route(
         order = torch.argsort(expert_ids, stable=True)
         activations = activations[order]
         local_counts = torch.bincount(expert_ids, minlength=total_experts).to(torch.int32)
-        token_counts = _exchange_counts(store, local_counts, epoch, rank, world_size)
+        token_counts = _exchange_counts(local_counts, world_size)
     if token_counts.shape != (world_size, total_experts) or torch.any(token_counts < 0):
         raise ValueError("invalid global token-count matrix")
     if not torch.equal(token_counts.sum(dim=1), torch.full((world_size,), m, dtype=torch.int32)):
@@ -812,7 +803,6 @@ def run() -> None:
     dist.init_process_group("hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    store = host_store()
     m = int(os.environ.get("TRITON_M", "4096"))
     k = int(os.environ.get("TRITON_K", "4096"))
     n = int(os.environ.get("TRITON_N", "4096"))
@@ -863,7 +853,7 @@ def run() -> None:
             BaselinePlan,
         ]:
             sample = prepare_route(
-                m, k, world_size, experts_per_rank, rank, epoch, route_mode, store, sparse
+                m, k, world_size, experts_per_rank, rank, epoch, route_mode, sparse
             )
             device_token_counts = sample.token_counts.npu()
             recv = build_receive_buffer(

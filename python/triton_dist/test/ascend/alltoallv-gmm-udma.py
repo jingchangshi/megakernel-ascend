@@ -21,7 +21,6 @@ from triton.runtime import driver
 
 from prof import (
     ProfRecord,
-    check_all_ranks_close,
     distributed_max_times,
     load_tutorial,
     perf_enabled,
@@ -50,19 +49,19 @@ def read_test_cases():
                 for row in csv.DictReader(stream)]
 
 
-def local_topk_route(m, k, ranks, experts, rank, epoch, topk):
+def local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype=torch.float16):
     generator = torch.Generator().manual_seed(20260828 + rank * 1000003 + epoch * 10007)
     # Independent random scores choose distinct experts for each original token.
     ids = torch.rand((m, ranks * experts), generator=generator).topk(topk, dim=1).indices.flatten()
-    x = torch.randn((m, k), generator=generator, dtype=torch.float16)
+    x = torch.randn((m, k), generator=generator, dtype=dtype)
     order = torch.argsort(ids, stable=True)
     activations = x[order // topk]
     counts = torch.bincount(ids, minlength=ranks * experts).to(torch.int32)
     return activations, counts
 
 
-def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, store=None):
-    activations, counts = local_topk_route(m, k, ranks, experts, rank, epoch, topk)
+def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, store=None, dtype=torch.float16):
+    activations, counts = local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype)
     if store is None:
         global_counts = tutorial._exchange_counts(counts, ranks)
     else:
@@ -192,7 +191,7 @@ def run_test_case(
     dispatch, metadata = tut._prepare_dispatch(options, sample, rank, world_size, tiles)
     grouped_input = input_buffer[: world_size * m * k].view(world_size * m, k)
     output = torch.empty(
-        (world_size * m, n), dtype=torch.float16, device=sample.activations.device
+        (world_size * m, n), dtype=sample.activations.dtype, device=sample.activations.device
     )
     output[metadata.valid_rows:].zero_()
     if verify_enabled():
@@ -229,12 +228,20 @@ def run_test_case(
 
     actual = run_kernel()
     if verify_enabled():
-        check_all_ranks_close(
+        tut.validate_against_torch_npu(
             actual,
             expected,
-            rtol=2**-8,
-            atol=2**-8,
-            context=f"AllToAllV-GMM {case} route={route}",
+            sample.activations,
+            weights,
+            sample.token_counts,
+            rank,
+            world_size,
+            options.experts_per_rank,
+            metadata.valid_rows,
+            context=(
+                f"AllToAllV-GMM {case} route={route} "
+                f"dtype={'bf16' if actual.dtype == torch.bfloat16 else 'fp16'}"
+            ),
         )
     if not perf_enabled():
         return None
@@ -262,6 +269,7 @@ def run_test_case(
 
 
 def main():
+    dtype = tut.parse_dtype()
     options = SimpleNamespace(epoch=int(os.environ.get("TRITON_BENCHMARK_EPOCH", "1")),
                               sparse=1, routes=("random",))
     cases = select_cases(read_test_cases())
@@ -276,14 +284,14 @@ def main():
         rank, world_size = dist.get_rank(), dist.get_world_size()
         dist.barrier()
         if rank == 0:
-            print(f"[CONFIG] ranks={world_size} cases={len(cases)} golden=single_index_reorder "
+            print(f"[CONFIG] ranks={world_size} dtype={dtype} cases={len(cases)} golden=single_index_reorder "
                   "reference_buffers_and_metadata=preallocated gmm_result_allocation=timed", flush=True)
         torch.npu.synchronize()
         torch.npu.empty_cache()
         dist.barrier()
         max_elements = max(world_size * m * topk * k for m, k, n, topk, e in cases)
         input_buffer, ready_signals = tut.shmem_init(
-            local_rank, rank, world_size, max_elements
+            local_rank, rank, world_size, max_elements, dtype=dtype
         )
         try:
             for index, (m, k, n, topk, experts) in enumerate(cases):
@@ -300,9 +308,9 @@ def main():
                     )
                 # Both implementations read these inputs without modifying them.
                 sample = prepare_topk_route(tut, m, k, world_size, experts, rank,
-                                            options.epoch + index, topk)
+                                            options.epoch + index, topk, dtype=dtype)
                 torch.manual_seed(20260811 + rank + index)
-                weights = torch.randn((experts, k, n), dtype=torch.float16).npu()
+                weights = torch.randn((experts, k, n), dtype=dtype).npu()
                 expected, reference_times = run_reference_case(
                     options,
                     sample,

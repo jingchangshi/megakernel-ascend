@@ -26,8 +26,8 @@ SIGNAL_STRIDE = 16
 
 def workspace_sizes(ranks, seq_len, hidden_dim, head_dim, out_features, gqa=1, core_count=None):
     """S_total=seq_len, K=hidden_dim, D=head_dim, N=out_features (all QKV)."""
-    if ranks not in (4, 8) or min(seq_len, hidden_dim, head_dim, out_features, gqa) <= 0:
-        raise ValueError('requires 4/8 ranks and positive shape dimensions/gqa')
+    if min(ranks, seq_len, hidden_dim, head_dim, out_features, gqa) <= 0:
+        raise ValueError('requires positive ranks and positive shape dimensions/gqa')
     if seq_len % ranks or hidden_dim % head_dim:
         raise ValueError('requires S_total % ranks == 0 and K % D == 0')
     if out_features % (head_dim * ranks * (gqa + 2)):
@@ -216,6 +216,11 @@ class SpUlyssesQKVGemmAll2AllKernel:
         """Return Q/K/V views; caller resets signals and handles completion."""
         if x.shape != (self.m, self.k) or w.shape != (self.n, self.k):
             raise ValueError('requires X[S_total/ranks,K], W[N,K]')
+        if x.dtype not in (torch.bfloat16, torch.float16) or any(
+            tensor.dtype != x.dtype
+            for tensor in (w, self.projected, self.staging, self.output)
+        ):
+            raise ValueError('input, weight, projected, staging and output must use matching BF16 or FP16')
         kernel_sp_ulysses_qkv_gemm_all2all[(self.core_count,)](
             x, w, self.projected, self.staging, self.signals, self.output,
             self.rank, self.m, self.k, RANKS=self.ranks,

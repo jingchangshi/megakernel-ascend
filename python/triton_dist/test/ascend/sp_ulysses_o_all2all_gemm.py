@@ -12,9 +12,11 @@ Run from the repository root:
 ULYSSES_BENCH_S selects comma-separated local sequence lengths;
 ULYSSES_BENCH_H selects comma-separated total head counts. Total heads must
 be divisible by world_size. Incompatible default head counts are skipped.
+--dtype selects bf16 (default) or fp16.
 All cases run sequentially within one HCCL and aclshmem session.
 """
 
+import argparse
 import os
 
 import shmem as ash
@@ -35,7 +37,6 @@ from utils import init_aclshmem
 kernel = load_kernel("sp_ulysses_o_all2all_gemm")
 
 
-DTYPE = torch.bfloat16
 HEAD_DIM = 128
 OUT_FEATURES = 4096
 SHMEM_BYTES = 8 * 1024 * 1024 * 1024
@@ -75,16 +76,16 @@ def make_cases(world_size):
     return [(s, h) for s in sequence_lengths for h in heads]
 
 
-def input_factory(local_sequence_length, total_heads, rank, world_size, device):
-    """Create the original rank-distinct BF16 inputs."""
+def input_factory(local_sequence_length, total_heads, rank, world_size, device, dtype):
+    """Create the original rank-distinct inputs in the selected dtype."""
     attn_out = torch.rand(
         (local_sequence_length * world_size, total_heads // world_size, HEAD_DIM),
-        dtype=DTYPE,
+        dtype=dtype,
         device=device,
     )
     attn_out.mul_(-2).add_(1).mul_(rank + 1)
     weight = torch.rand(
-        (OUT_FEATURES, total_heads * HEAD_DIM), dtype=DTYPE, device=device
+        (OUT_FEATURES, total_heads * HEAD_DIM), dtype=dtype, device=device
     )
     weight.mul_(-2).add_(1).mul_(rank + 1)
     return attn_out, weight
@@ -95,14 +96,14 @@ def golden(attn_out, weight):
     return torch.matmul(kernel.reference_gemm_input(attn_out, weight), weight.transpose(0, 1))
 
 
-def run_case(local_sequence_length, total_heads, rank, world_size, local_rank):
+def run_case(local_sequence_length, total_heads, rank, world_size, local_rank, dtype):
     """Allocate once per case and reuse buffers throughout all measured calls."""
     device = torch.device(f"npu:{local_rank}")
     attn_out, weight = input_factory(
-        local_sequence_length, total_heads, rank, world_size, device
+        local_sequence_length, total_heads, rank, world_size, device, dtype
     )
     output = torch.empty(
-        (local_sequence_length, OUT_FEATURES), dtype=DTYPE, device=device
+        (local_sequence_length, OUT_FEATURES), dtype=dtype, device=device
     )
     staging_elems = kernel.SpUlyssesOAll2AllGemmKernel.workspace_size(
         world_size, total_heads // world_size, HEAD_DIM
@@ -110,7 +111,7 @@ def run_case(local_sequence_length, total_heads, rank, world_size, local_rank):
     if staging_elems * attn_out.element_size() > SHMEM_BYTES:
         raise ValueError("symmetric workspace exceeds the configured aclshmem heap")
     staging = ash.aclshmem_create_tensor(
-        [staging_elems], dtype=DTYPE, device_id=local_rank
+        [staging_elems], dtype=dtype, device_id=local_rank
     )
     try:
         output.fill_(float("nan"))
@@ -138,13 +139,14 @@ def run_case(local_sequence_length, total_heads, rank, world_size, local_rank):
         actual = run_kernel()
         context = (
             f"S_local={local_sequence_length} H_total={total_heads} "
-            f"D={HEAD_DIM} N={OUT_FEATURES} ranks={world_size}"
+            f"D={HEAD_DIM} N={OUT_FEATURES} ranks={world_size} dtype={dtype}"
         )
         prof_report(run_golden, run_kernel, context=context)
         if verify_enabled():
             kernel.check_accuracy(
                 actual, expected, attn_out, weight,
-                rtol=1e-3, atol=1e-3, context=context,
+                rtol=5e-3 if dtype == torch.bfloat16 else 1e-3,
+                atol=5e-3 if dtype == torch.bfloat16 else 1e-3, context=context,
             )
     finally:
         torch.npu.synchronize()
@@ -153,6 +155,10 @@ def run_case(local_sequence_length, total_heads, rank, world_size, local_rank):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dtype', choices=('bf16', 'fp16'), default='bf16')
+    args, _ = parser.parse_known_args()
+    dtype = torch.bfloat16 if args.dtype == 'bf16' else torch.float16
     options = run_options()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
@@ -169,7 +175,7 @@ def main():
         if rank == 0:
             print(
                 f"[CONFIG] ranks={world_size} mode={options.mode} "
-                f"case={options.case} selected={len(cases)}",
+                f"case={options.case} dtype={args.dtype} selected={len(cases)}",
                 flush=True,
             )
         for index, (sequence_length, total_heads) in enumerate(cases, start=1):
@@ -179,7 +185,7 @@ def main():
                     f"H_total={total_heads}",
                     flush=True,
                 )
-            run_case(sequence_length, total_heads, rank, world_size, local_rank)
+            run_case(sequence_length, total_heads, rank, world_size, local_rank, dtype)
         if rank == 0:
             print(
                 f"[DONE] Completed {len(cases)} cases in {options.mode} mode.",

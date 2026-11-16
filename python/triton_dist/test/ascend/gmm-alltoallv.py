@@ -61,7 +61,6 @@ def main() -> int:
     dist.init_process_group("hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    store = tut.host_store()
 
     experts_per_rank = int(os.environ.get("TRITON_EXPERTS_PER_RANK", "2"))
     sparse = tut._env_flag("TRITON_SPARSE", "1")
@@ -128,7 +127,7 @@ def main() -> int:
                     # changes with the shape.
                     weights = torch.randn((experts_per_rank, k, n), dtype=torch.float16).npu()
                     sample = tut.prepare_route(
-                        m, k, world_size, experts_per_rank, rank, case_index, route_mode, store, sparse
+                        m, k, world_size, experts_per_rank, rank, case_index, route_mode, sparse
                     )
                     device_token_counts = sample.token_counts.npu()
                     recv = tut.build_receive_buffer(

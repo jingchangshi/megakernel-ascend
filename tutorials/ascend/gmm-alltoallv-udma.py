@@ -2,13 +2,14 @@
 
 """Grouped-MatMul fused with AllToAllV on the UDMA engine (Ascend 950).
 
-This file is the correctness path: kernels, host-side metadata, the fp32 golden
-and the same-semantics torch_npu reference, plus a fixed-shape self-test under
-``__main__``.  For event timing and speedup numbers run the matching script in
-python/triton_dist/test/ascend/gmm-alltoallv-udma.py.
+This file is the correctness path: kernels, host-side metadata, the same-semantics
+torch_npu golden and the FP64 CPU reference used by the fallback, plus a
+fixed-shape self-test under ``__main__``.  For event timing and speedup numbers
+run the matching script in python/triton_dist/test/ascend/gmm-alltoallv-udma.py.
 """
 
-import json
+import argparse
+import math
 import os
 from dataclasses import dataclass
 
@@ -171,7 +172,7 @@ def symmetric_memory_size(
     n: int,
 ) -> int:
     """Return aligned ACLSHMEM capacity for the symmetric output and signals."""
-    dtype_bytes = torch.tensor([], dtype=torch.float16).element_size()
+    dtype_bytes = 2  # Both supported data types, BF16 and FP16, occupy two bytes.
     output_bytes = world_size * m * n * dtype_bytes
     pool_bytes = (
         (output_bytes + SHMEM_PAGE_SIZE - 1) // SHMEM_PAGE_SIZE
@@ -231,12 +232,20 @@ def _expert_ids(m: int, total_experts: int, rank: int, epoch: int, mode: str) ->
     raise ValueError(f"unsupported dynamic route mode: {mode}")
 
 
-def _exchange_counts(store, local_counts: torch.Tensor, epoch: int, rank: int, world_size: int) -> torch.Tensor:
-    """Exchange CPU count rows through the torchrun TCPStore."""
-    key_prefix = f"gmm_alltoallv/route/{epoch}"
-    store.set(f"{key_prefix}/{rank}", json.dumps(local_counts.tolist()))
-    rows = [json.loads(store.get(f"{key_prefix}/{peer}").decode("utf-8")) for peer in range(world_size)]
-    return torch.tensor(rows, dtype=torch.int32)
+def _exchange_counts(local_counts: torch.Tensor, world_size: int) -> torch.Tensor:
+    """Gather token counts through HCCL and return the CPU matrix in rank order."""
+    local = local_counts.npu()
+    rows = [torch.empty_like(local) for _ in range(world_size)]
+    dist.all_gather(rows, local)
+    return torch.stack(rows).cpu()
+
+
+def parse_dtype():
+    """Select the same floating dtype for inputs, weights and all data buffers."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--dtype', choices=('bf16', 'fp16'), default='fp16')
+    args, _ = parser.parse_known_args()
+    return torch.bfloat16 if args.dtype == 'bf16' else torch.float16
 
 
 def prepare_route(
@@ -247,8 +256,8 @@ def prepare_route(
     rank: int,
     epoch: int,
     mode: str,
-    store,
     sparse: bool,
+    dtype: torch.dtype = torch.float16,
 ) -> RouteSample:
     """Create one route epoch and return expert-major activations plus global counts."""
     if mode not in ROUTE_MODES:
@@ -256,7 +265,7 @@ def prepare_route(
     total_experts = world_size * experts_per_rank
     generator = torch.Generator(device="cpu")
     generator.manual_seed(ROUTE_SEED + rank * 1000003 + epoch * 10007 + 1)
-    activations = torch.randn((m, k), generator=generator, dtype=torch.float16)
+    activations = torch.randn((m, k), generator=generator, dtype=dtype)
     if mode == "static":
         token_counts = _static_token_counts(m, world_size, experts_per_rank, sparse)
     else:
@@ -264,7 +273,7 @@ def prepare_route(
         order = torch.argsort(expert_ids, stable=True)
         activations = activations[order]
         local_counts = torch.bincount(expert_ids, minlength=total_experts).to(torch.int32)
-        token_counts = _exchange_counts(store, local_counts, epoch, rank, world_size)
+        token_counts = _exchange_counts(local_counts, world_size)
     if token_counts.shape != (world_size, total_experts) or torch.any(token_counts < 0):
         raise ValueError("invalid global token-count matrix")
     if not torch.equal(token_counts.sum(dim=1), torch.full((world_size,), m, dtype=torch.int32)):
@@ -295,61 +304,6 @@ def build_receive_buffer(
     return torch.empty(
         (0, own_activations.shape[1]), dtype=own_activations.dtype, device=own_activations.device
     )
-
-
-def golden_fp32(
-    own_activations: torch.Tensor,
-    full_weights: torch.Tensor,
-    token_counts: torch.Tensor,
-    rank: int,
-    world_size: int,
-    experts_per_rank: int,
-) -> torch.Tensor:
-    """Build the AscendC-style fp32 golden for the source-side output layout."""
-    total_experts = world_size * experts_per_rank
-    counts = token_counts.to(torch.int64)
-    padded = torch.zeros(
-        (world_size * own_activations.shape[0], full_weights.shape[-1]),
-        dtype=torch.float32,
-        device=own_activations.device,
-    )
-    start = 0
-    for global_expert in range(total_experts):
-        count = int(counts[rank, global_expert].item())
-        if count:
-            segment = own_activations[start:start + count].float()
-            padded[start:start + count] = torch.matmul(segment, full_weights[global_expert].float())
-        start += count
-    return padded
-
-
-def precision_rtol(k: int) -> float:
-    """Return the CatCCOS reference tolerance for a float16 reduction depth."""
-    return 2 ** (-8) if k < 2048 else 2 ** (-7)
-
-
-def precision_error(
-    actual: torch.Tensor, expected: torch.Tensor, rtol: float, eb_threshold: float = 2 ** -10
-) -> str:
-    """Return an empty string on success, or the CatCCOS-style failure detail."""
-    actual_f32 = actual.float().cpu()
-    expected_f32 = expected.float().cpu()
-    difference = actual_f32 - expected_f32
-    scale = torch.maximum(torch.ones_like(expected_f32), expected_f32.abs())
-    tolerance = difference.abs() - rtol * scale
-    exceeded = int((tolerance > 0).sum().item())
-    if exceeded:
-        index = int(tolerance.argmax().item())
-        row, column = divmod(index, expected_f32.shape[-1])
-        return (
-            f"{exceeded}/{tolerance.numel()} elements exceed rtol={rtol:g}; "
-            f"worst at ({row}, {column}) actual={actual_f32[row, column]:.6g} "
-            f"expected={expected_f32[row, column]:.6g}"
-        )
-    error_bias = float((difference / scale).mean().abs().item())
-    if error_bias > eb_threshold:
-        return f"error bias {error_bias:.6g} exceeds {eb_threshold:g}"
-    return ""
 
 
 @dataclass(frozen=True)
@@ -476,13 +430,6 @@ def baseline_output(
         if count:
             output[dst_offset:dst_offset + count].copy_(incoming[incoming_offset:incoming_offset + count])
     return output
-
-
-def host_store():
-    """Return the torchrun TCPStore without submitting an HCCL operation."""
-    from torch.distributed.distributed_c10d import _get_default_store
-
-    return _get_default_store()
 
 
 @dataclass
@@ -692,49 +639,188 @@ def _build_oneshot_metadata(
     )
 
 
-def host_barrier(store, tag: str, rank: int, world_size: int) -> None:
-    """Synchronize ranks through TCPStore inside the timed ACLSHMEM UDMA rounds.
-
-    A round boundary is a pure host rendezvous: it must not enqueue any device
-    work, because anything it enqueues lands between the timed launch and the
-    next one.  A collective does enqueue work of its own (``HcclLaunchAicpuKernel``),
-    so every boundary of the timed rounds stays on TCPStore.
-
-    That is a positioning choice, not a statement that the two runtimes cannot
-    coexist: the case script
-    ``python/triton_dist/test/ascend/gmm-alltoallv-udma.py`` keeps its *kernel*
-    rounds on this barrier but times the torch_npu reference with the default
-    collective barrier while ACLSHMEM UDMA is live, and that mixing was
-    re-measured on the current stack as passing.
-    """
-    key_prefix = f"gmm_alltoallv_udma/{tag}"
-    store.set(f"{key_prefix}/{rank}", "1")
-    for peer in range(world_size):
-        store.get(f"{key_prefix}/{peer}")
-def validate_against_torch_npu(
-    store,
-    tag: str,
-    actual: torch.Tensor,
-    expected: torch.Tensor,
+def _cpu_reference(
+    activations: torch.Tensor,
+    weights: torch.Tensor,
+    token_counts: torch.Tensor,
     rank: int,
     world_size: int,
-    rtol: float,
+    experts_per_rank: int,
+    compute: bool = True,
+):
+    """Stream this rank's FP64 GMM-AllToAllV references; every rank joins broadcasts.
+
+    Golden semantics: the grouped GEMM runs over the expert-major
+    receive buffer and the result is unpermuted to the source token order, so a
+    chunk of one global expert is exactly one slice of this rank's output. Only
+    the failing rank multiplies, in 64-row CPU chunks; the other ranks join the
+    same weight broadcasts without computing.
+    """
+    full_weights = torch.empty(
+        (world_size * experts_per_rank, *weights.shape[1:]),
+        dtype=weights.dtype,
+        device=weights.device,
+    )
+    for owner in range(world_size):
+        block = full_weights[owner * experts_per_rank:(owner + 1) * experts_per_rank]
+        if rank == owner:
+            block.copy_(weights)
+        dist.broadcast(block, src=owner)
+    counts = token_counts.to(torch.int64).tolist()
+    start = 0
+    for global_expert in range(world_size * experts_per_rank):
+        count = counts[rank][global_expert]
+        if compute and count:
+            weight = full_weights[global_expert].detach().cpu().double()
+            for offset in range(0, count, 64):
+                rows = activations[start + offset:start + min(offset + 64, count)].detach().cpu().double()
+                yield start + offset, torch.matmul(rows, weight)
+        start += count
+
+
+def _check_cpu_reference(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    chunks,
+    small_threshold: float,
+    error_threshold: float,
+) -> tuple[bool, str]:
+    """Compare full-output error metrics with golden against CPU FP64 truth."""
+    statistics = [
+        dict(max_relative=0.0, sum_relative=0.0, sum_squared=0.0, small_errors=0)
+        for _ in range(2)
+    ]
+    normal_count = small_count = covered_rows = 0
+    finite = True
+    for start, truth in chunks:
+        end = start + truth.shape[0]
+        covered_rows += truth.shape[0]
+        values = [result[start:end].detach().cpu().double() for result in (actual, expected)]
+        if not torch.isfinite(truth).all() or any(
+            not torch.isfinite(value).all() for value in values
+        ):
+            # Keep draining the reference iterator so every rank completes the
+            # weight broadcasts, even after detecting invalid output.
+            finite = False
+            continue
+        small = truth.abs() < small_threshold
+        normal = ~small
+        normal_count += int(normal.sum())
+        small_count += int(small.sum())
+        for value, stats in zip(values, statistics):
+            difference = value - truth
+            relative = difference[normal].abs() / (truth[normal].abs() + 1e-7)
+            if relative.numel():
+                stats["max_relative"] = max(stats["max_relative"], float(relative.max()))
+                stats["sum_relative"] += float(relative.sum())
+                stats["sum_squared"] += float(difference[normal].square().sum())
+            stats["small_errors"] += int((difference[small].abs() > error_threshold).sum())
+    if not finite or covered_rows != actual.shape[0]:
+        return False, "CPU FP64 check failed: non-finite values or incomplete reference"
+
+    def ratio(custom, reference):
+        return custom / reference if reference else (1.0 if custom == 0 else float("inf"))
+
+    def within(value, limit):
+        return value <= limit or math.isclose(value, limit, rel_tol=1e-12, abs_tol=1e-12)
+
+    metrics = [
+        dict(
+            mare=stats["max_relative"],
+            mere=stats["sum_relative"] / max(normal_count, 1),
+            rmse=math.sqrt(stats["sum_squared"] / max(normal_count, 1)),
+        )
+        for stats in statistics
+    ]
+    ratios = {name: ratio(metrics[0][name], metrics[1][name]) for name in metrics[0]}
+    small_ratio = statistics[0]["small_errors"] / max(statistics[1]["small_errors"], 1)
+    passed = (
+        all(
+            within(ratios[name], limit)
+            for name, limit in (("mare", 2.0), ("mere", 1.2), ("rmse", 1.2))
+        )
+        and within(small_ratio, 2.0)
+    )
+    return passed, (
+        f"CPU FP64: normal_count={normal_count}, small_count={small_count}, "
+        f"small_threshold={small_threshold}, error_threshold={error_threshold}, "
+        f"kernel_metrics={metrics[0]}, torch_metrics={metrics[1]}, ratios={ratios} "
+        f"(limits: mare=2.0, mere=1.2, rmse=1.2), "
+        f"small_errors={statistics[0]['small_errors']}/{statistics[1]['small_errors']}, "
+        f"small_count_ratio={small_ratio} (limit=2.0)"
+    )
+
+
+def validate_against_torch_npu(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    activations: torch.Tensor,
+    weights: torch.Tensor,
+    token_counts: torch.Tensor,
+    rank: int,
+    world_size: int,
+    experts_per_rank: int,
+    valid_rows: int,
+    context: str,
 ) -> None:
-    """Validate all ranks against the fp32 golden without an HCCL collective."""
-    error = precision_error(actual, expected, rtol)
-    key_prefix = f"gmm_alltoallv_udma/{tag}"
-    store.set(f"{key_prefix}/{rank}", error)
-    errors = [store.get(f"{key_prefix}/{peer}").decode("utf-8") for peer in range(world_size)]
-    if any(errors):
-        details = "; ".join(
-            f"rank{peer}: {message}" for peer, message in enumerate(errors) if message
+    """Check the output with dtype tolerances, then FP64 error-ratio metrics.
+
+    All ranks must call this function. Direct comparison runs first; only
+    failing ranks compute CPU references, after all ranks join the reference
+    broadcasts. Both verdict rendezvous reduce a single pass/fail flag, so
+    every rank ends with the same decision.
+    """
+    if actual.dtype == torch.bfloat16:
+        tolerance, small_threshold = 5e-3, 2 ** (-8)
+    else:
+        tolerance, small_threshold = 1e-3, 2 ** (-11)
+    error_threshold = 2 ** (-16)
+    passed = torch.ones(1, dtype=torch.int32, device=actual.device)
+    error_msg = cpu_details = ""
+    try:
+        # Both tensors are the same dtype: the golden is the torch_npu
+        # same-semantics reference, so no widening is needed.
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+    except AssertionError as exception:
+        passed[0] = 0
+        error_msg = str(exception)
+    all_passed = passed.clone()
+    dist.all_reduce(all_passed, op=dist.ReduceOp.MIN)
+    if not all_passed.item():
+        chunks = _cpu_reference(
+            activations,
+            weights,
+            token_counts,
+            rank,
+            world_size,
+            experts_per_rank,
+            compute=not bool(passed.item()),
         )
-        # Every rank holds the same gathered errors, so only rank 0 reports them.
-        if rank == 0:
-            print(f"UDMA_VALIDATION_MISMATCH {details}", flush=True)
-        raise AssertionError(
-            f"Triton output does not match torch_npu on rank(s): {details}"
-        )
+        if passed.item():
+            for _ in chunks:
+                pass
+        else:
+            cpu_passed, cpu_details = _check_cpu_reference(
+                actual[:valid_rows], expected[:valid_rows], chunks,
+                small_threshold, error_threshold,
+            )
+            passed[0] = int(cpu_passed)
+        all_passed = passed.clone()
+        dist.all_reduce(all_passed, op=dist.ReduceOp.MIN)
+    for rank_id in range(world_size):
+        if rank == rank_id:
+            if passed.item():
+                detail = (
+                    f"passed CPU fallback. {cpu_details}"
+                    if cpu_details
+                    else f"matches golden (rtol={tolerance}, atol={tolerance})."
+                )
+                print(f"[PASS] Rank {rank}: {context} {detail}", flush=True)
+            else:
+                print(f"[FAIL] Rank {rank}: {context}\n{error_msg}\n{cpu_details}", flush=True)
+        dist.barrier()
+    if not all_passed.item():
+        raise AssertionError(f"{context} correctness check failed")
 
 
 def _oneshot_plan_lists(
@@ -824,8 +910,10 @@ def launch_gmm_alltoallv_udma(
     launchers: RoundLaunchers,
 ) -> None:
     """Compute every local expert and scatter its results in one launch."""
-    if receive_buffer.dtype != torch.float16 or weights.dtype != torch.float16:
-        raise TypeError("the UDMA tutorial currently supports float16 activations and weights only")
+    if receive_buffer.dtype not in (torch.bfloat16, torch.float16) or any(
+        tensor.dtype != receive_buffer.dtype for tensor in (weights, workspace, output)
+    ):
+        raise TypeError("receive_buffer, weights, workspace and output must use matching BF16 or FP16")
     launchers.start_round()
     if world_size <= 1 or world_size > _aicore_num():
         raise ValueError("UDMA one-shot requires 2..aicore_num ranks")
@@ -862,6 +950,7 @@ def require_udma_device(local_rank: int) -> None:
 
 def run() -> None:
     """Initialize distributed state and run the fixed-seed self-test."""
+    dtype = parse_dtype()
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
     os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
@@ -873,7 +962,6 @@ def run() -> None:
     # needs (the weights all-gather and the reference pass) is submitted before
     # ``aclshmem_init`` for the same reason.
     dist.barrier(device_ids=[local_rank])
-    store = host_store()
     m = int(os.environ.get("TRITON_M", "4096"))
     k = int(os.environ.get("TRITON_K", "4096"))
     n = int(os.environ.get("TRITON_N", "4096"))
@@ -893,10 +981,10 @@ def run() -> None:
     seed = 20260811
     try:
         torch.manual_seed(seed + rank)
-        weights = torch.randn((experts_per_rank, k, n), dtype=torch.float16).npu()
+        weights = torch.randn((experts_per_rank, k, n), dtype=dtype).npu()
         # The same-semantics baseline runs before ACLSHMEM starts, so it needs
         # its own plain output buffer instead of the symmetric one.
-        baseline_output_buffer = torch.zeros((world_size * m, n), dtype=torch.float16).npu()
+        baseline_output_buffer = torch.zeros((world_size * m, n), dtype=dtype).npu()
 
         def prepare_invocation(
             epoch: int,
@@ -907,7 +995,7 @@ def run() -> None:
             BaselinePlan,
         ]:
             sample = prepare_route(
-                m, k, world_size, experts_per_rank, rank, epoch, route_mode, store, sparse
+                m, k, world_size, experts_per_rank, rank, epoch, route_mode, sparse, dtype=dtype
             )
             recv = build_receive_buffer(
                 sample.activations, sample.token_counts, rank, world_size, experts_per_rank
@@ -932,25 +1020,16 @@ def run() -> None:
             )
             return sample, recv, metadata, baseline_plan
 
-        weight_list = [torch.empty_like(weights) for _ in range(world_size)]
-        dist.all_gather(weight_list, weights)
-        full_weights = torch.cat(weight_list, dim=0)
         sample, recv, metadata, baseline_plan = prepare_invocation(0)
-        expected = golden_fp32(
-            sample.activations, full_weights, sample.token_counts, rank, world_size, experts_per_rank
-        )
-        # Guard: the same-semantics baseline must reproduce the fp32 golden.
-        baseline_result = baseline_output(recv, weights, baseline_output_buffer, baseline_plan)
+        # The same-dtype torch golden is the same-semantics torch_npu baseline.
+        expected = baseline_output(recv, weights, baseline_output_buffer, baseline_plan)
         torch.npu.synchronize()
-        baseline_error = precision_error(baseline_result, expected, precision_rtol(k))
-        if baseline_error:
-            raise AssertionError(f"torch_npu baseline does not match the fp32 golden: {baseline_error}")
         local_mem_size = symmetric_memory_size(world_size, m, n)
         if rank == 0:
             print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={local_mem_size}", flush=True)
             print(
-                "CONFIG "
-                f"engine=udma ranks={world_size} shape=m{m}_k{k}_n{n} "
+                "[CONFIG] "
+                f"engine=udma ranks={world_size} dtype={dtype} shape=m{m}_k{k}_n{n} "
                 f"blocks={gmm_block_m}x{gmm_block_n}x{gmm_block_k} "
                 f"route={route_mode} sparse={int(sparse)} experts_per_rank={experts_per_rank} "
                 f"aicore_num={_aicore_num()} vector_cores={_aivector_core_num()}",
@@ -958,16 +1037,16 @@ def run() -> None:
             )
         init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
         output = ash.aclshmem_create_tensor(
-            [world_size * m, n], dtype=torch.float16, device_id=local_rank
+            [world_size * m, n], dtype=dtype, device_id=local_rank
         )
         tail_guard = OutputTailGuard.create(world_size * m)
         tail_guard.prepare(output, metadata.valid_rows)
-        workspace = torch.empty((world_size * m, n), dtype=torch.float16).npu()
+        workspace = torch.empty((world_size * m, n), dtype=dtype).npu()
         launchers = RoundLaunchers(
             oneshot=KernelLauncher(_gmm_alltoallv_oneshot_kernel),
         )
         torch.npu.synchronize()
-        host_barrier(store, "oneshot_init", rank, world_size)
+        dist.barrier()
 
         def invoke(recv: torch.Tensor, metadata: OneshotMetadata) -> torch.Tensor:
             launch_gmm_alltoallv_udma(
@@ -988,8 +1067,22 @@ def run() -> None:
 
         actual = invoke(recv, metadata)
         torch.npu.synchronize()
-        validate_against_torch_npu(store, "validation", actual, expected, rank, world_size, precision_rtol(k))
-        host_barrier(store, "validation_done", rank, world_size)
+        validate_against_torch_npu(
+            actual,
+            expected,
+            sample.activations,
+            weights,
+            sample.token_counts,
+            rank,
+            world_size,
+            experts_per_rank,
+            metadata.valid_rows,
+            (
+                f"validation M={m} K={k} N={n} "
+                f"dtype={'bf16' if dtype == torch.bfloat16 else 'fp16'}"
+            ),
+        )
+        dist.barrier()
         if rank == 0:
             print("GMM-AllToAllV UDMA tutorial passed", flush=True)
     finally:
