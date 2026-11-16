@@ -3,16 +3,14 @@
 """UDMA GMM-AllToAllV cases from the fixed gmm-alltoallv-cases.csv table.
 
 The correctness path lives in tutorials/ascend/gmm-alltoallv-udma.py;
-this script re-uses its one-shot kernel, route helpers, fp32 golden and the
-same-semantics torch_npu reference.
+this script re-uses its one-shot kernel, route helpers and the same-semantics
+torch_npu reference.
 
     ASCEND_RT_VISIBLE_DEVICES=0,1 \
     torchrun --standalone --nproc_per_node=2 \
       python/triton_dist/test/ascend/gmm-alltoallv-udma.py
 """
 
-import itertools
-import json
 import os
 import csv
 from pathlib import Path
@@ -52,23 +50,20 @@ def read_test_cases():
                 for row in csv.DictReader(stream)]
 
 
-def local_topk_route(m, k, ranks, experts, rank, epoch, topk):
+def local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype=torch.float16):
     generator = torch.Generator().manual_seed(20260828 + rank * 1000003 + epoch * 10007)
     # Independent random scores choose distinct experts for each original token.
     ids = torch.rand((m, ranks * experts), generator=generator).topk(topk, dim=1).indices.flatten()
-    x = torch.randn((m, k), generator=generator, dtype=torch.float16)
+    x = torch.randn((m, k), generator=generator, dtype=dtype)
     order = torch.argsort(ids, stable=True)
     activations = x[order // topk]
     counts = torch.bincount(ids, minlength=ranks * experts).to(torch.int32)
     return activations, counts
 
 
-def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, store=None):
-    activations, counts = local_topk_route(m, k, ranks, experts, rank, epoch, topk)
-    if store is None:
-        global_counts = tutorial._exchange_counts(counts, ranks)
-    else:
-        global_counts = tutorial._exchange_counts(store, counts, epoch, rank, ranks)
+def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, dtype=torch.float16):
+    activations, counts = local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype)
+    global_counts = tutorial._exchange_counts(counts, ranks)
     return tutorial.RouteSample(activations.npu(), global_counts, "random", epoch)
 
 
@@ -161,33 +156,8 @@ def weight_seed(case_index: int, owner_rank: int) -> int:
     return SEED + owner_rank * 1000003 + case_index * 10007
 
 
-def is_out_of_memory(error: Exception) -> bool:
-    """Return whether an allocation failure means the device ran out of memory."""
-    text = str(error).lower()
-    return "out of memory" in text
-
-
-def case_fence(
-    store,
-    tag: str,
-    rank: int,
-    world_size: int,
-    ok: bool,
-) -> list[dict]:
-    """Publish one rank's outcome for a case, then read every peer's.
-
-    A rank that failed early must not skip this rendezvous: the store-based
-    validation of the case waits on keys which only a participating rank writes.
-    Carrying the outcome through the store instead of a collective keeps that
-    rendezvous independent of the barrier the rounds themselves already use.
-    """
-    key_prefix = f"gmm_alltoallv_udma/{tag}"
-    payload = {"ok": bool(ok)}
-    store.set(f"{key_prefix}/{rank}", json.dumps(payload))
-    return [json.loads(store.get(f"{key_prefix}/{peer}").decode("utf-8")) for peer in range(world_size)]
-
-
 def main() -> int:
+    dtype = tut.parse_dtype()
     run_options()
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
@@ -198,7 +168,6 @@ def main() -> int:
     world_size = dist.get_world_size()
     # Create HCCL before ACLSHMEM; input preparation completes before UDMA launches.
     dist.barrier(device_ids=[local_rank])
-    store = tut.host_store()
 
     route_mode = "random"
     cases = select_cases(read_test_cases())
@@ -210,14 +179,14 @@ def main() -> int:
 
     def generate_weights(case_index: int, owner_rank: int, k: int, n: int) -> torch.Tensor:
         torch.manual_seed(weight_seed(case_index, owner_rank))
-        return torch.randn((experts_per_rank, k, n), dtype=torch.float16).npu()
+        return torch.randn((experts_per_rank, k, n), dtype=dtype).npu()
 
     def build_case(case_index: int, m: int, k: int, n: int) -> dict:
         """Prepare reproducible inputs and expert-local rows outside events."""
         gmm_block_m, gmm_block_n, gmm_block_k = tut._effective_tiles(m, k, n)
         weights = generate_weights(case_index, rank, k, n)
         sample = prepare_topk_route(
-            tut, m // topk, k, world_size, experts_per_rank, rank, case_index, topk, store
+            tut, m // topk, k, world_size, experts_per_rank, rank, case_index, topk, dtype=dtype
         )
         recv = build_receive_buffer(
             sample.activations, sample.token_counts, rank, world_size, experts_per_rank
@@ -232,55 +201,22 @@ def main() -> int:
         baseline_plan = tut.build_baseline_plan(
             sample.token_counts, rank, world_size, experts_per_rank, ws_offsets, dst_offsets
         )
-        # The fp32 golden and the all-rank weights it multiplies exist only for the
-        # correctness check; --mode=perf must not pay their memory and time.
-        expected = None
-        if verify_enabled():
-            full_weights = torch.cat(
-                [generate_weights(case_index, owner, k, n) for owner in range(world_size)], dim=0
-            )
-            expected = tut.golden_fp32(
-                sample.activations,
-                full_weights,
-                sample.token_counts,
-                rank,
-                world_size,
-                experts_per_rank,
-            )
-            del full_weights
         return {
+            "activations": sample.activations,
             "weights": weights,
             "recv": recv,
             "metadata": metadata,
             "baseline_plan": baseline_plan,
-            "expected": expected,
             "gmm_block_m": gmm_block_m,
             "gmm_block_n": gmm_block_n,
             "gmm_block_k": gmm_block_k,
         }
 
     speedups: list[float] = []
-    failures: list[str] = []
-    skipped: list[str] = []
-
-    def record_case_error(m: int, k: int, n: int, error: Exception) -> None:
-        """Report one failed shape once, on the rank that hit it, and keep going.
-
-        A shape can fail on some ranks and not on others, so the line carries the
-        rank and is printed where the failure happened instead of being repeated
-        by every rank at the end of the sweep.
-        """
-        case_id = f"m{m}_k{k}_n{n}"
-        if isinstance(error, RuntimeError) and is_out_of_memory(error):
-            skipped.append(f"{case_id}: {error}")
-            print(f"SKIP (OOM) rank={rank} m={m} k={k} n={n}", flush=True)
-            return
-        failures.append(f"{case_id}: {type(error).__name__}: {error}")
-        print(f"GMM_ALLTOALLV_FAILED rank={rank} m={m} k={k} n={n}: {error}", flush=True)
 
     if rank == 0:
         print(
-            f"GMM_ALLTOALLV_CASES mode=udma cases={len(cases)} "
+            f"[CONFIG] GMM_ALLTOALLV_CASES mode=udma dtype={dtype} cases={len(cases)} "
             f"route={route_mode} reference=indexed "
             f"heap_case=m{heap_case[0]}_k{heap_case[1]}_n{heap_case[2]} "
             f"timing={'event_timing' if perf_enabled() else 'off'} "
@@ -293,155 +229,123 @@ def main() -> int:
     if rank == 0:
         print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={local_mem_size}", flush=True)
     init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
-    tut.host_barrier(store, "cases_oneshot_init", rank, world_size)
-
-    # host_barrier keys persist in the TCPStore, so every round needs a fresh tag;
-    # a reused key would let a fast rank read a stale "1" and pass early.
-    barrier_round = itertools.count()
+    dist.barrier()
 
     def udma_barrier() -> None:
-        tut.host_barrier(store, f"cases_round_{next(barrier_round)}", rank, world_size)
+        dist.barrier()
 
     # One pass inside the UDMA phase: reference, kernel, validation and the case
     # result line per shape.
     try:
         for case_index, (tokens, k, n, topk, experts_per_rank) in enumerate(cases):
             m = tokens * topk
-            output = None
-            actual = None
-            expected = None
-            ok = True
-            speedup = None
-            reference_actual = reference_invoke = run_reference = None
             if rank == 0:
                 print(f"[CASE] {case_index + 1}/{len(cases)} M={tokens} K={k} N={n} topk={topk} E_local={experts_per_rank} routed_rows={m}", flush=True)
+            output = None
             try:
-                try:
-                    case = build_case(case_index, m, k, n)
-                    output = ash.aclshmem_create_tensor(
-                        [world_size * m, n], dtype=torch.float16, device_id=local_rank
-                    )
-                    workspace = torch.empty((world_size * m, n), dtype=torch.float16, device=case["recv"].device)
-                    baseline_buffer = torch.zeros((world_size * m, n), dtype=torch.float16, device=case["recv"].device)
-                    tail_guard = tut.OutputTailGuard.create(world_size * m)
-                    tail_guard.prepare(output, case["metadata"].valid_rows)
-                    torch.npu.synchronize()
-                    launchers = tut.RoundLaunchers(
-                        oneshot=tut.KernelLauncher(tut._gmm_alltoallv_oneshot_kernel),
-                    )
+                case = build_case(case_index, m, k, n)
+                output = ash.aclshmem_create_tensor(
+                    [world_size * m, n], dtype=dtype, device_id=local_rank
+                )
+                workspace = torch.empty((world_size * m, n), dtype=dtype, device=case["recv"].device)
+                baseline_buffer = torch.zeros((world_size * m, n), dtype=dtype, device=case["recv"].device)
+                tail_guard = tut.OutputTailGuard.create(world_size * m)
+                tail_guard.prepare(output, case["metadata"].valid_rows)
+                torch.npu.synchronize()
+                launchers = tut.RoundLaunchers(
+                    oneshot=tut.KernelLauncher(tut._gmm_alltoallv_oneshot_kernel),
+                )
 
-                    def invoke(
-                        recv=case["recv"],
-                        weights=case["weights"],
-                        metadata=case["metadata"],
-                        block_m=case["gmm_block_m"],
-                        block_n=case["gmm_block_n"],
-                        block_k=case["gmm_block_k"],
-                        output=output,
-                        workspace=workspace,
+                def invoke(
+                    recv=case["recv"],
+                    weights=case["weights"],
+                    metadata=case["metadata"],
+                    block_m=case["gmm_block_m"],
+                    block_n=case["gmm_block_n"],
+                    block_k=case["gmm_block_k"],
+                    output=output,
+                    workspace=workspace,
+                    tail_guard=tail_guard,
+                    launchers=launchers,
+                ):
+                    tut.launch_gmm_alltoallv_udma(
+                        recv,
+                        weights,
+                        workspace,
+                        output,
+                        rank,
+                        world_size,
+                        block_m,
+                        block_n,
+                        block_k,
+                        metadata=metadata,
                         tail_guard=tail_guard,
                         launchers=launchers,
-                    ):
-                        tut.launch_gmm_alltoallv_udma(
-                            recv,
-                            weights,
-                            workspace,
-                            output,
-                            rank,
-                            world_size,
-                            block_m,
-                            block_n,
-                            block_k,
-                            metadata=metadata,
-                            tail_guard=tail_guard,
-                            launchers=launchers,
-                        )
-                        return output
-
-                    @prof(label="gmm_alltoallv_udma", barrier=udma_barrier)
-                    def run_kernel():
-                        return invoke()
-
-                    # The mixed part of this variant: the torch_npu reference is an
-                    # HCCL operation (grouped matmul + result all-to-all) submitted
-                    # while ACLSHMEM UDMA is live, with the default dist.barrier
-                    # rounds.  Only the kernel rounds keep the TCPStore barrier.
-                    reference_invoke = prepare_reference(
-                        case["recv"], case["weights"], baseline_buffer, case["baseline_plan"])
-
-                    @prof(label="torch_npu_reference")
-                    def run_reference():
-                        return reference_invoke()
-
-                    if perf_enabled() or verify_enabled():
-                        reference_actual = run_reference()
-                    actual = run_kernel()
-                    expected = case["expected"]
-                    if perf_enabled():
-                        prof_report(run_reference, run_kernel, context=f"m{m}_k{k}_n{n}")
-                        speedup = run_reference.prof.mean / run_kernel.prof.mean
-                    # The reference buffer is the largest tensor only one of the two
-                    # measurements needs; release it before the next case allocates.
-                    del case, run_reference, baseline_buffer
-                except Exception as error:  # noqa: BLE001 - one shape must not stop the sweep
-                    ok = False
-                    record_case_error(m, k, n, error)
-
-                # A rank that stopped early skipped its share of the collectives
-                # inside build_case, so every rank reports its outcome here before
-                # this case is validated: a rank without a result must not leave the
-                # others waiting on the store keys they read next.
-                payloads = case_fence(
-                    store,
-                    f"cases_status_{case_index}",
-                    rank,
-                    world_size,
-                    ok,
-                )
-                if verify_enabled():
-                    if all(payload["ok"] for payload in payloads):
-                        try:
-                            torch.npu.synchronize()
-                            tut.validate_against_torch_npu(
-                                store, f"reference_validation_{case_index}",
-                                reference_actual, expected, rank, world_size, tut.precision_rtol(k))
-                            tut.validate_against_torch_npu(
-                                store,
-                                f"cases_validation_{case_index}",
-                                actual,
-                                expected,
-                                rank,
-                                world_size,
-                                tut.precision_rtol(k),
-                            )
-                            if rank == 0:
-                                print(f"[PASS] m{m} k{k} n{n}: output matches the fp32 golden", flush=True)
-                        except Exception as error:  # noqa: BLE001 - one shape must not stop the sweep
-                            ok = False
-                            record_case_error(m, k, n, error)
-                    elif ok:
-                        skipped.append(f"m{m}_k{k}_n{n}: validation skipped, another rank failed the case")
-
-                if perf_enabled():
-                    # Aggregate only cases completed successfully on every rank,
-                    # including validation when --mode=both. Outside timing.
-                    accepted = case_fence(
-                        store, f"cases_summary_{case_index}", rank, world_size,
-                        ok and all(payload["ok"] for payload in payloads) and speedup is not None,
                     )
-                    if rank == 0 and all(payload["ok"] for payload in accepted):
-                        speedups.append(speedup)
+                    return output
+
+                @prof(label="gmm_alltoallv_udma", barrier=udma_barrier)
+                def run_kernel():
+                    return invoke()
+
+                # The mixed part of this variant: the torch_npu reference is an
+                # HCCL operation (grouped matmul + result all-to-all) submitted
+                # while ACLSHMEM UDMA is live, with dist.barrier round boundaries.
+                reference_invoke = prepare_reference(
+                    case["recv"], case["weights"], baseline_buffer, case["baseline_plan"])
+
+                @prof(label="torch_npu_reference")
+                def run_reference():
+                    return reference_invoke()
+
+                if perf_enabled() or verify_enabled():
+                    reference_actual = run_reference()
+                actual = run_kernel()
+                # The FP64 fallback inputs must survive the case teardown below.
+                ref_activations = case["activations"]
+                ref_weights = case["weights"]
+                ref_counts = case["metadata"].token_counts
+                ref_valid_rows = case["metadata"].valid_rows
+                if perf_enabled():
+                    prof_report(run_reference, run_kernel, context=f"m{m}_k{k}_n{n}")
+                    speedup = run_reference.prof.mean / run_kernel.prof.mean
+                # The reference buffer is the largest tensor only one of the two
+                # measurements needs; release it before the next case allocates.
+                del case, run_reference, baseline_buffer
+                if verify_enabled():
+                    torch.npu.synchronize()
+                    tag_suffix = (
+                        f"m{m}_k{k}_n{n} "
+                        f"dtype={'bf16' if dtype == torch.bfloat16 else 'fp16'}"
+                    )
+                    tut.validate_against_torch_npu(
+                        actual,
+                        reference_actual,
+                        ref_activations,
+                        ref_weights,
+                        ref_counts,
+                        rank,
+                        world_size,
+                        experts_per_rank,
+                        ref_valid_rows,
+                        f"cases_validation_{case_index} {tag_suffix}",
+                    )
+                    if rank == 0:
+                        print(f"[PASS] m{m} k{k} n{n}: output matches the torch_npu golden", flush=True)
+                if perf_enabled() and rank == 0:
+                    speedups.append(speedup)
+                # Keep every rank on the same collective path before the next case.
+                # A failing shape raises through validate_against_torch_npu and
+                # aborts the sweep instead of skipping ahead on a subset of ranks.
+                torch.npu.synchronize()
+                dist.barrier()
 
             finally:
                 if output is not None:
                     ash.aclshmem_free_tensor(output)
 
         if rank == 0:
-            print(
-                f"GMM_ALLTOALLV_CASES_DONE mode=udma cases={len(cases)} "
-                f"failed={len(failures)} skipped={len(skipped)}",
-                flush=True,
-            )
+            print(f"GMM_ALLTOALLV_CASES_DONE mode=udma cases={len(cases)}", flush=True)
             if speedups:
                 print(
                     f"[AVERAGE] ranks={world_size} cases={len(speedups)} "
@@ -456,7 +360,7 @@ def main() -> int:
         ash.aclshmem_finalize()
         if dist.is_initialized():
             dist.destroy_process_group()
-    return 1 if failures else 0
+    return 0
 
 
 if __name__ == "__main__":

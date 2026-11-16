@@ -198,7 +198,7 @@ def kernel_sp_ulysses_o_all2all_gemm(
             )
             tl.store(
                 output_ptr + output_offsets,
-                accumulator.to(tl.bfloat16),
+                accumulator.to(output_ptr.dtype.element_ty),
                 mask=m_mask & n_mask,
             )
 
@@ -217,7 +217,7 @@ class SpUlyssesOAll2AllGemmKernel:
     """Launch the fused operator using a caller-owned symmetric workspace.
 
     All ranks must use matching shapes and enter calls in the same order.
-    Inputs, weights, output, and workspace use BF16. The workspace must not
+    Inputs, weights, output, and workspace use matching BF16 or FP16. The workspace must not
     be shared by concurrent launches.
     """
 
@@ -225,8 +225,8 @@ class SpUlyssesOAll2AllGemmKernel:
         self.core_count = self._validate_world_size(world_size)
         if not 0 <= rank < world_size:
             raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
-        if staging.dtype != torch.bfloat16 or not staging.is_contiguous():
-            raise ValueError("staging must be a contiguous BF16 symmetric tensor")
+        if staging.dtype not in (torch.bfloat16, torch.float16) or not staging.is_contiguous():
+            raise ValueError("staging must be a contiguous BF16/FP16 symmetric tensor")
         self.rank = rank
         self.world_size = world_size
         self.staging = staging
@@ -247,7 +247,7 @@ class SpUlyssesOAll2AllGemmKernel:
 
     @staticmethod
     def workspace_size(world_size, local_heads, head_dim):
-        """Return the required symmetric workspace size in BF16 elements.
+        """Return the required symmetric workspace size in BF16/FP16 elements.
 
         The fixed pipeline workspace does not depend on sequence length.
         """
@@ -277,8 +277,8 @@ class SpUlyssesOAll2AllGemmKernel:
             ("weight", weight),
             ("output", output),
         ):
-            if tensor.dtype != torch.bfloat16:
-                raise ValueError(f"{name} must use BF16")
+            if tensor.dtype != self.staging.dtype:
+                raise ValueError(f"{name} must match the staging dtype (BF16 or FP16)")
             if tensor.device != self.staging.device:
                 raise ValueError(f"{name} and staging must be on the same device")
         if not attn_out.is_contiguous():
@@ -378,7 +378,8 @@ def _check_cpu_reference(actual, expected, chunks):
         next_row = start + truth.shape[0]
         if not torch.isfinite(truth).all():
             raise ValueError("CPU FP64 reference contains NaN or Inf")
-        small = truth.abs() < 2 ** (-8)
+        small_threshold = 2 ** (-8) if actual.dtype == torch.bfloat16 else 2 ** (-11)
+        small = truth.abs() < small_threshold
         normal = ~small
         normal_count += int(normal.sum())
         small_count += int(small.sum())
@@ -423,13 +424,19 @@ def _check_cpu_reference(actual, expected, chunks):
     )
 
 
-def check_accuracy(actual, expected, attn_out, weight, rtol=1e-3, atol=1e-3, context="result"):
+def check_accuracy(actual, expected, attn_out, weight, rtol=None, atol=None, context="result"):
     """Collectively check Ulysses output, falling back to full CPU FP64 metrics.
 
     All ranks must call this function. Direct comparison is tried first; only
     failing ranks compute CPU GEMMs, after all ranks exchange reference inputs.
     This diagnostic is separate from forward() and is never run implicitly.
+    Unset tolerances follow the output dtype: FP16 keeps more mantissa bits
+    than BF16 and tolerates a tighter bound.
     """
+    if rtol is None:
+        rtol = 5e-3 if actual.dtype == torch.bfloat16 else 1e-3
+    if atol is None:
+        atol = rtol
     distributed = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if distributed else 0
     world_size = dist.get_world_size() if distributed else 1

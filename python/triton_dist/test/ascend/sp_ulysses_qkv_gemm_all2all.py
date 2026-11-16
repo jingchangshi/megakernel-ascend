@@ -13,7 +13,7 @@ Default: D=128, equal QKV H_local=1..7, four/eight ranks.
 Use --seq-len S_total --hidden-dim K --out-features N --head-dim D --gqa G
 for one custom shape (batch size one). K is independent of Q/K/V head counts.
 One program per AI Core.
-Core count must be divisible by ranks and at most 64 (producer wait bitset).
+Any rank count works as long as the shapes divide evenly. Core count must be divisible by ranks and at most 64 (producer wait bitset).
 Partial final waves are masked; staging reserves a full region for each wave.
 ULYSSES_SHMEM_BYTES sets the symmetric heap (default 8 GB).
 --dtype selects bf16 (default) or fp16 for both golden and kernel.
