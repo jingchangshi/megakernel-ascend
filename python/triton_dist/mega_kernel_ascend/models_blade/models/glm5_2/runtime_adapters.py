@@ -582,11 +582,12 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             raise NotImplementedError("TD equal requires INT32 or INT64 values")
         return ModelBuilder.make_equal_scalar_1d(self, x, output, scalar_value=scalar_value)
 
-    @routed("zeros_like", compatible=lambda x, output=None: x.dtype == torch.int32)
+    @routed("zeros_like", compatible=lambda x, output=None:
+            x.ndim == 2 and x.dtype in (torch.int32, torch.bfloat16))
     def make_zeros_like(self, x, output=None):
-        if x.dtype != torch.int32:
+        if x.dtype not in (torch.int32, torch.bfloat16):
             raise NotImplementedError(
-                "direct TD zeros_like requires INT32; BF16 is not reinterpreted as INT32")
+                "direct TD zeros_like requires INT32 or BF16")
         output = output if output is not None else tensor(x.shape, x.dtype)
         ModelBuilder.make_zeros_like(self, x, output)
         return output
