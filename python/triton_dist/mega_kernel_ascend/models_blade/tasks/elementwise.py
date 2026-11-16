@@ -40,8 +40,10 @@ concat_d_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"
 
 
 def codegen_zeros_like(task: OpTask) -> str:
+    dtype_map = {torch.int32: "tl.int32", torch.bfloat16: "tl.bfloat16"}
+    dtype = dtype_map[task.io_tensors[0][0].dtype]
     return f"""
-zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]})
+zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]}, DTYPE={dtype})
 """
 
 

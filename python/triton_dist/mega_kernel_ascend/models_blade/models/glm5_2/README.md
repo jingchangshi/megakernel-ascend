@@ -33,15 +33,15 @@ SwiGLU path (`MK_GLM52_FUSED_GATEUP_SWIGLU=0`); the reference's default fused
 gate/up kernel remains a separate operator. LM head uses native `matmul_lmhead` with the original
 `[vocab, hidden]` weight, without materializing a transpose.
 
-MTP equal, INT32 zeros_like, 2-D index_rows, index_3d, select, concat, argmax
+MTP equal, INT32/BF16 zeros_like, 2-D index_rows, index_3d, select, concat, argmax
 and scalar scatter can also select TD. Shape-only reshapes preserve storage.
 INT32 index returns both selected and incremented data; BF16 returns the written
 selection for both facade values. Model index_3d selects the leading axis of
 `[D, H, W]`. Its TD adapter views that tail as one row and uses the one-index
 kernel. The separate two-index TD lookup is not the model operator. `auto`
 selects this leading-axis path when the call matches.
-BF16 zeros_like also remains on AscendC rather than reinterpreting its data for
-a different TD input contract.
+TD zeros_like writes zeros in the tensor's logical dtype and supports odd BF16
+widths without reinterpreting the output as INT32 words.
 
 The following calls do not satisfy the native TD contract:
 

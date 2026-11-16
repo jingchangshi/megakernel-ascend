@@ -123,19 +123,19 @@ def concat_d_compute(ios, args, tileid, tilecnt,
 
 
 @triton.jit
-def zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                       DTYPE: tl.constexpr = tl.int32):
     """Zero one runtime row window in compiled BLOCK_M x BLOCK_N chunks.
 
     The IO array follows the Ascend C ZerosLike ABI: ios[0] is the input and
     ios[1] is the output. The input is never loaded -- it carries shape and
-    dtype only, matching ``(void)x;`` in the C++ Init(). INT32 is hardcoded the
-    same way the C++ kernel declares ``GlobalTensor<int32_t>``."""
+    dtype only. N counts logical elements of DTYPE, including a partial tail."""
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
         N = tl.load(arg_ptr + 1)
         TILE_ROWS = tl.load(arg_ptr + 2)
-        out_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.int32))
+        out_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(DTYPE))
 
         row_start = tileid * TILE_ROWS
         for row in tl.range(0, TILE_ROWS, BLOCK_M):
@@ -144,8 +144,8 @@ def zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_
             for col in tl.range(0, N, BLOCK_N):
                 cols = col + tl.arange(0, BLOCK_N)
                 mask = row_mask[:, None] & (cols[None, :] < N)
-                offsets = rows[:, None] * N + cols[None, :]
-                tl.store(out_ptr + offsets, tl.zeros([BLOCK_M, BLOCK_N], tl.int32), mask=mask)
+                offsets = rows[:, None].to(tl.int64) * N + cols[None, :]
+                tl.store(out_ptr + offsets, tl.zeros([BLOCK_M, BLOCK_N], DTYPE), mask=mask)
 
 
 @triton.jit
