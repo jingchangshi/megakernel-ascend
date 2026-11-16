@@ -33,11 +33,13 @@ SwiGLU path (`MK_GLM52_FUSED_GATEUP_SWIGLU=0`); the reference's default fused
 gate/up kernel remains a separate operator. LM head uses native `matmul_lmhead` with the original
 `[vocab, hidden]` weight, without materializing a transpose.
 
-MTP equal, INT32 zeros_like, 2-D index_rows, select, concat, argmax and scalar
-scatter can also select TD. Shape-only reshapes preserve storage. INT32 index
-returns both selected and incremented data; BF16 returns the written selection
-for both facade values. The model's index_3d selects the leading axis, whereas
-native TD index_3d gathers two axes; it remains on AscendC under `auto`.
+MTP equal, INT32 zeros_like, 2-D index_rows, index_3d, select, concat, argmax
+and scalar scatter can also select TD. Shape-only reshapes preserve storage.
+INT32 index returns both selected and incremented data; BF16 returns the written
+selection for both facade values. Model index_3d selects the leading axis of
+`[D, H, W]`. Its TD adapter views that tail as one row and uses the one-index
+kernel. The separate two-index TD lookup is not the model operator. `auto`
+selects this leading-axis path when the call matches.
 BF16 zeros_like also remains on AscendC rather than reinterpreting its data for
 a different TD input contract.
 
@@ -53,7 +55,6 @@ The following calls do not satisfy the native TD contract:
 | router_projection | FP32 x FP32 -> BF16 versus reference BF16 x BF16 -> FP32 |
 | rms_norm_rope_scatter | TD quantizes FP32 directly; reference rounds to BF16 before quantization |
 | dynamic_quant_v2 | TD writes scale=1 for zero rows; Golden symmetric quantization writes amax/448, including scale=0 |
-| index_3d | Native TD gathers two indexed axes; model selects only the leading axis |
 
 These calls are deferred. Explicit TD selection raises with
 the mismatch reason; auto uses the reference path where available. This does
@@ -210,8 +211,9 @@ gate/up+SwiGLU compute kernel is a separate feature. Driver source and callback
 headers participate in its JIT cache key, so this change rebuilds the host
 extension on first use; it does not replace the runtime's callback `.so`.
 
-MTP calls the upstream AscendC entries for equal, zeros_like, select, concat,
-index/index_3d, argmax and scalar scatter through their typed builder APIs.
+MTP calls equal, zeros_like, select, concat, index/index_3d, argmax and scalar
+scatter through their typed builder APIs. TD index_3d selects the leading axis
+with the one-index kernel; AscendC index_3d remains the reference provider.
 Argmax does not receive the model facade's scratch pointer. BF16 index returns
 the written output for row selection; only INT32 index has the distinct
 selected and incremented outputs. The AscendC BF16 zeros_like entry uses an

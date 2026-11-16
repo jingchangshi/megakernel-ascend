@@ -24,11 +24,10 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "index_rows", "index_3d", "zeros_like", "swiglu", "scatter_update_scalar", "allreduce", "all_gather",
 ), "ascendc")
 
-# Keep these paths out of TD_ADAPTERS until their tensor contracts can be
-# satisfied without conversions or fabricated completion outputs.
-TD_CONTRACT_DEFERRED = {
-    "index_3d": "TD gathers two indexed axes; the model requires selection of the leading axis only",
-}
+# Operators whose TD kernel ABI does not match the model stay here and raise
+# on explicit TD selection. index_3d is connected: the model selects the
+# leading axis, so the adapter views [D, H, W] as one row and uses index.
+TD_CONTRACT_DEFERRED = {}
 
 def routed(op, *, compatible=None):
     def decorate(td_method):
@@ -116,20 +115,53 @@ def _swiglu_group_quant_td_compatible(x, group_list=None, expert_depend=None):
 
 
 class RuntimeProviderBuilder(ReferenceModelBuilder):
-    TD_ADAPTERS = frozenset((
-        "gather_v2", "add_rms_norm", "matmul", "matmul_colmajor",
-        "matmul_lmhead", "matmul_mxfp8", "matmul_mxfp8_colmajor",
-        "matmul_f32_bf16", "router_projection", "matmul_rope", "scatter_update", "silu_mul_up",
-        "matmul_w4a8", "grouped_matmul_w4a8", "quant_lightning_indexer",
-        "dynamic_mx_quant", "dynamic_quant_v2", "rms_norm_dynamic_mxfp8", "rms_norm_rope_scatter", "layer_norm_v4",
-        "matmul_transpose", "indexer_rope", "kv_quant_sparse_flash_attention",
-        "moe_sort_expertidx_and_token_count", "moe_init_routing_v3", "moe_finalize_routing_v2",
-        "add", "abs", "select_v2", "concat_d", "arg_max_v2",
-        "rms_norm", "swiglu", "moe_gating_topk", "equal_scalar_1d",
-        "index_rows", "zeros_like", "swiglu_group_quant",
-        "grouped_matmul_gateup_swiglu_quant",
-        "scatter_update_scalar", "allreduce", "all_gather",
-    ))
+    TD_ADAPTERS = frozenset(
+        (
+            "gather_v2",
+            "add_rms_norm",
+            "matmul",
+            "matmul_colmajor",
+            "matmul_lmhead",
+            "matmul_mxfp8",
+            "matmul_mxfp8_colmajor",
+            "matmul_f32_bf16",
+            "router_projection",
+            "matmul_rope",
+            "scatter_update",
+            "silu_mul_up",
+            "matmul_w4a8",
+            "grouped_matmul_w4a8",
+            "quant_lightning_indexer",
+            "dynamic_mx_quant",
+            "dynamic_quant_v2",
+            "rms_norm_dynamic_mxfp8",
+            "rms_norm_rope_scatter",
+            "layer_norm_v4",
+            "matmul_transpose",
+            "indexer_rope",
+            "kv_quant_sparse_flash_attention",
+            "moe_sort_expertidx_and_token_count",
+            "moe_init_routing_v3",
+            "moe_finalize_routing_v2",
+            "add",
+            "abs",
+            "select_v2",
+            "concat_d",
+            "arg_max_v2",
+            "rms_norm",
+            "swiglu",
+            "moe_gating_topk",
+            "equal_scalar_1d",
+            "index_rows",
+            "index_3d",
+            "zeros_like",
+            "swiglu_group_quant",
+            "grouped_matmul_gateup_swiglu_quant",
+            "scatter_update_scalar",
+            "allreduce",
+            "all_gather",
+        )
+    )
 
     def __init__(self, *args, op_backends=None, world_size=1, rank=0, **kwargs):
         super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
@@ -573,10 +605,44 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
     @routed("index_rows", compatible=lambda x, indices:
             x.ndim == 2 and x.dtype in (torch.bfloat16, torch.int32, torch.int64))
     def make_index_rows(self, x, indices):
+        if x.ndim == 3:
+            return self.make_index_3d(x, indices)
         if x.ndim != 2:
-            raise NotImplementedError(
-                "direct TD index_rows requires a 2-D source; 3-D input is not flattened")
+            raise NotImplementedError("direct TD index_rows requires a 2-D source")
         return self._td_index_rows(x, indices)
+
+    @routed(
+        "index_3d",
+        compatible=lambda x, indices: x.ndim == 3
+        and indices.ndim == 1
+        and x.dtype in (torch.bfloat16, torch.int32),
+    )
+    def make_index_3d(self, x, indices):
+        """Select the leading axis, matching the model index_3d contract.
+
+        The two-index TD kernel gathers ``x[idx0, idx1, :]``. MTP instead
+        needs ``y[m] = x[indices[m]]`` over ``[D, H, W]``. Viewing the tail
+        as one row uses the one-index kernel without a conversion node.
+        """
+        if x.ndim != 3 or indices.ndim != 1:
+            raise NotImplementedError(
+                "TD index_3d requires x[D, H, W] and a 1-D leading-axis index"
+            )
+        if x.dtype not in (torch.bfloat16, torch.int32):
+            raise NotImplementedError("TD index_3d data must be BF16 or INT32")
+        depth, height, width = x.shape
+        rows = indices.numel()
+        selected = tensor((rows, height, width), x.dtype)
+        integer = x.dtype == torch.int32
+        incremented = tensor((rows, height, width), x.dtype) if integer else selected
+        ModelBuilder.make_index(
+            self,
+            x.reshape(depth, height * width),
+            indices,
+            incremented.reshape(rows, height * width),
+            selected.reshape(rows, height * width) if integer else None,
+        )
+        return incremented, selected
 
     @routed("scatter_update_scalar")
     def make_scatter_update_scalar(self, buffer, step, token):
