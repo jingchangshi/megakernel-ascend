@@ -27,12 +27,16 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (
         f"add_rms_norm_compute(ios, args, tileid, tilecnt, "
-        f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6})"
+        f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6}, REDUCTION_MODE=0)"
     ) in op_src
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": BLOCK_N}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
     assert resolved.tilecnt == TILECNT
     assert struct.unpack("<3i", resolved.packed_args) == (M, N, TILE_ROWS)
+    from triton_dist.mega_kernel_ascend.core.registry import registry
+    assert registry.get_op_mapping("add_rms_norm").compiler_options == {
+        "enable_fp_fusion": False,
+    }
 
 
 def main():

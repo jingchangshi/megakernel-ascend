@@ -8,6 +8,66 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 
+
+@triton.jit
+def _add_rms_norm_block(
+    x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr, rstd_out_ptr,
+    row_base, row_end, N, REDUCTION_MODE: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    EPSILON: tl.constexpr,
+):
+    CHUNK: tl.constexpr = BLOCK_N
+    rows = row_base + tl.arange(0, BLOCK_M)
+    row_mask = rows < row_end
+    lanes = tl.arange(0, CHUNK)
+    base = rows.to(tl.int64) * N
+    sum_sq = tl.full([BLOCK_M], 0.0, tl.float32)
+    lane_sums = tl.zeros([BLOCK_M, CHUNK], dtype=tl.float32)
+    for col in tl.range(0, N, CHUNK):
+        cols = col + lanes
+        mask = row_mask[:, None] & (cols[None, :] < N)
+        offs = base[:, None] + cols[None, :]
+        x1 = tl.load(x1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(x2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        z = x1 + x2
+        tl.store(x_out_ptr + offs, z.to(tl.bfloat16), mask=mask)
+        square = z * z
+        if REDUCTION_MODE == 1:
+            sum_sq = sum_sq + tl.sum(square, axis=1)
+        elif REDUCTION_MODE == 2:
+            scaled_square = square * (1.0 / N)
+            lane_sums = lane_sums + scaled_square
+        else:
+            lane_sums = lane_sums + square
+    if REDUCTION_MODE == 1:
+        rstd = tl.zeros([BLOCK_M], tl.float32)
+        row_lanes = tl.arange(0, BLOCK_M)
+        for index in tl.static_range(BLOCK_M):
+            row_sum = tl.sum(tl.where(row_lanes == index, sum_sq, 0.0), axis=0)
+            mean_sq = row_sum / N
+            row_rstd = 1.0 / tl.sqrt(mean_sq + EPSILON)
+            rstd = tl.where(row_lanes == index, row_rstd, rstd)
+    else:
+        mean_sq = tl.sum(lane_sums, axis=1)
+        if REDUCTION_MODE == 0:
+            mean_sq = mean_sq * (1.0 / N)
+        variance = tl.where(lanes[None, :] == 0, mean_sq[:, None] + EPSILON, 1.0)
+        inverse = 1.0 / tl.sqrt(variance)
+        rstd = tl.sum(tl.where(lanes[None, :] == 0, inverse, 0.0), axis=1)
+    tl.store(rstd_out_ptr + rows, rstd, mask=row_mask)
+    for col in tl.range(0, N, CHUNK):
+        cols = col + lanes
+        mask = row_mask[:, None] & (cols[None, :] < N)
+        offs = base[:, None] + cols[None, :]
+        x1 = tl.load(x1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(x2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        gamma = tl.load(gamma_ptr + cols, mask=cols < N, other=0.0).to(tl.float32)
+        z = x1 + x2
+        normalized = z * rstd[:, None]
+        y = normalized * gamma[None, :]
+        tl.store(y_ptr + offs, y.to(tl.bfloat16), mask=mask)
+
+
 @triton.jit
 def add_rms_norm_compute(
     ios,
@@ -17,6 +77,7 @@ def add_rms_norm_compute(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EPSILON: tl.constexpr,
+    REDUCTION_MODE: tl.constexpr,
 ):
     """Fused add + RMS normalization compute kernel (Ascend C compatible).
 
@@ -32,10 +93,12 @@ def add_rms_norm_compute(
         tileid: current tile/block index
         tilecnt: total number of tiles/blocks
         M/N and TILE_ROWS are loaded from the runtime packed args slot.
-        BLOCK_M: row block size
-        BLOCK_N: column block size
+        BLOCK_M: resident row block size
+        BLOCK_N: selected column chunk for the reduction mode
+        REDUCTION_MODE: shape-selected accumulation and division order
         EPSILON: RMS normalization epsilon
     """
+    tl.static_assert(REDUCTION_MODE == 0 or BLOCK_N == 64)
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
@@ -54,51 +117,11 @@ def add_rms_norm_compute(
         row_end = tl.minimum(row_start + TILE_ROWS, M)
 
         for row_base in tl.range(row_start, row_end, BLOCK_M):
-            row_offs = row_base + tl.arange(0, BLOCK_M)
-            row_mask = (tileid < tilecnt) & (row_offs < row_end)
-
-            partial_sq = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-
-            # Accumulate column blocks lane-wise before reducing each row.
-            # Keep two vector passes without a per-lane loop.
-            for col in tl.range(0, N, BLOCK_N):
-                col_offs = col + tl.arange(0, BLOCK_N)
-                col_mask = col_offs < N
-                mask = row_mask[:, None] & col_mask[None, :]
-                offs = row_offs[:, None] * N + col_offs[None, :]
-                x1 = tl.load(x1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-                x2 = tl.load(x2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-                x_fp32 = x1 + x2
-                tl.store(x_out_ptr + offs, x_fp32.to(tl.bfloat16), mask=mask)
-                partial_sq += x_fp32 * x_fp32
-
-            sum_sq = tl.sum(partial_sq, axis=1)
-            rstd = 1.0 / tl.sqrt(sum_sq * (1.0 / N) + EPSILON)
-
-            tl.store(rstd_out_ptr + row_offs, rstd, mask=row_mask)
-
-            for col in tl.range(0, N, BLOCK_N):
-                col_offs = col + tl.arange(0, BLOCK_N)
-                col_mask = col_offs < N
-
-                mask = row_mask[:, None] & col_mask[None, :]
-                offs = row_offs[:, None] * N + col_offs[None, :]
-
-                x1 = tl.load(x1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-                x2 = tl.load(x2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-
-                x_fp32 = x1 + x2
-
-                gamma = tl.load(
-                    gamma_ptr + col_offs,
-                    mask=col_mask,
-                    other=0.0,
-                ).to(tl.float32)
-
-                norm_fp32 = x_fp32 * rstd[:, None]
-                y_fp32 = norm_fp32 * gamma[None, :]
-
-                tl.store(y_ptr + offs, y_fp32.to(tl.bfloat16), mask=mask)
+            _add_rms_norm_block(
+                x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr,
+                rstd_out_ptr, row_base, row_end, N, REDUCTION_MODE,
+                BLOCK_M, BLOCK_N, EPSILON,
+            )
 
 
 @triton.jit
