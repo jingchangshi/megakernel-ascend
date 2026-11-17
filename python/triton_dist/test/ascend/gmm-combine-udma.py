@@ -4,7 +4,7 @@
 
 Examples (default benchmark configuration; set --nproc-per-node to choose the NPU count):
     torchrun --standalone --nproc-per-node=4 python/triton_dist/test/ascend/gmm-combine-udma.py --mode=verify --case=random
-    torchrun --standalone --nproc-per-node=4 python/triton_dist/test/ascend/gmm-combine-udma.py --mode=perf --case=full
+    torchrun --standalone --nproc-per-node=4 python/triton_dist/test/ascend/gmm-combine-udma.py --mode=perf --case=full --dtype=fp16
 """
 
 import argparse
@@ -37,6 +37,8 @@ def _parse_options():
     parser.add_argument("--case", choices=("full", "random"), default="full")
     parser.add_argument("--case-file", type=Path, default=CASE_FILE,
                         help="CSV case list; defaults to the checked-in cases")
+    parser.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16",
+                        help="floating data type used by inputs, weights and outputs")
     return parser.parse_args()
 
 
@@ -119,6 +121,7 @@ def main():
     try:
         rank = dist.get_rank()
         rank_count = dist.get_world_size()
+        dtype = torch.float16 if options.dtype == "fp16" else torch.bfloat16
         benchmark_cases = _load_cases(tutorial, options.case_file)
         case_name = os.environ.get("GMM_COMBINE_CASE")
         filtered_cases = tuple(
@@ -132,7 +135,7 @@ def main():
         if rank == 0:
             print(
                 f"[PERF CONFIG] mode={options.mode} selection={options.case} "
-                f"cases={len(cases)} "
+                f"dtype={dtype} cases={len(cases)} "
                 f"warmup={0 if options.mode == 'verify' else WARMUP} "
                 f"iters={1 if options.mode == 'verify' else ITERS}",
                 flush=True,
@@ -158,9 +161,11 @@ def main():
                         flush=True,
                     )
                 tutorial.run_case(case, case_executor=executor,
-                                  verify=verify_enabled())
+                                  verify=verify_enabled(), dtype=dtype)
         finally:
             tutorial.finalize_shmem()
+        if rank == 0:
+            print(f"GMM_COMBINE_CASES_DONE mode={options.mode} cases={len(cases)}", flush=True)
         if rank == 0 and speedups:
             print(
                 f"[PERF SUMMARY] cases={len(speedups)} "

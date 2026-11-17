@@ -171,6 +171,7 @@ The table lists the current operator entry points. `prof.py` is a shared helper 
 | `gemm-reduce-scatter-udma.py` | GEMM fused with ReduceScatter using UDMA | Single fixed shape; normalized-error verification |
 | `gemm-reduce-scatter.py` | GEMM fused with ReduceScatter using MTE | Single fixed shape; `prepare=C.zero_` |
 | `gmm-alltoallv-udma.py` | UDMA GMM fused with AllToAllV | Fixed cases; FP16/BF16 via `--dtype` |
+| `gmm-combine-udma.py` | UDMA GMM Combine | 265 fixed cases from `gmm-combine-udma-cases.csv`; `--mode=verify/perf`; BF16/FP16 via `--dtype` |
 | `moe-combine-udma.py` | UDMA MoE Combine | Full-recipe timing; per-iteration maximum across ranks; MoE parameter sweep |
 | `moe-dispatch-udma.py` | UDMA MoE Dispatch | Full-recipe timing; per-iteration maximum across ranks; MoE parameter sweep |
 | `qkv-all2all-udma.py` | UDMA QKV All-to-All | `QKV_BENCH_S` / `QKV_BENCH_H` |
@@ -183,4 +184,4 @@ The table lists the current operator entry points. `prof.py` is a shared helper 
 | `sp_ulysses_qkv_gemm_all2all.py` | Ulysses QKV GEMM fused with All2All | BF16/FP16 via `--dtype`; independent `--hidden-dim K`, `--out-features N`, global `--seq-len S_total`, `--head-dim D`, `--gqa G` (batch size 1) |
 | `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`; retains `SKIP (OOM)` |
 | `transpose-all2all.py` | MTE Transpose All-to-All | Built-in sequence-length/head-count sweep |
-| `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36 random cases; full-recipe max-rank Event timing; BF16 output tolerance 1e-3 |
+| `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36 random cases; full-recipe max-rank Event timing; BF16/FP16 via `--dtype`, tolerance 5e-3 / 1e-3 |

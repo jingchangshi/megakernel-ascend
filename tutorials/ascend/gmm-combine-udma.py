@@ -6,6 +6,8 @@ GMM, send and reduce share one mixed kernel launch. Routing metadata and
 the final cross-rank acknowledgment use separate kernels. Reduction waits
 for all required rows; GMM and UDMA overlap within the main kernel.
 
+--dtype selects bf16 (default) or fp16 for every floating tensor.
+
 Example for case002 (four NPUs):
     ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
     HCCL_NPU_SOCKET_PORT_RANGE=auto \
@@ -47,10 +49,16 @@ GATHER_TOKEN_BLOCK = 4
 PIPELINE_PUT_BYTES = 4 * 1024 * 1024
 
 
-ACCURACY_RTOL = 3e-2
+ACCURACY_TOLERANCES = {
+    torch.bfloat16: 5e-3,
+    torch.float16: 1e-3,
+}
 
-
-ACCURACY_ATOL = 3e-2
+SMALL_VALUE_THRESHOLDS = {
+    torch.bfloat16: 2.0**-8,
+    torch.float16: 2.0**-11,
+}
+SMALL_ERROR_THRESHOLD = 2.0**-16
 
 
 @lru_cache(maxsize=1)
@@ -262,7 +270,7 @@ def gmm_combine_golden(
         start_idx,
         end_idx,
     )
-    output = expert_output.reshape(hidden_states.shape).bfloat16()
+    output = expert_output.reshape(hidden_states.shape).to(hidden_states.dtype)
 
     return {
         "experts_a2a_splits": experts_a2a_splits,
@@ -320,7 +328,7 @@ def _build_case(
         (args.M, args.hidden_size),
         generator=hidden_generator,
         dtype=torch.float32,
-    ).to(dtype=torch.bfloat16, device=device)
+    ).to(dtype=args.dtype, device=device)
 
     a2a_splits = torch.empty_like(splits)
     dist.all_to_all_single(a2a_splits, splits, group=dist.group.WORLD)
@@ -336,7 +344,7 @@ def _build_case(
         (received_routes, args.ffn_size),
         generator=activation_generator,
         dtype=torch.float32,
-    ).to(dtype=torch.bfloat16, device=device)
+    ).to(dtype=args.dtype, device=device)
 
     weight_generator = torch.Generator(device="cpu")
     weight_generator.manual_seed(args.seed + 20_000 + rank)
@@ -350,7 +358,7 @@ def _build_case(
         dtype=torch.float32,
     )
     fc2_weight.mul_(1.0 / math.sqrt(args.ffn_size))
-    fc2_weight = fc2_weight.to(dtype=torch.bfloat16, device=device)
+    fc2_weight = fc2_weight.to(dtype=args.dtype, device=device)
 
     return {
         "expert_index": expert_index.to(device),
@@ -363,6 +371,141 @@ def _build_case(
         "start_idx": 0,
         "end_idx": int(splits.sum().item()),
     }
+
+
+MARE_RATIO_LIMIT = 2.0
+MERE_RATIO_LIMIT = 1.2
+RMSE_RATIO_LIMIT = 1.2
+SMALL_ERROR_COUNT_RATIO_LIMIT = 2.0
+RELATIVE_ERROR_EPSILON = 1e-7
+
+
+def _fp64_grouped_linear_reference(
+    counts: list[int], inputs: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    outputs = []
+    start = 0
+    for expert, count in enumerate(counts):
+        end = start + count
+        if count:
+            outputs.append(inputs[start:end] @ weights[expert].transpose(0, 1))
+        start = end
+    if start != inputs.shape[0]:
+        raise AssertionError(
+            f"expert counts cover {start} rows, but input has {inputs.shape[0]}"
+        )
+    if not outputs:
+        return inputs.new_empty((0, weights.shape[1]))
+    return torch.cat(outputs, dim=0)
+
+
+def _reference_source_major_permute(
+    expert_major_input: torch.Tensor,
+    a2a_splits: torch.Tensor,
+    ep_size: int,
+    num_local_experts: int,
+) -> torch.Tensor:
+    """Express the local-expert-major to source-major reorder."""
+
+    split_matrix = a2a_splits.to(
+        device="cpu", dtype=torch.int64
+    ).view(ep_size, num_local_experts)
+    expert_chunks = torch.split(
+        expert_major_input, split_matrix.sum(dim=0).tolist(), dim=0
+    )
+    source_chunks = [[] for _ in range(ep_size)]
+    for local_expert, expert_chunk in enumerate(expert_chunks):
+        offset = 0
+        for source, count in enumerate(
+            split_matrix[:, local_expert].tolist()
+        ):
+            source_chunks[source].append(
+                expert_chunk[offset : offset + count]
+            )
+            offset += count
+        if offset != expert_chunk.shape[0]:
+            raise AssertionError(
+                "expert chunk is not fully covered by its source splits"
+            )
+    return torch.cat(
+        [chunk for chunks in source_chunks for chunk in chunks], dim=0
+    )
+
+
+def _fp64_reference(
+    case: Dict[str, object], rank_size: int, hidden_size: int
+) -> torch.Tensor:
+    """Recompute FC2, reverse All-to-All and combine in CPU FP64."""
+
+    inputs = case["weighted_silu_output"].cpu().to(torch.float64)
+    weights = case["fc2_weight"].cpu().to(torch.float64)
+    scatter = case["scatter_index"].cpu()
+    split_matrix = case["a2a_splits"].cpu().view(rank_size, -1)
+    expert_counts = split_matrix.sum(dim=0).tolist()
+    send_splits = split_matrix.sum(dim=1).tolist()
+    recv_splits = case["splits"].cpu().view(rank_size, -1).sum(dim=1).tolist()
+    output = torch.empty(case["hidden_states"].shape, dtype=torch.float64)
+
+    cpu_group = dist.new_group(backend="gloo")
+    try:
+        # Bound the size of the FP64 route buffers for large shapes.
+        column_block = 256
+        for start in range(0, hidden_size, column_block):
+            end = min(start + column_block, hidden_size)
+            gemm = _fp64_grouped_linear_reference(expert_counts, inputs, weights[:, start:end])
+            source_major = _reference_source_major_permute(
+                gemm, split_matrix, rank_size, split_matrix.shape[1]
+            )
+            del gemm
+            returned = torch.empty((sum(recv_splits), end - start), dtype=torch.float64)
+            dist.all_to_all_single(
+                returned, source_major, output_split_sizes=recv_splits,
+                input_split_sizes=send_splits, group=cpu_group,
+            )
+            del source_major
+            output[:, start:end] = torch_native_scatter_backward(
+                returned, scatter, case["start_idx"], case["end_idx"]
+            )
+    finally:
+        dist.destroy_process_group(cpu_group)
+    return output
+
+
+def _error_metrics(
+    result: torch.Tensor, truth: torch.Tensor, small_threshold: float
+) -> Dict[str, float]:
+    result = result.detach().cpu().to(torch.float64)
+    truth = truth.detach().cpu().to(torch.float64)
+    if not bool(torch.isfinite(result).all().item()):
+        raise AssertionError("result contains NaN or Inf")
+    if not bool(torch.isfinite(truth).all().item()):
+        raise AssertionError("FP64 truth contains NaN or Inf")
+    difference = result - truth
+    small = truth.abs() < small_threshold
+    normal = ~small
+    if bool(normal.any().item()):
+        relative_error = difference.abs()[normal] / (
+            truth.abs()[normal] + RELATIVE_ERROR_EPSILON
+        )
+        mare = relative_error.max().item()
+        mere = relative_error.mean().item()
+        rmse = difference.square()[normal].mean().sqrt().item()
+    else:
+        mare = mere = rmse = 0.0
+    return {
+        "mare": mare,
+        "mere": mere,
+        "rmse": rmse,
+        "small_errors": int(
+            (difference.abs()[small] > SMALL_ERROR_THRESHOLD).sum().item()
+        ),
+    }
+
+
+def _metric_ratio(custom_value: float, reference_value: float) -> float:
+    if reference_value == 0.0:
+        return 1.0 if custom_value == 0.0 else float("inf")
+    return custom_value / reference_value
 
 
 def _assert_accuracy(
@@ -387,7 +530,14 @@ def required_ash_size_mb(
 ) -> int:
     """Return the symmetric heap required by one shape."""
 
-    peer_bytes = 2 * rank_size * shape.M * shape.topk * shape.hidden_size * 2
+    peer_bytes = (
+        2
+        * rank_size
+        * shape.M
+        * shape.topk
+        * shape.hidden_size
+        * 2  # Both supported data types, BF16 and FP16, occupy two bytes.
+    )
     slot = shape.M * shape.topk
     batches = (slot + PIPELINE_BATCH_ROWS - 1) // PIPELINE_BATCH_ROWS
     signal_bytes = (2 * rank_size * batches + rank_size) * SIG_STRIDE * 4
@@ -439,8 +589,24 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--hidden-size", type=int, default=1536)
     parser.add_argument("--ffn-size", type=int, default=480)
     parser.add_argument("--seed", type=int, default=20260903)
-    parser.add_argument("--rtol", type=float, default=ACCURACY_RTOL)
-    parser.add_argument("--atol", type=float, default=ACCURACY_ATOL)
+    parser.add_argument(
+        "--rtol",
+        type=float,
+        default=None,
+        help="defaults to the tolerance of the selected --dtype",
+    )
+    parser.add_argument(
+        "--atol",
+        type=float,
+        default=None,
+        help="defaults to the tolerance of the selected --dtype",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=("bf16", "fp16"),
+        default="bf16",
+        help="floating data type used by inputs, weights and outputs",
+    )
     args = parser.parse_args()
     for name in (
         "num_experts",
@@ -451,6 +617,11 @@ def _parse_args() -> argparse.Namespace:
     ):
         if getattr(args, name) <= 0:
             raise ValueError(f"{name} must be positive")
+    args.dtype = torch.float16 if args.dtype == "fp16" else torch.bfloat16
+    if args.rtol is None:
+        args.rtol = ACCURACY_TOLERANCES[args.dtype]
+    if args.atol is None:
+        args.atol = ACCURACY_TOLERANCES[args.dtype]
     return args
 
 
@@ -478,14 +649,19 @@ def run_case(
     shape: GmmCombineShape,
     case_executor: Optional[Callable] = None,
     seed: int = 20260903,
-    rtol: float = ACCURACY_RTOL,
-    atol: float = ACCURACY_ATOL,
+    rtol: Optional[float] = None,
+    atol: Optional[float] = None,
     verify: bool = True,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     """Run one shape after SHMEM has been initialized."""
 
     rank = dist.get_rank()
     rank_size = dist.get_world_size()
+    if rtol is None:
+        rtol = ACCURACY_TOLERANCES[dtype]
+    if atol is None:
+        atol = ACCURACY_TOLERANCES[dtype]
     if shape.num_experts % rank_size:
         raise ValueError(
             f"num_experts={shape.num_experts} must be divisible by "
@@ -502,6 +678,7 @@ def run_case(
         seed=seed,
         rtol=rtol,
         atol=atol,
+        dtype=dtype,
     )
     local_rank = int(os.environ["LOCAL_RANK"])
     device = torch.device(f"npu:{local_rank}")
@@ -520,9 +697,10 @@ def run(
     shape: GmmCombineShape,
     case_executor: Optional[Callable] = None,
     seed: int = 20260903,
-    rtol: float = ACCURACY_RTOL,
-    atol: float = ACCURACY_ATOL,
+    rtol: Optional[float] = None,
+    atol: Optional[float] = None,
     verify: bool = True,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     """Initialize resources and run exactly one shape."""
 
@@ -532,10 +710,11 @@ def run(
     try:
         if rank == 0:
             print(
-                f"GMM_COMBINE_CONFIG case={shape.name} " f"ash_heap={ash_size_mb}MB",
+                f"GMM_COMBINE_CONFIG case={shape.name} dtype={dtype} "
+                f"ash_heap={ash_size_mb}MB",
                 flush=True,
             )
-        run_case(shape, case_executor, seed, rtol, atol, verify)
+        run_case(shape, case_executor, seed, rtol, atol, verify, dtype)
     finally:
         finalize_shmem()
 
@@ -718,7 +897,8 @@ def single_reduce_tokens(peer_mem, gather_rows, expected,
                                     tokens[:, None] < T, 0)
                     acc += value.to(tl.float32)
                 tl.store(output + tokens.to(tl.int64)[:, None] * H + cols[None, :],
-                         acc.to(tl.bfloat16), (tokens[:, None] < T) & (cols[None, :] < H))
+                         acc.to(output.dtype.element_ty),
+                         (tokens[:, None] < T) & (cols[None, :] < H))
     else:
         nt = tl.cdiv(H, BN)
         for task in range(worker, END, workers):
@@ -733,7 +913,7 @@ def single_reduce_tokens(peer_mem, gather_rows, expected,
                             value = tl.load(source + row * H + cols, cols < H, 0)
                             acc += value.to(tl.float32)
                         tl.store(output + token_id.to(tl.int64) * H + cols,
-                                 acc.to(tl.bfloat16), cols < H)
+                                 acc.to(output.dtype.element_ty), cols < H)
 
 @triton.jit
 def single_batch_gmm_cube(x, w, tile_destinations, experts, starts, row_counts,
@@ -771,7 +951,7 @@ def single_batch_gmm_cube(x, w, tile_destinations, experts, starts, row_counts,
             ext.compile_hint(acc, "matmul_at_least_once")
             # All rows are contiguous in the destination peer's buffer.
             tl.store(out + (physical + rr[:, None]) * H + cols[None, :],
-                     acc.to(tl.bfloat16),
+                     acc.to(out.dtype.element_ty),
                      (rr[:, None] < count) & (cols[None, :] < H))
         ext.sync_block_set("cube", "vector", 15, ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2)
 
@@ -954,7 +1134,7 @@ def _run_single_case(
     local_rank = int(os.environ["LOCAL_RANK"])
     peer = ash.aclshmem_create_tensor(
         [2 * ranks * slot * args.hidden_size],
-        dtype=torch.bfloat16,
+        dtype=args.dtype,
         device_id=local_rank,
     )
     signal = ash.aclshmem_create_tensor(
@@ -1000,21 +1180,48 @@ def _run_single_case(
         torch.npu.synchronize()
         dist.barrier()
         if verify:
-            passed = 1
+            direct_passed = True
             try:
                 _assert_accuracy(truth["output"], output, args.rtol, args.atol)
-            except AssertionError as exc:
-                passed = 0
-                print(
-                    f"ACCURACY case={name} rank={rank} FAIL {exc}",
-                    flush=True,
-                )
-            accuracy = torch.tensor([passed], dtype=torch.int32, device=device)
+            except AssertionError:
+                direct_passed = False
+
+            accuracy = torch.tensor([int(direct_passed)], dtype=torch.int32, device=device)
             dist.all_reduce(accuracy, op=dist.ReduceOp.MIN)
+            method = "assert_close"
+            if not accuracy.item():
+                method = "error_ratio_fallback"
+                # All ranks must enter the reference All-to-All.
+                fp64 = _fp64_reference(case, ranks, args.hidden_size)
+                small_threshold = SMALL_VALUE_THRESHOLDS[args.dtype]
+                limits = {"mare": MARE_RATIO_LIMIT, "mere": MERE_RATIO_LIMIT,
+                          "rmse": RMSE_RATIO_LIMIT,
+                          "small_errors": SMALL_ERROR_COUNT_RATIO_LIMIT}
+                try:
+                    custom = _error_metrics(output, fp64, small_threshold)
+                    golden_errors = _error_metrics(
+                        truth["output"], fp64, small_threshold
+                    )
+                    ratios = {name: _metric_ratio(custom[name], golden_errors[name])
+                              for name in limits}
+                    ratio_passed = all(
+                        ratios[name] <= limit
+                        or math.isclose(ratios[name], limit, rel_tol=1e-12, abs_tol=1e-12)
+                        for name, limit in limits.items()
+                    )
+                    summary = " ".join(f"{name}={value:.10g}" for name, value in ratios.items())
+                    print(f"FP64_RATIOS case={name} rank={rank} direct={'PASS' if direct_passed else 'FAIL'} "
+                          f"ratios={'PASS' if ratio_passed else 'FAIL'} {summary}", flush=True)
+                    passed = direct_passed or ratio_passed
+                except AssertionError as exc:
+                    passed = False
+                    print(f"FP64_RATIOS case={name} rank={rank} ERROR {exc}", flush=True)
+                accuracy.fill_(int(passed))
+                dist.all_reduce(accuracy, op=dist.ReduceOp.MIN)
             if not accuracy.item():
                 raise AssertionError(f"GMM Combine accuracy failed for case={name}")
             if rank == 0:
-                print(f"[PASS] case={name} ranks={ranks}", flush=True)
+                print(f"[PASS] case={name} ranks={ranks} method={method}", flush=True)
     finally:
         torch.npu.synchronize()
         dist.barrier()
@@ -1040,6 +1247,7 @@ if __name__ == "__main__":
             seed=cli_args.seed,
             rtol=cli_args.rtol,
             atol=cli_args.atol,
+            dtype=cli_args.dtype,
         )
     finally:
         dist.destroy_process_group()
