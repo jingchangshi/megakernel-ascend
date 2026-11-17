@@ -19,6 +19,6 @@ jobs:
     runs-on: ["codearts-hosted", "ubuntu-latest", "x64", "small"]
     steps:
       - name: 同步结果
-        uses: openlibing/pr-sync-action@v1.0.1
+        uses: openlibing/pr-sync-action@v1.0.2
         with:
           label_enabled: "true"
