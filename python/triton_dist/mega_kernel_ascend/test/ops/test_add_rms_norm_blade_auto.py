@@ -50,7 +50,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (
         f"add_rms_norm_compute(ios, args, tileid, tilecnt, "
-        f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6})"
+        f"BLOCK_M=32, BLOCK_N={BLOCK_N}, EPSILON={1e-6}, REDUCTION_MODE=0)"
     ) in op_src
 
     assert 0 < tile_rows <= M
