@@ -40,7 +40,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (
-        "zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256)"
+        "zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256, DTYPE=tl.int32)"
         in op_src
     )
     assert "if op_id == 0:" in src
