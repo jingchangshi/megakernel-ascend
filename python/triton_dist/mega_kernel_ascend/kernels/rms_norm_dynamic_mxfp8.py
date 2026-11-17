@@ -64,33 +64,36 @@ def rms_norm_dynamic_mxfp8_compute(
         scale_cols = tl.cdiv(N, MX_BLOCK_SIZE)
         avg_factor = 1.0 / N
         groups: tl.constexpr = BLOCK_N // MX_BLOCK_SIZE
+        REDUCE_LANES: tl.constexpr = 64
 
         for row_base in tl.range(row_start, row_end, BLOCK_M):
             rows = row_base + tl.arange(0, BLOCK_M)
             row_mask = (tileid < tilecnt) & (rows < row_end)
             row_offsets = rows[:, None] * N
-            # Pass 1: reproduce the q_a BF16 materialization boundary, then
-            # reduce the complete row before any normalized value is emitted.
-            # Seed inside the task: a hoisted zero tensor can be clobbered by
-            # native operators sharing UB before this RMS task executes.
-            cols = tl.arange(0, BLOCK_N)
-            mask = row_mask[:, None] & (cols < N)[None, :]
-            x = tl.load(x_ptr + row_offsets + cols[None, :], mask=mask, other=0.0)
-            x_boundary = x.to(tl.bfloat16).to(tl.float32)
-            sum_sq = tl.sum(x_boundary * x_boundary, axis=1)
+            # Match AscendC RmsNormVFImpl: sequentially accumulate 64 FP32
+            # lanes across the row, then reduce the lane accumulators once.
+            # Reducing each BLOCK_N chunk first changes FP32 rounding and can
+            # move normalized values across BF16/FP8 thresholds.
+            # Seed from the first load, avoiding a hoisted zero UB tensor.
+            reduce_cols = tl.arange(0, REDUCE_LANES)
+            reduce_mask = row_mask[:, None] & (reduce_cols < N)[None, :]
+            reduce_x = tl.load(x_ptr + row_offsets + reduce_cols[None, :],
+                               mask=reduce_mask, other=0.0)
+            reduce_boundary = reduce_x.to(tl.bfloat16).to(tl.float32)
+            lane_sum = reduce_boundary * reduce_boundary
 
-            for col in tl.range(BLOCK_N, N, BLOCK_N):
-                cols = col + tl.arange(0, BLOCK_N)
-                col_mask = cols < N
-                mask = row_mask[:, None] & col_mask[None, :]
-                x = tl.load(
-                    x_ptr + row_offsets + cols[None, :],
-                    mask=mask,
+            for reduce_col in tl.range(REDUCE_LANES, N, REDUCE_LANES):
+                reduce_cols = reduce_col + tl.arange(0, REDUCE_LANES)
+                reduce_mask = row_mask[:, None] & (reduce_cols < N)[None, :]
+                reduce_x = tl.load(
+                    x_ptr + row_offsets + reduce_cols[None, :],
+                    mask=reduce_mask,
                     other=0.0,
                 )
-                x_boundary = x.to(tl.bfloat16).to(tl.float32)
-                sum_sq += tl.sum(x_boundary * x_boundary, axis=1)
+                reduce_boundary = reduce_x.to(tl.bfloat16).to(tl.float32)
+                lane_sum += reduce_boundary * reduce_boundary
 
+            sum_sq = tl.sum(lane_sum, axis=1)
             denominator = tl.sqrt(sum_sq * avg_factor + EPSILON)
 
             # Pass 2: normalize, apply gamma, round to BF16, and perform the
@@ -111,7 +114,18 @@ def rms_norm_dynamic_mxfp8_compute(
                     other=0.0,
                 ).to(tl.float32)
                 normalized = (x_boundary / denominator[:, None]) * gamma[None, :]
-                normalized_bf16 = normalized.to(tl.bfloat16)
+                # AscendC uses CAST_ROUND here (nearest, ties away from
+                # zero), unlike the CAST_RINT input boundary above. Move
+                # finite exact midpoints one FP32 ULP away from zero, then
+                # use the normal BF16 cast. Keep the selection in integer
+                # FP32 storage rather than constructing/selecting BF16 bits.
+                normalized_bits = normalized.to(tl.uint32, bitcast=True)
+                midpoint = (normalized_bits & 0xFFFF) == 0x8000
+                finite = (normalized_bits & 0x7FFFFFFF) < 0x7F800000
+                adjusted_bits = tl.where(
+                    midpoint & finite, normalized_bits + 1, normalized_bits
+                )
+                normalized_bf16 = adjusted_bits.to(tl.float32, bitcast=True).to(tl.bfloat16)
 
                 # Match AscendC ComputeMaxExpVF by reducing exponent fields.
                 # A floating max may ignore NaNs mixed with finite lanes.
@@ -166,13 +180,13 @@ def rms_norm_dynamic_mxfp8_compute(
                 recip = recip_bits.to(tl.uint16).to(
                     tl.bfloat16, bitcast=True
                 ).to(tl.float32)
-                recip_2d = tl.reshape(
-                    tl.expand_dims(recip, 2)
-                    + tl.zeros([1, 1, MX_BLOCK_SIZE], dtype=tl.float32),
-                    [BLOCK_M, BLOCK_N],
+                # Broadcast against the loaded values rather than adding a
+                # constant zero tensor that could be hoisted across tasks
+                # sharing UB with native operators.
+                quant_blocks = block_values.to(tl.float32) * tl.reshape(
+                    recip, [BLOCK_M * groups, 1]
                 )
-
-                quant_input = normalized_bf16.to(tl.float32) * recip_2d
+                quant_input = tl.reshape(quant_blocks, [BLOCK_M, BLOCK_N])
                 quant_input = tl.where(
                     quant_input > FP8_E4M3FN_MAX,
                     FP8_E4M3FN_MAX,
