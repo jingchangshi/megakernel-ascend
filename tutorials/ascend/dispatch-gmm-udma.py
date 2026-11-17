@@ -5,8 +5,10 @@
 Run one random-routing correctness example:
     torchrun --standalone --nproc_per_node=8 tutorials/ascend/dispatch-gmm-udma.py
 
-The public inputs are hidden_states [M,K] BF16, scatter_index [M,top_k] INT32,
-splits [R*E] INT32/INT64, weights [E,N,K] BF16, and a routed interval [start,end).
+--dtype selects bf16 (default) or fp16 for every floating tensor.
+
+The public inputs are hidden_states [M,K] BF16/FP16, scatter_index [M,top_k] INT32,
+splits [R*E] INT32/INT64, weights [E,N,K] BF16/FP16, and a routed interval [start,end).
 scatter_index is the stable global-expert-major permutation of token branches;
 splits describes the expert buckets in that interval. All ranks use the same
 shape, interval length and invocation order. Routing is supplied, not computed.
@@ -39,6 +41,7 @@ count must be positive and smaller than the Cube core count; each Cube must
 have two Vector subcores. Transport/topology and memory limits still apply.
 """
 
+import argparse
 import math
 import os
 
@@ -55,8 +58,9 @@ from triton_dist.language.extra import libshmem_device as sh
 from utils import ACLSHMEM_MAX_LOCAL_SIZE, init_aclshmem
 
 # JIT globals must be explicit constexpr objects (including Triton 3.6).
-# Host allocation uses .value; signal slots contain INT32 words, payloads BF16.
-BF16_ELEMENT_BYTES = tl.constexpr(2)
+# Host allocation uses .value; signal slots contain INT32 words, payloads
+# BF16 or FP16. Both supported data types occupy two bytes.
+ELEMENT_BYTES = tl.constexpr(2)
 COUNT_ELEMENT_BYTES = tl.constexpr(4)
 SIGNAL_SLOT_BYTES = 64
 SIGNAL_SLOT_ELEMENTS = tl.constexpr(SIGNAL_SLOT_BYTES // COUNT_ELEMENT_BYTES.value)
@@ -69,6 +73,11 @@ RESTORE_BLOCK_COLS = tl.constexpr(256)
 MAX_PACK_COLS = 2048
 UDMA_MAX_PUT_BYTES = tl.constexpr(256 * 1024 * 1024)
 SIGNED_INT32_MAX = tl.constexpr(2**31 - 1)
+
+ACCURACY_TOLERANCES = {
+    torch.bfloat16: 5e-3,
+    torch.float16: 1e-3,
+}
 
 # Cube tiles are separate from Vector pack/restore tiles.
 GEMM_BLOCK_M = 128
@@ -375,16 +384,16 @@ def kernel_dispatch_gmm_fused(
                                 start = start.to(tl.int64)
                                 dst = dst.to(tl.int64)
                             for begin in range(
-                                0, count, UDMA_MAX_PUT_BYTES // (K * BF16_ELEMENT_BYTES)
+                                0, count, UDMA_MAX_PUT_BYTES // (K * ELEMENT_BYTES)
                             ):
                                 rows = tl.minimum(
                                     count - begin,
-                                    UDMA_MAX_PUT_BYTES // (K * BF16_ELEMENT_BYTES),
+                                    UDMA_MAX_PUT_BYTES // (K * ELEMENT_BYTES),
                                 )
                                 sh.putmem(
                                     received + (dst + begin) * K,
                                     scattered + (start + begin) * K,
-                                    rows * K * 2,
+                                    rows * K * ELEMENT_BYTES,
                                     peer,
                                 )
                             if count > 0:
@@ -527,7 +536,7 @@ def kernel_dispatch_gmm_fused(
                         acc += tl.dot(a, b)
                     tl.store(
                         output + (start + rows[:, None]) * N + cols[None, :],
-                        acc.to(tl.bfloat16),
+                        acc.to(output.dtype.element_ty),
                         (rows[:, None] < count) & (cols[None, :] < N),
                     )
 
@@ -541,11 +550,13 @@ class DispatchGmmWorkspace:
     on all ranks and match the sums of their corresponding splits.
     """
 
-    def __init__(self, ep_group, m, k, n, top_k, experts_per_rank):
+    def __init__(self, ep_group, m, k, n, top_k, experts_per_rank, dtype=torch.bfloat16):
         self.rank = dist.get_rank(ep_group)
         self.ranks = dist.get_world_size(ep_group)
         if dist.get_process_group_ranks(ep_group) != list(range(dist.get_world_size())):
             raise ValueError("only the complete torchrun world is supported")
+        if dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError("dtype must be torch.bfloat16 or torch.float16")
         if not 1 <= experts_per_rank <= 160:
             raise ValueError("requires 1..160 local experts")
         if min(m, k, n, top_k) <= 0 or top_k > self.ranks * experts_per_rank:
@@ -553,6 +564,7 @@ class DispatchGmmWorkspace:
         self.group = ep_group
         self.m, self.k, self.n = m, k, n
         self.top_k, self.experts = top_k, experts_per_rank
+        self.dtype = dtype
         self.device = torch.device("npu", torch.npu.current_device())
         self.cores = driver.active.utils.get_aicore_num()
         if not 1 <= self.ranks < self.cores:
@@ -567,11 +579,11 @@ class DispatchGmmWorkspace:
         capacity = self.ranks * rows
         total = self.ranks * self.experts
 
-        def empty(shape, dtype=torch.bfloat16):
-            return torch.empty(shape, device=self.device, dtype=dtype)
+        def empty(shape, dtype=None):
+            return torch.empty(shape, device=self.device, dtype=dtype or self.dtype)
 
         self.received = ash.aclshmem_create_tensor(
-            [capacity, k], dtype=torch.bfloat16, device_id=self.device.index
+            [capacity, k], dtype=self.dtype, device_id=self.device.index
         )
         self.signals = ash.aclshmem_create_tensor(
             [(total + self.ranks) * SIGNAL_SLOT_ELEMENTS.value],
@@ -645,8 +657,10 @@ class DispatchGmmWorkspace:
             raise ValueError("splits shape differs from workspace")
         if weights.shape != (self.experts, self.n, self.k):
             raise ValueError("weights shape differs from workspace")
-        if hidden_states.dtype != torch.bfloat16 or weights.dtype != torch.bfloat16:
-            raise ValueError("hidden_states and weights must be BF16")
+        if hidden_states.dtype != self.dtype or weights.dtype != self.dtype:
+            raise ValueError(
+                f"hidden_states and weights must both be {self.dtype}"
+            )
         if scatter_index.dtype != torch.int32 or splits.dtype not in (
             torch.int32,
             torch.int64,
@@ -864,7 +878,15 @@ def dispatch_gmm_golden(
     )
 
 
-def make_random_inputs(shape, rank, ranks, device, seed):
+def parse_dtype():
+    """Select the same floating dtype for inputs, weights and all data buffers."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--dtype', choices=('bf16', 'fp16'), default='bf16')
+    args, _ = parser.parse_known_args()
+    return torch.float16 if args.dtype == 'fp16' else torch.bfloat16
+
+
+def make_random_inputs(shape, rank, ranks, device, seed, dtype=torch.bfloat16):
     """Random expert bases with consecutive distinct top-k branches, as in the reference."""
     m, k, n, top_k, experts = shape
     generator = torch.Generator(device="cpu").manual_seed(seed + rank)
@@ -877,16 +899,14 @@ def make_random_inputs(shape, rank, ranks, device, seed):
     scatter = torch.empty_like(order, dtype=torch.int32)
     scatter[order] = torch.arange(order.numel(), dtype=torch.int32)
     splits = torch.bincount(flat, minlength=ranks * experts).to(torch.int32)
-    hidden = torch.randn((m, k), generator=generator).to(
-        device=device, dtype=torch.bfloat16
-    )
+    hidden = torch.randn((m, k), generator=generator).to(device=device, dtype=dtype)
     weights = (torch.randn((experts, n, k), generator=generator) / math.sqrt(k)).to(
-        device=device, dtype=torch.bfloat16
+        device=device, dtype=dtype
     )
     return hidden, scatter.view(m, top_k).to(device), splits.to(device), weights
 
 
-def verify_outputs(expected, actual, group):
+def verify_outputs(expected, actual, group, dtype):
     """Full output comparison; report failures collectively before cleanup."""
     error = None
     try:
@@ -895,7 +915,9 @@ def verify_outputs(expected, actual, group):
         for name, reference in expected.items():
             value = actual[name]
             if isinstance(reference, torch.Tensor):
-                tolerance = 1e-3 if name == "pre_silu_output_all" else 0
+                tolerance = (
+                    ACCURACY_TOLERANCES[dtype] if name == "pre_silu_output_all" else 0
+                )
                 torch.testing.assert_close(
                     value.cpu(), reference.cpu(), rtol=tolerance, atol=tolerance
                 )
@@ -910,7 +932,9 @@ def verify_outputs(expected, actual, group):
         raise AssertionError("DispatchGMM output validation failed")
 
 
-def run_test_distributed(cases, iterations=1, *, case_executor=None, verify=True):
+def run_test_distributed(
+    cases, iterations=1, *, case_executor=None, verify=True, dtype=torch.bfloat16
+):
     """Run random cases, optionally delegating execution to the performance entry.
 
     case_executor(golden_recipe, candidate_recipe, case_info) returns both final
@@ -927,7 +951,7 @@ def run_test_distributed(cases, iterations=1, *, case_executor=None, verify=True
     # m/k/top_k/experts are local generator variables from each selected shape.
     heap_alignment_bytes = 2 * 1024 * 1024
     required = max(
-        ranks * m * top_k * k * BF16_ELEMENT_BYTES.value
+        ranks * m * top_k * k * ELEMENT_BYTES.value
         + ranks * ranks * experts * COUNT_ELEMENT_BYTES.value
         + (ranks * experts + ranks) * SIGNAL_SLOT_BYTES
         for _, (m, k, n, top_k, experts) in selected
@@ -944,11 +968,18 @@ def run_test_distributed(cases, iterations=1, *, case_executor=None, verify=True
             m, k, n, top_k, experts = shape
             if rank == 0:
                 print(f"[CASE] {index:02d} random shape={shape}", flush=True)
-            workspace = DispatchGmmWorkspace(group, m, k, n, top_k, experts)
+            workspace = DispatchGmmWorkspace(
+                group, m, k, n, top_k, experts, dtype=dtype
+            )
             try:
                 for iteration in range(iterations):
                     inputs = make_random_inputs(
-                        shape, rank, ranks, workspace.device, 20260903 + iteration * 997
+                        shape,
+                        rank,
+                        ranks,
+                        workspace.device,
+                        20260903 + iteration * 997,
+                        dtype=dtype,
                     )
                     arguments = (group, *inputs, 0, m * top_k)
                     if case_executor is None:
@@ -971,13 +1002,13 @@ def run_test_distributed(cases, iterations=1, *, case_executor=None, verify=True
                         )
                     torch.npu.synchronize()
                     if verify:
-                        verify_outputs(expected, actual, group)
+                        verify_outputs(expected, actual, group, dtype)
                     del expected, actual, inputs, arguments
                 if rank == 0:
                     print(
                         f"[{'PASS' if verify else 'COMPLETE'}] case={index:02d} random "
                         f"M={m} K={k} N={n} topk={top_k} experts={experts} "
-                        f"ranks={ranks} iterations={iterations}",
+                        f"ranks={ranks} dtype={dtype} iterations={iterations}",
                         flush=True,
                     )
             finally:
@@ -995,10 +1026,11 @@ def run_test_distributed(cases, iterations=1, *, case_executor=None, verify=True
 
 
 def main():
+    dtype = parse_dtype()
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     try:
-        run_test_distributed([(1, (2048, 1536, 960, 8, 8))])
+        run_test_distributed([(1, (2048, 1536, 960, 8, 8))], dtype=dtype)
     finally:
         dist.destroy_process_group()
 

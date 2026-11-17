@@ -170,6 +170,7 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=297
 | `gemm-reduce-scatter-udma.py` | 基于 UDMA 的 GEMM 与 ReduceScatter 融合算子 | 单个固定 shape；归一化误差校验 |
 | `gemm-reduce-scatter.py` | 基于 MTE 的 GEMM 与 ReduceScatter 融合算子 | 单个固定 shape；`prepare=C.zero_` |
 | `gmm-alltoallv-udma.py` | 基于 UDMA 的 GMM 与 AllToAllV 融合算子 | FP16/BF16（`--dtype`） |
+| `gmm-combine-udma.py` | 基于 UDMA 的 GMM Combine 算子 | 从 `gmm-combine-udma-cases.csv` 读取 265 组固定 case；支持 `--mode=verify/perf`；BF16/FP16（`--dtype`） |
 | `moe-combine-udma.py` | UDMA MoE Combine | 完整计算流程计时；每轮取各 rank 最大耗时；MoE 参数扫描 |
 | `moe-dispatch-udma.py` | UDMA MoE Dispatch | 完整计算流程计时；每轮取各 rank 最大耗时；MoE 参数扫描 |
 | `qkv-all2all-udma.py` | UDMA QKV All-to-All | `QKV_BENCH_S` / `QKV_BENCH_H` |
@@ -182,4 +183,4 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=297
 | `sp_ulysses_qkv_gemm_all2all.py` | Ulysses QKV GEMM 与 All2All 融合算子 | BF16/FP16（`--dtype`）；独立 `--hidden-dim K`、`--out-features N`、全局 `--seq-len S_total`、`--head-dim D`、`--gqa G`（batch size 为 1） |
 | `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`；保留 `SKIP (OOM)` |
 | `transpose-all2all.py` | MTE Transpose All-to-All | 内置序列长度和头数扫描 |
-| `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36组 random case；完整流程 max-rank Event；BF16输出容差1e-3 |
+| `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36组 random case；完整流程 max-rank Event；BF16/FP16（`--dtype`），容差 5e-3/1e-3 |

@@ -5,6 +5,7 @@
 Run with torchrun, e.g. --nproc_per_node=8, from the repository root.
 Default: all 36 random cases, correctness + timing, warmup 10 / iterations 30.
 Shared options: --mode=verify|perf|both and --case=full|random (up to ten cases).
+--dtype=bf16|fp16 selects the floating data type (default bf16).
 ASCEND_PROFILE_WARMUP / ASCEND_PROFILE_ITERS override the defaults.
 Timings include routing inversion, counts/offset exchange,
 packing, UDMA, public-layout restoration, GMM and host count-list conversion.
@@ -105,12 +106,13 @@ def _make_case_executor(speedups, median_speedups):
 
 def main():
     tutorial = load_tutorial("dispatch-gmm-udma")
+    dtype = tutorial.parse_dtype()
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     try:
         if dist.get_rank() == 0 and perf_enabled():
             print(
-                f"[PERF CONFIG] warmup={WARMUP}, iters={ITERS}, "
+                f"[PERF CONFIG] warmup={WARMUP}, iters={ITERS}, dtype={dtype}, "
                 "boundary=public_api_complete_recipe",
                 flush=True,
             )
@@ -120,6 +122,7 @@ def main():
             iterations=1,
             case_executor=_make_case_executor(speedups, median_speedups),
             verify=verify_enabled(),
+            dtype=dtype,
         )
         if dist.get_rank() == 0 and speedups:
             print(
