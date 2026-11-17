@@ -10,7 +10,7 @@ from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.memory import _co
 from triton_dist.mega_triton_kernel.core.tile_graph import TileEdge, TileGraph, TileNode
 
 
-def fixture(lanes=8, fused=True):
+def fixture(lanes=8, fused=True, td=False):
     up, down = 3, 4 if fused else 5
     kinds = ["ascendc_moe_sort_expertidx_and_token_count", "ascendc_moe_init_routing_v3",
              "ascendc_abs", "ascendc_grouped_matmul_gateup_swiglu" if fused else
@@ -18,6 +18,8 @@ def fixture(lanes=8, fused=True):
     if not fused:
         kinds.append("ascendc_swiglu_group_quant")
     kinds += ["ascendc_grouped_matmul_down", "finalize", "reuse"]
+    if td:
+        kinds[up] = "grouped_matmul_w4a8_swiglu_quant"
     counts = [1, 3, 2] + [lanes] * (down - up + 1) + [2, 1]
     tasks = {i: NS(op_type=kind, io_tensors=([NS(shape=(64, 64)), NS(shape=(256,))], []))
              for i, kind in enumerate(kinds)}
@@ -38,9 +40,9 @@ def fixture(lanes=8, fused=True):
 
 class InactiveExpertGraphTests(unittest.TestCase):
     def test_every_active_count_completes_without_dispatching_inactive_lanes(self):
-        for fused in (False, True):
+        for fused, td in ((False, False), (True, False), (True, True)):
             for lanes in (1, 8, 32):
-                builder, raw = fixture(lanes, fused)
+                builder, raw = fixture(lanes, fused, td)
                 graph = build_inactive_tilegraph(builder, raw)
                 producer, up, down = builder._inactive_expert_groups[0]
                 outgoing = {n.id: [] for n in graph.nodes}
@@ -48,7 +50,8 @@ class InactiveExpertGraphTests(unittest.TestCase):
                 for edge in graph.edges:
                     self.assertLess(edge.src, edge.dst)
                     outgoing[edge.src].append(edge.dst)
-                for active in range(1, lanes + 1):
+                for active_count in (*range(lanes + 1), lanes + 1, 256):
+                    active = min(active_count, lanes)
                     progress, done = Counter(), set()
                     ready = deque(n.id for n in graph.nodes if not indegree[n.id])
 

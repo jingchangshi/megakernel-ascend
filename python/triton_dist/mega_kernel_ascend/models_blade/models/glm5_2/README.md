@@ -203,11 +203,13 @@ The callback is resolved under `MEGA_KERNEL_HOME`; use
 `RuntimePlan(callback="libdefault_callback.so")` to explicitly select ordinary
 full-tile dispatch. An explicit skip callback always uses the complete skip
 context, including for graphs with zero experts.
-Skip dispatch supports AscendC expert-lane kernels and TD grouped W4A8 down. The TD
-grouped SwiGLU entry uses one tile per expert rather than the AscendC chain's
-expert stripes. Such a mixed chain requires an explicitly selected ordinary
-callback; the skip callback rejects it. Static launch-plan fusion remains unsupported; the fused
-gate/up+SwiGLU compute kernel is a separate feature. Driver source and callback
+Skip dispatch supports native AscendC expert-lane chains and the TD fused
+`grouped_matmul_w4a8_swiglu_quant`, with either AscendC or TD grouped W4A8 down.
+The TD fused kernel uses `min(num_experts, 32)` lanes; each lane owns complete
+experts at compact active ordinals `lane_id + k * lane_count`, matching down.
+Other TD chains still require the ordinary callback. Static launch-plan fusion
+remains unsupported; fused gate/up+SwiGLU compute is a separate feature.
+Driver source and callback
 headers participate in its JIT cache key, so this change rebuilds the host
 extension on first use; it does not replace the runtime's callback `.so`.
 

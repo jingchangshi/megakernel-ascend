@@ -449,7 +449,8 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         scale = tensor((x.shape[0], (width // 2 + 63) // 64, 2), torch.uint8)
         origin = tensor(y.shape, torch.bfloat16)
         # Both kernels use this port only for graph ordering. The ordinary
-        # callback waits for every TD worker before releasing the down stage.
+        # callback pairs each TD expert lane with the same native down lane;
+        # ordinary dispatch conservatively waits for every TD worker.
         ready = tensor((int(weight.shape[0]),), torch.int64)
         ModelBuilder.make_grouped_matmul_w4a8_swiglu_quant(
             self, x, weight, group_list, xs, ws, active_experts, expert_depend,

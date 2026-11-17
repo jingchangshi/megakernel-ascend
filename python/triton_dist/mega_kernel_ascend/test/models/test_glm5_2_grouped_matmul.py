@@ -2,6 +2,7 @@
 # Run: python -m triton_dist.mega_kernel_ascend.test.models.test_glm5_2_grouped_matmul
 """Host checks for the fused grouped-matmul GLM provider and callback policy."""
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -61,7 +62,7 @@ class GroupedMatmulModelTests(unittest.TestCase):
             {(edge.src, edge.dst) for edge in edges},
             {(p, 6 + c) for p in range(6) for c in range(6)})
 
-    def test_compile_pipeline_rejects_mixed_expert_chain_for_skip_callback(self):
+    def test_compile_pipeline_selects_skip_callback_for_td_fused_expert_chain(self):
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.moe import MoeInitRouting
 
@@ -94,11 +95,31 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.assertIs(builder._op_table[down_op].io_tensors[0][6], ready)
         self.assertEqual(builder._inactive_expert_groups, [(routing_op, up_op, down_op)])
         self.assertIsNone(builder.runtime_plan.callback)
-        # The original policy selects the skip-inactive callback whenever the
-        # graph contains MoE groups. A mixed TD/native expert chain is not a
-        # valid skip-callback contract and must be rejected during capture.
-        with self.assertRaisesRegex(ValueError, "skip callback requires"):
+        # Exercise graph planning without compiling device code.
+        with patch.object(builder, "_compile_exported") as compile_kernel:
             builder.compile_pipeline(outputs=(down,))
+        compile_kernel.assert_called_once_with()
+        self.assertTrue(builder._compiled)
+        self.assertEqual(builder.runtime_plan.callback, "libskip_inactive_callback.so")
+        self.assertTrue(builder._inactive_experts_enabled)
+        self.assertEqual(builder._callback_metadata, dict(
+            num_experts=256, skip_steps=1, moe_experts_per_tile=32,
+            inactive_expert_groups=((routing_op, up_op, down_op),)))
+        graph = builder._tilegraph()
+        chain_edges = {(graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
+                       for e in graph.edges
+                       if graph.nodes[e.src].op_id == up_op
+                       and graph.nodes[e.dst].op_id == down_op}
+        self.assertEqual(chain_edges, {(lane, lane) for lane in range(32)})
+
+    def test_callback_selection_uses_registered_moe_presence(self):
+        self.assertEqual(RuntimePlan().for_graph(has_moe=True).callback,
+                         "libskip_inactive_callback.so")
+        self.assertEqual(RuntimePlan().for_graph(has_moe=False).callback,
+                         "libdefault_callback.so")
+        for has_moe in (False, True):
+            plan = RuntimePlan(callback="libdefault_callback.so")
+            self.assertIs(plan.for_graph(has_moe=has_moe), plan)
 
     def test_explicit_callback_is_preserved_for_contract_validation(self):
         plan = RuntimePlan(callback="libskip_inactive_callback.so")

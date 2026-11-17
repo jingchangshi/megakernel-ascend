@@ -261,6 +261,22 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         op = plan_op(builder, args)
         self.assertIn(op, builder._op_table)
 
+    def test_lane_count_matches_native_down_for_small_m_and_many_experts(self):
+        for groups, rows in ((6, 1), (40, 1), (40, 80)):
+            args = list(tensors())
+            m, n, k = rows, 160, 96
+            shapes = ((m, k), (groups, k // 32, n // 16, 16, 16),
+                      (groups,), (m, 2, 2), (groups, n, 2, 2),
+                      (groups + 1,), (groups,), (m, n), (m, n // 2),
+                      (m, 2, 2), (m, n // 2), (groups,))
+            args = tuple(torch.empty(shape, dtype=t.dtype, device="meta")
+                         for shape, t in zip(shapes, args))
+            problem = TilingProblem(
+                op_type="grouped_matmul_w4a8_swiglu_quant",
+                inputs=args[:7], outputs=args[7:], hardware=None, intended_block_dim=1)
+            spec = get_tiling_spec("grouped_matmul_w4a8_swiglu_quant.workers")
+            self.assertEqual(spec.resolve(problem, None).tilecnt, min(groups, 32))
+
     def test_meta_tiling_does_not_compare_placeholder_addresses(self):
         args = tuple(t.to("meta") for t in tensors())
         problem = TilingProblem(
