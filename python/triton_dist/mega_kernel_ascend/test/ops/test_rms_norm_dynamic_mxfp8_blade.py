@@ -50,7 +50,15 @@ def golden_rms_norm_dynamic_mxfp8(x_cpu, gamma_cpu, epsilon=EPSILON):
         (x_boundary * x_boundary).mean(dim=-1, keepdim=True) + epsilon
     )
     normalized = (x_boundary / denominator) * gamma_cpu.float()[None, :]
-    normalized_bf16 = normalized.to(torch.bfloat16)
+    # AscendC CAST_ROUND: nearest with ties away from zero. Keep the
+    # input boundary above at PyTorch's default nearest-even rounding.
+    normalized_bits = normalized.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    rounded_bits = ((normalized_bits + 0x8000) >> 16).to(torch.uint16)
+    normalized_bf16 = torch.where(
+        torch.isfinite(normalized),
+        rounded_bits.view(torch.bfloat16),
+        normalized.to(torch.bfloat16),
+    )
 
     groups = (x_cpu.shape[1] + 31) // 32
     padded = torch.zeros(x_cpu.shape[0], groups * 32, dtype=torch.float32)
