@@ -2,6 +2,7 @@
 # Run: python -m triton_dist.mega_kernel_ascend.test.models.test_glm5_2_grouped_matmul
 """Host checks for the fused grouped-matmul GLM provider and callback policy."""
 import unittest
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import torch
@@ -14,6 +15,50 @@ from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
 
 
 class GroupedMatmulModelTests(unittest.TestCase):
+    def test_model_rejects_invalid_skip_operator_bindings_before_preparation(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import inactive_experts
+        from triton_dist.mega_triton_kernel.core.op_graph import DType
+
+        # Tensor ids model the captured graph, independent of recycled addresses.
+        def graph(fused):
+            ops = [
+                NS(type="moe_sort_expertidx_and_token_count", inputs=[], outputs=[0, 1, 2, 3]),
+                NS(type="moe_init_routing_v3", inputs=[], outputs=[4, 5]),
+                NS(type="tiled_grouped_matmul_w4a8_swiglu_quant" if fused else
+                   "tiled_grouped_matmul_gateup_w4a8",
+                   inputs=[4, 6, 2, 5, 7, 3, 3], outputs=[8, 9]),
+            ]
+            if not fused:
+                ops.append(NS(type="ascendc_swiglu_group_quant", inputs=[8], outputs=[9]))
+            ops.append(NS(type="tiled_grouped_matmul_down_w4a8",
+                          inputs=[9, 10, 2, 11, 12, 3, 3], outputs=[13]))
+            return NS(ops=ops, tensors=[
+                NS(id=6, desc=NS(shape=[256], dtype=DType.U8)),
+                NS(id=3, desc=NS(shape=[257], dtype=DType.I32)),
+            ])
+
+        for fused in (False, True):
+            with self.subTest(fused=fused):
+                captured = graph(fused)
+                builder = NS(_graph=object())
+                metadata = dict(inactive_expert_groups=((1, 2, len(captured.ops) - 1),),
+                                num_experts=256)
+                with patch.object(inactive_experts, "build_opgraph_from_graph", return_value=captured):
+                    inactive_experts.validate_inactive_expert_ops(builder, metadata)
+                    for mutate, message in (
+                        (lambda: setattr(captured.ops[1], "type", "unrelated"), "unsupported"),
+                        (lambda: captured.ops[2].inputs.__setitem__(3, 99), "routing/GMM"),
+                        (lambda: captured.ops[0].outputs.__setitem__(3, 99), "sort/count"),
+                        (lambda: setattr(captured.tensors[1].desc, "dtype", DType.I64), "descriptor"),
+                        (lambda: captured.ops[-1].inputs.__setitem__(0, 99), "chain IO"),
+                    ):
+                        # Reset each malformed graph to avoid masking later failures.
+                        original = graph(fused)
+                        captured.ops, captured.tensors = original.ops, original.tensors
+                        mutate()
+                        with self.assertRaisesRegex(ValueError, message):
+                            inactive_experts.validate_inactive_expert_ops(builder, metadata)
+
     def builder(self):
         builder = RuntimeModelBuilder(
             context=None, communication=None, prune=False,
