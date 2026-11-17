@@ -151,6 +151,8 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         self._callback_metadata = self.configure_inactive_expert_dispatch(
             Path(self.runtime_plan.callback).name == "libskip_inactive_callback.so")
         if self._inactive_experts_enabled:
+            from .inactive_experts import validate_inactive_expert_ops
+            validate_inactive_expert_ops(self, self._callback_metadata)
             for name in ("num_experts", "skip_steps", "moe_experts_per_tile"):
                 configured = getattr(self.runtime_plan, name)
                 default = getattr(RuntimePlan(), name)
