@@ -143,6 +143,7 @@ def dequantize(y, scale):
 
 # N is the full matmul width; the fused output width is N/2.
 CASES = {
+    "expert-stripes": ([1] * 40, 128, 128, None, False),
     "balanced": ([16, 16, 16, 16], 256, 256, None, False),
     "tails-empty": ([0, 3, 0, 17, 1, 0], 160, 96, None, False),
     "unit": ([0, 1, 0], 32, 32, None, False),
@@ -245,7 +246,7 @@ def run_case(case, *, auto=False, device=0):
                 *inputs, gate_up, y, scale, y_origin, expert,
                 weight_layout="k64" if case.startswith("physical-k64") else "k32")
             resolved = builder.tiling_table()[op]
-            assert resolved.tilecnt == len(counts)
+            assert resolved.tilecnt == min(len(counts), 32)
             if auto:
                 report = builder.tiling_report()[op]
                 assert report.candidate_count == 1 and report.fallback_reason is None, report

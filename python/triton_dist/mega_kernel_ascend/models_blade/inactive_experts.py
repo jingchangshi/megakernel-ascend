@@ -1,6 +1,6 @@
 """Tile-graph contract consumed by the runtime's skip-inactive callback.
 
-Only explicitly registered native expert-lane chains participate. Dynamic
+Only explicitly registered compatible expert-lane chains participate. Dynamic
 expert rows cannot be described by static row footprints: consecutive stages
 share a lane, while consumers outside the chain wait for its terminal stage.
 This graph must also be used by storage planning, before binding addresses.
@@ -21,12 +21,12 @@ def callback_metadata(builder):
         tasks = builder._op_table
         if tasks[producer].op_type not in ("ascendc_moe_init_routing_v3", "moe_init_routing_v3"):
             raise ValueError("skip callback requires full-output quantized init-routing completion")
-        expected = (("ascendc_grouped_matmul_gateup_swiglu",)
-                    if down - up == 1 else
-                    ("ascendc_grouped_matmul_down", "ascendc_swiglu_group_quant"))
-        if (tuple(tasks[i].op_type for i in chain[:-1]) != expected
+        allowed_prefixes = (("ascendc_grouped_matmul_gateup_swiglu",),
+                            ("grouped_matmul_w4a8_swiglu_quant",)) if down - up == 1 else (
+                                ("ascendc_grouped_matmul_down", "ascendc_swiglu_group_quant"),)
+        if (tuple(tasks[i].op_type for i in chain[:-1]) not in allowed_prefixes
                 or tasks[down].op_type not in ("ascendc_grouped_matmul_down", "grouped_matmul_w4a8")):
-            raise ValueError("skip callback requires a native fused or unfused expert-lane chain; "
+            raise ValueError("skip callback requires a compatible fused or native unfused expert-lane chain; "
                              "select libdefault_callback.so for other providers")
         inputs = tasks[up].io_tensors[0]
         if int(inputs[0].shape[0]) <= 0:

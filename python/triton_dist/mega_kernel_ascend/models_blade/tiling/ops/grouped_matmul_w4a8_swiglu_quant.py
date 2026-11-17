@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""MX W4A8 SwiGLU quant ABI and workers over grouped output blocks."""
+"""MX W4A8 SwiGLU quant ABI and workers over whole active experts."""
 from __future__ import annotations
 
 import math
@@ -42,8 +42,8 @@ class _GroupedArgsLayout(PackedLayout):
 class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
     """Schedule repeated workers without reading device-resident group data.
 
-    Every worker may visit any expert. Cumulative row ends define the actual row
-    ranges at runtime, so dependency footprints conservatively cover complete
+    Each worker owns strided active-expert ordinals. Cumulative row ends
+    define the actual row ranges at runtime, so dependency footprints conservatively cover complete
     tensors. ``BLOCK_SIZE_N`` covers each gate/up half of the projection.
     The weight_layout attribute selects a physical 16- or 32-byte NZ row.
     Default K/32 bytes also support AscendC's K/64-shaped descriptor;
@@ -51,7 +51,7 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
     """
 
     key = "grouped_matmul_w4a8_swiglu_quant.workers"
-    policy_version = "v4"
+    policy_version = "v5"
     engine = "aic"
     contract = TilingContract(
         packed_layout=_GroupedArgsLayout(("M", "N", "K", "numGroups")),
@@ -220,7 +220,7 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
         m, n, k, groups = self._shape(problem)
         return RuntimeTiling(
             args={"M": m, "N": n, "K": k, "numGroups": groups},
-            tilecnt=groups,
+            tilecnt=min(groups, 32),
         )
 
     def estimate_resources(self, problem, inner_block):

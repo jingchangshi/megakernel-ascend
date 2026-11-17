@@ -3957,7 +3957,9 @@ class ModelBuilder:
         All tensors must be contiguous and on the same NPU; outputs must
         not overlap inputs or each other. Tiling validates metadata without
         reading device tensor values or synchronizing. Runtime arguments are
-        four uint64 values ``[M,N,K,numGroups]`` with G repeated workers.
+        four uint64 values ``[M,N,K,numGroups]`` with min(G,32) expert lanes.
+        Lane i owns active-expert ordinals i + k * tilecnt, matching the
+        skip-inactive callback and native down matmul.
         """
         _assert_same_npu(
             "grouped_matmul_w4a8_swiglu_quant",
