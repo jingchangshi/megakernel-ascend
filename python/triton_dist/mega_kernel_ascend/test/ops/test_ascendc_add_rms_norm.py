@@ -4,12 +4,14 @@
 # (byte-parity against the ext's own struct), then NPU numerical checks.
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_add_rms_norm
+import argparse
 import os
 import struct
 
 import torch
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 
 M, N = 189, 6144
 # Vendor-validated shape (the original repo's test case). N selects the
@@ -85,12 +87,93 @@ def run_case(tensors, eps: float, tag: str, device_id: int):
     print(f"[PASS] ascendc_add_rms_norm {tag} ({M}x{N}, bf16, eps={eps})")
 
 
+def compare_td(device_id):
+    torch.manual_seed(20261116)
+    device = f"npu:{device_id}"
+    builder = ModelBuilder()
+    cases = []
+    for rows in (1, 8, 16, 17, 50, 65):
+        for pattern in ("random", "cancellation", "mixed_scale"):
+            x1 = torch.randn(rows, 6144).bfloat16()
+            x2 = torch.randn(rows, 6144).bfloat16()
+            if pattern == "cancellation":
+                x2 = (-x1.float() + x2.float() * 0.01).bfloat16()
+            elif pattern == "mixed_scale":
+                scale1 = torch.exp2(torch.randint(-10, 11, x1.shape).float())
+                scale2 = torch.exp2(torch.randint(-10, 11, x2.shape).float())
+                x1 = (x1.float() * scale1).bfloat16()
+                x2 = (x2.float() * scale2).bfloat16()
+            gamma = torch.randn(6144).bfloat16()
+            inputs = tuple(t.to(device) for t in (x1, x2, gamma))
+            before = tuple(t.clone() for t in inputs)
+
+            def outputs():
+                return (
+                    torch.full((rows, 6144), float("nan"), dtype=torch.bfloat16, device=device),
+                    torch.full((rows, 6144), float("nan"), dtype=torch.bfloat16, device=device),
+                    torch.full((rows, 1), float("nan"), dtype=torch.float32, device=device),
+                )
+
+            td, native = outputs(), outputs()
+            td_id = builder.make_add_rms_norm(*inputs, *td, rms_eps=1e-6, TILE_ROWS=64)
+            expected_block_m = min(32, 1 << (rows - 1).bit_length())
+            assert builder.tiling_table()[td_id].inner_block == {
+                "BLOCK_M": expected_block_m, "BLOCK_N": 64}
+            native_id = builder.make_ascendc_add_rms_norm(*inputs, *native, rms_eps=1e-6)
+            resolved = builder.tiling_table()[native_id]
+            assert resolved.runtime.args["tilingkey"] == (33 if rows <= 16 else 30)
+            cases.append((rows, pattern, inputs, before, td, native))
+
+    try:
+        compile_exported(builder)
+        builder.run(device_id=device_id)
+        torch.npu.synchronize()
+        failures = []
+        for rows, pattern, inputs, before, td, native in cases:
+            y, residual, rstd = (t.cpu() for t in td)
+            ref_y, ref_residual, ref_rstd = (t.cpu() for t in native)
+            ulps = (rstd.view(torch.int32).long()
+                    - ref_rstd.view(torch.int32).long()).abs()
+            print(
+                f"[PARITY] M={rows} N=6144 pattern={pattern} "
+                f"y_unequal={int((y != ref_y).sum())}/{y.numel()} "
+                f"residual_unequal={int((residual != ref_residual).sum())} "
+                f"rstd_max_abs={float((rstd - ref_rstd).abs().max())} "
+                f"rstd_max_ulp={int(ulps.max())}",
+                flush=True,
+            )
+            try:
+                for value in (*td, *native):
+                    assert bool(torch.isfinite(value).all()), "nonfinite output"
+                expected_residual = (before[0].float() + before[1].float()).bfloat16().cpu()
+                torch.testing.assert_close(residual, expected_residual, atol=0, rtol=0)
+                torch.testing.assert_close(ref_residual, expected_residual, atol=0, rtol=0)
+                torch.testing.assert_close(rstd, ref_rstd, atol=0, rtol=0)
+                torch.testing.assert_close(y, ref_y, atol=0, rtol=0)
+                for value, original in zip(inputs, before):
+                    torch.testing.assert_close(value, original, atol=0, rtol=0)
+            except AssertionError as error:
+                failures.append(f"M={rows} pattern={pattern}: {error}")
+        if failures:
+            raise AssertionError("\n".join(failures))
+        print(f"[PASS] all {len(cases)} TD/AscendC exact-parity cases")
+    finally:
+        builder.finalize()
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare-td", action="store_true")
+    parser.add_argument("--device-id", type=int, default=0)
+    args = parser.parse_args()
     os.environ["TRITON_MEGAKERNEL"] = "1"
-    device_id = 0
+    device_id = args.device_id
     torch.npu.set_device(device_id)
 
     check_tiling_unit()
+    if args.compare_td:
+        compare_td(device_id)
+        return
 
     x1 = torch.randn(M, N, dtype=torch.bfloat16, device="npu")
     x2 = torch.randn(M, N, dtype=torch.bfloat16, device="npu")
