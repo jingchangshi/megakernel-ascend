@@ -1095,7 +1095,8 @@ static void prepareInactiveExperts(
             !ctx.ops[producer].totalTiles || !occupied.insert(producer).second) {
             throw std::runtime_error("invalid or overlapping inactive expert group");
         }
-        const bool fused = ctx.opTypeIs(up, "tiled_grouped_matmul_gateup_swiglu_w4a8");
+        const bool fused = ctx.opTypeIs(up, "tiled_grouped_matmul_gateup_swiglu_w4a8") ||
+                           ctx.opTypeIs(up, "tiled_grouped_matmul_w4a8_swiglu_quant");
         if ((!ctx.opTypeIs(producer, "moe_init_routing_v3") &&
              !ctx.opTypeIs(producer, "moe_init_routing") &&
              !ctx.opTypeIs(producer, "ascendc_moe_init_routing_v3")) ||
