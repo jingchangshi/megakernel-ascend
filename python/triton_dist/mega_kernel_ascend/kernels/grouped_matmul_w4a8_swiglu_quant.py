@@ -99,7 +99,7 @@ def grouped_matmul_w4a8_swiglu_quant_compute(
     BLOCK_SIZE_K: tl.constexpr,
     WEIGHT_PACKED_K: tl.constexpr = 16,
 ):
-    """One repeated worker over grouped M tiles and paired projection tiles.
+    """One expert lane over complete experts and paired projection tiles.
 
     Inputs: X, packed W, group_list, scale_a, scale_b, active_experts,
     expert_depend. Outputs: gate_up, Y, Y_scale, Y_origin, expert.
@@ -152,8 +152,9 @@ def grouped_matmul_w4a8_swiglu_quant_compute(
     with al.scope(core_mode="vector"):
         al.sync_block_set("vector", "cube", 3, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
 
-    start_task = tl.full((), 0, tl.int64)
-    for ordinal in range(active_count):
+    # Match the skip callback and downstream matmul: a lane owns whole
+    # experts at active ordinals tileid + k * tilecnt.
+    for ordinal in range(task_id, active_count, task_count):
         group = tl.load(active_experts + ordinal + 1).to(tl.int64)
         valid_group = (group >= 0) & (group < num_groups)
         row_end = tl.load(group_list + group, mask=valid_group, other=0)
@@ -161,8 +162,7 @@ def grouped_matmul_w4a8_swiglu_quant_compute(
                             mask=valid_group & (group > 0), other=0)
         group_m = row_end - row_start
         total_blocks = tl.cdiv(group_m, BLOCK_SIZE_M) * num_n_blocks
-        first_block = (task_id + task_count - start_task) % task_count
-        for block in range(first_block, total_blocks, task_count):
+        for block in range(total_blocks):
             first_row = (block // num_n_blocks) * BLOCK_SIZE_M
             first_col = (block % num_n_blocks) * BLOCK_SIZE_N
             with al.scope(core_mode="vector"):
@@ -239,7 +239,6 @@ def grouped_matmul_w4a8_swiglu_quant_compute(
                 tl.store(output_scale + rows[:, None] * output_scale_stride + scale_cols[None, :],
                          scales, mask=valid_rows[:, None] & (scale_cols[None, :] < output_scale_stride))
                 al.sync_block_set("vector", "cube", 3, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-        start_task = (start_task + total_blocks) % task_count
 
     # Drain both reusable-buffer credits before the next scheduler task.
     with al.scope(core_mode="vector"):
