@@ -9,12 +9,16 @@ from ...kernels.norm import add_rms_norm_compute, indexer_rope_compute, rms_norm
 
 
 def codegen_add_rms_norm(task: OpTask) -> str:
+    from ..tiling.ops.add_rms_norm import reduction_mode
+
     rms_eps = task.extra_params.get("rms_eps", 1e-6)
+    rows, width = map(int, task.io_tensors[0][0].shape)
     code = (
         f"\nadd_rms_norm_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
-        f"EPSILON={rms_eps})\n"
+        f"EPSILON={rms_eps}, "
+        f"REDUCTION_MODE={reduction_mode(rows, width)})\n"
     )
     return code
 
@@ -23,6 +27,7 @@ registry.register_op(op_type="add_rms_norm", compute=add_rms_norm_compute,
                      codegen_func=codegen_add_rms_norm,
                      wire_op_name="add_rms_norm",
                      tiling_spec_key="add_rms_norm.rows",
+                     compiler_options={"enable_fp_fusion": False},
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({2})))
 
