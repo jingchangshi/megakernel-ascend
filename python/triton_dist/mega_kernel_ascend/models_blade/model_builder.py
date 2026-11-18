@@ -19,9 +19,10 @@ import importlib.util
 from triton.compiler import ASTSource
 
 from .driver import MegaKernelDriver
+from .profile_metadata import run_profiled_session
 from .runtime_artifacts import resolve_callback, launch_plan_identity
 
-from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator
+from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator, aicore_profile_enabled
 from triton_dist.mega_kernel_ascend.models_blade.op_registry import (
     OpSpec,
     get_op_spec,
@@ -5653,6 +5654,7 @@ class ModelBuilder:
             exported_calls = load_exported_calls(self._op_table, export_dir)
 
         self._dsl_src = self._code_generator.generate_code(self._op_table, exported_calls=exported_calls)
+        self._compiled_aicore_profile = aicore_profile_enabled()
         compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
         target = mega_target()
         if exported_calls:
@@ -5840,6 +5842,8 @@ class ModelBuilder:
         if self._session_quarantined:
             raise RuntimeError("session completion unknown; storage retained, restart this process")
         self._check_compiled_tiling_is_current()
+        if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
+            raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
         callback = resolve_callback(callback_path)
         inactive_expert_groups = tuple(tuple(group) for group in inactive_expert_groups)
         registered = tuple(self._inactive_expert_groups)
@@ -5929,7 +5933,7 @@ class ModelBuilder:
             if plan_cache_key is not None:
                 self._graph_plan_cache.put(plan_cache_key, self._runtime_session.cached_plan())
             self._runtime_signature = runtime_signature
-        self._runtime_session.run(int(stream.npu_stream))
+        run_profiled_session(self._runtime_session, int(stream.npu_stream))
         if synchronize:
             self._runtime_session.synchronize()
 

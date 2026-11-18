@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
+#include "aicpu_profile_config.h"
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -41,6 +43,11 @@ inline constexpr bool kTensorDumpEnabled = false;
 // Runtime errors must stop launch, including partial allocation failures.
 #undef MK_ASSERT
 #define MK_ASSERT(expr) do { if (!(expr)) throw std::runtime_error("Ascend runtime check failed: " #expr); } while (0)
+
+static bool aicore_profiling_enabled() {
+    const char *enabled = std::getenv("ENABLE_PROFILE_AICORE");
+    return enabled && (!strcasecmp(enabled, "on") || !strcasecmp(enabled, "true") || !strcmp(enabled, "1"));
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // GraphContext + globals
@@ -88,6 +95,10 @@ struct DeviceResources {
     void release();
 };
 struct GraphContext {
+    void *aicProfSts = nullptr;
+    void *aicProfInitialHeader = nullptr;
+    int profileLevel = 0;
+    bool profileCore = false;
     std::shared_ptr<DeviceResources> device;
     std::shared_ptr<RegisteredKernel> kernel;
     uint64_t graphId = 0;
@@ -382,8 +393,12 @@ static void fill_aic_ctx_meta(AicCtx *ctx, const GraphContext &env, size_t opLen
     ctx->aivCnt = env.device->aivDim;
     ctx->devId = env.device->devId;
     ctx->ioCapacity = triton_dist::OpHandle::kIoCapacity;
-    ctx->profileFlags = 0;
-    ctx->profileFilterLevel = 0;
+    ctx->profileFlags = env.profileLevel > 0 ? MEGA_PROFILE_AICPU : 0;
+    ctx->profileFilterLevel = env.profileLevel;
+    if (env.profileCore) {
+        ctx->profileFlags |= MEGA_PROFILE_AICORE;
+        ctx->profSts = static_cast<Metrics *>(env.aicProfSts);
+    }
     // countersBase = cbData + the serialized counters-segment offset;
     // cbData is set up before this call, so the offset is ready here.
     ctx->countersBase = reinterpret_cast<__gm__ uint8_t*>(
@@ -1389,6 +1404,53 @@ static void wait_upload(GraphContext &env) {
         env.device->staging->copyingGraph = nullptr;
 }
 
+// Profiling storage belongs to a graph Session. Its pinned header remains
+// alive until all stream work has drained, including on partial failures.
+static void allocate_core_profile(GraphContext &env) {
+    static_assert(sizeof(TaskStat) == 64 && offsetof(TaskStat, execStart) == 8, "TaskStat ABI drift");
+    static_assert(sizeof(Metrics) == 640064 && offsetof(Metrics, tasks) == 64, "Metrics ABI drift");
+    const size_t workers = env.device->aicDim + env.device->aivDim;
+    if (!env.aicProfSts)
+        MK_ASSERT(0 == aclrtMalloc(&env.aicProfSts, workers * sizeof(Metrics), ACL_MEM_MALLOC_HUGE_FIRST));
+    if (!env.aicProfInitialHeader) {
+        MK_ASSERT(0 == aclrtMallocHost(&env.aicProfInitialHeader, 64));
+        memset(env.aicProfInitialHeader, 0, 64);
+        static_cast<int64_t *>(env.aicProfInitialHeader)[1] = 1;
+    }
+}
+
+static void reset_core_profile(GraphContext &env) {
+    const size_t workers = env.device->aicDim + env.device->aivDim;
+    const size_t bytes = workers * sizeof(Metrics);
+    auto stream = env.device->aicStream;
+    MK_ASSERT(0 == aclrtMemsetAsync(env.aicProfSts, bytes, 0, bytes, stream));
+    // Dumps also visit unused lanes, which have no worker to publish completion.
+    for (size_t worker = 0; worker < workers; ++worker) {
+        MK_ASSERT(0 == aclrtMemcpyAsync(static_cast<char *>(env.aicProfSts) + worker * sizeof(Metrics),
+            64, env.aicProfInitialHeader, 64, ACL_MEMCPY_HOST_TO_DEVICE, stream));
+    }
+    printf("[AICORE_PROFILE] enabled=1 workers=%zu capacity=10000 events/worker\n", workers);
+}
+
+static void validate_core_profile(const GraphContext &env) {
+    int64_t total = 0;
+    size_t saturated = 0;
+    for (size_t worker = 0; worker < static_cast<size_t>(env.device->aicDim + env.device->aivDim); ++worker) {
+        int64_t header[2] = {};
+        MK_ASSERT(0 == aclrtMemcpy(header, sizeof(header),
+            static_cast<char *>(env.aicProfSts) + worker * sizeof(Metrics),
+            sizeof(header), ACL_MEMCPY_DEVICE_TO_HOST));
+        if (header[0] < 0 || header[0] > AICORE_MAX_EVENT_NUMS || header[1] != 1)
+            throw std::runtime_error("Invalid or incomplete AI Core profiling buffer");
+        total += header[0];
+        saturated += header[0] == AICORE_MAX_EVENT_NUMS;
+    }
+    printf("[AICORE_PROFILE] recorded=%lld saturated_workers=%zu (raw_profile_aicore_*.data on device)\n",
+        static_cast<long long>(total), saturated);
+    if (total == 0)
+        throw std::runtime_error("AI Core profiling returned no tasks; set ENABLE_PROFILE_AICORE=ON before compiling the graph");
+}
+
 static void prepare_context(GraphContext &env, PlanData &plan,
                             uint32_t blockDim, const std::vector<std::string> &tilingData) {
     auto &staging = *env.device->staging;
@@ -1440,8 +1502,12 @@ struct SessionResources {
         pendingConsumers.clear();
     }
     void release() {
-        for (void **ptr : {&env.aicCtx, &env.cbData}) {
+        for (void **ptr : {&env.aicCtx, &env.cbData, &env.aicProfSts}) {
             if (*ptr) { MK_ASSERT(0 == aclrtFree(*ptr)); *ptr = nullptr; }
+        }
+        if (env.aicProfInitialHeader) {
+            MK_ASSERT(0 == aclrtFreeHost(env.aicProfInitialHeader));
+            env.aicProfInitialHeader = nullptr;
         }
         for (auto *event : {&env.ev, &env.doneEv, &env.inputReadyEv, &env.uploadEv}) {
             if (*event) { MK_ASSERT(0 == aclrtDestroyEvent(*event)); *event = nullptr; }
@@ -1465,6 +1531,7 @@ struct SessionResources {
 };
 
 class Session {
+    py::dict profileMetadata;
     std::unique_ptr<SessionResources> state;
     int deviceId = -1, blockDim = 0, aicpuBlockDim = 0, kernelType = 0;
     std::string callbackPath, objectPath, graphPath;
@@ -1515,6 +1582,8 @@ public:
             throw std::invalid_argument("invalid session device/dimensions");
         if (g_failedDevices.count(deviceId))
             throw std::runtime_error("previous launch completion unknown; restart this process before using the device");
+        const int profileLevel = td_aicpu_profile_level();
+        const bool profileCore = aicore_profiling_enabled();
         const int context = callback_context_kind(callback_path, callback_context);
         triton_dist::OpGraph graph;
         std::string err;
@@ -1567,7 +1636,30 @@ public:
             const int64_t maxBlocks = kernelType == 1 ? device.aivDim : device.aicDim;
             if (blockDim > maxBlocks) throw std::invalid_argument("block_dim exceeds the launched core capacity");
             init_graph(state->env, object_path, kernelType);
+            state->env.profileLevel = profileLevel;
+            state->env.profileCore = profileCore;
+            if (profileCore) allocate_core_profile(state->env);
             prepare_context(state->env, state->plan, blockDim, tilingData);
+            profileMetadata["schema_version"] = 1;
+            profileMetadata["device_id"] = deviceId;
+            profileMetadata["block_dim"] = blockDim;
+            profileMetadata["vector_companions"] = device.aivDim / device.aicDim;
+            profileMetadata["kernel_type"] = kernelType;
+            profileMetadata["graph_path"] = graphPath;
+#ifdef ENABLE_PLATFORM_A5
+            profileMetadata["platform"] = "A5";
+#else
+            profileMetadata["platform"] = "A3";
+#endif
+            py::list ops;
+            for (const auto &op : graph.ops) {
+                py::dict entry;
+                entry["id"] = op.id;
+                entry["name"] = op.name.empty() ? op.type : op.name;
+                entry["type"] = op.type;
+                ops.append(entry);
+            }
+            profileMetadata["ops"] = ops;
             built = true;
         } catch (...) {
             try { state->drain(); state->release(); state.reset(); }
@@ -1576,7 +1668,11 @@ public:
         }
     }
 
-    void run(uint64_t stream_address) {
+    void run(uint64_t stream_address, py::object profile_metadata) {
+        if (!profile_metadata.is_none() && !py::isinstance<py::dict>(profile_metadata))
+            throw std::invalid_argument("profile_metadata must be a dictionary or None");
+        const int profileLevel = td_aicpu_profile_level();
+        const bool profileCore = aicore_profiling_enabled();
         std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
         requireOpen();
         DeviceScope device(deviceId);
@@ -1584,16 +1680,33 @@ public:
         state->callerStream = reinterpret_cast<aclrtStream>(stream_address);
         bool computeStarted = false;
         try {
+            if (env.profileLevel != profileLevel || env.profileCore != profileCore) {
+                // Only a configuration change re-uploads the persistent context.
+                state->drain();
+                env.profileLevel = profileLevel;
+                env.profileCore = profileCore;
+                if (profileCore) allocate_core_profile(env);
+                prepare_context(env, state->plan, blockDim, tilingData);
+            }
             env.device->activeGraphId = env.graphId;
             // Input producers on the caller stream must finish before AICore
             // occupies the cores, even when they are unrelated Torch kernels.
             MK_ASSERT(0 == aclrtRecordEvent(env.inputReadyEv, state->callerStream));
             MK_ASSERT(0 == aclrtStreamWaitEvent(env.device->aicStream, env.inputReadyEv));
+            if (profileCore) reset_core_profile(env);
+            if (profileLevel > 0)
+                printf("[AICPU_PROFILE] requested=1 level=%d\n", profileLevel);
             MK_ASSERT(0 == prepare_callback(env, callbackPath, state->callerStream));
             computeStarted = true;
             MK_ASSERT(0 == launch_kernels_and_finish(env, blockDim, aicpuBlockDim,
                 state->callerStream, state->plan.serializedCbCtx.data(), 0, kernelType));
             state->doneRecorded = !kTensorDumpEnabled;
+            if (profileLevel > 0 || profileCore) {
+                // Profiling output and header validation require completed work.
+                // Ordinary Session submissions retain their asynchronous behavior.
+                state->drain();
+                if (profileCore) validate_core_profile(env);
+            }
         } catch (...) {
             if (!computeStarted) {
                 try {
@@ -1621,6 +1734,8 @@ public:
             }
             throw;
         }
+        if (!profile_metadata.is_none())
+            profile_metadata.attr("update")(profileMetadata);
     }
 
     void recordConsumer(uint64_t stream_address) {
@@ -1773,7 +1888,7 @@ PYBIND11_MODULE(megakernel_driver, m) {
              py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{},
              py::arg("cached_plan") = nullptr,
              py::arg("callback_context") = -1)
-        .def("run", &Session::run, py::arg("stream_address"))
+        .def("run", &Session::run, py::arg("stream_address"), py::arg("profile_metadata") = py::none())
         .def("io_addresses", &Session::ioAddresses)
         .def("cached_plan", &Session::cachedPlan)
         .def_property_readonly("quarantined", &Session::isQuarantined)
