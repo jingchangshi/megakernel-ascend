@@ -102,8 +102,8 @@ def kernel_hccl_transpose_a2a_put(
 ):
     """Put-based fused Transpose-All2All (v3).
 
-    Proven-primitive design for this stack: putmem push + fence +
-    intra-launch block sync + quiet.  (getmem-pull and putmem_signal
+    Packing cores fence their staging writes, then all blocks synchronize
+    before the sending lanes call putmem.  (getmem-pull and putmem_signal
     variants both corrupt data on this machine — only the
     put+sync+local-consume skeleton of the original 0x kernel passed
     360/360.)
@@ -128,11 +128,8 @@ def kernel_hccl_transpose_a2a_put(
             visible before any putmem reads them.  staging is regular
             GM, so no cross-PE barrier is needed.
         3:  even lanes (one physical core per target stripe) putmem
-            staging[t] -> target t's C[my rows]; quiet() then blocks until
-            every put has landed, so kernel completion implies C is fully
-            written on every PE.  No trailing barrier, single staging
-            buffer: the next launch runs on the same stream and cannot
-            start before this kernel (and therefore quiet) completes.
+            staging[t] -> target t's C[my rows]. The caller synchronizes
+            the NPU and joins dist.barrier() before checking the output.
     """
     vec_num_per_aicore = 2
     physical_ncores = tl.num_programs(axis=0) // vec_num_per_aicore
@@ -393,13 +390,13 @@ def run_test_distributed():
             # Golden reference.
             C_golden = torch_transpose_a2a(A_local, world_size)
 
-            # UDMA kernel.  quiet() inside the kernel means kernel completion
-            # implies every put landed, so back-to-back launches are safe on
-            # the same stream.
+            # Complete local device execution, then join all ranks before
+            # checking the output or reusing staging.
             hccl_transpose_a2a_kernel_launcher(
                 A_local, C_local, staging, pe, world_size
             )
             torch.npu.synchronize()
+            dist.barrier()
 
             # Accuracy check
             passed = torch.tensor([1], dtype=torch.int32).npu()

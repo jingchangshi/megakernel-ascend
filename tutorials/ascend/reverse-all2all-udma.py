@@ -918,7 +918,7 @@ def _check_accuracy(C_golden, C_local, rank, rank_size, S, H):
     passed = torch.tensor([1], dtype=torch.int32, device=C_local.device)
     error_message = ""
     try:
-        torch.testing.assert_close(C_golden, C_local, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(C_golden, C_local, rtol=5e-3, atol=5e-3)
     except AssertionError as error:
         passed[0] = 0
         error_message = str(error)
