@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import textwrap
+import os
 from typing import Dict, List, Mapping, Union
 
 from .registry import registry
@@ -23,6 +24,10 @@ if TYPE_CHECKING:
 OpTable = Mapping[int, OpTask]
 
 _DISPATCH_PLACEHOLDER = "{dispatch_code}"
+
+def aicore_profile_enabled() -> bool:
+    return os.getenv("ENABLE_PROFILE_AICORE", "").lower() in ("1", "on", "true")
+
 
 _MEGA_KERNEL_TEMPLATE = """
 import triton
@@ -236,11 +241,26 @@ def make_mega_kernel_src(op_table: Union[OpTable, list], *, exported_calls: Mapp
     table = _normalize_op_table(op_table)
     indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
     # Replace the whole placeholder line so multi-line dispatch keeps one indent source.
-    return _MEGA_KERNEL_TEMPLATE.replace(
+    source = _MEGA_KERNEL_TEMPLATE.replace(
         f"{indent}{_DISPATCH_PLACEHOLDER}",
         _generate_dispatch_code(table, exported_calls),
         1,
     )
+    # Compile-time opt-in: ordinary kernels have no timer calls or extra barriers.
+    if aicore_profile_enabled():
+        source = source.replace("import triton_dist.language as dl", """import triton_dist.language as dl
+from triton_dist.mega_kernel_ascend.kernels.ascendc.device import (
+    profile_begin, profile_end, profile_finish,
+)""", 1)
+        source = source.replace("    lctx.reset()", "    lctx.reset()\n    profile_metrics = ctx.profile_metrics_ref(block_idx)\n    profile_count = tl.full((), 0, tl.int32)", 1)
+        source = source.replace("                # TODO: replace op_id with task_type", '''                profile_begin(profile_metrics, profile_count, op_id, tileid)
+                # TODO: replace op_id with task_type''', 1)
+        source = source.replace("                al.set_cond(last_cond + 1)", '''                profile_end(profile_metrics, profile_count)
+                profile_count += 1
+                al.set_cond(last_cond + 1)''', 1)
+        source = source.replace("    lctx.quit()", '''    profile_finish(profile_metrics, profile_count)
+    lctx.quit()''', 1)
+    return source
 
 
 class CodeGenerator:

@@ -23,6 +23,12 @@ STAGE_QUIT_ACK = tl.constexpr(6)
 QUIT_OPCODE = tl.constexpr(0xFFFF)
 TASK_RING_SIZE = tl.constexpr(16)
 
+# Native Metrics/TaskStat ABI, mirrored by lib/Template/Megakernel/AicoreProfile.h.
+PROFILE_METRICS_HEADER_BYTES = tl.constexpr(64)
+PROFILE_TASK_STAT_BYTES = tl.constexpr(64)
+PROFILE_MAX_TASKS = tl.constexpr(10000)
+PROFILE_METRICS_BYTES = PROFILE_METRICS_HEADER_BYTES + PROFILE_MAX_TASKS * PROFILE_TASK_STAT_BYTES
+
 @triton.jit
 def global_block_idx_mix():
     # TODO: implementation of customop
@@ -321,6 +327,11 @@ class Context:
         # AicCtx.local is a __gm__ AicLocal*. Load as uint64 then cast to
         # uint8* (references default to uint8*).
         return tl.load((self.ctx_ptr + self.LOCAL_OFFSET).to(tl.pointer_type(tl.uint64))).to(tl.pointer_type(tl.uint8))
+
+    @triton.jit
+    def profile_metrics_ref(self, block_idx):
+        base = tl.load((self.ctx_ptr + self.PROF_STS_OFFSET).to(tl.pointer_type(tl.uint64)))
+        return base + block_idx.to(tl.uint64) * PROFILE_METRICS_BYTES
 
     @triton.jit
     def scoreboard_ref(self, block_idx):
