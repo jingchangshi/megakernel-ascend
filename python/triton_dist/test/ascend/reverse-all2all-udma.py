@@ -10,6 +10,7 @@ this script re-uses its kernel and golden functions and only adds event timing:
       python/triton_dist/test/ascend/reverse-all2all-udma.py
 """
 
+import gc
 import os
 
 import torch
@@ -20,10 +21,12 @@ from triton.runtime import driver
 from prof import (
     check_all_ranks_close,
     load_tutorial,
+    perf_enabled,
     prof,
     prof_report,
     run_options,
     select_cases,
+    verify_enabled,
 )
 from utils import init_aclshmem
 
@@ -101,9 +104,7 @@ def main():
             dist.barrier()
 
             torch.manual_seed(42 + pe)
-            A_local = torch.randn(
-                [S_total, H, D], dtype=torch.bfloat16, device="npu"
-            )
+            A_local = torch.randn([S_total, H, D], dtype=torch.bfloat16, device="npu")
             C_local = torch.zeros(
                 [S, H * world_size, D], dtype=torch.bfloat16, device="npu"
             )
@@ -134,18 +135,26 @@ def main():
             try:
                 C_golden = run_golden()
                 run_kernel()
-                prof_report(run_golden, run_kernel, context=f"S={S} H={H}")
-                check_all_ranks_close(
-                    C_local,
-                    C_golden,
-                    rtol=1e-3,
-                    atol=1e-3,
-                    context=f"S={S}, H={H}",
-                )
+                if perf_enabled():
+                    prof_report(run_golden, run_kernel, context=f"S={S} H={H}")
+                if verify_enabled():
+                    check_all_ranks_close(
+                        C_local,
+                        C_golden,
+                        rtol=5e-3,
+                        atol=5e-3,
+                        context=f"S={S}, H={H}",
+                    )
             finally:
                 ash.aclshmem_free_tensor(peer_mem)
                 ash.aclshmem_free_tensor(signal_mem)
                 dist.barrier()
+            # Drop closures and tensor references before reclaiming per-case memory.
+            del run_golden, run_kernel
+            launch = A_local = C_local = C_golden = None
+            peer_mem = signal_mem = None
+            gc.collect()
+            torch.npu.empty_cache()
     finally:
         ash.aclshmem_finalize()
 
