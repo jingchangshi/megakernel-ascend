@@ -18,6 +18,7 @@
 // For memref_t, the descriptor layout the `_mlir_ciface_` ABI uses for memref
 // arguments.
 #include "Utils.h"
+#include "AicoreProfile.h"
 
 // --- Internal helpers ---
 

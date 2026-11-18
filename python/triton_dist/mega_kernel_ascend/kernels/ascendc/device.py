@@ -16,6 +16,10 @@ from triton.language import core as tlc
 from triton.language.core import builtin
 
 CORE_TYPE = {
+    # Per-worker diagnostics must execute on both halves of a mixed kernel.
+    "dtile_profile_begin": "cube_or_vector",
+    "dtile_profile_end": "cube_or_vector",
+    "dtile_profile_finish": "cube_or_vector",
     # __DAV_VEC__ wrappers -- aiv / mix.aiv halves only.
     "dtile_ascendc_abs": "vector",
     "dtile_ascendc_add": "vector",
@@ -81,6 +85,11 @@ def call(symbol, args, ret_dtype=None, is_pure=False, _semantic=None):
     MegakernelExtra.cpp. Unregistered symbols fail loudly instead of
     silently defaulting onto the wrong core.
     """
+    # Literal metadata passed directly from a JIT kernel arrives wrapped in
+    # constexpr. The pybind builder and the placement table require Python values.
+    symbol = tlc._unwrap_if_constexpr(symbol)
+    ret_dtype = tlc._unwrap_if_constexpr(ret_dtype)
+    is_pure = tlc._unwrap_if_constexpr(is_pure)
     dispatch_args = [_semantic.to_tensor(a) for a in args]
     for a in dispatch_args:
         assert not a.type.is_block(), "only support scalar args"
@@ -99,6 +108,25 @@ def call(symbol, args, ret_dtype=None, is_pure=False, _semantic=None):
     if ret_dtype is None:
         return None
     return tlc.tensor(call_op.get_result(0), ret_dtype)
+
+
+@builtin
+def profile_begin(metrics, index, op_id, tile_id, _semantic=None):
+    """Record the start of a tile task in this worker's GM metrics buffer."""
+    return call("dtile_profile_begin", [metrics, index, op_id, tile_id],
+                _semantic=_semantic)
+
+
+@builtin
+def profile_end(metrics, index, _semantic=None):
+    """Record the tile's end after the worker's completion synchronization."""
+    return call("dtile_profile_end", [metrics, index], _semantic=_semantic)
+
+
+@builtin
+def profile_finish(metrics, count, _semantic=None):
+    """Flush the worker's profiling records and publish their completion."""
+    return call("dtile_profile_finish", [metrics, count], _semantic=_semantic)
 
 
 @builtin
