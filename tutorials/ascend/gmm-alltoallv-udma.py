@@ -536,43 +536,44 @@ def _gmm_alltoallv_oneshot_kernel(
 
     peer_programs: tl.constexpr = world_size - 1
     if program < peer_programs:
-        destination_rank = program + (program >= rank_id)
-        expert_start: tl.constexpr = rank_id * experts_per_rank
-        total_experts: tl.constexpr = world_size * experts_per_rank
-        peer_rows = 0
-        for expert in range(experts_per_rank):
-            global_expert = expert_start + expert
-            rows = tl.load(token_counts + destination_rank * total_experts + global_expert)
-            peer_rows += rows
-            if rows > 0:
-                source_offset = tl.load(ws_offsets + expert * world_size + destination_rank)
-                destination_offset = tl.load(dst_offsets + destination_rank * total_experts + global_expert)
-                # A single put carries at most one chunk, so the segment takes the
-                # one-call path only when it fits in a chunk; otherwise it is split
-                # into row-aligned pieces.  The chunk honours both limits, which is
-                # what makes lowering either knob take effect.
-                rows_per_chunk = max(1, min(put_chunk_bytes, max_put_bytes) // (n * element_bytes))
-                if rows <= rows_per_chunk:
-                    libaclshmem_device.putmem(
-                        output + destination_offset * n,
-                        workspace + source_offset * n,
-                        rows * n * element_bytes,
-                        destination_rank.to(tl.int32),
-                    )
-                else:
-                    for chunk in range(tl.cdiv(rows, rows_per_chunk)):
-                        row_start = chunk * rows_per_chunk
-                        chunk_rows = tl.minimum(rows_per_chunk, rows - row_start)
+        if tl.extra.cann.extension.sub_vec_id() == 0:
+            destination_rank = program + (program >= rank_id)
+            expert_start: tl.constexpr = rank_id * experts_per_rank
+            total_experts: tl.constexpr = world_size * experts_per_rank
+            peer_rows = 0
+            for expert in range(experts_per_rank):
+                global_expert = expert_start + expert
+                rows = tl.load(token_counts + destination_rank * total_experts + global_expert)
+                peer_rows += rows
+                if rows > 0:
+                    source_offset = tl.load(ws_offsets + expert * world_size + destination_rank)
+                    destination_offset = tl.load(dst_offsets + destination_rank * total_experts + global_expert)
+                    # A single put carries at most one chunk, so the segment takes the
+                    # one-call path only when it fits in a chunk; otherwise it is split
+                    # into row-aligned pieces.  The chunk honours both limits, which is
+                    # what makes lowering either knob take effect.
+                    rows_per_chunk = max(1, min(put_chunk_bytes, max_put_bytes) // (n * element_bytes))
+                    if rows <= rows_per_chunk:
                         libaclshmem_device.putmem(
-                            output + (destination_offset + row_start) * n,
-                            workspace + (source_offset + row_start) * n,
-                            chunk_rows * n * element_bytes,
+                            output + destination_offset * n,
+                            workspace + source_offset * n,
+                            rows * n * element_bytes,
                             destination_rank.to(tl.int32),
                         )
-        if peer_rows > 0:
-            libaclshmem_device.quiet_lowlevel(
-                transport=libaclshmem_device.ACLSHMEMTransport.MTE
-            )
+                    else:
+                        for chunk in range(tl.cdiv(rows, rows_per_chunk)):
+                            row_start = chunk * rows_per_chunk
+                            chunk_rows = tl.minimum(rows_per_chunk, rows - row_start)
+                            libaclshmem_device.putmem(
+                                output + (destination_offset + row_start) * n,
+                                workspace + (source_offset + row_start) * n,
+                                chunk_rows * n * element_bytes,
+                                destination_rank.to(tl.int32),
+                            )
+            if peer_rows > 0:
+                libaclshmem_device.quiet_lowlevel(
+                    transport=libaclshmem_device.ACLSHMEMTransport.MTE
+                )
     else:
         copy_workers = num_programs - peer_programs
         copy_task = program - peer_programs
