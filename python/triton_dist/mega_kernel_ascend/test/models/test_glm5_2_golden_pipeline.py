@@ -21,6 +21,14 @@ One-step MTP compares hidden/positions, not draft tokens.
 TD dispatch binaries are prepared from the saved request layouts before the
 first forward, without allocating graph storage or creating Sessions. Use
 --no-precompile-dispatch to disable this startup preparation.
+Console output summarizes the first comparison failure or ALLPASS, followed
+by performance metrics by default. Use --no-performance to disable metric
+collection, the extra prefill preparation launch and timing events. Execution
+completion is still synchronized. Full worker logs remain on disk; --verbose streams
+them to the console. Timings use NPU events around prepared model calls; the
+first cold prefill launch is used for preparation and excluded from TTFT.
+They describe device execution rather than serving latency or MTP token
+acceptance throughput.
 """
 
 import argparse
@@ -41,6 +49,7 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 
 ROOT = Path(__file__).resolve().parents[5]
 TESTS = Path(__file__).resolve().parent
@@ -132,8 +141,14 @@ def _parser():
     )
     parser.add_argument("--hardware", default="950")
     parser.add_argument("--scope", choices=("final", "boundaries"), default="final")
-    parser.add_argument("--atol", type=float, default=0.1)
-    parser.add_argument("--rtol", type=float, default=0.02)
+    parser.add_argument(
+        "--atol", type=float, default=0.0,
+        help="absolute comparison tolerance (default: 0 for strict diagnostics)",
+    )
+    parser.add_argument(
+        "--rtol", type=float, default=0.0,
+        help="relative comparison tolerance (default: 0 for strict diagnostics)",
+    )
     parser.add_argument("--timeout", "--deadline-seconds", dest="timeout", type=float, default=7200)
     parser.add_argument("--heartbeat-seconds", type=float, default=10)
     parser.add_argument(
@@ -147,6 +162,11 @@ def _parser():
         "--hash-checkpoint", action="store_true", help="hash shard contents instead of size/mtime metadata"
     )
     parser.add_argument("--generate-only", action="store_true")
+    parser.add_argument(
+        "--performance", action=argparse.BooleanOptionalAction, default=True,
+        help="collect and print performance metrics (default: enabled; use --no-performance to disable)",
+    )
+    parser.add_argument("--verbose", action="store_true", help="stream full worker and comparison logs")
     parser.add_argument("--worker", choices=("blockrt", "td"), help=argparse.SUPPRESS)
     parser.add_argument("--case-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--result-dir", type=Path, help=argparse.SUPPRESS)
@@ -440,9 +460,11 @@ def _signal_descendants(processes, sig):
                 pass
 
 
-def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0):
+def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, verbose=False):
     log.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[COMMAND] {json.dumps(command)}\n[LOG] {log}", flush=True)
+    if verbose:
+        print(f"[COMMAND] {json.dumps(command)}", flush=True)
+    print(f"[LOG] {log}", flush=True)
     with log.open("w", encoding="utf-8") as output:
         child = subprocess.Popen(
             command,
@@ -477,8 +499,9 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0):
                                     del pending_launches[key]
                 output.write(line)
                 output.flush()
-                sys.stdout.write(line)
-                sys.stdout.flush()
+                if verbose:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
 
         reader = threading.Thread(target=relay, daemon=True)
         reader.start()
@@ -506,6 +529,8 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0):
                     return result
                 except subprocess.TimeoutExpired:
                     elapsed = time.monotonic() - start
+                    # Heartbeats are liveness diagnostics, not performance
+                    # output, so keep them visible even without --verbose.
                     print(f"[HEARTBEAT] {log.stem} elapsed_s={elapsed:.1f} liveness_only=true", flush=True)
                     with launch_lock:
                         overdue = {
@@ -588,6 +613,8 @@ def _worker_command(args, kind, case, result, reference=None):
     if kind == "td":
         command += ["--precompile-dispatch" if args.precompile_dispatch
                     else "--no-precompile-dispatch"]
+    if not args.performance:
+        command += ["--no-performance"]
     return command
 
 
@@ -633,13 +660,11 @@ def _execute_workers(args, kind, case, result, reference=None):
         args.timeout,
         args.heartbeat_seconds,
         launch_timeout=getattr(args, "launch_timeout", 0) if kind == "td" else 0,
+        verbose=args.verbose,
     )
     if status:
-        print(
-            "[FAILURE_DETAILS] " + json.dumps({"worker": kind, "errors": _failure_details(result / f"{kind}.log")}),
-            flush=True,
-        )
-        raise RuntimeError(f"{kind} worker exit={status}; see {result / (kind + '.log')}")
+        first = next(iter(_failure_details(result / f"{kind}.log")), "no error detail")
+        raise RuntimeError(f"{kind} worker exit={status}: {first}; see {result / (kind + '.log')}")
 
 
 def _model_args(kind, checkpoint, count, size, rank):
@@ -1114,8 +1139,69 @@ def _mtp_weights(kind, args, checkpoint, device):
     return weights
 
 
+class _Performance:
+    """Synchronized call timings; all diagnostic IO stays outside call timers."""
+
+    def __init__(self, kind, rank, device, output, started, enabled=True):
+        self.kind, self.rank, self.device = kind, rank, device
+        self.output, self.started = output, started
+        self.enabled = enabled
+        self.calls = []
+        self.precompile_s = 0.0
+        self.setup_s = None
+        self.inference_loop_s = None
+
+    def record(self, elapsed_s, phase, step, event):
+        if not self.enabled:
+            return
+        self.calls.append(dict(phase=phase, step=step,
+                               elapsed_s=elapsed_s,
+                               cache_reused=event["cache_reused"]))
+
+    def save(self):
+        if not self.enabled:
+            return
+        import resource
+        import torch
+
+        def peak(name):
+            function = getattr(torch.npu, name, None)
+            return int(function(self.device)) if function is not None else None
+
+        _json(self.output / "performance.json", dict(
+            version=1, kind=self.kind, rank=self.rank, device=self.device,
+            worker_before_cleanup_s=time.perf_counter() - self.started,
+            setup_s=self.setup_s, precompile_s=self.precompile_s,
+            inference_loop_s=self.inference_loop_s, calls=self.calls,
+            npu_peak_allocated_bytes=peak("max_memory_allocated"),
+            npu_peak_reserved_bytes=peak("max_memory_reserved"),
+            host_peak_rss_bytes=int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024,
+        ))
+
+
+def _device_timed_call(torch, call, *, enabled=True):
+    """Synchronize *call*, optionally measuring it with two NPU events."""
+    if not enabled:
+        value = call()
+        torch.npu.synchronize()
+        return value, None, None
+    event_type = getattr(torch.npu, "Event", None)
+    if event_type is None:
+        started = time.perf_counter()
+        value = call()
+        torch.npu.synchronize()
+        return value, time.perf_counter() - started, "host_fallback"
+    begin = event_type(enable_timing=True)
+    end = event_type(enable_timing=True)
+    begin.record()
+    value = call()
+    end.record()
+    torch.npu.synchronize()
+    return value, begin.elapsed_time(end) / 1000.0, "npu_event"
+
+
 def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
-                   request, rope, device, bridge, output, outputs, replay, history):
+                   request, rope, device, bridge, output, outputs, replay, history, performance):
     """Exercise BlockRT's public phase/sequence ABI as a temporary caller.
 
     Commit the current target rows to NextN before drafting. The next target
@@ -1170,10 +1256,14 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
                if kind == "td" and retain_storage else {})
     print(f"[MTP_PHASE] kind={kind} rank={rank} round={step} rows={ids.numel()}", flush=True)
     with torch.no_grad():
-        phase = runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **options)
-    torch.npu.synchronize()
+        phase, elapsed_s, _ = _device_timed_call(
+            torch,
+            lambda: runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **options),
+            enabled=performance.enabled,
+        )
     graph = _mtp_graph(kind, runner, phase.hidden_states)
     history.record(step, phase_name, key, graph)
+    performance.record(elapsed_s, phase_name, step, history.events[-1])
     snapshot({phase_name + "_hidden": phase.hidden_states})
     boundaries(phase_name, key, graph, ids.numel(), infos[0])
 
@@ -1187,12 +1277,16 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
     print(f"[MTP_SEQUENCE] kind={kind} rank={rank} round={step} "
           f"rows={ids.numel()} steps={conditions['mtp_steps']}", flush=True)
     with torch.no_grad():
-        draft = runner.forward_mtp_sequence(
-            "mtp_decode", infos[0], ids, positions, hidden, conditions["mtp_steps"],
-            next_batch_infos=infos[1:], **options)
-    torch.npu.synchronize()
+        draft, elapsed_s, _ = _device_timed_call(
+            torch,
+            lambda: runner.forward_mtp_sequence(
+                "mtp_decode", infos[0], ids, positions, hidden, conditions["mtp_steps"],
+                next_batch_infos=infos[1:], **options),
+            enabled=performance.enabled,
+        )
     graph = _mtp_graph(kind, runner, draft.final_hidden_states)
     history.record(step, "mtp_sequence", key, graph)
+    performance.record(elapsed_s, "mtp_sequence", step, history.events[-1])
     snapshot(dict(mtp_final_hidden=draft.final_hidden_states,
                   mtp_final_positions=draft.final_positions))
     # The one-step API returns unwritten token placeholders, not samples.
@@ -1285,6 +1379,7 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
 
 
 def _worker(args):
+    worker_started = time.perf_counter()
     source = args.runtime_home if args.worker == "blockrt" else ROOT
     sys.path.insert(0, str(source / "python"))
     import torch
@@ -1300,8 +1395,12 @@ def _worker(args):
     device_id = args.device_id + int(os.environ.get("LOCAL_RANK", 0))
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
+    if args.performance:
+        torch.npu.reset_peak_memory_stats(device)
     output = args.result_dir / f"rank_{rank}"
     output.mkdir(parents=True, exist_ok=True)
+    performance = _Performance(
+        args.worker, rank, device, output, worker_started, enabled=args.performance)
     checkpoint = json.loads((args.case_dir / "config.json").read_text(encoding="utf-8"))
     request = torch.load(args.case_dir / "request.pt", map_location="cpu", weights_only=True)
     device_rope = {name: value.to(device) for name, value in request["rope"].items()}
@@ -1332,7 +1431,9 @@ def _worker(args):
     dist.init_process_group(
         "hccl", init_method="env://" if size > 1 else f"tcp://127.0.0.1:{_port()}", rank=rank, world_size=size
     )
-    model = draft_runner = None
+    model = draft_runner = draft_model = None
+    graph = info = first = None
+    weights = mtp_weights = None
     shmem_initialized = False
     try:
         if kind == "blockrt":
@@ -1392,6 +1493,8 @@ def _worker(args):
                 # allocator; use full checkpoint indices only for MTP capture.
                 draft_runner = model
                 model.mtp_load_weights(mtp_weights, model_args=mtp_args)
+        performance.setup_s = time.perf_counter() - worker_started
+        precompile_started = time.perf_counter()
         if kind == "td" and args.precompile_dispatch:
             with torch.no_grad():
                 reports = _precompile_td_dispatches(
@@ -1400,6 +1503,7 @@ def _worker(args):
             model.freeze_dispatch()
             _json(output / "precompile.json", reports)
             print(f"[TD_PRECOMPILE_READY] rank={rank} layouts={len(reports)} frozen=true", flush=True)
+        performance.precompile_s = time.perf_counter() - precompile_started
         replay_inputs = _ReplayInputs()
         mtp_replay = _ReplayInputs()
         history = _LaunchHistory(kind, rank, output)
@@ -1409,6 +1513,7 @@ def _worker(args):
                 model.clear_graph_cache()
             history.invalidate_target()
 
+        inference_started = time.perf_counter()
         for step in range(conditions["decode_steps"] + 1):
             prefix = "" if step == 0 else f"decode_{step - 1}."
             if step:
@@ -1432,16 +1537,35 @@ def _worker(args):
             print(f"[FORWARD] kind={kind} rank={rank}/{size} phase={prefix or 'prefill'}", flush=True)
             retain_storage = conditions["scope"] == "boundaries"
             graph_dump = output / f"{prefix or 'prefill'}graphs" if retain_storage else None
+            target_forward = lambda: (
+                model.forward(info, ids, positions, None, None)
+                if kind == "blockrt"
+                else model.forward(ids, positions, info=info, dump_dir=graph_dump)
+            )
+            if step == 0 and args.performance:
+                # Golden needs one unmeasured launch to finish graph/session
+                # capture before the first measured replay. Besides keeping
+                # TTFT free of cold preparation, this keeps all TP ranks on
+                # the same prepared-graph boundary before MTP can switch it.
+                with torch.no_grad():
+                    target_forward()
+                torch.npu.synchronize()
+                print(f"[PREFILL_PREPARED] kind={kind} rank={rank}/{size}", flush=True)
+                if kind == "td":
+                    # Balance the watchdog's regs.size() event emitted by
+                    # this preparation launch before the measured replay.
+                    print("[TD_LAUNCH_COMPLETE] phase=prefill_prepare", flush=True)
             with torch.no_grad():
-                logits = (
-                    model.forward(info, ids, positions, None, None)
-                    if kind == "blockrt"
-                    else model.forward(ids, positions, info=info, dump_dir=graph_dump)
+                logits, elapsed_s, _ = _device_timed_call(
+                    torch,
+                    target_forward,
+                    enabled=performance.enabled,
                 )
-            torch.npu.synchronize()
             history.record(step, "prefill" if step == 0 else "decode",
                            ("target", _batch_key(ids, info)),
                            model.last_builder if kind == "td" else model._last_graph)
+            performance.record(elapsed_s,
+                               "prefill" if step == 0 else "decode", step, history.events[-1])
             hidden = model.last_hidden_states if kind == "blockrt" else model.last_outputs["final_hidden"]
             outputs[prefix + "logits"] = logits.detach().cpu().clone()
             outputs[prefix + "final_hidden"] = hidden.detach().cpu().clone()
@@ -1466,11 +1590,22 @@ def _worker(args):
                 _run_mtp_round(
                     kind, rank, step, conditions, draft_runner, mtp_args, first,
                     mtp_request, device_rope, device, bridge, output, outputs,
-                    mtp_replay, history)
+                    mtp_replay, history, performance)
+        performance.inference_loop_s = time.perf_counter() - inference_started
         history.finish(conditions)
         _save_outputs(output, key, rank, outputs, requests)
         print(f"[OUTPUT_DONE] kind={kind} rank={rank} tensors={len(outputs)} output={output}", flush=True)
     finally:
+        # Persist partial timings on failure too. Peak allocator stats include
+        # weights and caches; native ACL/SHMEM allocations are outside PyTorch.
+        try:
+            performance.save()
+        except Exception as error:
+            # A full disk or a transient filesystem failure must not prevent
+            # native graph, SHMEM, and process-group cleanup. If the worker
+            # already failed, keep that original exception as the result.
+            print(f"[PERF_SAVE_FAILED] {type(error).__name__}: {error}",
+                  file=sys.stderr, flush=True)
         if kind == "blockrt":
             if draft_runner is not None:
                 draft_runner.close()
@@ -1485,11 +1620,13 @@ def _worker(args):
         dist.destroy_process_group()
 
 
-def _compare_runs(actual, golden, key, size, atol, rtol):
+def _compare_runs(actual, golden, key, size, atol, rtol, *, verbose=False):
     import torch
-    from triton_dist.mega_kernel_ascend.test.models.compare_glm5_2_outputs import compare_directories
+    from triton_dist.mega_kernel_ascend.test.models.compare_glm5_2_outputs import (
+        _boundary_order, compare_directories,
+    )
 
-    summaries = []
+    summaries, failures = [], []
     for rank in range(size):
         root, reference = actual / f"rank_{rank}", golden / f"rank_{rank}"
         expected = json.loads((reference / "manifest.json").read_text(encoding="utf-8"))
@@ -1498,42 +1635,188 @@ def _compare_runs(actual, golden, key, size, atol, rtol):
             raise ValueError("comparison request/cache identities differ")
         if expected.get("requests", {}).keys() != observed.get("requests", {}).keys():
             raise ValueError(f"rank {rank}: TD and Golden request sets differ")
+        rows = []
         for name in expected.get("requests", {}):
             reference_input = torch.load(reference / name, map_location="cpu", weights_only=True)
             actual_input = torch.load(root / name, map_location="cpu", weights_only=True)
-            torch.testing.assert_close(actual_input, reference_input, atol=0, rtol=0)
-        failure = None
-        try:
-            rows = compare_directories(root / "semantic", reference / "semantic", atol=atol, rtol=rtol)
-        except AssertionError as error:
-            failure = str(error)
-            rows = json.loads((root / "semantic/comparison.json").read_text(encoding="utf-8"))
-        for row in rows:
-            if not row.get("dtype_match", False):
-                row.update(passed=False, dtype_error="TD and BlockRT dtypes differ")
+            try:
+                torch.testing.assert_close(actual_input, reference_input, atol=0, rtol=0)
+            except AssertionError as error:
+                rows = [dict(name=name, passed=False, error=str(error))]
+                break
+        if not rows:
+            try:
+                rows = compare_directories(root / "semantic", reference / "semantic", atol=atol, rtol=rtol,
+                                           verbose=verbose, stop_on_first_failure=True, strict_dtype=True)
+            except AssertionError:
+                rows = json.loads((root / "semantic/comparison.json").read_text(encoding="utf-8"))
+        failed = [row for row in rows if not row["passed"]]
+        if failed:
+            failures.append(dict(rank=rank, **failed[0]))
         _json(root / "comparison.json", rows)
-        summaries.append(
-            {
-                "rank": rank,
-                "checked": len(rows),
-                "failed": sum(not row["passed"] for row in rows),
-                "error": failure,
-                "report": str(root / "comparison.json"),
-            }
-        )
-    report = {
-        "key": key,
-        "golden": str(golden),
-        "actual": str(actual),
-        "atol": atol,
-        "rtol": rtol,
-        "passed": all(row["failed"] == 0 for row in summaries),
-        "ranks": summaries,
-    }
+        summaries.append(dict(rank=rank, checked=len(rows), failed=len(failed),
+                              comparison_complete=not failed, report=str(root / "comparison.json")))
+    first = min(failures, key=lambda row: (_boundary_order(row["name"]), row["rank"])) if failures else None
+    report = dict(key=key, golden=str(golden), actual=str(actual), atol=atol, rtol=rtol,
+                  passed=not failures, first_failure=first, ranks=summaries)
     _json(actual / "comparison.json", report)
-    print(f"[{'PASS' if report['passed'] else 'FAIL'}] TP={size} report={actual / 'comparison.json'}", flush=True)
-    if not report["passed"]:
-        raise AssertionError(f"precision comparison failed; see {actual / 'comparison.json'}")
+    return report
+
+
+def _latency_stats(seconds):
+    values = sorted(value * 1000 for value in seconds)
+    if not values:
+        return dict(count=0, mean_ms=None, p50_ms=None, p95_ms=None)
+    return dict(count=len(values), mean_ms=sum(values) / len(values),
+                p50_ms=values[math.ceil(len(values) * 0.50) - 1],
+                p95_ms=values[math.ceil(len(values) * 0.95) - 1])
+
+
+def _aggregate_performance(directory, size):
+    ranks, missing = [], []
+    for rank in range(size):
+        path = directory / f"rank_{rank}" / "performance.json"
+        if path.is_file():
+            ranks.append(json.loads(path.read_text(encoding="utf-8")))
+        else:
+            missing.append(rank)
+    if missing:
+        return dict(available=False, missing_ranks=missing, ranks=ranks)
+    # Use the slowest rank of each corresponding call, never an average of
+    # rank-local averages. Partial runs retain only calls completed by all.
+    by_rank = [{(call["step"], call["phase"]): call for call in row["calls"]} for row in ranks]
+    calls = []
+    for key, first in by_rank[0].items():
+        if all(key in entries for entries in by_rank):
+            peers = [entries[key] for entries in by_rank]
+            calls.append(dict(step=first["step"], phase=first["phase"],
+                              elapsed_s=max(call["elapsed_s"] for call in peers),
+                              cache_reused=all(call["cache_reused"] for call in peers)))
+    decode = [call for call in calls if call["phase"] == "decode"]
+    prefill = [call for call in calls if call["phase"] == "prefill"]
+
+    def maximum(name):
+        values = [row[name] for row in ranks if row.get(name) is not None]
+        return max(values) if len(values) == size else None
+
+    return dict(
+        available=True, ranks=ranks, calls=calls,
+        ttft_ms=prefill[0]["elapsed_s"] * 1000 if prefill else None,
+        decode_first_ms=decode[0]["elapsed_s"] * 1000 if decode else None,
+        decode_all=_latency_stats(call["elapsed_s"] for call in decode),
+        decode_cached=_latency_stats(call["elapsed_s"] for call in decode if call["cache_reused"]),
+        decode_cache_misses=sum(not call["cache_reused"] for call in decode),
+        mtp_phase=_latency_stats(call["elapsed_s"] for call in calls
+                                 if call["phase"] in ("mtp_prefill", "mtp_decode")),
+        mtp_sequence=_latency_stats(call["elapsed_s"] for call in calls if call["phase"] == "mtp_sequence"),
+        setup_s=maximum("setup_s"), precompile_s=maximum("precompile_s"),
+        inference_loop_s=maximum("inference_loop_s"),
+        worker_before_cleanup_s=maximum("worker_before_cleanup_s"),
+        npu_peak_allocated_bytes_per_rank=maximum("npu_peak_allocated_bytes"),
+        npu_peak_reserved_bytes_per_rank=maximum("npu_peak_reserved_bytes"),
+        host_peak_rss_bytes_per_rank=maximum("host_peak_rss_bytes"),
+    )
+
+
+def _performance_summary(run, golden, size, cached, started, status):
+    report = dict(
+        version=1, status=status, tp_size=size, golden_cached=cached,
+        pipeline_total_s=time.perf_counter() - started,
+        measurement=dict(
+            ttft=(
+                "NPU event elapsed time for the first target prefill replay after "
+                "one unmeasured preparation forward"
+            ),
+            tpot=(
+                "mean NPU event elapsed time for target decode forwards on cache hits; "
+                "excludes work outside the timed forward call, including host diagnostics"
+            ),
+            decode_all="all target decode forwards, including cache misses",
+            mtp="phase and sequence call times; no speculative token acceptance throughput is inferred",
+            npu_memory="PyTorch allocator peak since worker device initialization; excludes native ACL/SHMEM allocations",
+            host_memory="process peak RSS, including loading; maximum per rank, not node-wide memory",
+            total="parent wall time including setup, compilation, workers, teardown and comparison",
+            timing_source="torch.npu.Event on the current stream; host wall fallback is used only if the backend has no Event",
+            caveat=(
+                "TTFT starts after the unmeasured cold prefill preparation; "
+                "timings also exclude host-side work outside the NPU event interval; "
+                "not serving latency"
+            ),
+        ),
+        golden=_aggregate_performance(golden, size),
+        td=_aggregate_performance(run, size),
+    )
+    _json(run / "performance.json", report)
+
+    def duration(value):
+        if value is None:
+            return "n/a"
+        return f"{value / 1000:.2f} s" if value >= 1000 else f"{value:.2f} ms"
+
+    def memory(value):
+        return "n/a" if value is None else f"{value / 2**30:.3f}GiB"
+
+    def ratio(td_value, golden_value, percent=False):
+        if td_value is None or golden_value in (None, 0):
+            return "n/a"
+        value = (td_value / golden_value - 1) * 100 if percent else td_value / golden_value
+        return f"{value:+.1f}%" if percent else f"{value:.2f}×"
+
+    golden_row, td_row = report["golden"], report["td"]
+    if golden_row["available"] and td_row["available"]:
+        metrics = (
+            ("TTFT", golden_row["ttft_ms"], td_row["ttft_ms"], False, False),
+            ("缓存命中 TPOT", golden_row["decode_cached"]["mean_ms"], td_row["decode_cached"]["mean_ms"], False, False),
+            ("Decode 平均耗时", golden_row["decode_all"]["mean_ms"], td_row["decode_all"]["mean_ms"], False, False),
+            ("MTP phase", golden_row["mtp_phase"]["mean_ms"], td_row["mtp_phase"]["mean_ms"], False, False),
+            ("MTP sequence", golden_row["mtp_sequence"]["mean_ms"], td_row["mtp_sequence"]["mean_ms"], False, False),
+            ("NPU allocated 峰值", golden_row["npu_peak_allocated_bytes_per_rank"], td_row["npu_peak_allocated_bytes_per_rank"], True, True),
+            ("RSS 峰值", golden_row["host_peak_rss_bytes_per_rank"], td_row["host_peak_rss_bytes_per_rank"], True, True),
+        )
+        table_rows = [("指标", "Golden", "TD", "TD/Golden")]
+        for label, golden_value, td_value, is_memory, is_percent in metrics:
+            left = memory(golden_value) if is_memory else duration(golden_value)
+            right = memory(td_value) if is_memory else duration(td_value)
+            delta = ratio(td_value, golden_value, percent=is_percent)
+            table_rows.append((label, left, right, delta))
+
+        def display_width(value):
+            return sum(2 if unicodedata.east_asian_width(char) in "WFA" else 1
+                       for char in str(value))
+
+        widths = [max(display_width(row[index]) for row in table_rows)
+                  for index in range(4)]
+        aligns = ("left", "right", "right", "right")
+
+        def pad(value, width, align):
+            value = str(value)
+            spaces = " " * max(0, width - display_width(value))
+            return value + spaces if align == "left" else spaces + value
+
+        def render(row):
+            cells = [pad(value, widths[index], aligns[index])
+                     for index, value in enumerate(row)]
+            return "[PERF] | " + " | ".join(cells) + " |"
+
+        print(render(table_rows[0]), flush=True)
+        separators = []
+        for width, align in zip(widths, aligns):
+            if align == "right":
+                separators.append("-" * max(2, width - 1) + ":")
+            else:
+                separators.append(":" + "-" * max(2, width - 1))
+        print("[PERF] | " + " | ".join(separators) + " |", flush=True)
+        for row in table_rows[1:]:
+            print(render(row), flush=True)
+        print(f"[PERF] cache: Golden={'cached' if cached else 'generated'}; "
+              f"TD cached_steps={td_row['decode_cached']['count']} misses={td_row['decode_cache_misses']}", flush=True)
+    else:
+        for name in ("golden", "td"):
+            row = report[name]
+            label = name + ("(cached measurement)" if name == "golden" and cached else "")
+            if not row["available"]:
+                print(f"[PERF] {label}: unavailable; missing ranks={row['missing_ranks']}", flush=True)
+    print(f"[PERF] pipeline_total={report['pipeline_total_s']:.3f}s report={run / 'performance.json'}", flush=True)
 
 
 def _check_artifact_location(path, *protected):
@@ -1548,6 +1831,7 @@ def _check_artifact_location(path, *protected):
 
 
 def main(argv=None):
+    pipeline_started = time.perf_counter()
     args = _parser().parse_args(argv)
     args.golden_root = args.golden_root.resolve()
     if args.model_path is not None:
@@ -1617,20 +1901,56 @@ def main(argv=None):
     )
     hit = not args.force_golden and _valid_cache(golden, key, args.tp_size)
     print(f"[GOLDEN_CACHE] {'HIT' if hit else 'MISS'}", flush=True)
-    if not hit:
-        pending = args.golden_root / "cases" / (key + ".pending_" + stamp)
-        _prepare_request(args, checkpoint, state, pending)
-        _execute_workers(args, "blockrt", pending, pending)
-        _json(pending / "complete.json", {"format": FORMAT, "key": key, "ranks": args.tp_size})
-        if not _valid_cache(pending, key, args.tp_size):
-            raise RuntimeError("Golden worker outputs incomplete; cache will not be published")
-        if golden.exists():
-            golden.rename(golden.with_name(key + ".previous_" + stamp))
-        pending.rename(golden)
-    if not args.generate_only:
-        _execute_workers(args, "td", golden, run, reference=golden)
-        _compare_runs(run, golden, key, args.tp_size, args.atol, args.rtol)
+    status, comparison, metrics_root = "failed", None, golden
+    try:
+        pending = None
+        if not hit:
+            pending = args.golden_root / "cases" / (key + ".pending_" + stamp)
+            metrics_root = pending
+            _prepare_request(args, checkpoint, state, pending)
+            _execute_workers(args, "blockrt", pending, pending)
+            _json(pending / "complete.json", {"format": FORMAT, "key": key, "ranks": args.tp_size})
+            if not _valid_cache(pending, key, args.tp_size):
+                raise RuntimeError("Golden worker outputs incomplete; cache will not be published")
+            if golden.exists():
+                golden.rename(golden.with_name(key + ".previous_" + stamp))
+            pending.rename(golden)
+            metrics_root = golden
+            print(f"[GOLDEN_PUBLISHED] {golden}", flush=True)
+            print(f"[LOG] {golden / 'blockrt.log'}", flush=True)
+        if not args.generate_only:
+            _execute_workers(args, "td", golden, run, reference=golden)
+            comparison = _compare_runs(run, golden, key, args.tp_size, args.atol, args.rtol,
+                                       verbose=args.verbose)
+            status = "allpass" if comparison["passed"] else "failed"
+        else:
+            status = "generated"
+    except Exception:
+        if pending is not None and pending.exists():
+            print(f"[GOLDEN_PENDING_RETAINED] {pending}", flush=True)
+            print(f"[LOG] {pending / 'blockrt.log'}", flush=True)
+        raise
+    finally:
+        # A failed Golden worker may have only partial measurements in pending.
+        if args.performance:
+            try:
+                _performance_summary(run, metrics_root, args.tp_size, hit, pipeline_started, status)
+            except Exception as error:
+                # Optional diagnostics must not replace the worker's original
+                # failure or prevent the precision result from being reported.
+                print(f"[PERF_SUMMARY_FAILED] {type(error).__name__}: {error}",
+                      file=sys.stderr, flush=True)
+    if comparison is not None:
+        if comparison["passed"]:
+            print(f"[ALLPASS] TP={args.tp_size} report={run / 'comparison.json'}", flush=True)
+        else:
+            first = comparison["first_failure"]
+            detail = {name: first[name] for name in ("first_bad_index", "max_abs_error", "dtype_match") if name in first}
+            print(f"[FAIL] rank={first['rank']} boundary={first['name']} "
+                  f"{json.dumps(detail)} report={run / 'comparison.json'}", flush=True)
+            return 1
     return 0
+
 
 
 if __name__ == "__main__":
@@ -1640,4 +1960,10 @@ if __name__ == "__main__":
             raise KeyboardInterrupt("terminated")
 
         signal.signal(signal.SIGTERM, terminated)
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        if "--worker" in sys.argv or "--verbose" in sys.argv:
+            raise
+        print(f"[FAIL] {type(error).__name__}: {str(error).splitlines()[0]}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
