@@ -27,8 +27,11 @@ def codegen_abs(task: OpTask) -> str:
     """Emit row-tiled abs using the dtype selected by the input tensor."""
     dtype_map = {torch.int32: "tl.int32", torch.float32: "tl.float32"}
     input_tensor = task.io_tensors[0][0]
+    rows, cols = input_tensor.shape
+    # A short, contiguous power-of-two row fits in a single vector tile.
+    vector_n = cols if rows == 1 and 0 < cols <= 2048 and (cols & (cols - 1)) == 0 else 0
     return f"""
-abs_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]}, DTYPE={dtype_map[input_tensor.dtype]})
+abs_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]}, DTYPE={dtype_map[input_tensor.dtype]}, VECTOR_N={vector_n})
 """
 
 

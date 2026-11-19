@@ -23,8 +23,8 @@ def _visible_s2(s1_index, actual_q, actual_k, sparse_mode):
 
 
 def _reference(query, logical_key, weights, query_scale, logical_key_scale,
-               actual_q, actual_k, sparse_mode):
-    result = torch.full((B, S1, 1, SPARSE_COUNT), -7, dtype=torch.int32)
+               actual_q, actual_k, sparse_mode, sparse_count):
+    result = torch.full((B, S1, 1, sparse_count), -7, dtype=torch.int32)
     is_int8 = query.dtype == torch.int8
     q = query.to(torch.int32 if is_int8 else torch.float32)
     k = logical_key.to(torch.int32 if is_int8 else torch.float32)
@@ -38,10 +38,11 @@ def _reference(query, logical_key, weights, query_scale, logical_key_scale,
             result[batch, s1_index].fill_(-1)
             visible = _visible_s2(
                 s1_index, int(actual_q[batch]), int(actual_k[batch]), sparse_mode)
-            if visible == 0:
+            out = result[batch, s1_index, 0]
+            if visible < sparse_count:
+                out[:visible] = torch.arange(visible)
                 continue
-            products = q[batch, s1_index, :, None, :] * k[batch, None, :visible, :]
-            qk = products.sum(-1).float().clamp_min(0)
+            qk = (q[batch, s1_index] @ k[batch, :visible].T).float().clamp_min(0)
             if is_int8:
                 qk = qk.div(1024.0).to(torch.float16).float()
             # Match BuildCpuGolden's group accumulation and rounding order.
@@ -53,9 +54,11 @@ def _reference(query, logical_key, weights, query_scale, logical_key_scale,
                 score = score.to(torch.bfloat16).float()
             # The C++ golden uses stable_sort: equal scores prefer the lower
             # logical index. torch.topk does not guarantee that tie order.
-            indices = torch.argsort(score, descending=True, stable=True)[
-                :min(SPARSE_COUNT, visible)].to(torch.int32)
-            result[batch, s1_index, 0, :indices.numel()] = indices
+            eligible = torch.where(~score.isnan())[0]
+            order = torch.argsort(score[eligible], descending=True, stable=True)
+            indices = eligible[order[:sparse_count]]
+            out.fill_(torch.iinfo(torch.int32).max)
+            out[:indices.numel()] = indices.to(torch.int32)
     return result
 
 
@@ -69,9 +72,26 @@ def _check_index_sets(actual, expected):
 
 
 def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
-             key_length=None, *, expect_auto=False):
+             key_length=None, *, sparse_count=SPARSE_COUNT, ranked_fixture=False,
+             nan_last_query=False, expect_auto=False):
     torch.manual_seed(20260924)
-    if qk_kind == "int8":
+    if ranked_fixture:
+        # Constant QK makes the CPU score order depend only on key_scale.
+        # Ties span input blocks and output batches. The last two keys win.
+        is_int8 = qk_kind == "int8"
+        dtype = torch.int8 if is_int8 else torch.float8_e4m3fn
+        scale_dtype = torch.float16 if is_int8 else torch.float32
+        query_cpu = torch.ones((B, S1, G, D), dtype=dtype)
+        logical_key_cpu = torch.ones((B, s2, 1, D), dtype=dtype)
+        weights_cpu = torch.ones((B, S1, G), dtype=torch.float16 if is_int8 else torch.bfloat16)
+        query_scale_cpu = torch.ones((B, S1, G), dtype=scale_dtype)
+        if nan_last_query:
+            # No eligible key in this row: every rank must decode to INT32_MAX.
+            query_scale_cpu[:, -1].fill_(float("nan"))
+        logical_key_scale_cpu = (torch.arange(s2) % 3 + 1).to(scale_dtype).reshape(B, s2, 1)
+        logical_key_scale_cpu[:, -2] = 4
+        logical_key_scale_cpu[:, -1] = 5
+    elif qk_kind == "int8":
         query_cpu = torch.randint(-4, 5, (B, S1, G, D), dtype=torch.int8)
         logical_key_cpu = torch.randint(
             -4, 5, (B, s2, 1, D), dtype=torch.int8)
@@ -119,24 +139,24 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
     actual_k = actual_k_cpu.npu()
     block_table = table_cpu.npu()
     # Padding query rows must remain untouched; valid rows with no keys use -1.
-    output = torch.full((B, S1, 1, SPARSE_COUNT), -7, dtype=torch.int32, device="npu")
+    output = torch.full((B, S1, 1, sparse_count), -7, dtype=torch.int32, device="npu")
     workspace = torch.empty(B, S1, s2, dtype=torch.float32, device="npu")
 
     op_id = builder.make_quant_lightning_indexer(
         query, key, weights, query_scale, key_scale, actual_q, actual_k,
-        block_table, output, workspace, sparse_count=SPARSE_COUNT,
+        block_table, output, workspace, sparse_count=sparse_count,
         sparse_mode=sparse_mode, key_layout=key_layout,
     )
     resolved = builder.tiling_table()[op_id]
     keep = resolved.inner_block["BLOCK_TOPK_KEEP"]
     block_topk = resolved.inner_block["BLOCK_TOPK"]
-    assert keep >= SPARSE_COUNT and keep & (keep - 1) == 0
+    assert keep >= sparse_count and keep & (keep - 1) == 0
     assert block_topk >= keep and block_topk & (block_topk - 1) == 0
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
     assert tile_rows > 0
     assert resolved.tilecnt == (B * S1 + tile_rows - 1) // tile_rows
     assert struct.unpack("<11i", resolved.packed_args) == (
-        B, S1, G, D, s2, SPARSE_COUNT, sparse_mode,
+        B, S1, G, D, s2, sparse_count, sparse_mode,
         2 if key_layout == "PA_BSND" else 0,
         16 if key_layout == "PA_BSND" else 0,
         num_blocks if key_layout == "PA_BSND" else 0,
@@ -150,43 +170,54 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
         assert decision.rationale
     expected = _reference(
         query_cpu, logical_key_cpu[:, :, 0], weights_cpu, query_scale_cpu,
-        logical_key_scale_cpu, actual_q_cpu, actual_k_cpu, sparse_mode,
+        logical_key_scale_cpu, actual_q_cpu, actual_k_cpu, sparse_mode, sparse_count,
     )
     return output, expected
 
 
 CASES = {
-    # Keep the compiled graph small: one random case per dtype/layout path.
-    # Both cover two active queries and a masked tail.
-    # Cross traversal windows to cover repeated selection and a masked tail.
-    "int8_bsnd": ("BSND", 0, "int8", 8208, S1),
-    "fp8_pa_causal": ("PA_BSND", 3, "fp8", 4112, S1),
+    "int8_bsnd": dict(key_layout="BSND", sparse_mode=0, qk_kind="int8", s2=8208),
+    "fp8_pa_causal": dict(key_layout="PA_BSND", sparse_mode=3, qk_kind="fp8", s2=4112),
+    "fp8_single_to_multiblock": dict(key_layout="BSND", sparse_mode=3, qk_kind="fp8",
+                                     s2=257, key_length=257, ranked_fixture=True),
+    "fp8_compact_k2048": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                              s2=2303, key_length=2303, sparse_count=2048,
+                              ranked_fixture=True, nan_last_query=True),
+    "int8_partial_rank_batch": dict(key_layout="BSND", sparse_mode=0, qk_kind="int8",
+                                    s2=601, key_length=601, sparse_count=300,
+                                    ranked_fixture=True, nan_last_query=True),
+    # Adjacent causal rows exercise the last 16-bit index and the first wider one.
+    "fp8_index_boundary": dict(key_layout="BSND", sparse_mode=3, qk_kind="fp8",
+                               s2=65537, key_length=65537, ranked_fixture=True),
 }
 
 
-def run_cases(builder_factory=ModelBuilder, *, expect_auto=False):
-    device_id = 0
+def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0):
     torch.npu.set_device(device_id)
     builder = builder_factory()
     try:
         results = []
         for name, case in CASES.items():
-            output, expected = add_case(builder, *case, expect_auto=expect_auto)
+            output, expected = add_case(builder, **case, expect_auto=expect_auto)
             results.append((name, output, expected))
         # Like the abs tests, compile all dtype/layout cases into one graph
         # and launch once: the driver retains its first kernel per device.
         source, op_src = compile_exported(builder)
         assert "quant_lightning_indexer_compute(" in op_src
-        for key_layout, _, qk_kind, *_ in CASES.values():
-            assert f"IS_INT8={int(qk_kind == 'int8')}" in op_src
-            assert f"IS_PA={int(key_layout == 'PA_BSND')}" in op_src
+        for case in CASES.values():
+            assert f"IS_INT8={int(case['qk_kind'] == 'int8')}" in op_src
+            assert f"IS_PA={int(case['key_layout'] == 'PA_BSND')}" in op_src
         for resolved in builder.tiling_table().values():
             for name, value in resolved.inner_block.items():
                 assert f"{name}={value}" in op_src
         assert builder.tile_dependency_gap() is None
         builder.run(device_id=device_id)
         for name, output, expected in results:
-            _check_index_sets(output.cpu(), expected)
+            if CASES[name].get("ranked_fixture"):
+                torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0,
+                                           msg=lambda error: f"{name}: {error}")
+            else:
+                _check_index_sets(output.cpu(), expected)
             print(f"[PASS] quant_lightning_indexer {name}")
     finally:
         builder.finalize()
