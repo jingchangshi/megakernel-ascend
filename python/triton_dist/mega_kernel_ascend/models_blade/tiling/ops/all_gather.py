@@ -12,9 +12,11 @@ from ..types import (
     TileFootprint,
     WorkEstimate,
     cdiv,
+    normalize_request,
 )
 from ._base import RowTilingSpec
 from ._contracts import row_contract
+from ._selection import fixed_selection
 
 # int32 words per flag/epoch slot (mirrors kernels/all_gather.py).
 SYNC_FLAG_STRIDE = 16
@@ -55,7 +57,7 @@ def _sync_words(world_size: int, tilecnt: int) -> int:
 @dataclass(frozen=True)
 class AllGatherSpec(RowTilingSpec):
     key = "all_gather.rows"
-    policy_version = "v2"
+    policy_version = "v3"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -66,6 +68,32 @@ class AllGatherSpec(RowTilingSpec):
     # waits for generation * tilecnt, so extra tiles never get a core.
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)
     _include_default_candidate = True
+
+    def _requested_inner_block(self, request):
+        request = normalize_request(request, self.contract)
+        inner = dict(self.fixed_inner_block)
+        inner.update(request.inner_block or {})
+        if (inner["BLOCK_M"], inner["BLOCK_N"]) not in (
+            (32, 256),
+            (16, 512),
+            (8, 1024),
+            (4, 2048),
+            (2, 4096),
+        ):
+            raise ValueError(f"unsupported all_gather copy block: {inner}")
+        return MappingProxyType(inner)
+
+    def baseline(self, problem, request):
+        return fixed_selection(
+            request,
+            self.contract,
+            self._requested_inner_block(request),
+            self._default_geometry(problem),
+        )
+
+    def generate_inner_blocks(self, problem, request):
+        # Explicit tuning only: do not change automatic default selection.
+        return (self._requested_inner_block(request),)
 
     def _shape(self, problem):
         if len(problem.inputs) != 3 or len(problem.outputs) != 1:

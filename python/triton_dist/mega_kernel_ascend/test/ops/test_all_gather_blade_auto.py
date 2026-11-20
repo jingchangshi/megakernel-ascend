@@ -70,6 +70,34 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(sync_fp, TileFootprint.whole(sync))
         self.assertEqual(out_fp, TileFootprint((0, 0), (tile_rows, N * WORLD_SIZE)))
 
+    def test_explicit_copy_blocks(self):
+        for prune in (False, True):
+            for bm, bn in ((32, 256), (16, 512), (8, 1024), (4, 2048), (2, 4096)):
+                with self.subTest(prune=prune, block=(bm, bn)):
+                    local, out, stage, sync = make_tensors(8, 19360, 8, tile_rows=8)
+                    builder = self.make_builder(world_size=8)
+                    op_id = builder.make_all_gather(
+                        local,
+                        out,
+                        stage,
+                        sync,
+                        TILE_ROWS=8,
+                        BLOCK_M=bm,
+                        BLOCK_N=bn,
+                        tiling_options=TilingOptions(prune=prune),
+                    )
+                    resolved = builder.tiling_table()[op_id]
+                    self.assertEqual(
+                        resolved.inner_block, {"BLOCK_M": bm, "BLOCK_N": bn}
+                    )
+                    self.assertEqual(resolved.tilecnt, 1)
+
+    def test_rejects_unsupported_copy_block(self):
+        local, out, stage, sync = make_tensors()
+        builder = self.make_builder()
+        with self.assertRaisesRegex(ValueError, "unsupported all_gather copy block"):
+            builder.make_all_gather(local, out, stage, sync, BLOCK_M=8, BLOCK_N=256)
+
     def test_builtin_default_is_one_tile(self):
         builder = self.make_builder()
         local, out, stage, sync = make_tensors()
@@ -274,7 +302,7 @@ class AllGatherAdapterTests(unittest.TestCase):
 
         ctx = ShapeOnlyContext()
         ctx.symmetric_allocator = object()
-        m, n, world_size = 128, 256, 4
+        m, n, world_size = 8, 19360, 8
         with ctx.activate():
             builder = RuntimeProviderBuilder(
                 rank=0,
@@ -303,6 +331,10 @@ class AllGatherAdapterTests(unittest.TestCase):
         self.assertIn(stage.data_ptr(), marked)
         self.assertIn(sync.data_ptr(), marked)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
+        self.assertEqual(
+            builder.tiling_table()[op_id].inner_block,
+            {"BLOCK_M": 8, "BLOCK_N": 1024},
+        )
 
 
 if __name__ == "__main__":
