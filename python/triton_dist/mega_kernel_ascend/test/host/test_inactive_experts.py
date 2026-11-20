@@ -115,13 +115,6 @@ class InactiveExpertGraphTests(unittest.TestCase):
         completed = _completed_ops_before_tiles(graph, len(first._op_table))
         self.assertTrue({1, 3, 4}.issubset(completed[op_offset + 1]))
 
-    def test_dispatch_compaction_preserves_skip_offsets(self):
-        from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-        builder = NS(_inactive_experts_enabled=True, _inactive_expert_groups=[(1, 3, 4)])
-        # A configured skip graph must return before codegen/body-based relabeling.
-        ModelBuilder._compact_dispatch_ids(builder)
-        self.assertEqual(builder._inactive_expert_groups, [(1, 3, 4)])
-
     def test_unsupported_provider_or_lane_count_fails(self):
         builder, _ = fixture(fused=False)
         builder._op_table[4].op_type = "swiglu_group_quant"

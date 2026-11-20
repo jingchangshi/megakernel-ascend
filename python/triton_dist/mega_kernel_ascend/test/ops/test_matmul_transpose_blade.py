@@ -41,7 +41,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in op_src
     assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
     assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
     assert resolved.inner_block == {
         "BLOCK_SIZE_M": BLOCK_SIZE_M,
         "BLOCK_SIZE_N": BLOCK_SIZE_N,

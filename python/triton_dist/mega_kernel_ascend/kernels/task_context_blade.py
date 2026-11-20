@@ -136,6 +136,13 @@ class TaskBaseInfo:
             (self.v_ref.to(tl.uint64) + self.DATA_PTR_OFFSET).to(tl.pointer_type(tl.uint64))
         )
 
+    @triton.jit
+    def get_dispatch_type(self):
+        """Read the dense dispatch-type ID from the ring's inlined addr field."""
+        return tl.load(
+            (self.v_ref.to(tl.uint64) + self.ADDR_OFFSET).to(tl.pointer_type(tl.uint64))
+        ).to(tl.int32)
+
 @tl.core._aggregate
 class Scoreboard:
     """LocalContext over AicLocal: status, fetch_task, handshake (aicore.cpp)."""

@@ -65,9 +65,9 @@ def main():
 
     src, op_src = compile_exported(builder)
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "if op_id == 0:" in src
-    assert "elif op_id == 1:" in src
-    assert "elif op_id == 2:" in src
+    assert "if dispatch_type == 0:" in src
+    assert "elif dispatch_type == 1:" in src
+    assert "elif dispatch_type == 2:" in src
     assert op_src.count("matmul_colmajor_compute(") == 2
     assert op_src.count("silu_mul_up_compute(") == 1
     print("[OK] uni API mlp compile: fc1 -> silu_mul_up -> fc2 (op_id 0/1/2)")

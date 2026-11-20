@@ -38,7 +38,7 @@ def check_tiling_unit():
 def check_codegen(src: str) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert "ascendc_add_rms_norm_compute(ios, args, tileid, tilecnt)" in src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
 
 def check_tiling_data(builder: ModelBuilder, tensors, eps: float) -> None:

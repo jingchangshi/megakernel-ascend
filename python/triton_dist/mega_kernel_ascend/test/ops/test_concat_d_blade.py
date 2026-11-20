@@ -30,7 +30,7 @@ def main() -> None:
     builder.make_concat_d(x1, x2, output)
     _, op_src = compile_exported(builder)
     assert "concat_d_compute(ios, args, tileid, tilecnt" in op_src
-    assert "if op_id == 0:" in builder._dsl_src
+    assert "if dispatch_type == 0:" in builder._dsl_src
     assert "N1=" not in op_src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]

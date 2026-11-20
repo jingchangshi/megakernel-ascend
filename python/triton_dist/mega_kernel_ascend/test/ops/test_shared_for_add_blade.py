@@ -25,7 +25,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         "shared_for_add_compute(ios, args, tileid, tilecnt, "
         "BLOCK_M=32, BLOCK_N=256)" in op_src
     )
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
     resolved = builder.tiling_table()[0]
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}

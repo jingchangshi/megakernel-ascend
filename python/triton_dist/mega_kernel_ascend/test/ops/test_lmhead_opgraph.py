@@ -240,7 +240,7 @@ def check_golden(builder, platform: str, write: bool = False) -> int:
 def check_codegen(src: str, *, op_src=None) -> None:
     if op_src is None:
         op_src = src
-    assert "if op_id == 0:" in src and "elif op_id == 1:" in src
+    assert "if dispatch_type == 0:" in src and "elif dispatch_type == 1:" in src
     assert "add_rms_norm_compute(" in op_src
     assert "matmul_lmhead_compute(" in op_src
 

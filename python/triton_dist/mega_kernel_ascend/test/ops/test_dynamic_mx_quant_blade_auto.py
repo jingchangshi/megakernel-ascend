@@ -280,7 +280,7 @@ def check_device_auto(case):
             "dynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_M={bm}, BLOCK_N={bn})")
         assert expected_call in op_src, op_src
-        assert "if op_id == 0:" in src
+        assert "if dispatch_type == 0:" in src
 
         # Geometry covers the whole shape.
         if is_3d:

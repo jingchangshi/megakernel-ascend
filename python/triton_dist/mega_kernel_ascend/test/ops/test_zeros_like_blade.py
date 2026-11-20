@@ -38,7 +38,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         f"zeros_like_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={block_m}, BLOCK_N={block_n}, DTYPE=tl.int32)"
     ) in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
     assert frozenset(resolved.inner_block) == {"BLOCK_M", "BLOCK_N"}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}

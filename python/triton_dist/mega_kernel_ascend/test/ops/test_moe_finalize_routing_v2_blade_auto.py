@@ -44,7 +44,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     if op_src is None:
         op_src = src
     assert "moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt" in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]

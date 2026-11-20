@@ -51,7 +51,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert "matmul_transpose_compute(ios, args, tileid, tilecnt," in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
     # Codegen must inject what the search resolved, whatever it picked.
     assert f"BLOCK_SIZE_M={block_m}" in op_src

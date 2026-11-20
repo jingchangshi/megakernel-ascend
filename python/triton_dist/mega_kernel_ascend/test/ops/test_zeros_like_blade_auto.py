@@ -43,7 +43,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         "zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256, DTYPE=tl.int32)"
         in op_src
     )
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
     # Searching may move the geometry, but never the compiled InnerBlock.
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}

@@ -60,7 +60,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         f"BLOCK_N={block_n}, BLOCK_R={block_r}, "
         f"BLOCK_T={block_t}, EPSILON={RMS_EPS})"
     ) in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
     # Invariants of whatever the search picked, not the value it picked.
     assert 0 < tile_rows <= ROW
