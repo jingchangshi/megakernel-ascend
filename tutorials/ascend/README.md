@@ -186,10 +186,10 @@ torchrun --standalone --nproc_per_node=2 \
 
 The UDMA version fuses dispatch, local copy, ready waits and grouped GEMM into one mixed kernel. The unused output tail is initialized to zero once per fixed route, outside timing. It uses fixed tiles and expert-local `gemm_swizzle2d` scheduling; batch testing lives in `python/triton_dist/test/ascend/alltoallv-gmm-udma.py`.
 
-| File | Version | Device requirement |
-| --- | --- | --- |
-| `alltoallv-gmm.py` | MTE | Atlas A2 products and compatible environments |
-| `alltoallv-gmm-udma.py` | UDMA | Ascend 950PR&950DT products |
+| File | Version |
+| --- | --- |
+| `alltoallv-gmm.py` | MTE |
+| `alltoallv-gmm-udma.py` | UDMA |
 
 MTE two-card fixed case:
 
@@ -200,7 +200,7 @@ torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/alltoallv-gmm.py
 ```
 
-UDMA two-card fixed case (Ascend 950PR&950DT products):
+UDMA two-card fixed case:
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \

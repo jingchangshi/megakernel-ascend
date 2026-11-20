@@ -9,8 +9,6 @@ Triton-distributed-ascend 目前没有发布预编译的 wheel 包，因此安�
 Triton-distributed-ascend 面向以下昇腾产品：
 
 - Ascend 950PR&950DT系列产品
-- Atlas A3系列产品
-- Atlas A2系列产品
 
 分布式 kernel 需要主机上至少有两张可见的 NPU，因为所有教程和测试都会为每张设备启动一个进程。单设备机器足以构建本项目，但无法运行通信示例。
 

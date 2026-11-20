@@ -101,8 +101,8 @@ Triton 会缓存编译后的 kernel 和中间产物。通过检查缓存目录�
    # 查找缓存的适配器 IR
    cd ~/.triton/cache/<hash>
 
-   # 使用 IR 打印手动编译
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   # 使用 TRITON_DEBUG 输出的命令和缓存 IR 手动编译
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --mlir-print-ir-after-all \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -212,7 +212,7 @@ Triton-Ascend 提供环境变量以在编译期间控制 IR 转储：
    cd ~/.triton/cache/<hash>
 
    # 使用全局屏障重新编译
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --enable-hivm-inject-barrier-all-sync=true \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -260,7 +260,7 @@ Triton-Ascend 提供环境变量以在编译期间控制 IR 转储：
    cd ~/.triton/cache/<latest_hash>
 
    # 步骤 4：使用详细 IR 打印手动重新编译
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --mlir-print-ir-after-all \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -274,7 +274,7 @@ Triton-Ascend 提供环境变量以在编译期间控制 IR 转储：
    grep -A 10 "inject-sync" compile_log.txt
 
    # 步骤 6：尝试使用全局屏障
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --enable-hivm-inject-barrier-all-sync=true \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -303,7 +303,7 @@ Triton-Ascend 提供环境变量以在编译期间控制 IR 转储：
 
 .. code-block:: bash
 
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --mlir-print-ir-after=hivm-inject-sync
 
 Kernel 参数验证
