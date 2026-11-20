@@ -315,16 +315,6 @@ on updates from other ranks, each participating rank must:
 
 ``sync`` alone does not complete outstanding remote memory operations.
 
-Hardware Requirements
-~~~~~~~~~~~~~~~~~~~~~
-
-Atomic dispatch checks ``is_compile_on_910_95()`` before emitting a call.
-
-- On pre-950 devices, only AUTO/MTE ``add`` on ``int8``, ``int16``, ``int32``,
-  ``float16``, ``bfloat16`` and ``float32`` is accepted.
-- Other operation/type/transport combinations require Ascend950 or later and
-  are rejected at compile time on older targets.
-
 Atomic Transport Selection
 --------------------------
 

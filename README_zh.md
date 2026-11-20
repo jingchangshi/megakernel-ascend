@@ -52,7 +52,7 @@ Triton-distributed-ascend 仓库关键目录如下所示：
 
 ### 硬件要求
 
-- 支持的产品：Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品
+- 支持的产品：Ascend 950PR&950DT系列产品
 
 ### 软件要求
 

@@ -185,10 +185,10 @@ torchrun --standalone --nproc_per_node=2 \
 
 UDMA 版本将分发、本地拷贝、就绪等待和分组 GEMM 融合在一个混合 kernel 中；固定路由的无效输出尾部在计时前一次性清零。使用固定分块和 expert 内的 `gemm_swizzle2d` 调度；批量测试脚本为 `python/triton_dist/test/ascend/alltoallv-gmm-udma.py`。
 
-| 文件 | 版本 | 设备要求 |
-| --- | --- | --- |
-| `alltoallv-gmm.py` | MTE | Atlas A2系列产品及兼容环境 |
-| `alltoallv-gmm-udma.py` | UDMA | Ascend 950PR&950DT系列产品 |
+| 文件 | 版本 |
+| --- | --- |
+| `alltoallv-gmm.py` | MTE |
+| `alltoallv-gmm-udma.py` | UDMA |
 
 MTE 双卡固定用例：
 
@@ -199,7 +199,7 @@ torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/alltoallv-gmm.py
 ```
 
-UDMA 双卡固定用例（Ascend 950PR&950DT系列产品）：
+UDMA 双卡固定用例：
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \

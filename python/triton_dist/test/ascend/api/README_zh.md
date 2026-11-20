@@ -48,8 +48,6 @@ UDMA QP 用例在 SHMEM 初始化前通过 `aclshmemx_set_qp_num` 配置两个 Q
 
 初始化 UDMA 后，可以使用默认 `transport=AUTO` 的 `sync` 和 `sync_all`，但其通用实现通过共享内存信号同步，不提交 UDMA 同步请求，也不等待未完成的 UDMA 队列操作。进入集合通信前，应调用 `quiet_lowlevel(peer, transport=ACLSHMEM_TRANSPORT_UDMA)` 等待这些操作完成。SHMEM 没有专用的 UDMA sync 入口，因此仍拒绝显式指定 `transport=UDMA`。
 
-原子操作分发会检查 `is_compile_on_910_95()`。在 Ascend950 之前的设备上，仅支持 AUTO/MTE `atomic_add` 的 int8、int16、int32、float16、bfloat16 和 float32 类型；其他原子操作、类型和传输方式组合要求 Ascend950 或更新设备。ABI 测试显式模拟 Ascend950 目标，并另设用例验证旧设备上的拒绝行为。
-
 所有前端 dispatch 和 lowering 测试（包括 RoCE 和 relay）均添加 `ci` 和 `dist` 标记，不需要硬件支持。
 
 默认 NPU-IR 包未启用 relay，因此 relay 运行测试不添加 `dist` 或 `ci` 标记。Relay 运行用例需要四张可见 NPU、使用 `-enable_relay` 构建的 SHMEM，以及启用 `BISHENGIR_SHMEM_RELAY_SUPPORT=ON` 的编译器模板。匹配该构建配置时执行：

@@ -52,7 +52,7 @@ The key directories in the Triton-distributed-ascend repository are shown below:
 
 ### Hardware Requirements
 
-- Supported products: Atlas A2 products, Atlas A3 products, and Ascend 950PR&950DT products
+- Supported products: Ascend 950PR&950DT products
 
 ### Software Requirements
 

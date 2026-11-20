@@ -211,21 +211,14 @@ shmem 位于仓库的子模块中，提供设备侧通信运行时。
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 cd Triton-distributed-ascend/3rdparty/shmem/
-bash scripts/build.sh -python_extension
+bash scripts/build.sh -python_extension -soc_type Ascend950
 pip install dist/shmem-*.whl
 ```
 
 `-python_extension` 标志会构建 Python 扩展并在 `dist/` 中生成 wheel 包。
 
-对于 Ascend 950PR&950DT系列产品，需添加 SOC 类型：
-
-```bash
-bash scripts/build.sh -python_extension -soc_type Ascend950
-```
-
 ```{note}
-默认构建面向 Ascend910B 后端，覆盖 Atlas A3系列产品、Atlas A2系列产品。运行 `bash scripts/build.sh --help`
-可查看其他选项，包括 RDMA 支持。
+运行 `bash scripts/build.sh --help` 可查看其他选项，包括 RDMA 支持。
 ```
 
 ## 验证构建

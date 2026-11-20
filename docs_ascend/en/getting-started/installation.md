@@ -12,8 +12,6 @@ means building from source. Work through this page first, then follow
 Triton-distributed-ascend targets Ascend products:
 
 - Ascend 950PR&950DT products
-- Atlas A3 products
-- Atlas A2 products
 
 Distributed kernels need at least two NPUs visible to the host, since every tutorial and
 test launches one process per device. A single-device machine is enough to build the

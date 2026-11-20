@@ -106,8 +106,8 @@ Extract the adapter IR from the cache, then manually invoke ``bishengir-compile`
    # Find the cached adapter IR
    cd ~/.triton/cache/<hash>
 
-   # Manually compile with IR printing
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   # Use the command in TRITON_DEBUG output to manually compile with cached IR
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --mlir-print-ir-after-all \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -220,7 +220,7 @@ To use it, manually invoke ``bishengir-compile``:
    cd ~/.triton/cache/<hash>
 
    # Recompile with global barriers
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --enable-hivm-inject-barrier-all-sync=true \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -268,7 +268,7 @@ Here's a complete debugging workflow for a kernel producing incorrect results:
    cd ~/.triton/cache/<latest_hash>
 
    # Step 4: Manually recompile with verbose IR printing
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --mlir-print-ir-after-all \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -282,7 +282,7 @@ Here's a complete debugging workflow for a kernel producing incorrect results:
    grep -A 10 "inject-sync" compile_log.txt
 
    # Step 6: Try with global barriers
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --enable-hivm-inject-barrier-all-sync=true \
      --enable-auto-multi-buffer=True \
      --enable-hfusion-compile=true \
@@ -311,7 +311,7 @@ Or when manually invoking ``bishengir-compile``:
 
 .. code-block:: bash
 
-   bishengir-compile kernel.ttadapter --target=Ascend910B3 \
+   bishengir-compile kernel.ttadapter --target=Ascend950DT_9582 \
      --mlir-print-ir-after=hivm-inject-sync
 
 Kernel Parameter Validation

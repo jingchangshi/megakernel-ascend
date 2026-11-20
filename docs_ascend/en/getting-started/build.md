@@ -224,20 +224,13 @@ runtime.
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 cd Triton-distributed-ascend/3rdparty/shmem/
-bash scripts/build.sh -python_extension
+bash scripts/build.sh -python_extension -soc_type Ascend950
 pip install dist/shmem-*.whl
 ```
 
 The `-python_extension` flag builds the Python extension and produces a wheel in `dist/`.
 
-For Ascend 950PR&950DT products, add the SOC type:
-
-```bash
-bash scripts/build.sh -python_extension -soc_type Ascend950
-```
-
 ```{note}
-The default build targets the Ascend910B backend, which covers Atlas A3 products and Atlas A2 products.
 Run `bash scripts/build.sh --help` to see the other options, including RDMA support.
 ```
 

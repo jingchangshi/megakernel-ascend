@@ -48,8 +48,6 @@ UDMA QP tests configure two QPs through `aclshmemx_set_qp_num` before SHMEM init
 
 `sync` and `sync_all` with the default `transport=AUTO` work when UDMA is initialized, but their generic implementation synchronizes through shared-memory signaling. They do not submit UDMA synchronization requests or drain outstanding UDMA queues. Complete those requests with `quiet_lowlevel(peer, transport=ACLSHMEM_TRANSPORT_UDMA)` before the collective. Explicit `transport=UDMA` remains rejected because SHMEM provides no UDMA-specific sync entry point.
 
-Atomic dispatch checks `is_compile_on_910_95()`. Before Ascend950, only AUTO/MTE `atomic_add` on int8, int16, int32, float16, bfloat16 and float32 is supported; other atomic operation/type/transport combinations require Ascend950 or later. ABI tests model an Ascend950 target explicitly, with separate tests for pre-950 rejection.
-
 All frontend dispatch and lowering tests, including RoCE and relay, carry both `ci` and `dist` marks and require no hardware.
 
 Relay runtime tests intentionally have neither `dist` nor `ci` marks because the default NPU-IR package is built without relay support. They require SHMEM built with `-enable_relay` and compiler templates built with `BISHENGIR_SHMEM_RELAY_SUPPORT=ON`. For that environment, run:
