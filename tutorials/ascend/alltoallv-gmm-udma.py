@@ -1,8 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-# Run from the repository root (two Ascend950 devices):
-# OMP_NUM_THREADS=1 torchrun --standalone --nproc_per_node=2 tutorials/ascend/alltoallv-gmm-udma.py
-
 """Fused AllToAllV-GMM using Ascend950 UDMA communication.
 
 TRITON_M/K/N select one example (defaults: 4096/4096/4096). One mixed kernel handles
@@ -13,7 +10,6 @@ expert-local gemm_swizzle2d scheduling with a default offset of 7.
 Batch verification and event timing live in test/ascend/alltoallv-gmm-udma.py.
 """
 
-# --dtype selects bf16 or fp16 (default); all floating buffers use this dtype.
 from __future__ import annotations
 
 import argparse
@@ -37,49 +33,58 @@ from triton.language.extra.cann.extension import sub_vec_id
 import triton_dist
 import triton_dist.language as dl
 from triton_dist.language.extra.ascend import libaclshmem_device
-from triton_dist.language.extra.ascend.algorithm import gemm_swizzle2d
 
 import shmem as ash
 
 
-# Ascend 950 UDMA uses uint64 notify/wait slots. Eight elements preserve one 64-byte cache line per source rank and avoid signal false sharing.
+# Readiness signals live in symmetric memory. A slot is one uint64, and
+# SIGNAL_STRIDE keeps neighbouring source ranks on different 64-byte cache
+# lines so their signals do not false-share.
 SIGNAL_DTYPE = torch.uint64
 SIGNAL_STRIDE = 8
 SIGNAL_ZERO_BLOCK = 128
 
-
-def direct_grouped_input_offsets(
-    token_counts: torch.Tensor,
-    rank: int,
-    world_size: int,
-    experts_per_rank: int,
-) -> tuple[list[int], list[int]]:
-    """Build source and target offsets for direct expert-major UDMA writes."""
-    total_experts = world_size * experts_per_rank
-    local_counts = token_counts[rank]
-    source_offsets = []
-    running = 0
-    for count in local_counts.tolist():
-        source_offsets.append(running)
-        running += int(count)
-    direct_offsets = []
-    for global_expert in range(total_experts):
-        destination_rank = global_expert // experts_per_rank
-        local_expert = global_expert % experts_per_rank
-        expert_start = destination_rank * experts_per_rank
-        expert_prefix = sum(
-            int(token_counts[source_rank, expert_start + previous].item())
-            for previous in range(local_expert)
-            for source_rank in range(world_size)
-        )
-        source_prefix = sum(
-            int(token_counts[source_rank, global_expert].item())
-            for source_rank in range(rank)
-        )
-        direct_offsets.append(expert_prefix + source_prefix)
-    return source_offsets, direct_offsets
+# Read a positive integer knob from the environment.
+def _env_positive(name: str, default: int) -> int:
+    """Read a positive integer from the environment."""
+    raw = os.environ.get(name)
+    value = default if raw is None else int(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return value
 
 
+# How many experts are shipped before the sender drains UDMA and publishes
+# readiness. Bigger groups mean fewer drains, but the receiver's first GEMM
+# tile cannot start until the whole group has landed.
+PUBLISH_GROUP = _env_positive("TRITON_GMM_PUBLISH_GROUP", 32)
+
+# Target number of publish rounds per destination. The actual group width is
+# derived from the expert count, so every destination is shipped in about this
+# many rounds no matter how many experts it owns.
+PUBLISH_ROUNDS = _env_positive("TRITON_GMM_PUBLISH_ROUNDS", 5)
+
+# Width of the first publish group. Shipping a small group first lets the
+# earliest GEMM tiles start sooner; the remaining experts follow in larger
+# groups.
+FIRST_GROUP = min(_env_positive("TRITON_GMM_FIRST_GROUP", 256), PUBLISH_GROUP)
+
+
+# Host-side publish plan. The sender's drain boundaries and the receiver's
+# wait groups must agree, so both sides derive them from this one function.
+def publish_plan(experts_per_rank: int) -> tuple[int, int, int]:
+    """Return (publish_group, first_group, num_groups) for one expert width.
+
+    The sender's drain boundaries and the consumer's per-group wait derive the
+    group from the same three numbers, so both sides must use this function.
+    """
+    group = min(PUBLISH_GROUP, max(1, -(-experts_per_rank // PUBLISH_ROUNDS)))
+    first = min(FIRST_GROUP, group)
+    return group, first, 1 + -(-(experts_per_rank - first) // group)
+
+
+# Bytes of the symmetric heap: one activation buffer per rank plus optional
+# extra space for the signal slots, rounded up to a page.
 def symmetric_memory_size(
     world_size: int,
     m: int,
@@ -88,7 +93,7 @@ def symmetric_memory_size(
     extra_bytes: int = 0,
 ) -> int:
     """Return aligned ACLSHMEM capacity for all symmetric allocations."""
-    dtype_bytes = 2  # Both supported data types, BF16 and FP16, occupy two bytes.
+    dtype_bytes = 2
     required_bytes = buffer_count * world_size * m * k * dtype_bytes + extra_bytes
     pool_bytes = (
         (required_bytes + SHMEM_PAGE_SIZE - 1) // SHMEM_PAGE_SIZE
@@ -105,16 +110,17 @@ ROUTE_SEED = 20260828
 ROUTE_MODES = ("random", "hot", "skewed", "static")
 
 
+# One routing snapshot: activation rows already sorted by expert, plus the
+# global (source rank, expert) token-count matrix.
 @dataclass(frozen=True)
 class RouteSample:
     """One expert-major activation tensor and its global count matrix."""
 
     activations: torch.Tensor
     token_counts: torch.Tensor
-    mode: str
-    epoch: int
 
 
+# Deterministic count matrix used by the "static" benchmark route.
 def _static_token_counts(
     m: int, world_size: int, experts_per_rank: int, sparse: bool
 ) -> torch.Tensor:
@@ -137,6 +143,7 @@ def _static_token_counts(
     return counts
 
 
+# Deterministic top-1 expert ids for the random / hot / skewed routes.
 def _expert_ids(
     m: int, total_experts: int, rank: int, epoch: int, mode: str
 ) -> torch.Tensor:
@@ -156,6 +163,8 @@ def _expert_ids(
     raise ValueError(f"unsupported dynamic route mode: {mode}")
 
 
+# Every rank needs the global count matrix, so gather the local rows over HCCL
+# and keep the result on the CPU for metadata building.
 def _exchange_counts(
     local_counts: torch.Tensor, world_size: int
 ) -> torch.Tensor:
@@ -174,6 +183,8 @@ def parse_dtype():
     return torch.bfloat16 if args.dtype == 'bf16' else torch.float16
 
 
+# Build one route: draw activations, sort them by expert, and publish the
+# global token-count matrix.
 def prepare_route(
     m: int,
     k: int,
@@ -210,11 +221,11 @@ def prepare_route(
         token_counts.sum(dim=1), torch.full((world_size,), m, dtype=torch.int32)
     ):
         raise ValueError("every source rank must route exactly M tokens")
-    return RouteSample(
-        activations=activations.npu(), token_counts=token_counts, mode=mode, epoch=epoch
-    )
+    return RouteSample(activations=activations.npu(), token_counts=token_counts)
 
 
+# Torch golden: all_to_all_single followed by npu_grouped_matmul, that is, the
+# same math without fusion.
 def _reference_output(
     activations: torch.Tensor,
     weights: torch.Tensor,
@@ -278,6 +289,7 @@ def _reference_output(
     return padded
 
 
+# Device kernel used to zero the readiness slots before the first round.
 @triton.jit
 def _zero_ready_signals_kernel(
     ready_signals,
@@ -298,25 +310,33 @@ def _clear_ready_signals(ready_signals: torch.Tensor) -> None:
         block=SIGNAL_ZERO_BLOCK,
     )
 
-
+# Maximum bytes per UDMA request; longer runs are split into several
+# putmem_nbi calls.
 UDMA_MAX_BYTES = 256 * 1024 * 1024
 
-
-@triton_dist.jit()
+@triton_dist.jit(do_not_specialize=["total_tiles"])
 def _alltoallv_gmm_single_kernel(
     activations,
     grouped_input,
     weights,
     output,
-    expert_source_offsets,
-    expert_direct_offsets,
-    expert_token_counts,
-    group_offsets,
-    group_tile_offsets,
+    source_rows,
+    dst_rows,
+    expert_rows,
+    expert_of_tile,
+    tile_start_of_tile,
+    row_start_of_tile,
+    row_end_of_tile,
+    tile_row_of_tile,
+    tile_col_of_tile,
     ready_signals,
+    total_tiles,
     rank_id: tl.constexpr,
     world_size: tl.constexpr,
     experts_per_rank: tl.constexpr,
+    publish_group: tl.constexpr,
+    first_group: tl.constexpr,
+    num_groups: tl.constexpr,
     k: tl.constexpr,
     n: tl.constexpr,
     signal_stride: tl.constexpr,
@@ -328,142 +348,268 @@ def _alltoallv_gmm_single_kernel(
     block_k: tl.constexpr,
     num_n_tiles: tl.constexpr,
     max_put_elements: tl.constexpr,
-    group_m: tl.constexpr,
 ):
-    """Dispatch/copy -> acquire every source -> persistent grouped GEMM.
+    """Dispatch/copy -> per-group readiness -> per-tile wait -> persistent GEMM.
 
-    One AIV1 program owns each target, including the local target. A source
-    slot is set once, even for an empty payload. Waiting does not clear the
-    slots, so multiple AICs can wait on the same slot. The caller must finish
-    the previous round on all ranks before resetting or reusing
-    any signal/input storage.
+    One AIV1 program owns one destination, which keeps exactly one issuer per
+    (source, destination): a second issuer for the same peer corrupts the
+    output on device.  Each (destination, expert) run is one contiguous source
+    slice written straight into the destination's [expert][source] GEMM layout
+    -- no staging buffer and no receive-side copy, because a receive-side copy
+    costs more than the extra requests ever did.  A run longer than
+    ``max_put_elements`` is split into several bounded UDMA requests.
+    Payload is issued in publish groups of
+    ``publish_group`` experts: the group's runs are put/copied, ONE quiet
+    drains them, and only then are that group's readiness slots set.  A
+    consumer's first tile therefore waits for one group instead of the whole
+    destination, which is what keeps the overlap alive as experts_per_rank
+    grows; ``publish_group`` comes from ``publish_plan`` on the host, so a
+    destination is always shipped in about ``num_groups`` rounds no matter how
+    many experts it holds.  Waiting does not clear the slots, so multiple AICs
+    can wait on the same slot.  GEMM tiles wait only on their own expert's
+    row.  The GEMM tile space itself is split only over the programs that do
+    NOT own a destination
+    (stride ``num_programs - world_size``); the dispatch-owning programs take
+    no tiles, so the two phases overlap instead of adding up.  The caller
+    must finish the previous round on all ranks before resetting or reusing any
+    signal/input storage.
     """
     program = tl.program_id(0)
     num_programs = tl.num_programs(0)
     subblock = sub_vec_id()
 
+    # Vector core 1 is the sender. Program p owns destination rank p, so exactly
+    # one program issues remote writes to each peer; a second issuer for the same
+    # peer corrupts the destination buffer on device.
+    # TODO: Try to make full usage of the other vector
     if subblock == 1:
-        # Striding also covers world_size > grid_size without shared issuers. All sends precede all waits, so an empty-output rank still produces.
-        for destination_rank in range(program, world_size, num_programs):
-            # Keep the communication/copy body compact for large expert counts.
-            for local_expert in range(experts_per_rank):
-                global_expert = destination_rank * experts_per_rank + local_expert
-                rows = tl.load(expert_token_counts + global_expert)
-                source_offset = tl.load(expert_source_offsets + global_expert)
-                direct_offset = tl.load(expert_direct_offsets + global_expert)
-                if rows > 0:
-                    if destination_rank != rank_id:
-                        # Bound individual UDMA requests, retaining one issuer per peer even when a large expert needs many requests.
-                        for begin in range(0, rows * k, max_put_elements):
-                            count = tl.minimum(rows * k - begin, max_put_elements)
-                            libaclshmem_device.putmem(
-                                grouped_input + direct_offset * k + begin,
-                                activations + source_offset * k + begin,
-                                count * element_bytes,
-                                destination_rank,
-                            )
-                    else:
-                        # Local memory copies must use MTE, not UDMA to self.
-                        for m_begin in range(0, rows, dispatch_block_m):
-                            copy_rows = m_begin + tl.arange(0, dispatch_block_m)
-                            for k_begin in range(0, k, dispatch_block_k):
-                                copy_columns = k_begin + tl.arange(0, dispatch_block_k)
-                                copy_offsets = copy_rows[:, None] * k + copy_columns[None, :]
-                                copy_mask = (copy_rows[:, None] < rows) & (copy_columns[None, :] < k)
-                                values = tl.load(
-                                    activations + source_offset * k + copy_offsets,
-                                    mask=copy_mask, other=0.0,
-                                )
-                                tl.store(
-                                    grouped_input + direct_offset * k + copy_offsets,
-                                    values, mask=copy_mask,
-                                )
-            # Order data transfers before publishing readiness for this peer.
-            libaclshmem_device.quiet_lowlevel(
-                transport=libaclshmem_device.ACLSHMEMTransport.MTE
-            )
-            dl.notify(
-                ready_signals + rank_id * signal_stride,
-                destination_rank.to(tl.int32),
-                1, sig_op="set", comm_scope="intra_node",
-            )
+        copy_chunk: tl.constexpr = dispatch_block_m * dispatch_block_k
+        destination_rank = program
+        if destination_rank < world_size:
+            # Ship one publish group at a time: write the group's rows, drain them, and
+            # only then announce readiness so the receiver can start on that group.
+            for group in range(num_groups):
+                first = tl.where(group == 0, 0, first_group + (group - 1) * publish_group)
+                end = tl.where(group == 0, first_group, first + publish_group)
+                end = tl.minimum(end, experts_per_rank)
+                for offset in range(publish_group):
+                    local_expert = first + offset
+                    if local_expert < end:
+                        table = destination_rank * experts_per_rank + local_expert
+                        rows = tl.load(expert_rows + table)
+                        if rows > 0:
+                            total = rows.to(tl.int64) * k
+                            # Remote rows are pushed straight into the destination's grouped buffer over
+                            # UDMA, split into bounded requests. Own rows take the MTE path below, because
+                            # a rank cannot write to itself over UDMA.
+                            source_base = tl.load(source_rows + table) * k
+                            direct_base = tl.load(dst_rows + table) * k
+                            if destination_rank != rank_id:
+                                for begin in range(0, total, max_put_elements):
+                                    count = tl.minimum(total - begin, max_put_elements)
+                                    # TODO: add multi-qp optimization
+                                    libaclshmem_device.putmem_nbi(
+                                        grouped_input + direct_base + begin,
+                                        activations + source_base + begin,
+                                        count * element_bytes,
+                                        destination_rank,
+                                    )
+                            else:
+                                full = (total // copy_chunk) * copy_chunk
+                                for begin in range(0, full, copy_chunk):
+                                    offsets = begin + tl.arange(0, copy_chunk)
+                                    values = tl.load(activations + source_base + offsets)
+                                    tl.store(grouped_input + direct_base + offsets, values)
+                                if full < total:
+                                    offsets = full + tl.arange(0, copy_chunk)
+                                    copy_mask = offsets < total
+                                    values = tl.load(
+                                        activations + source_base + offsets,
+                                        mask=copy_mask, other=0.0,
+                                    )
+                                    tl.store(
+                                        grouped_input + direct_base + offsets,
+                                        values, mask=copy_mask,
+                                    )
+                # Drain this group before announcing it: the UDMA writes must be complete
+                # before the ready signal becomes visible to the receiver.
+                if destination_rank != rank_id:
+                    libaclshmem_device.quiet_lowlevel(
+                        destination_rank.to(tl.int32),
+                        transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
+                    )
+                else:
+                    libaclshmem_device.quiet_lowlevel(
+                        transport=libaclshmem_device.ACLSHMEMTransport.MTE
+                    )
+                # One readiness slot per (group, source rank). Setting it releases the
+                # receiver's tiles that belong to this group.
+                dl.notify(
+                    ready_signals
+                    + ((destination_rank * num_groups + group) * world_size + rank_id)
+                    * signal_stride,
+                    destination_rank,
+                    1, sig_op="set", comm_scope="intra_node",
+                )
 
-    # Ascend multi-barrier wait visits slots at 64-byte intervals. Every source publishes a slot, including self and empty sends, so a single wait covers all sources. Bind the acquire token to the GEMM input.
-    tl.static_assert(signal_stride == 8, "uint64 ready slots must be 64 bytes apart")
-    token = dl.wait(
-        ready_signals, world_size, "gpu", "acquire", waitValue=1,
-    )
-    ready_grouped_input = dl.consume_token(grouped_input, token)
+    # The programs that own a destination already spent their time on dispatch, so
+    # they take no GEMM tiles; the remaining programs split the tile space between
+    # them.
+    gemm_programs = num_programs - world_size
+    gemm_program = program - world_size
+    first_task = tl.where(program >= world_size, gemm_program, total_tiles)
 
-    tile_idx = tl.program_id(axis=0)
-    num_programs = tl.num_programs(axis=0)
-    total_tiles = tl.load(group_tile_offsets + experts_per_rank) * num_n_tiles
-    while tile_idx < total_tiles:
+    # Persistent GEMM loop: each program walks every gemm_programs-th tile, so
+    # together they cover the tile space exactly once.
+    for tile_idx in range(first_task, total_tiles, gemm_programs):
         tile_m = tile_idx // num_n_tiles
-        tile_n = tile_idx % num_n_tiles
-        expert = 0
-        for index in range(1, experts_per_rank + 1):
-            expert += tl.where(tl.load(group_tile_offsets + index) <= tile_m, 1, 0)
-        expert = tl.minimum(expert, experts_per_rank - 1)
-        expert_tile_start = tl.load(group_tile_offsets + expert)
+        # Host-precomputed tables describe this tile: owning expert, expert-local row
+        # range, and the swizzled (row, column) tile coordinates.
+        expert = tl.load(expert_of_tile + tile_m)
+        expert_tile_start = tl.load(tile_start_of_tile + tile_m)
+        group_start = tl.load(row_start_of_tile + tile_m)
+        group_end = tl.load(row_end_of_tile + tile_m)
+        local_tile_m = tl.load(tile_row_of_tile + tile_idx)
+        tile_n = tl.load(tile_col_of_tile + tile_idx)
         local_task = tile_idx - expert_tile_start * num_n_tiles
-        group_start = tl.load(group_offsets + expert)
-        group_end = tl.load(group_offsets + expert + 1)
-        if group_m == 0:
-            local_tile_m = tile_m - expert_tile_start
-        else:
-            local_tile_m, tile_n = gemm_swizzle2d(
-                local_task,
-                group_end - group_start,
-                n,
-                block_m,
-                block_n,
-                swizzle_offset=group_m,
-                swizzle_direction=0,
+        range_start = expert_tile_start * num_n_tiles
+        first_delta = (gemm_program - range_start) % gemm_programs
+        first_delta = (first_delta + gemm_programs) % gemm_programs
+        # Wait once per (program, expert) on that expert's readiness row; later tiles
+        # of the same expert reuse the data that is already visible.
+        if local_task == first_delta:
+            wait_group = tl.where(
+                expert < first_group, 0,
+                1 + (expert - first_group) // publish_group,
             )
+            # System-scope acquire: the rows were written by another rank, so a
+            # device-scope acquire would not make them visible.
+            expert_token = dl.wait(
+                ready_signals
+                + (rank_id * num_groups + wait_group) * world_size * signal_stride,
+                world_size, "sys", "acquire", waitValue=1,
+            )
+            ready_grouped_input = dl.consume_token(grouped_input, expert_token)
+        else:
+            ready_grouped_input = grouped_input
+        # Tile coordinates, masks and scalar bases depend only on the tile, so they are
+        # computed once, outside the k-loop.
         rows = local_tile_m * block_m + tl.arange(0, block_m)
         columns = tile_n * block_n + tl.arange(0, block_n)
+        m_valid = rows < group_end - group_start
+        n_valid = columns < n
+        row_base = (group_start + rows).to(tl.int64)
+        expert_b_off = expert.to(tl.int64) * k * n
+        lhs_row_base = row_base[:, None] * k
         accumulator = tl.zeros((block_m, block_n), dtype=tl.float32)
+        rhs_row_base = weights + expert_b_off
+        # Tiled GEMM over K: accumulate in fp32, masking the padded tile edges to zero.
         for k_tile in range(tl.cdiv(k, block_k)):
             k_offsets = k_tile * block_k + tl.arange(0, block_k)
-            lhs_ptrs = (
-                ready_grouped_input
-                + (group_start + rows[:, None]).to(tl.int64) * k
-                + k_offsets[None, :]
-            )
             rhs_ptrs = (
-                weights + expert * k * n + k_offsets[:, None] * n + columns[None, :]
+                rhs_row_base + k_offsets[:, None] * n + columns[None, :]
             )
             lhs = tl.load(
-                lhs_ptrs,
-                mask=(rows[:, None] < group_end - group_start) & (k_offsets[None, :] < k),
+                ready_grouped_input + lhs_row_base + k_offsets[None, :],
+                mask=m_valid[:, None] & (k_offsets[None, :] < k),
                 other=0.0,
             )
             rhs = tl.load(
                 rhs_ptrs,
-                mask=(k_offsets[:, None] < k) & (columns[None, :] < n),
+                mask=(k_offsets[:, None] < k) & n_valid[None, :],
                 other=0.0,
             )
-            accumulator += tl.dot(lhs, rhs)
+            accumulator = tl.dot(lhs, rhs, accumulator)
         tl.store(
-            output + (group_start + rows[:, None]).to(tl.int64) * n + columns[None, :],
+            output + row_base[:, None] * n + columns[None, :],
             accumulator.to(output.dtype.element_ty),
-            mask=(rows[:, None] < group_end - group_start) & (columns[None, :] < n),
+            mask=m_valid[:, None] & n_valid[None, :],
         )
-        tile_idx += num_programs
 
 
-def _build_gmm_metadata(token_counts, rank, experts_per_rank, block_m):
-    """Build only the row/tile boundaries consumed by the fused kernel."""
+# Build the route-dependent lookup tables once per route. The kernel then
+# decodes a tile with a few scalar loads instead of recomputing expert
+# boundaries in every iteration.
+def _build_gmm_metadata(
+    token_counts,
+    rank,
+    experts_per_rank,
+    block_m,
+    n,
+    block_n,
+    swizzle_offset,
+):
+    """Build the flat tables consumed by the fused kernel, once per route.
+
+    Three index spaces live side by side: the (L+1)-entry boundary tables
+    sliced into one entry PER M-TILE for the expert decode, and one entry
+    PER GLOBAL TILE (total_m_tiles * num_n_tiles) for the precomputed
+    gemm_swizzle2d coordinates.  Everything here is route-invariant, so the
+    bench loop reuses the tables for every invocation.
+    """
     start = rank * experts_per_rank
     sizes = token_counts[:, start : start + experts_per_rank].sum(dim=0)
     offsets = torch.zeros(experts_per_rank + 1, dtype=torch.int32)
     offsets[1:] = torch.cumsum(sizes, dim=0)
     tile_offsets = torch.zeros_like(offsets)
     tile_offsets[1:] = torch.cumsum((sizes + block_m - 1) // block_m, dim=0)
-    return GmmMetadata(offsets.npu(), tile_offsets.npu(), int(offsets[-1].item()))
+    m_tiles_per_expert = ((sizes + block_m - 1) // block_m).to(torch.int64)
+    total_m_tiles = int(tile_offsets[-1].item())
+    num_n_tiles = triton.cdiv(n, block_n)
+
+    def _expand_per_tile(values: torch.Tensor) -> torch.Tensor:
+        return torch.repeat_interleave(values.contiguous(), m_tiles_per_expert)
+
+    expert_of_tile = _expand_per_tile(
+        torch.arange(experts_per_rank, dtype=torch.int32)
+    )
+    tile_start_of_tile = _expand_per_tile(tile_offsets[:-1])
+    row_start_of_tile = _expand_per_tile(offsets[:-1])
+    row_end_of_tile = _expand_per_tile(offsets[1:])
+
+    total_tiles = total_m_tiles * num_n_tiles
+    tile_range = torch.arange(total_tiles, dtype=torch.int64)
+    m_tile_rows = torch.arange(total_m_tiles, dtype=torch.int64)
+    local_m_per_tile = m_tile_rows - tile_start_of_tile.to(torch.int64)
+    expert_idx = expert_of_tile.to(torch.int64)
+    local_task = (
+        torch.repeat_interleave(local_m_per_tile, num_n_tiles)
+    ) * num_n_tiles + tile_range % num_n_tiles
+    if swizzle_offset:
+        row_loop = m_tiles_per_expert[
+            torch.repeat_interleave(expert_idx, num_n_tiles)
+        ]
+        group_size = swizzle_offset * num_n_tiles
+        group_idx = local_task // group_size
+        group_offset = local_task - group_idx * group_size
+        in_group_size = torch.minimum(
+            torch.tensor(swizzle_offset, dtype=torch.int64),
+            row_loop - group_idx * swizzle_offset,
+        )
+        traversed_idx = group_offset // in_group_size
+        grouped_idx = group_idx * swizzle_offset + group_offset % in_group_size
+        traversed_idx = torch.where(
+            group_idx % 2 == 1, num_n_tiles - traversed_idx - 1, traversed_idx
+        )
+        tile_row_of_tile = grouped_idx
+        tile_col_of_tile = traversed_idx
+    else:
+        tile_row_of_tile = local_task // num_n_tiles
+        tile_col_of_tile = tile_range % num_n_tiles
+    return GmmMetadata(
+        expert_of_tile.npu(),
+        tile_start_of_tile.npu(),
+        row_start_of_tile.npu(),
+        row_end_of_tile.npu(),
+        tile_row_of_tile.to(torch.int32).npu(),
+        tile_col_of_tile.to(torch.int32).npu(),
+        int(offsets[-1].item()),
+        total_m_tiles,
+    )
 
 
+# Slow FP64 CPU reference, streamed in small chunks. It runs only after the
+# fast comparison has failed.
 def _cpu_reference(
     activations: torch.Tensor,
     weights: torch.Tensor,
@@ -515,6 +661,8 @@ def _cpu_reference(
                 yield start + offset, torch.matmul(rows, local_weights[local_expert])
 
 
+# Compare kernel and golden against the FP64 truth using ratios of error
+# metrics instead of a single fixed tolerance.
 def _check_cpu_reference(
     actual: torch.Tensor,
     expected: torch.Tensor,
@@ -536,8 +684,6 @@ def _check_cpu_reference(
         if not torch.isfinite(truth).all() or any(
             not torch.isfinite(value).all() for value in values
         ):
-            # Keep draining the reference iterator so every rank completes the
-            # source broadcasts, even after detecting invalid output.
             finite = False
             continue
         small = truth.abs() < small_threshold
@@ -588,6 +734,8 @@ def _check_cpu_reference(
     )
 
 
+# Compare with dtype tolerances first. Only failing ranks compute the FP64
+# reference, and an all-reduce makes every rank agree on the verdict.
 def validate_against_torch_npu(
     actual: torch.Tensor,
     expected: torch.Tensor,
@@ -657,36 +805,102 @@ def validate_against_torch_npu(
         raise AssertionError(f"{context} correctness check failed")
 
 
+# Per-(destination, expert) dispatch tables: start row in the sender, start row
+# on the destination, and the number of rows to move.
 @dataclass(frozen=True)
 class DispatchRoutes:
-    """Device metadata for direct expert-major UDMA dispatch."""
+    """Device tables for direct UDMA dispatch, one entry per (destination, expert).
 
-    expert_source_offsets: torch.Tensor
-    expert_direct_offsets: torch.Tensor
-    expert_token_counts: torch.Tensor
+    ``source_rows`` / ``dst_rows`` are row offsets into the writer's activations
+    and the destination's ``grouped_input``; ``expert_rows`` is the run length.
+    ``num_groups`` only says how many experts share one UDMA drain and one
+    readiness publication round; ``first_group`` is the size of the first
+    (published earliest) round.
+    """
+
+    source_rows: torch.Tensor
+    dst_rows: torch.Tensor
+    expert_rows: torch.Tensor
+    publish_group: int
+    first_group: int
+    num_groups: int
+    experts_per_rank: int
 
 
+# Route-dependent GEMM tables: one entry per m-tile, plus one entry per global
+# tile for the swizzled schedule.
 @dataclass(frozen=True)
 class GmmMetadata:
-    """Expert row boundaries and the persistent GEMM task boundaries."""
+    """Route-invariant flat tables consumed by the fused kernel.
 
-    group_offsets: torch.Tensor
-    group_tile_offsets: torch.Tensor
+    ``expert_of_tile`` / ``tile_start_of_tile`` / ``row_start_of_tile`` /
+    ``row_end_of_tile`` are one entry per m-tile (total_m_tiles entries);
+    ``tile_row_of_tile`` / ``tile_col_of_tile`` are the precomputed
+    gemm_swizzle2d coordinates, one entry per global tile
+    (total_m_tiles * num_n_tiles entries).
+    """
+
+    expert_of_tile: torch.Tensor
+    tile_start_of_tile: torch.Tensor
+    row_start_of_tile: torch.Tensor
+    row_end_of_tile: torch.Tensor
+    tile_row_of_tile: torch.Tensor
+    tile_col_of_tile: torch.Tensor
     valid_rows: int
+    total_m_tiles: int
 
 
+# Translate the global count matrix into the index tables that let every rank
+# write directly into the destination's [expert][source] layout, with no
+# staging buffer and no receive-side copy.
 def _build_dispatch_routes(host_token_counts, rank, world_size, experts_per_rank):
-    """Build the local sender's route once and reuse it for every invocation."""
-    source, direct = direct_grouped_input_offsets(
-        host_token_counts, rank, world_size, experts_per_rank
-    )
+    """Build the direct per-(destination, expert) write tables.
+
+    A writer's rows for ONE (destination, expert) are contiguous in its
+    expert-major activations and land in one contiguous run of the destination's
+    ``[expert][source]`` GEMM layout, so the whole payload goes straight into
+    ``grouped_input`` with no staging buffer and no receive-side copy.
+    ``publish_group`` only lumps experts together for the UDMA drain and the
+    readiness publication, and comes from ``publish_plan`` so that the expert
+    width selects the round count instead of the flat group size.
+    """
+    counts = host_token_counts.to(device="cpu", dtype=torch.int64)
+    publish_group, first_group, num_groups = publish_plan(experts_per_rank)
+    own = counts[rank]
+    own_prefix = torch.cumsum(own, 0) - own
+    source_rows: list[int] = []
+    dst_rows: list[int] = []
+    expert_rows: list[int] = []
+    for destination in range(world_size):
+        block = counts[:, destination * experts_per_rank:(destination + 1) * experts_per_rank]
+        block_expert_rows = block.sum(0)
+        block_expert_prefix = torch.cumsum(block_expert_rows, 0) - block_expert_rows
+        block_source_prefix = torch.cumsum(block, 0) - block
+        for local_expert in range(experts_per_rank):
+            global_expert = destination * experts_per_rank + local_expert
+            source_rows.append(int(own_prefix[global_expert]))
+            dst_rows.append(
+                int(block_expert_prefix[local_expert]
+                    + block_source_prefix[rank][local_expert])
+            )
+            expert_rows.append(int(own[global_expert]))
+
+    def tag(values, dtype):
+        return torch.tensor(values, dtype=dtype).npu()
+
     return DispatchRoutes(
-        torch.tensor(source, dtype=torch.int64).npu(),
-        torch.tensor(direct, dtype=torch.int64).npu(),
-        host_token_counts[rank].to(dtype=torch.int32).npu(),
+        tag(source_rows, torch.int64),
+        tag(dst_rows, torch.int64),
+        tag(expert_rows, torch.int32),
+        publish_group,
+        first_group,
+        num_groups,
+        experts_per_rank,
     )
 
 
+# Validate the buffers and launch the single fused kernel with one AIV program
+# per core.
 def launch_alltoallv_gmm_udma(
     activations: torch.Tensor,
     weights: torch.Tensor,
@@ -703,12 +917,12 @@ def launch_alltoallv_gmm_udma(
     routes: DispatchRoutes,
     metadata: GmmMetadata,
     ncore: int,
-    swizzle_offset: int = 7,
 ) -> None:
     """Launch fused dispatch, acquire and grouped GEMM.
 
     The caller must finish work on every rank before resetting ready signals.
-    Route and GEMM metadata are prepared once, outside the timed invocation.
+    Route and GEMM metadata (including the swizzle schedule) are prepared
+    once, outside the timed invocation.
     The caller must zero output[metadata.valid_rows:] once when preparing each route.
     """
     if activations.dtype not in (torch.bfloat16, torch.float16) or any(
@@ -724,20 +938,59 @@ def launch_alltoallv_gmm_udma(
         )
     _, k = activations.shape
     n = output.shape[-1]
+    num_n_tiles = triton.cdiv(n, gmm_block_n)
+    total_tiles = metadata.total_m_tiles * num_n_tiles
+    # At least one program must be left for GEMM after the dispatch-owning
+    # programs are taken out of the split.
+    if ncore <= world_size:
+        raise ValueError(
+            f"ncore={ncore} must exceed world_size={world_size}: the "
+            "dispatch-owning programs are left out of the GEMM tile split"
+        )
+    total_experts = world_size * routes.experts_per_rank
+    # The readiness buffer must hold one slot per (group, source rank); a shorter
+    # buffer makes the kernel access memory outside the symmetric heap.
+    required_signal_elements = total_experts * world_size * SIGNAL_STRIDE
+    if ready_signals.numel() < required_signal_elements:
+        raise ValueError(
+            f"ready_signals has {ready_signals.numel()} elements but the "
+            f"[global_group][source] layout needs "
+            f"{required_signal_elements}; allocate via shmem_init with "
+            "experts_per_rank * world_size * world_size * SIGNAL_STRIDE"
+        )
+    for name, table in (
+        ("source_rows", routes.source_rows),
+        ("dst_rows", routes.dst_rows),
+        ("expert_rows", routes.expert_rows),
+    ):
+        if table.numel() != world_size * routes.experts_per_rank:
+            raise ValueError(
+                f"{name} has {table.numel()} entries but "
+                f"world_size * experts_per_rank = "
+                f"{world_size * routes.experts_per_rank}"
+            )
+
     _alltoallv_gmm_single_kernel[(ncore,)](
         activations,
         grouped_input,
         weights,
         output,
-        routes.expert_source_offsets,
-        routes.expert_direct_offsets,
-        routes.expert_token_counts,
-        metadata.group_offsets,
-        metadata.group_tile_offsets,
+        routes.source_rows,
+        routes.dst_rows,
+        routes.expert_rows,
+        metadata.expert_of_tile,
+        metadata.tile_start_of_tile,
+        metadata.row_start_of_tile,
+        metadata.row_end_of_tile,
+        metadata.tile_row_of_tile,
+        metadata.tile_col_of_tile,
         ready_signals,
         rank_id=rank,
         world_size=world_size,
-        experts_per_rank=routes.expert_token_counts.numel() // world_size,
+        experts_per_rank=routes.experts_per_rank,
+        publish_group=routes.publish_group,
+        first_group=routes.first_group,
+        num_groups=routes.num_groups,
         k=k,
         n=n,
         signal_stride=SIGNAL_STRIDE,
@@ -747,13 +1000,14 @@ def launch_alltoallv_gmm_udma(
         block_m=gmm_block_m,
         block_n=gmm_block_n,
         block_k=gmm_block_k,
-        num_n_tiles=triton.cdiv(n, gmm_block_n),
+        num_n_tiles=num_n_tiles,
+        total_tiles=total_tiles,
         max_put_elements=UDMA_MAX_BYTES // activations.element_size(),
-        group_m=swizzle_offset,
-        enable_dynamic_cv_pipeline=False,
     )
 
 
+# UDMA dispatch exists only on Ascend 950; fail fast instead of running an
+# unsupported path.
 def require_udma_device(local_rank: int) -> None:
     """Reject non-950 systems instead of silently running an unsupported path."""
     name = os.environ.get("ASCEND_SOC_VERSION", "")
@@ -785,21 +1039,47 @@ def _prepare_inputs(args, case, route, rank, world_size):
     return sample, weights
 
 
-def _prepare_dispatch(args, sample, rank, world_size, tiles):
+def _prepare_dispatch(args, sample, rank, world_size, tiles, n, swizzle_offset):
+    """Build the local sender's route and the fused-kernel metadata once.
+
+    ``swizzle_offset`` is consumed at build time: the gemm_swizzle2d
+    schedule is baked into the metadata tables, so it must be selected
+    before this call and can no longer be changed at launch.  Dispatch writes
+    each (destination, expert) run straight into the destination's
+    [expert][source] GEMM layout, split into bounded UDMA requests.
+    """
     dispatch = _build_dispatch_routes(
-        sample.token_counts, rank, world_size, args.experts_per_rank
+        sample.token_counts,
+        rank,
+        world_size,
+        args.experts_per_rank,
     )
     metadata = _build_gmm_metadata(
-        sample.token_counts, rank, args.experts_per_rank, tiles[2]
+        sample.token_counts,
+        rank,
+        args.experts_per_rank,
+        tiles[2],
+        n,
+        tiles[3],
+        swizzle_offset,
     )
     return dispatch, metadata
 
 
-def shmem_init(local_rank, rank, world_size, max_elements, dtype=torch.float16):
-    """Initialize SHMEM and allocate the reusable input/signal buffers once."""
-    signal_elements = world_size * SIGNAL_STRIDE
+# One-time symmetric heap setup: the shared input buffer and the readiness
+# slots.
+def shmem_init(local_rank, rank, world_size, experts_per_rank, max_elements, dtype=torch.float16):
+    """PyTorch-style init: one symmetric input buffer plus the ready slots."""
+    # One uint64 slot per (group, source rank). A group never spans more than one
+    # expert, so experts_per_rank bounds the slot count.
+    signal_elements = (
+        world_size * world_size * experts_per_rank * SIGNAL_STRIDE
+    )
     local_mem_size = symmetric_memory_size(
-        1, max_elements, 1, extra_bytes=signal_elements * 8
+        1,
+        max_elements,
+        1,
+        extra_bytes=signal_elements * 8 + SHMEM_PAGE_SIZE,
     )
     if rank == 0:
         print(
@@ -808,6 +1088,7 @@ def shmem_init(local_rank, rank, world_size, max_elements, dtype=torch.float16):
         )
     init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
     input_buffer = None
+    ready_signals = None
     try:
         input_buffer = ash.aclshmem_create_tensor(
             [max_elements], dtype=dtype, device_id=local_rank
@@ -816,13 +1097,15 @@ def shmem_init(local_rank, rank, world_size, max_elements, dtype=torch.float16):
             [signal_elements], dtype=SIGNAL_DTYPE, device_id=local_rank
         )
     except Exception:
-        if input_buffer is not None:
-            ash.aclshmem_free_tensor(input_buffer)
+        for tensor in (input_buffer, ready_signals):
+            if tensor is not None:
+                ash.aclshmem_free_tensor(tensor)
         ash.aclshmem_finalize()
         raise
     return input_buffer, ready_signals
 
 
+# Route settings shared by this tutorial and its benchmark script.
 def case_options():
     """Read the route settings shared by the tutorial and its test script."""
     options = SimpleNamespace(
@@ -847,6 +1130,7 @@ def case_options():
     return options
 
 
+# Self-test path: one fixed shape, checked against the torch reference.
 def run():
     """Run one shape, with HCCL reference work completed before UDMA starts."""
     options = case_options()
@@ -862,8 +1146,9 @@ def run():
     )
     if min(case) <= 0:
         raise ValueError("M/K/N must be positive")
-    # Dispatch M/K and GEMM M/N/K tiles for the 4096/4096/4096 example.
-    tiles = (128, 256, 128, 256, 128)
+    # (dispatch M, dispatch K, GEMM M, GEMM N, GEMM K) for the default 4096-cube
+    # example.
+    tiles = (128, 512, 128, 256, 256)
     m, k, n = case
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
@@ -879,7 +1164,9 @@ def run():
         sample, weights = _prepare_inputs(
             options, case, options.routes[0], rank, world_size
         )
-        dispatch, metadata = _prepare_dispatch(options, sample, rank, world_size, tiles)
+        dispatch, metadata = _prepare_dispatch(
+            options, sample, rank, world_size, tiles, n, 7
+        )
         expected = _reference_output(
             sample.activations,
             weights,
@@ -891,12 +1178,16 @@ def run():
         torch.npu.synchronize()
         dist.barrier()
         input_buffer, ready_signals = shmem_init(
-            local_rank, rank, world_size, world_size * m * k, dtype=options.dtype
+            local_rank, rank, world_size, options.experts_per_rank,
+            world_size * m * k, options.dtype
         )
         try:
             grouped_input = input_buffer.view(world_size * m, k)
             output = torch.empty((world_size * m, n), dtype=options.dtype).npu()
+            # The kernel never writes rows past valid_rows, so that tail is zeroed once
+            # here.
             output[metadata.valid_rows:].zero_()
+            # Signals must start from zero before the first launch.
             _clear_ready_signals(ready_signals)
             torch.npu.synchronize()
             dist.barrier()
@@ -912,7 +1203,6 @@ def run():
                 routes=dispatch,
                 metadata=metadata,
                 ncore=ncore,
-                swizzle_offset=7,
             )
             torch.npu.synchronize()
             validate_against_torch_npu(
