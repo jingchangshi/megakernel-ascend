@@ -713,6 +713,10 @@ static int launch_kernels_and_finish(GraphContext &env, uint32_t blockDim,
 struct PlanData {
     std::vector<triton_dist::OpHandle> opHandles;
     std::vector<triton_dist::TileOpIoPlan> tileOpIoByOp;
+    // Input-port positions of the active-expert list for each registered
+    // expert-up op. Derived from tensor IDs during plan construction so replay
+    // does not assume a vendor-specific port such as io[5].
+    std::vector<int> activeExpertInputByOp;
     triton_dist::SerializedCbCtx serializedCbCtx;
 };
 
@@ -1090,7 +1094,8 @@ static void prepareInactiveExperts(
     const std::vector<triton_dist::OpHandle> &handles,
     const std::vector<std::array<uint32_t, 3>> &groups,
     const std::unordered_set<uint32_t> &skipOps,
-    std::vector<uint64_t> &active, std::vector<uint32_t> &producers) {
+    std::vector<uint64_t> &active, std::vector<uint32_t> &producers,
+    std::vector<int> &activeInputByOp) {
     if ((groups.empty() && (ctx.numExperts || ctx.skipSteps || ctx.expertsPerTile != 1)) ||
         (!groups.empty() && (!ctx.numExperts || !ctx.expertsPerTile ||
                             ctx.expertsPerTile > ctx.numExperts))) {
@@ -1110,52 +1115,80 @@ static void prepareInactiveExperts(
             !ctx.ops[producer].totalTiles || !occupied.insert(producer).second) {
             throw std::runtime_error("invalid or overlapping inactive expert group");
         }
-        const bool fused = ctx.opTypeIs(up, "tiled_grouped_matmul_gateup_swiglu_w4a8") ||
-                           ctx.opTypeIs(up, "tiled_grouped_matmul_w4a8_swiglu_quant");
-        if ((!ctx.opTypeIs(producer, "moe_init_routing_v3") &&
-             !ctx.opTypeIs(producer, "moe_init_routing") &&
-             !ctx.opTypeIs(producer, "ascendc_moe_init_routing_v3")) ||
-            (fused ? down != up + 1 : (down != up + 2 ||
-                (!ctx.opTypeIs(up, "tiled_grouped_matmul_down_w4a8") &&
-                 !ctx.opTypeIs(up, "tiled_grouped_matmul_gateup_w4a8")))) ||
-            !ctx.opTypeIs(down, "tiled_grouped_matmul_down_w4a8")) {
-            throw std::runtime_error("unsupported native expert chain for skip callback");
-        }
-        if (!fused && !ctx.opTypeIs(up + 1, "ascendc_swiglu_group_quant"))
-            throw std::runtime_error("skip callback requires native expert-lane SwiGLU");
         const auto &upOp = graph.ops[up];
         const auto &downOp = graph.ops[down];
         const auto &initOp = graph.ops[producer];
-        if (upOp.inputs.size() < 7 || downOp.inputs.size() < 7 || initOp.outputs.size() < 2 ||
-            upOp.inputs[0] != initOp.outputs[0] || upOp.inputs[3] != initOp.outputs[1] ||
-            downOp.inputs[2] != upOp.inputs[2] || downOp.inputs[5] != upOp.inputs[5] ||
-            !handles[up].io[5]) {
-            throw std::runtime_error("skip callback routing/GMM tensor bindings do not match");
-        }
         // Check logical tensor ids, not recyclable addresses from earlier layers.
         bool foundSort = false;
-        for (uint32_t op = 0; op < producer; ++op) {
-            const auto &sort = graph.ops[op];
-            if ((ctx.opTypeIs(op, "moe_sort_expertidx_and_token_count") ||
-                 ctx.opTypeIs(op, "ascendc_moe_sort_expertidx_and_token_count")) &&
-                sort.outputs.size() >= 4 &&
-                sort.outputs[2] == upOp.inputs[2] && sort.outputs[3] == upOp.inputs[5]) {
-                foundSort = true;
+        int compactInput = -1;
+        int activeInput = -1;
+        int activeTensor = -1;
+        int compactTensor = -1;
+        auto input_index = [](const triton_dist::OpNode &op, int tensorId) {
+            for (size_t index = 0; index < op.inputs.size(); ++index) {
+                if (op.inputs[index] == tensorId) return static_cast<int>(index);
             }
-        }
-        if (!foundSort) throw std::runtime_error("skip callback compact active list has no sort/count producer");
+            return -1;
+        };
         auto descriptor = [&](int tensorId) -> const triton_dist::TensorDesc & {
             for (const auto &tensor : graph.tensors) {
                 if (tensor.id == tensorId) return tensor.desc;
             }
             throw std::runtime_error("skip callback tensor descriptor is missing");
         };
-        const auto &weight = descriptor(upOp.inputs[1]);
-        const auto &compact = descriptor(upOp.inputs[5]);
-        if (weight.shape.empty() || weight.shape[0] != ctx.numExperts ||
-            compact.dtype != triton_dist::DType::I32 || compact.shape.size() != 1 ||
-            compact.shape[0] < static_cast<int64_t>(ctx.numExperts) + 1) {
-            throw std::runtime_error("skip callback expert count/compact-list descriptor mismatch");
+        auto is_active_list = [&](int tensorId) {
+            const auto &desc = descriptor(tensorId);
+            return desc.dtype == triton_dist::DType::I32 && desc.shape.size() == 1 &&
+                   desc.shape[0] >= static_cast<int64_t>(ctx.numExperts) + 1;
+        };
+        auto is_compact_list = [&](int tensorId) {
+            const auto &desc = descriptor(tensorId);
+            return desc.dtype == triton_dist::DType::I64 && desc.shape.size() == 1 &&
+                   desc.shape[0] == static_cast<int64_t>(ctx.numExperts);
+        };
+        for (uint32_t op = 0; op < producer; ++op) {
+            const auto &sort = graph.ops[op];
+            for (int first : sort.outputs) {
+                for (int second : sort.outputs) {
+                    if (first == second || input_index(upOp, first) < 0 ||
+                        input_index(upOp, second) < 0) {
+                        continue;
+                    }
+                    if (is_active_list(second) && is_compact_list(first)) {
+                        foundSort = true;
+                        compactTensor = first;
+                        activeTensor = second;
+                    }
+                }
+            }
+        }
+        if (!foundSort) throw std::runtime_error("skip callback compact active list has no sort/count producer");
+        compactInput = input_index(upOp, compactTensor);
+        activeInput = input_index(upOp, activeTensor);
+        const int downCompactInput = input_index(downOp, compactTensor);
+        if (compactInput < 0 || activeInput < 0 ||
+            downCompactInput < 0 || input_index(downOp, activeTensor) < 0 ||
+            !handles[up].io[activeInput]) {
+            throw std::runtime_error("skip callback routing/GMM tensor bindings do not match");
+        }
+        size_t initFanout = 0;
+        for (int output : initOp.outputs) {
+            if (input_index(upOp, output) >= 0) ++initFanout;
+        }
+        if (initFanout < 2) {
+            throw std::runtime_error("skip callback routing/GMM tensor bindings do not match");
+        }
+        bool hasExpertWeight = false;
+        for (int tensor : upOp.inputs) {
+            const auto &desc = descriptor(tensor);
+            if (desc.shape.size() >= 2 &&
+                desc.shape[0] == static_cast<int64_t>(ctx.numExperts)) {
+                hasExpertWeight = true;
+                break;
+            }
+        }
+        if (!hasExpertWeight || !is_active_list(activeTensor) || !is_compact_list(compactTensor)) {
+            throw std::runtime_error("skip callback expert count/list descriptors do not match");
         }
         for (uint32_t op = up; op <= down; ++op) {
             if (!occupied.insert(op).second || ctx.ops[op].totalTiles != ctx.expertsPerTile ||
@@ -1165,9 +1198,11 @@ static void prepareInactiveExperts(
             if (op > up) {
                 const auto &prev = graph.ops[op - 1];
                 const auto &next = graph.ops[op];
-                const size_t output = fused && op == down ? 1 : 0;
-                if (prev.outputs.size() <= output || next.inputs.empty() ||
-                    prev.outputs[output] != next.inputs[0]) {
+                size_t matches = 0;
+                for (int output : prev.outputs) {
+                    if (input_index(next, output) >= 0) ++matches;
+                }
+                if (matches == 0) {
                     throw std::runtime_error("skip callback expert chain IO mismatch");
                 }
             }
@@ -1200,7 +1235,8 @@ static void prepareInactiveExperts(
             if (successors(down, lane) != terminalFanout)
                 throw std::runtime_error("inactive completion requires uniform down-lane fanout");
         }
-        active[up] = reinterpret_cast<uint64_t>(handles[up].io[5]);
+        active[up] = reinterpret_cast<uint64_t>(handles[up].io[activeInput]);
+        activeInputByOp[up] = activeInput;
         producers[producer] = up;
     }
 }
@@ -1313,7 +1349,9 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
         ctx.expertsPerTile = expert_lanes;
         std::vector<uint64_t> active(graph.ops.size(), 0);
         std::vector<uint32_t> producers(graph.ops.size(), UINT32_MAX);
-        prepareInactiveExperts(ctx, graph, plan.opHandles, expert_groups, skipOps, active, producers);
+        plan.activeExpertInputByOp.assign(graph.ops.size(), -1);
+        prepareInactiveExperts(ctx, graph, plan.opHandles, expert_groups, skipOps,
+                               active, producers, plan.activeExpertInputByOp);
         ctx.activeExpertAddrs = active.data();
         ctx.gmmByProducer = producers.data();
         plan.serializedCbCtx.blob = ctx.serialize();
@@ -1367,7 +1405,11 @@ static void rebind_plan(PlanData &plan, const triton_dist::OpGraph &graph, bool 
             uint32_t up = ctx.gmmByProducer[i];
             if (up == UINT32_MAX) continue;
             if (up >= ctx.opCount) throw std::runtime_error("invalid cached expert op");
-            active[up] = reinterpret_cast<uint64_t>(plan.opHandles.at(up).io[5]);
+            const int input = up < plan.activeExpertInputByOp.size()
+                ? plan.activeExpertInputByOp[up] : -1;
+            if (input < 0 || static_cast<size_t>(input) >= triton_dist::OpHandle::kIoCapacity)
+                throw std::runtime_error("cached skip callback active-expert input mapping is missing");
+            active[up] = reinterpret_cast<uint64_t>(plan.opHandles.at(up).io[input]);
         }
         ctx.activeExpertAddrs = active.data();
         plan.serializedCbCtx.blob = ctx.serialize();
