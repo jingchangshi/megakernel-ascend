@@ -3,13 +3,16 @@
 # AllGather compute for Blade megakernel (parallel push + counting flags).
 #
 # Same choreography as allreduce: each tile putmem_signals its row window
-# of local[M, N] into every card's symmetric stage (slot = my rank), then
-# waits for every rank's ADD counter to reach generation * tilecnt, then
-# copies the local stage into output[M, N * WORLD_SIZE] at
+# of local[M, N] into every remote card's symmetric stage (slot = my rank).
+# Before copying each remote shard, it waits for that rank's ADD counter
+# to reach generation * tilecnt. The self shard comes directly from local.
+# Copies land in output[M, N * WORLD_SIZE] at
 # output[:, r * N:(r + 1) * N]. No barrier_all -- cube / other AIV tiles
 # in a fused training megakernel never arrive at a world barrier.
 # Multi-rank tilecnt must fit the resident AIV budget: a waiting tile
 # holds its core, so leftover tiles never push.
+# Reuse requires all ranks to finish reading stage before the next launch
+# publishes into it; callers must coordinate completion across ranks.
 #
 # ios[0]: local -- regular [M, N] (putmem sources need no symmetric
 #         placement);
@@ -75,7 +78,8 @@ def all_gather_compute(
             epoch_ptr = sync_ptr + (WORLD_SIZE + tileid) * SYNC_FLAG_STRIDE
             generation = tl.load(epoch_ptr) + 1
 
-            # Push this tile's rows to every card (own copy included).
+            # The local shard is copied directly from local_ptr below.
+            # Publish to remote cards only; the self counter stays unused.
             # Each +1 lands only after the window itself.
             n_bytes = (
                 tl.maximum(tl.minimum(TILE_ROWS, M - row_start), 0) * N * ELEM_BYTES
@@ -83,26 +87,30 @@ def all_gather_compute(
             src = local_ptr + row_start * N
             dest = stage_ptr + rank * shard + row_start * N
             for pe in range(WORLD_SIZE):
-                libshmem_device.putmem_signal(
-                    dest,
-                    src,
-                    n_bytes,
-                    sync_ptr + rank * SYNC_FLAG_STRIDE,
-                    1,
-                    libshmem_device.ACLSHMEM_SIGNAL_ADD,
-                    pe,
-                )
+                if pe != rank:
+                    libshmem_device.putmem_signal(
+                        dest,
+                        src,
+                        n_bytes,
+                        sync_ptr + rank * SYNC_FLAG_STRIDE,
+                        1,
+                        libshmem_device.ACLSHMEM_SIGNAL_ADD,
+                        pe,
+                    )
 
             target = generation * tilecnt
-            for r in range(WORLD_SIZE):
-                libshmem_device.signal_wait_until(
-                    sync_ptr + r * SYNC_FLAG_STRIDE,
-                    libshmem_device.ACLSHMEM_CMP_GE,
-                    target,
-                )
-
-            # Copy local stage windows into column r of the gathered output.
+            # Wait only for the shard about to be read. Other senders may
+            # continue publishing while this tile copies a ready shard.
             for pe in range(WORLD_SIZE):
+                if pe != rank:
+                    libshmem_device.signal_wait_until(
+                        sync_ptr + pe * SYNC_FLAG_STRIDE,
+                        libshmem_device.ACLSHMEM_CMP_GE,
+                        target,
+                    )
+                source_ptr = stage_ptr + pe * shard
+                if pe == rank:
+                    source_ptr = local_ptr
                 for row in tl.range(0, TILE_ROWS, BLOCK_M):
                     rows = row_start + row + tl.arange(0, BLOCK_M)
                     row_mask = (
@@ -111,10 +119,10 @@ def all_gather_compute(
                     for col in tl.range(0, N, BLOCK_N):
                         cols = col + tl.arange(0, BLOCK_N)
                         mask = row_mask[:, None] & (cols[None, :] < N)
-                        src_off = pe * shard + rows[:, None] * N + cols[None, :]
+                        src_off = rows[:, None] * N + cols[None, :]
                         out_cols = pe * N + cols
                         dst_off = rows[:, None] * gathered_n + out_cols[None, :]
-                        values = tl.load(stage_ptr + src_off, mask=mask, other=0)
+                        values = tl.load(source_ptr + src_off, mask=mask, other=0)
                         tl.store(out_ptr + dst_off, values, mask=mask)
 
             tl.store(epoch_ptr, generation)

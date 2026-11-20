@@ -698,7 +698,12 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         self._symmetric(x)
         self._symmetric(stage)
         self._symmetric(sync)
-        ModelBuilder.make_all_gather(self, x, output, stage, sync, TILE_ROWS=int(m))
+        # Keep the same 8192-element copy-block capacity, but avoid masked
+        # rows and reduce column-loop trips for the small prefill shape.
+        copy_block = {"BLOCK_M": 8, "BLOCK_N": 1024} if int(m) == 8 else {}
+        ModelBuilder.make_all_gather(
+            self, x, output, stage, sync, TILE_ROWS=int(m), **copy_block
+        )
         return output
 
 def _unavailable(op):
