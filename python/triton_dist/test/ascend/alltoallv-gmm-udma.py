@@ -1,8 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-# torchrun --standalone --nproc_per_node=4 python/triton_dist/test/ascend/alltoallv-gmm-udma.py --mode=both --case=full
-
-
+'''
+Benchmark and verification driver for the fused AllToAllV -> GMM tutorial.
+It sweeps a fixed case table, runs the fused kernel and a torch reference on
+the same inputs, checks the results, and prints per-case and summary timings.
+  torchrun --standalone --nproc_per_node=4 \
+    python/triton_dist/test/ascend/alltoallv-gmm-udma.py --mode=both --case=full
+'''
 
 import gc
 import os
@@ -10,7 +14,6 @@ import csv
 from pathlib import Path
 import statistics
 from types import SimpleNamespace
-
 
 
 import shmem as ash
@@ -32,15 +35,15 @@ from prof import (
 )
 
 
-
 tut = load_tutorial("alltoallv-gmm-udma")
 
 
 def read_test_cases():
     """Read the fixed 300-case table; M is original tokens, E is per rank.
 
-    The table covers all 139 in-range M/K/N tuples from gmm-combine, with
-    two or three routes each. Each topk and each expert count has 100 cases.
+    The table covers 139 M/K/N tuples, each appearing with two or three
+    (topk, experts_per_rank) combinations; every topk and every expert count
+    has exactly 100 cases.
     """
     path = Path(__file__).with_name("gmm-alltoallv-cases.csv")
     with path.open(newline="", encoding="utf-8") as stream:
@@ -49,9 +52,10 @@ def read_test_cases():
                 for row in csv.DictReader(stream)]
 
 
+# Reproducible top-k route: each token picks topk distinct experts, and the
+# activation rows end up sorted by expert.
 def local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype=torch.float16):
     generator = torch.Generator().manual_seed(20260828 + rank * 1000003 + epoch * 10007)
-    # Independent random scores choose distinct experts for each original token.
     ids = torch.rand((m, ranks * experts), generator=generator).topk(topk, dim=1).indices.flatten()
     x = torch.randn((m, k), generator=generator, dtype=dtype)
     order = torch.argsort(ids, stable=True)
@@ -60,15 +64,14 @@ def local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype=torch.float1
     return activations, counts
 
 
-def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, store=None, dtype=torch.float16):
+def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, dtype=torch.float16):
     activations, counts = local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype)
-    if store is None:
-        global_counts = tutorial._exchange_counts(counts, ranks)
-    else:
-        global_counts = tutorial._exchange_counts(store, counts, epoch, rank, ranks)
-    return tutorial.RouteSample(activations.npu(), global_counts, "random", epoch)
+    global_counts = tutorial._exchange_counts(counts, ranks)
+    return tutorial.RouteSample(activations.npu(), global_counts)
 
 
+# Row permutation from the source-major receive buffer to the expert-major
+# order the grouped GEMM expects.
 def reference_layout(token_counts, rank, world_size, experts_per_rank):
     """Map source-major receive rows to expert-major, then source-major rows."""
     counts = token_counts.to(device="cpu", dtype=torch.int64)
@@ -76,7 +79,6 @@ def reference_layout(token_counts, rank, world_size, experts_per_rank):
     local_counts = counts[:, begin:begin + experts_per_rank]
     send_splits = counts[rank].reshape(world_size, experts_per_rank).sum(1).tolist()
     receive_splits = local_counts.sum(1).tolist()
-    # AllToAllV concatenates source chunks; each chunk is already expert-major.
     flat_counts = local_counts.flatten()
     starts = flat_counts.cumsum(0) - flat_counts
     segments = []
@@ -89,6 +91,8 @@ def reference_layout(token_counts, rank, world_size, experts_per_rank):
     return send_splits, receive_splits, local_counts.sum(0).tolist(), order
 
 
+# Torch reference: HCCL all-to-all plus npu_grouped_matmul, with every view and
+# index prepared outside the timed region.
 def prepare_reference(activations, weights, token_counts, rank, world_size, experts_per_rank):
     """Prepare fixed metadata, views and buffers outside benchmark events.
 
@@ -108,7 +112,6 @@ def prepare_reference(activations, weights, token_counts, rank, world_size, expe
     weight_list = list(weights.unbind(0))
     padded = torch.empty((world_size * activations.shape[0], weights.shape[-1]),
                          dtype=activations.dtype, device=activations.device)
-    # Match the custom path: unused output rows are initialized once, untimed.
     padded[valid_rows:].zero_()
 
     def invoke():
@@ -124,7 +127,8 @@ def prepare_reference(activations, weights, token_counts, rank, world_size, expe
     return invoke
 
 
-# Fixed scheduling exceptions validated with two experts per rank on 4/8 devices. Other world sizes use the same policy; they need independent device validation.
+# Measured best swizzle offset for a few shapes; other shapes use the default
+# returned by select_swizzle_offset.
 SWIZZLE_OFFSETS = {
     (896, 45056, 4608): 0,
     (1024, 16384, 13696): 2,
@@ -134,6 +138,8 @@ SWIZZLE_OFFSETS = {
 }
 
 
+# Pick the swizzle offset before launch: the metadata tables bake it in, so it
+# cannot change afterwards.
 def select_swizzle_offset(case, experts_per_rank, route, epoch, sparse):
     """Select a fixed offset before launch, never search or time candidates."""
     if (experts_per_rank, route, epoch, int(sparse)) == (2, "random", 1, 1):
@@ -141,12 +147,19 @@ def select_swizzle_offset(case, experts_per_rank, route, epoch, sparse):
     return 7
 
 
+# Fixed tile configuration for this benchmark. The dispatch block must stay
+# small because it shares the kernel's on-chip budget with the GEMM.
 def _effective_tiles(m: int, k: int, n: int) -> tuple[int, int, int, int, int]:
-    """Return the fixed dispatch M/K and GEMM M/N/K configuration."""
+    """Return the fixed dispatch M/K and GEMM M/N/K configuration.
+
+    dispatch_m * dispatch_k is only the size of the self-copy vector block in
+    the fused kernel; it shares the on-chip budget with the GEMM k-loop, so an
+    oversized dispatch block slows the GEMM down.  The current 256 x 256 block
+    is the measured compromise.
+    """
     if min(m, k, n) <= 0:
         raise ValueError("M/K/N must be positive")
-    return 128, 256, 128, 256, 128
-
+    return 256, 256, 128, 256, 256
 
 
 def run_reference_case(options, sample, weights, rank, world_size):
@@ -168,6 +181,8 @@ def run_reference_case(options, sample, weights, rank, world_size):
     return expected if verify_enabled() else None, reference_times
 
 
+# One measured case: build the route, run the kernel and the reference, verify
+# the output, then report the speedup.
 def run_test_case(
     options,
     case,
@@ -188,7 +203,9 @@ def run_test_case(
     swizzle_offset = select_swizzle_offset(
         case, options.experts_per_rank, route, options.epoch, options.sparse
     )
-    dispatch, metadata = tut._prepare_dispatch(options, sample, rank, world_size, tiles)
+    dispatch, metadata = tut._prepare_dispatch(
+            options, sample, rank, world_size, tiles, n, swizzle_offset
+        )
     grouped_input = input_buffer[: world_size * m * k].view(world_size * m, k)
     output = torch.empty(
         (world_size * m, n), dtype=sample.activations.dtype, device=sample.activations.device
@@ -211,13 +228,19 @@ def run_test_case(
             routes=dispatch,
             metadata=metadata,
             ncore=ncore,
-            swizzle_offset=swizzle_offset,
         )
         return output
 
+    # Readiness signals are cleared between rounds, outside the timed region.
+    # The kernel waits on a fixed value of 1, so every round must start from
+    # zeroed slots. The barrier after the clear keeps the faster ranks from
+    # launching (and notifying) before the slower ranks have wiped their slots;
+    # without it a notification can land before the peer's clear, get erased,
+    # and the peer's next wait hangs forever.
     def reset_signals():
         tut._clear_ready_signals(ready_signals)
         torch.npu.synchronize()
+        dist.barrier()
 
     @prof(
         label="alltoallv_gmm_udma",
@@ -247,7 +270,6 @@ def run_test_case(
         return None
 
     kernel_times = distributed_max_times(run_kernel.prof.times_ms).tolist()
-    # prof_report's means are computed from per-round rank maxima for both paths.
     run_kernel.prof = ProfRecord(run_kernel.prof.label, kernel_times)
     reference = SimpleNamespace(
         prof=ProfRecord("torch_npu_alltoallv_gmm", reference_times)
@@ -268,11 +290,14 @@ def run_test_case(
     return report
 
 
+# Sweep the case table: prepare inputs, run reference and kernel, verify, and
+# print per-case and summary numbers.
 def main():
     dtype = tut.parse_dtype()
     options = SimpleNamespace(epoch=int(os.environ.get("TRITON_BENCHMARK_EPOCH", "1")),
                               sparse=1, routes=("random",))
-    cases = select_cases(read_test_cases())
+    cases = read_test_cases()
+    cases = select_cases(cases)
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.npu.set_device(local_rank)
     ncore = driver.active.utils.get_aicore_num()
@@ -289,24 +314,32 @@ def main():
         torch.npu.synchronize()
         torch.npu.empty_cache()
         dist.barrier()
+        # One symmetric input buffer, sized for the largest case in the sweep.
         max_elements = max(world_size * m * topk * k for m, k, n, topk, e in cases)
+        # Readiness slots are laid out per (global expert, source), so size them for
+        # the largest expert count.
+        max_experts = max(e for *_, e in cases)
         input_buffer, ready_signals = tut.shmem_init(
-            local_rank, rank, world_size, max_elements, dtype=dtype
+            local_rank, rank, world_size, max_experts, max_elements, dtype=dtype
         )
         try:
             for index, (m, k, n, topk, experts) in enumerate(cases):
                 route = "random"
                 options.experts_per_rank = experts
-                # Kernel and golden consume expert-major routed rows.
+                # The fused kernel works on routed rows, so its M is the token count times
+                # topk.
                 case = (m * topk, k, n)
+                publish_group, _, publish_rounds = tut.publish_plan(experts)
                 if rank == 0:
-                    print(f"[CASE] M={m} K={k} N={n} topk={topk} E_local={experts} routed_rows={m * topk}", flush=True)
+                    print(f"[CASE] M={m} K={k} N={n} topk={topk} E_local={experts} "
+                          f"publish_group={publish_group} publish_rounds={publish_rounds} "
+                          f"routed_rows={m * topk}", flush=True)
                 if rank == 0:
                     print(
                         f"[REFERENCE {index + 1}/{len(cases)}] {case} route={route}",
                         flush=True,
                     )
-                # Both implementations read these inputs without modifying them.
+                # Both implementations only read these inputs, so one sample is shared.
                 sample = prepare_topk_route(tut, m, k, world_size, experts, rank,
                                             options.epoch + index, topk, dtype=dtype)
                 torch.manual_seed(20260811 + rank + index)
@@ -318,7 +351,6 @@ def main():
                     rank,
                     world_size,
                 )
-                # Collect the reference profiler wrapper; keep shared inputs and the golden alive until kernel verification completes.
                 gc.collect()
                 torch.npu.synchronize()
                 dist.barrier()

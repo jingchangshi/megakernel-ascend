@@ -40,8 +40,9 @@ tut = load_tutorial("gmm-alltoallv-udma")
 def read_test_cases():
     """Read the fixed 300-case table; M is original tokens, E is per rank.
 
-    The table covers all 139 in-range M/K/N tuples from gmm-combine, with
-    two or three routes each. Each topk and each expert count has 100 cases.
+    The table covers 139 M/K/N tuples, each appearing with two or three
+    (topk, experts_per_rank) combinations; every topk and every expert count
+    has exactly 100 cases.
     """
     path = Path(__file__).with_name("gmm-alltoallv-cases.csv")
     with path.open(newline="", encoding="utf-8") as stream:
@@ -52,7 +53,6 @@ def read_test_cases():
 
 def local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype=torch.float16):
     generator = torch.Generator().manual_seed(20260828 + rank * 1000003 + epoch * 10007)
-    # Independent random scores choose distinct experts for each original token.
     ids = torch.rand((m, ranks * experts), generator=generator).topk(topk, dim=1).indices.flatten()
     x = torch.randn((m, k), generator=generator, dtype=dtype)
     order = torch.argsort(ids, stable=True)
@@ -64,16 +64,16 @@ def local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype=torch.float1
 def prepare_topk_route(tutorial, m, k, ranks, experts, rank, epoch, topk, dtype=torch.float16):
     activations, counts = local_topk_route(m, k, ranks, experts, rank, epoch, topk, dtype)
     global_counts = tutorial._exchange_counts(counts, ranks)
-    return tutorial.RouteSample(activations.npu(), global_counts, "random", epoch)
+    return tutorial.RouteSample(activations.npu(), global_counts)
 
 
+# Permutation that packs expert-major GEMM rows into destination-major send
+# order, plus a check that the reference layout stays contiguous.
 def packing_order(plan):
     """Gather expert-major GMM rows into destination-major send order."""
     segments = [torch.arange(start, start + count, dtype=torch.int64)
                 for slices in plan.payload_slices for start, count in slices]
     order = torch.cat(segments)
-    # The current output contract keeps routes in global expert order.
-    # Incoming writer/local-expert order is exactly that same contiguous order.
     cursor = 0
     for destination, source, count in plan.placement:
         if destination != cursor or source != cursor:
@@ -84,6 +84,8 @@ def packing_order(plan):
     return order
 
 
+# Torch reference: grouped GEMM, result exchange and copy. Views and split
+# sizes are prepared outside the timed region.
 def prepare_reference(receive_buffer, weights, output, plan):
     """Prepare views, indices and communication buffers outside events.
 
@@ -107,7 +109,6 @@ def prepare_reference(receive_buffer, weights, output, plan):
             x=x_list, weight=weight_list, group_type=0, split_item=2
         )[0]
         torch.index_select(local_result, 0, order, out=packed)
-        # All ranks participate, including ranks with empty local splits.
         dist.all_to_all_single(incoming, packed, output_split_sizes=receive_splits,
                                input_split_sizes=input_splits)
         valid_output.copy_(incoming)
@@ -116,6 +117,8 @@ def prepare_reference(receive_buffer, weights, output, plan):
     return invoke
 
 
+# Row permutation from the source-major receive buffer to the expert-major
+# order the grouped GEMM expects.
 def reference_layout(token_counts, rank, world_size, experts_per_rank):
     """Map source-major receive rows to expert-major, then source-major rows."""
     counts = token_counts.to(device="cpu", dtype=torch.int64)
@@ -123,7 +126,6 @@ def reference_layout(token_counts, rank, world_size, experts_per_rank):
     local_counts = counts[:, begin:begin + experts_per_rank]
     send_splits = counts[rank].reshape(world_size, experts_per_rank).sum(1).tolist()
     receive_splits = local_counts.sum(1).tolist()
-    # AllToAllV concatenates source chunks; each chunk is already expert-major.
     flat_counts = local_counts.flatten()
     starts = flat_counts.cumsum(0) - flat_counts
     segments = []
@@ -136,8 +138,9 @@ def reference_layout(token_counts, rank, world_size, experts_per_rank):
     return send_splits, receive_splits, local_counts.sum(0).tolist(), order
 
 
+# Rebuild this rank's GEMM input from the routed activations, then restore the
+# expert-major order.
 def build_receive_buffer(activations, token_counts, rank, world_size, experts_per_rank):
-    # Input rows are sorted by global expert, so each destination is contiguous.
     send_splits, receive_splits, _, order = reference_layout(
         token_counts, rank, world_size, experts_per_rank
     )
@@ -145,17 +148,20 @@ def build_receive_buffer(activations, token_counts, rank, world_size, experts_pe
                            dtype=activations.dtype, device=activations.device)
     dist.all_to_all_single(received, activations, output_split_sizes=receive_splits,
                            input_split_sizes=send_splits)
-    # Preserve the original expert-major/source-major order, including empty experts.
     return torch.index_select(received, 0, order.to(activations.device))
 
+# Fixed seed, so every rank and every pass generates identical weights for a
+# case.
 SEED = 20260811
 
 
+# Seed of one rank's weights for one case.
 def weight_seed(case_index: int, owner_rank: int) -> int:
     """Seed of one rank's weights for one case; identical on every rank and pass."""
     return SEED + owner_rank * 1000003 + case_index * 10007
 
 
+# Sweep the case table: reference, kernel, verification and timing per shape.
 def main() -> int:
     dtype = tut.parse_dtype()
     run_options()
@@ -166,16 +172,22 @@ def main() -> int:
     dist.init_process_group("hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    # Create HCCL before ACLSHMEM; input preparation completes before UDMA launches.
     dist.barrier(device_ids=[local_rank])
 
     route_mode = "random"
     cases = select_cases(read_test_cases())
-    # The ACLSHMEM heap has to cover the largest *single* case, not the product of
-    # the largest M and the largest N: those come from different rows, and their
-    # product can exceed the device even when every case fits comfortably.
+    # The heap must fit the largest single case. The largest M and the largest N can
+    # come from different rows, so take a max instead of their product.
     heap_case = max(cases, key=lambda case: case[0] * case[3] * case[2])
     heap_m, heap_n = heap_case[0] * heap_case[3], heap_case[2]
+
+    def readiness_bytes(m: int, k: int, n: int, experts: int) -> int:
+        """Symmetric bytes the readiness slots need for one case shape."""
+        block_m = tut._effective_tiles(m, k, n, experts)[0]
+        return tut.readiness_reservation_bytes(m, block_m, world_size, experts)
+
+    # Reserve the largest slot budget, so one heap works for every case.
+    heap_reserve = max(readiness_bytes(case[0] * case[3], case[1], case[2], case[4]) for case in cases)
 
     def generate_weights(case_index: int, owner_rank: int, k: int, n: int) -> torch.Tensor:
         torch.manual_seed(weight_seed(case_index, owner_rank))
@@ -183,7 +195,7 @@ def main() -> int:
 
     def build_case(case_index: int, m: int, k: int, n: int) -> dict:
         """Prepare reproducible inputs and expert-local rows outside events."""
-        gmm_block_m, gmm_block_n, gmm_block_k = tut._effective_tiles(m, k, n)
+        gmm_block_m, gmm_block_n, gmm_block_k = tut._effective_tiles(m, k, n, experts_per_rank)
         weights = generate_weights(case_index, rank, k, n)
         sample = prepare_topk_route(
             tut, m // topk, k, world_size, experts_per_rank, rank, case_index, topk, dtype=dtype
@@ -223,26 +235,29 @@ def main() -> int:
             f"reference={'after_init' if perf_enabled() else 'off'}",
             flush=True,
         )
-    # One symmetric heap holds every sampled shape; each case allocates its own
-    # output buffer inside it and frees it again.
-    local_mem_size = tut.symmetric_memory_size(world_size, heap_m, heap_n)
+    local_mem_size = tut.symmetric_memory_size(world_size, heap_m, heap_n, heap_reserve)
     if rank == 0:
         print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={local_mem_size}", flush=True)
     init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
     dist.barrier()
 
+    # Round boundary between the reference and the kernel measurement.
     def udma_barrier() -> None:
         dist.barrier()
 
-    # One pass inside the UDMA phase: reference, kernel, validation and the case
-    # result line per shape.
     try:
         for case_index, (tokens, k, n, topk, experts_per_rank) in enumerate(cases):
             m = tokens * topk
+            speedup = None
             if rank == 0:
                 print(f"[CASE] {case_index + 1}/{len(cases)} M={tokens} K={k} N={n} topk={topk} E_local={experts_per_rank} routed_rows={m}", flush=True)
             output = None
             try:
+                # Reserve the readiness slots before the output buffer: first-fit allocation
+                # would otherwise fragment the heap.
+                tut.reserve_ready_signals(
+                    m, tut._effective_tiles(m, k, n, experts_per_rank)[0], world_size, experts_per_rank
+                )
                 case = build_case(case_index, m, k, n)
                 output = ash.aclshmem_create_tensor(
                     [world_size * m, n], dtype=dtype, device_id=local_rank
@@ -288,9 +303,7 @@ def main() -> int:
                 def run_kernel():
                     return invoke()
 
-                # The mixed part of this variant: the torch_npu reference is an
-                # HCCL operation (grouped matmul + result all-to-all) submitted
-                # while ACLSHMEM UDMA is live, with dist.barrier round boundaries.
+                # The torch reference is HCCL work submitted while ACLSHMEM UDMA is live.
                 reference_invoke = prepare_reference(
                     case["recv"], case["weights"], baseline_buffer, case["baseline_plan"])
 
@@ -301,7 +314,6 @@ def main() -> int:
                 if perf_enabled() or verify_enabled():
                     reference_actual = run_reference()
                 actual = run_kernel()
-                # The FP64 fallback inputs must survive the case teardown below.
                 ref_activations = case["activations"]
                 ref_weights = case["weights"]
                 ref_counts = case["metadata"].token_counts
@@ -309,8 +321,7 @@ def main() -> int:
                 if perf_enabled():
                     prof_report(run_reference, run_kernel, context=f"m{m}_k{k}_n{n}")
                     speedup = run_reference.prof.mean / run_kernel.prof.mean
-                # The reference buffer is the largest tensor only one of the two
-                # measurements needs; release it before the next case allocates.
+                # Free the reference buffers before the next case allocates.
                 del case, run_reference, baseline_buffer
                 if verify_enabled():
                     torch.npu.synchronize()
@@ -334,9 +345,6 @@ def main() -> int:
                         print(f"[PASS] m{m} k{k} n{n}: output matches the torch_npu golden", flush=True)
                 if perf_enabled() and rank == 0:
                     speedups.append(speedup)
-                # Keep every rank on the same collective path before the next case.
-                # A failing shape raises through validate_against_torch_npu and
-                # aborts the sweep instead of skipping ahead on a subset of ranks.
                 torch.npu.synchronize()
                 dist.barrier()
 
@@ -357,6 +365,8 @@ def main() -> int:
             else:
                 print("[AVERAGE] mean_speedup=N/A geomean_speedup=N/A (no successful timed cases)", flush=True)
     finally:
+        # Free the persistent slot buffer before the symmetric heap goes away.
+        tut.release_ready_signals()
         ash.aclshmem_finalize()
         if dist.is_initialized():
             dist.destroy_process_group()
