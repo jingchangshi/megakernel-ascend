@@ -30,6 +30,70 @@ def _qli_head_score(qk_ptr, weight_ptr, query_scale_ptr, row, offsets, group,
 
 
 @triton.jit
+def _qli_topk_keys(score_ptr, start, lanes, visible_s2, COMPACT: tl.constexpr):
+    indices = start + lanes
+    valid = indices < visible_s2
+    scores = tl.load(score_ptr + indices, mask=valid, other=-float("inf"))
+    bits = scores.to(tl.int32, bitcast=True)
+    magnitude = bits & 0x7fffffff
+    bits = tl.where(magnitude == 0, 0, bits)
+    ordered = bits ^ ((bits >> 31) & 0x7fffffff)
+    valid = valid & (magnitude <= 0x7f800000)
+    if COMPACT:
+        # FP8 input scores have already been rounded to BF16. Their upper
+        # 16 bits retain the complete score order, leaving 16 for the index.
+        keys = (ordered & -65536) | (65535 - indices.to(tl.int32))
+        return tl.where(valid, keys, -2147483648)
+    else:
+        keys = (ordered.to(tl.int64) << 32) | (0x7fffffff - indices)
+        return tl.where(valid, keys, -9223372036854775807 - 1)
+
+
+@triton.jit
+def _qli_select_block(score_ptr, visible_s2, upper, BLOCK: tl.constexpr,
+                      FILTER: tl.constexpr, COMPACT: tl.constexpr):
+    lanes = tl.arange(0, BLOCK)
+    first = _qli_topk_keys(score_ptr, tl.full((), 0, tl.int64), lanes, visible_s2, COMPACT)
+    if FILTER:
+        first = tl.where(first < upper, first, -2147483648 if COMPACT else -9223372036854775807 - 1)
+    best = al.sort(first, descending=True)
+    for start in tl.range(tl.full((), BLOCK, tl.int64), visible_s2.to(tl.int64), BLOCK):
+        incoming = _qli_topk_keys(score_ptr, start, lanes, visible_s2, COMPACT)
+        if FILTER:
+            incoming = tl.where(incoming < upper, incoming,
+                                -2147483648 if COMPACT else -9223372036854775807 - 1)
+        # Merge two runs in UB. Only the upper half can enter this output block.
+        union = tl.reshape(tl.join(best, incoming), (2 * BLOCK,))
+        ordered = al.sort(union, descending=True)
+        best, _ = tl.split(tl.trans(tl.reshape(ordered, (2, BLOCK))))
+    return best
+
+
+@triton.jit
+def _qli_indices(keys, COMPACT: tl.constexpr):
+    if COMPACT:
+        return tl.where(keys == -2147483648, 0x7fffffff, 65535 - (keys & 65535))
+    else:
+        return 0x7fffffff - (keys & 0x7fffffff).to(tl.int32)
+
+
+@triton.jit
+def _qli_block_topk(score_ptr, output_ptr, visible_s2, count, KEEP: tl.constexpr,
+                    COMPACT: tl.constexpr):
+    # Keep at most 256 winners live so all merge sorts have the same UB bound.
+    BLOCK: tl.constexpr = 256
+    lanes = tl.arange(0, BLOCK)
+    best = _qli_select_block(score_ptr, visible_s2, 0, BLOCK, False, COMPACT)
+    tl.store(output_ptr + lanes, _qli_indices(best, COMPACT), mask=lanes < count)
+    if KEEP > BLOCK:
+        upper = tl.min(best, axis=0)
+        for rank in tl.range(BLOCK, count, BLOCK):
+            winners = _qli_select_block(score_ptr, visible_s2, upper, BLOCK, True, COMPACT)
+            tl.store(output_ptr + rank + lanes, _qli_indices(winners, COMPACT), mask=rank + lanes < count)
+            upper = tl.min(winners, axis=0)
+
+
+@triton.jit
 def quant_lightning_indexer_compute(
     ios,
     args,
@@ -51,8 +115,7 @@ def quant_lightning_indexer_compute(
     Cube computes K @ Q.T; Vector applies the native rounding and weights.
     Scores are materialized in the caller-provided FP32 workspace in S2
     blocks and copied to initialized, padded GM storage for full TopK loads.
-    TopK follows the Router selection path: each rank scans the row, carrying
-    the preceding (score, index) boundary. Ties retain the earliest logical
+    Long rows merge sorted candidate blocks. Ties retain the earliest logical
     indices. Inactive query rows are left untouched.
     """
     arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
@@ -223,40 +286,19 @@ def quant_lightning_indexer_compute(
                             tl.store(output_ptr + row * SPARSE_COUNT + out_col, indices,
                                      mask=out_col < SPARSE_COUNT)
                     else:
-                        # As in moe_gating_topk, retain only the previous selection boundary.
-                        # Local FP32 lane IDs are exact; absolute indices remain INT64 so long
-                        # sequences do not inherit FP32's integer precision limit.
-                        lanes = tl.arange(0, BLOCK_S2)
-                        lane_ids = lanes.to(tl.float32)
-                        previous_score = tl.full((), float("inf"), tl.float32)
-                        previous_index = tl.full((), -1, tl.int64)
-                        index_limit = tl.full((), 2147483647, tl.int64)
-                        for rank in tl.range(0, SPARSE_COUNT):
-                            best_score = tl.full((), -float("inf"), tl.float32)
-                            best_index = index_limit
-                            for topk_start in tl.range(tl.full((), 0, tl.int64),
-                                                       visible_s2.to(tl.int64), BLOCK_TOPK):
-                                for io_start in tl.range(0, tl.minimum(BLOCK_TOPK, visible_s2 - topk_start), BLOCK_S2):
-                                    start = topk_start.to(tl.int64) + io_start
-                                    values = tl.load(score_workspace_ptr + row * score_stride + start + lanes)
-                                    # Only bounded local coordinates enter arithmetic masks.
-                                    valid = lane_ids < tl.minimum(BLOCK_S2, visible_s2 - start).to(tl.float32)
-                                    after_previous = ((start > previous_index)
-                                                      | (lane_ids > (previous_index - start).to(tl.float32)))
-                                    eligible = valid & ((values < previous_score)
-                                                        | ((values == previous_score) & after_previous))
-                                    chunk_score = tl.max(tl.where(eligible, values, -float("inf")), axis=0)
-                                    chunk_lane = tl.min(tl.where(eligible & (values == chunk_score),
-                                                                 lane_ids, float("inf")), axis=0)
-                                    has_candidate = chunk_lane < float("inf")
-                                    local_index = tl.where(has_candidate, chunk_lane, 0.0).to(tl.int64)
-                                    chunk_index = tl.where(has_candidate, start + local_index, index_limit)
-                                    better = ((chunk_score > best_score)
-                                              | ((chunk_score == best_score) & (chunk_index < best_index)))
-                                    best_score = tl.where(better, chunk_score, best_score)
-                                    best_index = tl.where(better, chunk_index, best_index)
-                            # No output reloads or K-wide integer replacement tensor. The scalar
-                            # winner is final; subsequent ranks use only the carried boundary.
-                            tl.store(output_ptr + row * SPARSE_COUNT + rank, best_index.to(tl.int32))
-                            previous_score = best_score
-                            previous_index = best_index
+                        scores = score_workspace_ptr + row * score_stride
+                        indices = output_ptr + row * SPARSE_COUNT
+                        if not IS_INT8 and visible_s2 <= 256:
+                            lanes = tl.arange(0, 256)
+                            keys = _qli_topk_keys(scores, 0, lanes, visible_s2, True)
+                            # A BF16 score and an 8-bit tie break fit exactly in FP32.
+                            small = ((keys >> 16) << 8) | (keys & 255)
+                            ranked = al.sort(small.to(tl.float32), descending=True).to(tl.int32)
+                            ids = tl.where(ranked == -8388608, 0x7fffffff, 255 - (ranked & 255))
+                            tl.store(indices + lanes, ids, mask=lanes < SPARSE_COUNT)
+                        elif not IS_INT8 and visible_s2 <= 65536:
+                            _qli_block_topk(scores, indices, visible_s2, SPARSE_COUNT,
+                                            BLOCK_TOPK_KEEP, True)
+                        else:
+                            _qli_block_topk(scores, indices, visible_s2, SPARSE_COUNT,
+                                            BLOCK_TOPK_KEEP, False)
