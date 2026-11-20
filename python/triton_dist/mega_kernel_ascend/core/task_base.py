@@ -24,6 +24,9 @@ class OpTask:
     # The only tiling values codegen may read. Runtime TileGeometry lives in the
     # per-op args slot and must never be copied into this mapping.
     inner_block: Mapping[str, int]
+    # Dense dispatch-type ID (per distinct codegen body). Written by
+    # ModelBuilder._register_op from the codegen body hash
+    dispatch_type: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.inner_block, type(MappingProxyType({}))):

@@ -131,7 +131,7 @@ def check_codegen(builder, src, op_id, *, dtype, cut_h=False, op_src=None):
         op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert "moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt" in op_src
-    assert f"if op_id == {op_id}:" in src
+    assert f"if dispatch_type == {op_id}:" in src
     expected_dtype = (
         "tl.bfloat16" if dtype == torch.bfloat16 else "tl.float32")
     assert f"DTYPE={expected_dtype}" in op_src

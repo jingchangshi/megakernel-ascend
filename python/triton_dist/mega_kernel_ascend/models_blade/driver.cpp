@@ -337,8 +337,9 @@ static int mega_launch_aicore(const GraphContext &env, uint32_t blockDim) {
 // ════════════════════════════════════════════════════════════════════════════
 
 static int fill_op_ctx_table(GraphContext &env, triton_dist::OpHandle oh[], size_t opLen, AicCtx *ctx,
-                              char *io_start, char *&args_start, size_t ioBytes,
-                              const std::vector<std::string> &tiling_ops) {
+                      char *io_start, char *args_start, size_t ioBytes,
+                      const std::vector<std::string> &tiling_ops,
+                      const std::vector<uint32_t> &dispatch_types) {
     if (tiling_ops.size() != opLen) {
         printf("invalid tiling table: %zu payloads for %zu ops\n",
                tiling_ops.size(), opLen);
@@ -363,7 +364,14 @@ static int fill_op_ctx_table(GraphContext &env, triton_dist::OpHandle oh[], size
         memcpy(args_start + cursor, payload.data(), payload.size());
         cursor += payload.size();
         OpCtx &y = ctx->opCtx[i];
-        y.addr = &env.kernel->functionStub;
+        // Dispatch-type ID for the kernel's bisection on dispatch_type.
+        // Passed directly from the OpGraph — no OpHandle intermediate.
+        if (i >= dispatch_types.size())
+            throw std::runtime_error(
+                "dispatch_types vector too small: " + std::to_string(i) +
+                " >= " + std::to_string(dispatch_types.size()));
+        y.addr = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(dispatch_types[i]));
         y.mix_aiv_offset = 0;
         char *io_ptr = io_start + i * ioBytes;
         memcpy(io_ptr, oh[i].io, ioBytes);
@@ -520,6 +528,7 @@ static int setup_cb_data(GraphContext &env, void *cbData, size_t cbDataSize) {
 static int setup_or_update_ctx(GraphContext &env, triton_dist::OpHandle oh[], size_t opLen, uint32_t blockDim,
                         const std::string &cbSoName,
                         const std::vector<std::string> &tiling_ops,
+                        const std::vector<uint32_t> &dispatch_types,
                         bool refreshCtx) {
     if ((!env.ctxCopied) || refreshCtx) {
         AicCtx *ctx = static_cast<AicCtx *>(env.device->staging->data);
@@ -530,7 +539,7 @@ static int setup_or_update_ctx(GraphContext &env, triton_dist::OpHandle oh[], si
         char *args_start = reinterpret_cast<char *>(ALIGN_UP(reinterpret_cast<uintptr_t>(io_start + opLen * ioBytes), 8));
         if (static_cast<size_t>(args_start - reinterpret_cast<char *>(ctx)) > MEGA_MAX_AIC_CTX_SIZE)
             throw std::invalid_argument("op and IO tables exceed AIC context capacity");
-        int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes, tiling_ops);
+        int ret = fill_op_ctx_table(env, oh, opLen, ctx, io_start, args_start, ioBytes, tiling_ops, dispatch_types);
         if (ret != 0) return ret;
 
         const size_t copyBytes = static_cast<size_t>(args_start -
@@ -712,6 +721,10 @@ static int launch_kernels_and_finish(GraphContext &env, uint32_t blockDim,
 
 struct PlanData {
     std::vector<triton_dist::OpHandle> opHandles;
+    // Dense dispatch-type ID per op, read from the OpGraph attrs written by
+    // ModelBuilder._register_op. Flows into OpCtx.addr for the kernel's
+    // dispatch_type bisection.
+    std::vector<uint32_t> dispatchTypes;
     std::vector<triton_dist::TileOpIoPlan> tileOpIoByOp;
     // Input-port positions of the active-expert list for each registered
     // expert-up op. Derived from tensor IDs during plan construction so replay
@@ -1281,6 +1294,7 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
                                     const std::string &tilegraph_path,
                                     int kernel_type = 2,
                                     const std::vector<int> &op_kernel_types = {},
+                                    const std::vector<uint32_t> &dispatch_types = {},
                                     const std::string &callback_path = "libprint_callback.so",
                                     uint32_t num_experts = 0, uint32_t skip_steps = 0,
                                     uint32_t expert_lanes = 1,
@@ -1291,6 +1305,24 @@ static PlanData buildLaunchPlanBase(const triton_dist::OpGraph &graph,
 
     plan.opHandles.resize(graph.ops.size());
     bind_op_handles(plan.opHandles, graph, kernel_type, op_kernel_types);
+
+    plan.dispatchTypes.assign(graph.ops.size(), 0);
+    if (!dispatch_types.empty()) {
+        // Explicit per-op dispatch types win: the compiler owns these dense
+        // variant IDs, so the launch plan receives them directly instead of
+        // depending on optional OpGraph attrs (which elide by default).
+        if (dispatch_types.size() != graph.ops.size())
+            throw std::invalid_argument("dispatch_types must cover every op");
+        plan.dispatchTypes = dispatch_types;
+    } else {
+        // Compatibility fallback for statically dumped graphs.
+        for (const auto &op : graph.ops) {
+            if (op.id < 0 || static_cast<size_t>(op.id) >= plan.dispatchTypes.size())
+                throw std::runtime_error("invalid op ID for dispatch type");
+            plan.dispatchTypes[static_cast<size_t>(op.id)] =
+                static_cast<uint32_t>(op.attrs.get<int64_t>("dispatch_type", 0));
+        }
+    }
 
     // TileOpIoPlan per op, straight off the graph.
     plan.tileOpIoByOp.resize(graph.ops.size());
@@ -1397,6 +1429,7 @@ struct PlanTemplate {
     int callbackContext;
     int kernelType;
     std::vector<int> opKernelTypes;
+    std::vector<uint32_t> dispatchTypes;
     uint32_t numExperts, skipSteps, expertLanes;
     std::vector<std::array<uint32_t, 3>> expertGroups;
     std::vector<uint32_t> skipOps;
@@ -1541,7 +1574,7 @@ static void prepare_context(GraphContext &env, PlanData &plan,
     const std::string identity = callback_runtime_identity(env);
     MK_ASSERT(0 == setup_cb_data(env, plan.serializedCbCtx.data(), plan.serializedCbCtx.size()));
     MK_ASSERT(0 == setup_or_update_ctx(env, plan.opHandles.data(), plan.opHandles.size(),
-                                       blockDim, identity, tilingData, true));
+                                       blockDim, identity, tilingData, plan.dispatchTypes, true));
     MK_ASSERT(0 == aclrtRecordEvent(env.uploadEv, env.device->aicStream));
     env.uploadUntracked = false;
 }
@@ -1635,6 +1668,7 @@ public:
                const std::string &tilegraph_path, const std::string &callback_path,
                int kernel_type, const std::vector<std::string> &tiling_data,
                const std::vector<int> &op_kernel_types,
+               const std::vector<uint32_t> &dispatch_types,
                py::tuple owners, const std::string &callback_identity,
                uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
                const std::vector<std::array<uint32_t, 3>> &expert_groups,
@@ -1672,6 +1706,7 @@ public:
                 const auto &p = *cached_plan;
                 if (p.graphIdentity != graphIdentity || p.tileIdentity != tileIdentity ||
                     p.callbackContext != context || p.kernelType != kernelType || p.opKernelTypes != op_kernel_types ||
+                    p.dispatchTypes != dispatch_types ||
                     p.numExperts != num_experts || p.skipSteps != skip_steps || p.expertLanes != expert_lanes ||
                     p.expertGroups != expert_groups || p.skipOps != skip_pre_dispatch_ops)
                     throw std::invalid_argument("cached launch plan construction conditions differ");
@@ -1681,11 +1716,12 @@ public:
                 planCacheHit = true;
             } else {
                 state->plan = buildLaunchPlanBase(
-                    graph, tilegraph_path, kernelType, op_kernel_types, callbackPath,
+                    graph, tilegraph_path, kernelType, op_kernel_types, dispatch_types, callbackPath,
                     num_experts, skip_steps, expert_lanes, expert_groups, skip_pre_dispatch_ops, context);
                 planTemplate = std::make_shared<PlanTemplate>(PlanTemplate{
                     state->plan, graphIdentity, tileIdentity, context, kernelType, op_kernel_types,
-                    num_experts, skip_steps, expert_lanes, expert_groups, skip_pre_dispatch_ops});
+                    dispatch_types, num_experts, skip_steps, expert_lanes, expert_groups,
+                    skip_pre_dispatch_ops});
                 auto unbound = graph;
                 for (auto &tensor : unbound.tensors) tensor.desc.externalAddr = nullptr;
                 rebind_plan(planTemplate->plan, unbound, context == 2);
@@ -2032,7 +2068,7 @@ PYBIND11_MODULE(megakernel_driver, m) {
              py::arg("device_id"), py::arg("block_dim"), py::arg("aicpu_block_dim"),
              py::arg("object_path"), py::arg("graph_path"), py::arg("tilegraph_path"),
              py::arg("callback_path"), py::arg("kernel_type"), py::arg("tiling_data"),
-             py::arg("op_kernel_types"), py::arg("owners"),
+             py::arg("op_kernel_types"), py::arg("dispatch_types"), py::arg("owners"),
              py::arg("callback_identity"), py::arg("num_experts") = 0,
              py::arg("skip_steps") = 0, py::arg("moe_experts_per_tile") = 1,
              py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
@@ -2064,7 +2100,7 @@ PYBIND11_MODULE(megakernel_driver, m) {
         std::string err;
         if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err))
             throw std::runtime_error("load_opgraph failed: " + err);
-        auto plan = buildLaunchPlanBase(graph, tilegraph_path, kernel_type, {},
+        auto plan = buildLaunchPlanBase(graph, tilegraph_path, kernel_type, {}, {},
             callback_path, num_experts, skip_steps, expert_lanes, expert_groups, skip_ops, callback_context);
         py::dict out;
         out["op_count"] = graph.ops.size();

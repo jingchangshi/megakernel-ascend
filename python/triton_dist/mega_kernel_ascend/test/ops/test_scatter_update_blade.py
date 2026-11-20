@@ -29,7 +29,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         "BLOCK_M=8, BLOCK_N=128, DATA_DTYPE=tl.bfloat16, "
         "INDEX_DTYPE=tl.int32)"
     ) in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
     assert resolved.inner_block == {"BLOCK_M": 8, "BLOCK_N": 128}
     assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
     assert resolved.tilecnt == TILECNT

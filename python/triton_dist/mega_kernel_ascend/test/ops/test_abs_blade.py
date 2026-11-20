@@ -37,8 +37,8 @@ def main():
         builder.make_abs(input, output)
     _, op_src = compile_exported(builder)
     assert "abs_compute(ios, args, tileid, tilecnt" in op_src
-    assert "if op_id == 0:" in builder._dsl_src
-    assert "if op_id == 1:" in builder._dsl_src
+    assert "if dispatch_type == 0:" in builder._dsl_src
+    assert "if dispatch_type == 1:" in builder._dsl_src
     builder.run(device_id=device_id)
     for input, output in zip(inputs, outputs):
         torch.testing.assert_close(output, torch.abs(input), atol=0, rtol=0)

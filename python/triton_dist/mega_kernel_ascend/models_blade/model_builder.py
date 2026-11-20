@@ -252,6 +252,35 @@ _OP_KERNEL_TYPE = {
 }
 
 
+class _DispatchTypeRegistry:
+    """Dense sequential IDs keyed by codegen body hash.
+
+    The hash marks variant uniqueness (kernel + constexpr + codegen
+    template). The sequential ID is what goes into opCtx.addr and what
+    the kernel bisects on. Adding instances of the same variant keeps
+    the same ID; changing constexpr or the codegen template yields a
+    different body hash, a new ID, and a new dispatch branch.
+    """
+
+    def __init__(self):
+        import hashlib
+        self._hash = hashlib.md5
+        self._body_to_id: Dict[str, int] = {}
+        self._id_to_body: Dict[int, str] = {}
+
+    def assign(self, codegen_body: str) -> int:
+        h = self._hash(codegen_body.encode()).hexdigest()[:16]
+        if h not in self._body_to_id:
+            tid = len(self._body_to_id)
+            self._body_to_id[h] = tid
+            self._id_to_body[tid] = codegen_body
+        return self._body_to_id[h]
+
+    def branches(self) -> Dict[int, str]:
+        """(type_id, body) pairs — input for dispatch codegen and cache."""
+        return dict(self._id_to_body)
+
+
 class ModelBuilder:
     """Registers ops via make_*; compile() builds op_id -> compute dispatch.
 
@@ -289,6 +318,7 @@ class ModelBuilder:
         self._runtime_tensor_ids = None
         self._runtime_bound_addrs = {}
         self._session_closed = False
+        self._dispatch_type_registry = _DispatchTypeRegistry()
         # Sticky when native cleanup cannot confirm completion.
         # External graph storage must then remain owned until the process is
         # restarted; freeing it could leave the device with dangling inputs.
@@ -350,10 +380,6 @@ class ModelBuilder:
         self._all_gather_peer_keys: Set[int] = set()
         # Symmetric comm workspaces: same no-ordering story as peer_mem.
         self._comm_workspace_ranges: List[Tuple[Any, int, int]] = []
-        # Dispatch-id compaction (compile-time, re-runnable): op ids
-        # relabelled so codegen-identical ops are contiguous. Signature/plan
-        # iteration keeps registration order through _op_original_order.
-        self._op_original_order: Optional[List[int]] = None
         self._inactive_experts_enabled: bool = False
         self._inactive_expert_groups: List[Tuple[int, int, int]] = []
 
@@ -604,12 +630,26 @@ class ModelBuilder:
             extra_params=node_extra_params,
         )
         op_id = len(self._graph._nodes) - 1
+        # Assign the dense dispatch-type ID from the codegen body: ops
+        # sharing (kernel, constexpr, template) share one branch; adding
+        # instances keeps the same ID set (cache hit on the dispatch
+        # source) while changing any constexpr yields a new body hash
+        # (new ID, new branch, cache miss).
+        codegen_body = registry.get_codegen(op_type)(
+            OpTask(op_id=op_id, op_type=op_type, io_tensors=io_tensors,
+                   extra_params=node_extra_params,
+                   inner_block=resolved.inner_block)).strip()
+        dispatch_type = self._dispatch_type_registry.assign(codegen_body)
+        # Flow the dispatch type into the graph node's attrs so the
+        # OpGraph → driver → opCtx.addr chain carries it to the kernel.
+        self._graph._nodes[op_id].extra_params["dispatch_type"] = dispatch_type
         self._op_table[op_id] = OpTask(
             op_id=op_id,
             op_type=op_type,
             io_tensors=io_tensors,
             extra_params=node_extra_params,
             inner_block=resolved.inner_block,
+            dispatch_type=dispatch_type,
         )
         self._tiling[op_id] = resolved
         self._tiling_specs[op_id] = tiling_spec
@@ -624,11 +664,6 @@ class ModelBuilder:
         self._tiling_decisions[op_id] = decision
         self._op_types[op_id] = op_type
         self._op_occurrences[op_type] = occurrence + 1
-        if self._op_original_order is not None:
-            # Registration after a compacting compile(): extend the
-            # registration-order view so signature/plan iteration stays
-            # complete (ids were permuted, sorted() is no longer that order).
-            self._op_original_order.append(op_id)
         if selection_record is not None and selection_record.origin == "plan":
             self._plan_consumed.add(locator)
         self._tiling_frozen = True
@@ -5605,63 +5640,13 @@ class ModelBuilder:
                                            unmodelled=self._tile_edge_skipped))
 
     def _registration_ordered_ids(self) -> List[int]:
-        """Op ids in original registration order, independent of compaction."""
-        if self._op_original_order is not None:
-            return self._op_original_order
+        """Op ids in registration order (compaction removed: ids never relabel)."""
         return sorted(self._tiling)
-
-    def _compact_dispatch_ids(self) -> None:
-        """Relabel op ids so codegen-identical ops occupy contiguous ranges.
-
-        op_id is the Graph._nodes index and node edges are object references,
-        so reordering the list only relabels ids. The pass
-        is re-runnable: already-contiguous tables return early, and ops
-        registered after a compacting compile() are folded in by composing
-        permutations.
-        """
-        # SkipInactiveCtx addresses down as up + skipSteps. Its registered
-        # chains must keep capture order and adjacent stage IDs; grouping ops
-        # by generated body would break both the ABI and storage's DAG proof.
-        if self._inactive_experts_enabled and self._inactive_expert_groups:
-            return
-        if len(self._graph._nodes) < 2:
-            return
-        bodies: Dict[str, List[int]] = {}
-        for op_id in sorted(self._op_table):
-            task = self._op_table[op_id]
-            body = registry.get_codegen(task.op_type)(task).strip()
-            bodies.setdefault(body, []).append(op_id)
-        ordered = sorted(bodies.values(), key=lambda ids: ids[0])
-        if all(ids == list(range(ids[0], ids[0] + len(ids))) for ids in ordered):
-            return  # already contiguous: nothing to relabel
-        permutation = [op_id for ids in ordered for op_id in ids]
-        old_to_new = {old: new for new, old in enumerate(permutation)}
-        self._graph._nodes = [self._graph._nodes[old] for old in permutation]
-        # Snapshot-then-rebuild: writing new keys in place could clobber old
-        # keys that have not been moved yet (new ids alias old ids).
-        for mapping in (self._op_table, self._tiling, self._tiling_specs,
-                        self._tiling_decisions, self._op_types):
-            old_items = list(mapping.items())
-            mapping.clear()
-            for old_id, value in old_items:
-                mapping[old_to_new[old_id]] = value
-        for new_id, task in self._op_table.items():
-            task.op_id = new_id
-        if self._op_original_order is None:
-            # First compaction: ids were still registration order.
-            self._op_original_order = [old_to_new[old] for old in range(len(permutation))]
-        else:
-            # Re-compaction after post-compile registrations: compose through
-            # the existing registration-order view.
-            self._op_original_order = [old_to_new[cid] for cid in self._op_original_order]
-        _LOGGER.info("compacted dispatch ids: %d ops -> %d distinct branches",
-                     len(permutation), len(ordered))
 
     def export_ops(self, manifest, *, options=None):
         """
         Resolve op_tables, and write a CMake export manifest for them"""
         from .exports import write_manifest
-        self._compact_dispatch_ids()
         self._finalize_plan()
         return write_manifest(self._op_table, manifest, options=options)
 
@@ -5672,10 +5657,6 @@ class ModelBuilder:
         do ``src = builder.compile()`` and assert on the dispatch table.
         """
         self._require_mutable_runtime()
-        # Plan terminal checks come first: a mismatched or partly unused plan
-        # must not produce a binary (design section 7). Compaction precedes
-        # them: it relabels ids, and every id consumer below runs after it.
-        self._compact_dispatch_ids()
         self._finalize_plan()
         export_dir = export_dir or os.environ.get("TRITON_ASCEND_EXPORT_DIR")
         exported_calls = {}
@@ -5894,8 +5875,13 @@ class ModelBuilder:
         files = (os.path.realpath(object_path), callback.identity, callback.context)
         op_kernel_types = [self._compiled_op_kernel_types.get(i, _OP_KERNEL_TYPE.get(task.op_type, self._blade_kernel_type))
                            for i, task in sorted(self._op_table.items())]
+        # Dense dispatch IDs are assigned at compile time; treat them as part
+        # of the launch plan instead of optional graph attrs.
+        dispatch_types = [task.dispatch_type
+                          for _, task in sorted(self._op_table.items())]
         runtime_signature = (self._session_structure(), device_id, block_dim, aicpu_block_dim,
-                             self._blade_kernel_type, tuple(op_kernel_types), files, tuple(tensor_metadata),
+                             self._blade_kernel_type, tuple(op_kernel_types), tuple(dispatch_types),
+                             files, tuple(tensor_metadata),
                              num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
         if self._runtime_session is not None and runtime_signature != self._runtime_signature:
             raise RuntimeError("prepared session graph/device/kernel/callback changed; rebuild the builder")
@@ -5923,7 +5909,8 @@ class ModelBuilder:
             if inactive_expert_groups:
                 from .inactive_experts import skip_pre_dispatch_ops
                 skip_ops = skip_pre_dispatch_ops(self._tilegraph(), inactive_expert_groups)
-            launch_key = (self._blade_kernel_type, tuple(op_kernel_types), callback.identity, callback.context,
+            launch_key = (self._blade_kernel_type, tuple(op_kernel_types), tuple(dispatch_types),
+                          callback.identity, callback.context,
                           num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups, tuple(skip_ops))
             cached_plan = None
             plan_cache_key = None
@@ -5938,7 +5925,7 @@ class ModelBuilder:
                     object_path=object_path, graph_path=graph_path, tilegraph_path=tile_path,
                     callback_path=callback, tiling_data=self._pack_tiling_data(),
                     kernel_type=self._blade_kernel_type, op_kernel_types=op_kernel_types,
-                    owners=owners,
+                    dispatch_types=dispatch_types, owners=owners,
                     num_experts=num_experts, skip_steps=skip_steps,
                     moe_experts_per_tile=moe_experts_per_tile,
                     inactive_expert_groups=inactive_expert_groups, skip_pre_dispatch_ops=skip_ops,

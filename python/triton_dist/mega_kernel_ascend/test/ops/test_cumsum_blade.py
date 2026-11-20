@@ -23,7 +23,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert "cumsum_compute(ios, args, tileid, tilecnt" in op_src
     assert "DTYPE=tl.int32" in op_src
     assert "DTYPE=tl.int64" in op_src
-    assert "if op_id == 1:" in src
+    assert "if dispatch_type == 1:" in src
 
     for resolved in builder.tiling_table().values():
         assert resolved.inner_block == {

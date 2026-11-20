@@ -160,7 +160,7 @@ class MegaKernelLauncher:
     def build(self, device_id, block_dim, aicpu_block_dim,
                 object_path, graph_path, callback_path, kernel_type=2,
                 tilegraph_path="", tiling_data=(), op_kernel_types=(),
-                owners=(), num_experts=0, skip_steps=0,
+                dispatch_types=(), owners=(), num_experts=0, skip_steps=0,
                 moe_experts_per_tile=1, inactive_expert_groups=(), skip_pre_dispatch_ops=(),
                 cached_plan=None):
         callback = resolve_callback(callback_path)
@@ -170,7 +170,7 @@ class MegaKernelLauncher:
             session.build(device_id, block_dim, aicpu_block_dim,
                           object_path, graph_path, tilegraph_path,
                           callback.path, kernel_type, tiling_data,
-                          list(op_kernel_types), tuple(owners), callback.identity,
+                          list(op_kernel_types), list(dispatch_types), tuple(owners), callback.identity,
                           num_experts, skip_steps, moe_experts_per_tile,
                           list(inactive_expert_groups), list(skip_pre_dispatch_ops), cached_plan)
             return session

@@ -59,7 +59,7 @@ def main():
 
     _, op_src = compile_exported(builder)
     print("compile: success")
-    assert "if op_id == 0:" in builder._dsl_src
+    assert "if dispatch_type == 0:" in builder._dsl_src
     check_codegen(builder, builder._dsl_src, op_src=op_src)
     print(builder._dsl_src)
 
