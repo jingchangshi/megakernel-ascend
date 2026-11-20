@@ -83,7 +83,7 @@ def _worker(rank, world_size):
     if rank == 0:
         dist.barrier()
 
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
     assert (
         "all_gather_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M=32, BLOCK_N=256, WORLD_SIZE={world_size}, "

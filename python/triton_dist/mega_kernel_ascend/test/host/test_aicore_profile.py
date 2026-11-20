@@ -109,7 +109,7 @@ class AicoreProfileTest(unittest.TestCase):
                                    get_compute=lambda _: fake_compute)
         scope = {'registry': registry, 'OpTask': object}
         exec(compile(tree, str(GENERATOR), 'exec'), scope)
-        task = SimpleNamespace(op_type='fake', op_id=0, cache_refresh_ranges=[])
+        task = SimpleNamespace(op_type='fake', op_id=0, cache_refresh_ranges=[], dispatch_type=0)
         for enabled in ('', '0', 'off', 'ON', 'true', '1'):
             with self.subTest(enabled=enabled), patch.dict('os.environ', {'ENABLE_PROFILE_AICORE': enabled}):
                 source = scope['make_mega_kernel_src']({0: task})
@@ -139,7 +139,7 @@ class AicoreProfileTest(unittest.TestCase):
                      if not (isinstance(node, ast.ImportFrom) and node.level)]
         scope = {'registry': SimpleNamespace(), 'OpTask': object}
         exec(compile(tree, str(GENERATOR), 'exec'), scope)
-        task = SimpleNamespace(op_type='fake', op_id=0, cache_refresh_ranges=[])
+        task = SimpleNamespace(op_type='fake', op_id=0, cache_refresh_ranges=[], dispatch_type=0)
         for mode in ('aic', 'aiv', 'mix'):
             call = SimpleNamespace(function=SimpleNamespace(symbol='exported_op', mode=mode),
                                    bind_sub_block=False)
@@ -152,7 +152,7 @@ class AicoreProfileTest(unittest.TestCase):
                                   if isinstance(node, ast.FunctionDef) and node.name == 'kernel')
                     source = ast.get_source_segment(source, worker)
                     compute = source.index('dl.ascend.extern_call_prebuilt_ta(')
-                    completion = source.rindex('mix_task_sync()') if mode == 'mix' else source.index('tl.debug_barrier()')
+                    completion = source.index('tl.debug_barrier()', compute)
                     notify = source.index('al.set_cond(last_cond + 1)')
                     self.assertLess(compute, completion)
                     self.assertLess(completion, notify)
@@ -166,7 +166,8 @@ class AicoreProfileTest(unittest.TestCase):
                         self.assertLess(completion, end)
                         self.assertLess(end, notify)
                     if mode == 'mix':
-                        self.assertEqual(source.count('mix_task_sync()'), 2)
+                        self.assertEqual(source.count('mix_task_sync()'), 1)
+                        self.assertLess(source.rindex('mix_task_sync()'), compute)
                     else:
                         self.assertNotIn('mix_task_sync()', source)
 

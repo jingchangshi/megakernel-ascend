@@ -30,7 +30,7 @@ def check_codegen(src: str, *, op_src=None) -> None:
         "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
         "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=1)"
     ) in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
 
 def main():

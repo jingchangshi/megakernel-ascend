@@ -118,7 +118,7 @@ def check_codegen(src: str, *, op_src=None) -> None:
     if op_src is None:
         op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "if (op_id >= 0) & (op_id < 2):" in src
+    assert "dispatch_type == 0:" in src
     assert op_src.count("matmul_compute(") == 1
 
 

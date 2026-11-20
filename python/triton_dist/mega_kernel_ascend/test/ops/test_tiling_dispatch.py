@@ -88,7 +88,7 @@ def test_launcher_forwards_tilegraph_and_packed_args():
                  moe_experts_per_tile=2, inactive_expert_groups=((0, 1, 2),),
                  skip_pre_dispatch_ops=(1, 2), cached_plan=cached_plan)
         assert captured == [(
-            0, 24, 1, "kernel.o", "op.bin", "tile.bin", str(callback), 2, payload, [],
+            0, 24, 1, "kernel.o", "op.bin", "tile.bin", str(callback), 2, payload, [], [],
             owners, identity, 8, 1, 2, [(0, 1, 2)], [1, 2], cached_plan,
         )]
         assert result is session
