@@ -4,12 +4,16 @@
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
 from ...kernels.moe_init_routing_v3 import moe_init_routing_v3_compute
+from ..tiling.ops.moe_init_routing_v3 import routing_layout
 
 
 def codegen_moe_init_routing_v3(task: OpTask) -> str:
+    width = task.inner_block["BLOCK_H"]
+    x, ids = task.io_tensors[0][:2]
+    window, buckets, blocks = routing_layout(int(x.shape[0]), int(x.shape[1]), int(ids.shape[1]), width)
     return (
         "moe_init_routing_v3_compute(ios, args, tileid, tilecnt, "
-        f"BLOCK_H={task.inner_block['BLOCK_H']!r})"
+        f"BLOCK_H={width!r}, ROUTE_WINDOW={window}, SOURCE_BUCKETS={buckets}, BLOCKS_PER_TILE={blocks})"
     )
 
 
