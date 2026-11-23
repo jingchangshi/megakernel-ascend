@@ -28,6 +28,9 @@ MODULE = "triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade"
 # case: (dtype, tiling mode); avoid a full shape/dtype/mode Cartesian product.
 CASES = {
     "gating_single": ("float16", "baseline"),
+    "gating_glm_top8": ("float32", "baseline"),
+    "gating_missing": ("float32", "baseline"),
+    "gating_wide_k": ("float32", "prune"),
     "gating_round_all": ("float32", "baseline"),
     "gating_round_selected": ("float32", "baseline"),
     "gating_groups": ("float32", "baseline"),
@@ -68,6 +71,9 @@ def make_case(case, dtype, step=0):
     rand = lambda shape: (torch.randn(shape, generator=g) * 0.25).to(dtype)
     t, e, k, groups, kg, mode, norm, renorm, out_mode = {
         "gating_single": (3, 17, 3, 1, 1, 0, 1, 0, "selected"),
+        "gating_glm_top8": (8, 256, 8, 1, 1, 0, 1, 0, "none"),
+        "gating_missing": (3, 8, 4, 2, 1, 0, 1, 0, "selected"),
+        "gating_wide_k": (3, 384, 33, 3, 2, 1, 1, 0, "selected"),
         "gating_round_all": (2, 6, 3, 1, 1, 0, 1, 0, "all"),
         "gating_round_selected": (2, 6, 3, 1, 1, 0, 1, 0, "selected"),
         "gating_groups": (2, 36, 4, 4, 2, 0, 0, 1, "all"),
@@ -132,6 +138,17 @@ def make_case(case, dtype, step=0):
         bias = None
         x.copy_(torch.tensor([[3.007, -3.007, 1.003, -1.003, 0.501, -0.501],
                               [-3.007, 3.007, -1.003, 1.003, -0.501, 0.501]]).roll(step, dims=-1))
+    if case == "gating_glm_top8":
+        round_bf16_io = True
+        x[0].zero_()
+        bias[::16] = 2.0  # Tie across octets at the eighth winner.
+    if case == "gating_missing":
+        # The selected group has zero, two tied, or four valid experts.
+        x.fill_(float("nan"))
+        start = (step % 2) * 4
+        x[1, start:start + 4:2] = 0
+        x[2].zero_()
+        bias.zero_()
     activation_input = x.bfloat16().float() if round_bf16_io else x.float()
     # Ranking and normalization use FP32 scores, independently computed from
     # the FP64 oracle for the sqrt-softplus modes.
@@ -140,7 +157,7 @@ def make_case(case, dtype, step=0):
     if kg == groups:
         mask = torch.ones_like(choice, dtype=torch.bool)
     else:
-        grouped = choice.reshape(t, groups, e // groups)
+        grouped = choice.masked_fill(choice.isnan(), -torch.inf).reshape(t, groups, e // groups)
         ordered = grouped.sort(dim=-1, descending=True, stable=True).values
         group_scores = ordered[..., : mode + 1].sum(-1)
         group_ids = group_scores.argsort(dim=-1, descending=True, stable=True)[:, :kg]
@@ -149,8 +166,12 @@ def make_case(case, dtype, step=0):
             .scatter_(1, group_ids, True)
             .repeat_interleave(e // groups, dim=1)
         )
-    indices = choice.masked_fill(~mask, -torch.inf).argsort(dim=-1, descending=True, stable=True)[:, :k]
-    selected = scores.gather(-1, indices)
+    indices = torch.full((t, k), -1, dtype=torch.int64)
+    for row in range(t):
+        candidates = (mask[row] & ~choice[row].isnan()).nonzero().flatten()
+        winners = candidates[choice[row, candidates].argsort(descending=True, stable=True)[:k]]
+        indices[row, :winners.numel()] = winners
+    selected = torch.where(indices >= 0, scores.gather(-1, indices.clamp_min(0)), 0.0)
     weighted = selected / (selected.sum(-1, keepdim=True) + 1e-20) if norm or renorm else selected
     weights = weighted * 2.5
     if round_bf16_io:

@@ -1,13 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Tiling plugin for MoE finalize routing (row-window over tokens)."""
+"""Token-row and hidden-column tiling for MoE finalize routing."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from ..hardware import fits_hardware
 from ..types import (
     ResourceEstimate,
     RuntimeTiling,
+    TileFootprint,
     TilingContract,
     PackedLayout,
     TilingProblem,
@@ -16,6 +18,7 @@ from ..types import (
     cdiv,
 )
 from ._base import RowTilingSpec
+from ._selection import fixed_inner_candidates, fixed_selection
 
 
 def moe_finalize_routing_contract() -> TilingContract:
@@ -35,7 +38,7 @@ def moe_finalize_routing_contract() -> TilingContract:
         ),
         # Values compiled into the kernel's inner row/column loops.
         inner_block_fields=frozenset({"BLOCK_M", "BLOCK_H"}),
-        # Runtime number of complete rows covered by one dispatched tile.
+        # Rows per window; its hidden columns can be distributed across tiles.
         tile_geometry_fields=frozenset({"TILE_ROWS"}),
     )
 
@@ -50,6 +53,15 @@ def _semantic(problem: TilingProblem) -> dict:
         "scales_null": int(attrs.get("scales_null", 0)),
         "round_routed": int(attrs.get("round_routed_before_skip", 0)),
     }
+
+
+def _column_tiles(hidden, tile_rows, inner_block):
+    width = inner_block["BLOCK_H"]
+    if inner_block["BLOCK_M"] != 1 or width not in (1024, 2048):
+        return 1
+    if tile_rows != 1 or hidden % 32 or hidden <= width:
+        raise ValueError("column tiling requires a supported width and TILE_ROWS=1")
+    return cdiv(hidden, width)
 
 
 @dataclass(frozen=True)
@@ -86,7 +98,37 @@ class MoeFinalizeRoutingSpec(RowTilingSpec):
             return int(problem.inputs[5].shape[1])
         if not sem["bias_null"]:
             return int(problem.inputs[6].shape[1])
-        return max(1, int(problem.inputs[1].shape[0]) // tokens)
+        return max(1, int(problem.inputs[1].shape[0]) // tokens) if tokens else 0
+
+    def _inner_block(self, problem, request):
+        tokens, hidden = self._shape(problem)
+        width = request.get("BLOCK_H")
+        workers = max(1, problem.intended_block_dim)
+        if (hidden % 32 == 0 and request.get("TILE_ROWS") in (None, 1)
+                and request.get("BLOCK_M") in (None, 1)
+                and tokens > 0 and (tokens < workers or request.get("BLOCK_M") == 1 or width in (1024, 2048))):
+            # Split a wide row if token parallelism alone leaves AIVs idle.
+            if width is None:
+                target = cdiv(hidden, max(1, workers // tokens))
+                width = min(2048, max(1024, 1 << (target - 1).bit_length()))
+            if width in (1024, 2048) and width < hidden:
+                block = {"BLOCK_M": 1, "BLOCK_H": width}
+                if problem.hardware is None or fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:
+                    return block
+        return self.fixed_inner_block
+
+    def baseline(self, problem, request):
+        block = self._inner_block(problem, request)
+        geometry = {"TILE_ROWS": 1} if block["BLOCK_M"] == 1 else self._default_geometry(problem)
+        return fixed_selection(request, self.contract, block, geometry)
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(request, self.contract, self._inner_block(problem, request))
+
+    def _geometry_candidates(self, problem, inner_block):
+        if inner_block["BLOCK_M"] == 1:
+            return ({"TILE_ROWS": 1},)
+        return super()._geometry_candidates(problem, inner_block)
 
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
@@ -98,6 +140,7 @@ class MoeFinalizeRoutingSpec(RowTilingSpec):
         if tile_rows <= 0:
             raise ValueError(f"TILE_ROWS must be positive, got {tile_rows}")
         sem = _semantic(problem)
+        columns = _column_tiles(hidden, tile_rows, selection.inner_block)
         return RuntimeTiling(
             args={
                 "M": tokens,
@@ -110,61 +153,51 @@ class MoeFinalizeRoutingSpec(RowTilingSpec):
                 "SCALES_NULL": sem["scales_null"],
                 "ROUND_ROUTED": sem["round_routed"],
             },
-            tilecnt=cdiv(tokens, tile_rows),
+            tilecnt=max(1, cdiv(tokens, tile_rows) * columns),
         )
 
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        args = resolved.runtime.args
+        if args["M"] == 0:
+            empty = (0,) * len(tensor.shape)
+            return TileFootprint(empty, empty)
+        rows = args["TILE_ROWS"]
+        column_tiles = _column_tiles(args["H"], rows, resolved.inner_block)
+        row_tile, stripe = divmod(tile_id, column_tiles)
+        row = row_tile * rows
+        rows = min(rows, args["M"] - row)
+        width = args["H"] if column_tiles == 1 else resolved.inner_block["BLOCK_H"]
+        col = stripe * width
+        width = min(width, args["H"] - col)
+        if role == "output" or (index == 2 and not args["SKIP1_NULL"]) or (index == 3 and not args["SKIP2_NULL"]):
+            return TileFootprint((row, col), (rows, width))
+        if index == 0 or (index == 4 and not args["BIAS_NULL"]):
+            # Permuted source and expert-bias rows are runtime data.
+            return TileFootprint((0, col), (int(tensor.shape[0]), width))
+        if (index == 5 and not args["SCALES_NULL"]) or (index == 6 and not args["BIAS_NULL"]):
+            return TileFootprint((row, 0), (rows, args["K"]))
+        return TileFootprint.whole(tensor)
+
     def estimate_resources(self, problem, inner_block):
-        """Estimate resident FP32 accumulator, routed/bias loads, metadata, state."""
-        rows = int(inner_block["BLOCK_M"])
-        cols = int(inner_block["BLOCK_H"])
-        depth = int(self.buffer_depths["ub"])
-        cells = rows * cols
-        fp32_accumulator = cells * 4
-        routed_loads = cells * 2 * 2  # expanded (+bias) resident per block
-        cell_metadata = cells * (8 + 1)
-        row_state = rows * (4 + 8 + 1)  # per-row scale/src/expert scalars
+        """Budget a single row stripe, including routed inputs and FP32 temporaries."""
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=(fp32_accumulator + routed_loads + cell_metadata) * depth
-                     + row_state,
-            aiv_parallelism_limit=(
-                problem.hardware.aiv_count if problem.hardware else None),
+            ub_bytes=64 * inner_block["BLOCK_H"] + 128,
+            aiv_parallelism_limit=problem.hardware.aiv_count if problem.hardware else None,
         )
 
     def estimate_work(
         self, problem: TilingProblem, selection: TilingSelection,
         runtime: RuntimeTiling,
     ) -> WorkEstimate:
-        """Estimate executed work using the kernel's BLOCK_M/BLOCK_H loops.
-
-        The compute kernel walks ``TILE_ROWS``-wide row windows, each window in
-        ``BLOCK_M`` row chunks, and every (row, col) slice in ``BLOCK_H``
-        column chunks (the full expert accumulation runs per chunk).  A tail
-        row window and a tail H block still execute their full
-        BLOCK_M x BLOCK_H lanes (masked), so executed work must round each
-        tile's row span up to ``BLOCK_M`` and the column width up to
-        ``BLOCK_H`` before summing the tiles that actually run.
-        """
-        del runtime
+        """Count scalar rows and column lanes executed by each dispatch tile."""
         tokens, hidden = self._shape(problem)
-        tile_rows = int(selection.tile_geometry["TILE_ROWS"])
-        block_m = int(selection.inner_block["BLOCK_M"])
-        block_h = int(selection.inner_block["BLOCK_H"])
-
-        full_tasks, tail_rows = divmod(tokens, tile_rows)
-        row_blocks = (
-            full_tasks * cdiv(tile_rows, block_m) + cdiv(tail_rows, block_m)
-        )
-        padded_cols = cdiv(hidden, block_h) * block_h
-        logical = tokens * hidden
-        executed = row_blocks * block_m * padded_cols
-        largest_task_rows = cdiv(min(tokens, tile_rows), block_m) * block_m
-        return WorkEstimate(
-            logical_work=logical,
-            executed_work=executed,
-            tile_volume=largest_task_rows * padded_cols,
-            padding=executed - logical,
-        )
+        width = int(selection.inner_block["BLOCK_H"])
+        padded = cdiv(hidden, width) * width
+        rows = selection.tile_geometry["TILE_ROWS"]
+        columns = _column_tiles(hidden, rows, selection.inner_block)
+        volume = min(tokens, rows) * (width if columns > 1 else padded)
+        return WorkEstimate(tokens * hidden, tokens * padded, volume, tokens * (padded - hidden))
 
 
 MOE_FINALIZE_ROUTING_V2 = MoeFinalizeRoutingSpec()

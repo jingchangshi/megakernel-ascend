@@ -482,6 +482,7 @@ def _compare_run_npu_case(target, args, *, case, mode="", error_path=None, timeo
 
 
 QUANTIZED_CASES = {"reference": (16, 512, 8), "prefill8": (8, 6144, 8), "decode": (1, 6144, 8), "alignment_tail": (9, 256, 4),
+                   "multi_window": (37, 320, 5),
                    "subnormal": (2, 256, 8), "nonfinite": (2, 256, 8),
                    "rounding": (2, 256, 8), "active_prefix": (9, 256, 4)}
 

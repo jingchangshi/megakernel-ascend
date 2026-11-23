@@ -76,103 +76,46 @@ def moe_finalize_routing_v2_compute(
             expert_ptr = tl.load(ioptr + 6).to(tl.pointer_type(tl.int32))
         out_ptr = tl.load(ioptr + 7).to(tl.pointer_type(DTYPE))
 
-        row_start = tileid.to(tl.int64) * TILE_ROWS
-        row_end = tl.minimum(row_start + TILE_ROWS, M)
-        lanes_h = tl.arange(0, BLOCK_H)
-
-        for row_base in tl.range(row_start, row_end, BLOCK_M):
-            rows = row_base + tl.arange(0, BLOCK_M)
-            row_mask = rows < row_end
-            row_offsets = rows[:, None] * H
-
-            for hb in tl.range(0, H, BLOCK_H):
-                hv = hb + lanes_h
-                hmask = (hv < H)[None, :] & row_mask[:, None]
-
-                acc = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
-                # Skips seed the accumulator in the plain path; the round-routed
-                # path adds them after the routed sum has been rounded (GLM).
+        # Row-window tiles cover all columns. Column-split tiles own a BLOCK_H stripe.
+        column_tiles = 1
+        if BLOCK_M == 1 and (BLOCK_H == 1024 or BLOCK_H == 2048):
+            column_tiles = tl.maximum(1, tl.cdiv(H.to(tl.int64), BLOCK_H))
+        tl.device_assert((M == 0) | (tilecnt == tl.cdiv(M.to(tl.int64), TILE_ROWS) * column_tiles),
+                         "moe_finalize_routing_v2: tile count disagrees with row/column geometry")
+        first_row = (tileid // column_tiles).to(tl.int64) * TILE_ROWS
+        first_col = (tileid % column_tiles) * BLOCK_H
+        lanes = tl.arange(0, BLOCK_H)
+        for row in tl.range(first_row, tl.minimum(first_row + TILE_ROWS, M)):
+            for col_start in tl.range(first_col, H, column_tiles * BLOCK_H):
+                cols = col_start + lanes
+                valid_cols = cols < H
+                output_offsets = row * H + cols
+                acc = tl.full((BLOCK_H,), 0, tl.float32)
                 if not ROUND_ROUTED:
                     if not SKIP1_NULL:
-                        acc += tl.load(
-                            skip1_ptr + row_offsets + hv[None, :],
-                            mask=hmask,
-                            other=0.0,
-                        ).to(tl.float32)
+                        acc += tl.load(skip1_ptr + output_offsets, valid_cols, other=0).to(tl.float32)
                     if not SKIP2_NULL:
-                        acc += tl.load(
-                            skip2_ptr + row_offsets + hv[None, :],
-                            mask=hmask,
-                            other=0.0,
-                        ).to(tl.float32)
-
+                        acc += tl.load(skip2_ptr + output_offsets, valid_cols, other=0).to(tl.float32)
                 for k in tl.range(0, K):
                     if DROP_PAD_MODE == 0:
-                        # src_to_dst is column-major [K, tokens] (reference
-                        # layout): entry k * tokens + n.
-                        src_offsets = rows + M.to(tl.int64) * k
+                        route_offset = k * M.to(tl.int64) + row
                     else:
-                        # DROP_PAD_MODE == 2: row-major [tokens, K], i.e. the
-                        # flattened output of the routing Permutation pass.
-                        src_offsets = rows * K + k
-                    src_rows = tl.load(
-                        row_idx_ptr + src_offsets, mask=row_mask, other=0
-                    )
-                    valid = row_mask & (src_rows >= 0)
-                    # Clamp dropped/negative row ids to a safe index so the
-                    # 2-D gathered load can use a column-only mask (no
-                    # per-lane discrete mask); any garbage read for dropped
-                    # slots is zeroed through ``valid`` below. The numerical
-                    # result is identical: dropped slots contribute nothing.
-                    safe_rows = tl.maximum(src_rows, 0)
+                        route_offset = row * K + k
+                    source = tl.load(row_idx_ptr + route_offset)
+                    src_offsets = tl.maximum(source, 0).to(tl.int64) * H + cols
+                    routed = tl.load(expanded_ptr + src_offsets, valid_cols, other=0).to(tl.float32)
                     if not BIAS_NULL:
-                        expert_rows = tl.load(
-                            expert_ptr + rows * K + k, mask=row_mask, other=0
-                        )
-                        safe_experts = tl.maximum(expert_rows, 0)
-                    if SCALES_NULL:
-                        scale = tl.full((BLOCK_M,), 1.0, dtype=tl.float32)
-                    else:
-                        scale = tl.load(
-                            scales_ptr + rows * K + k, mask=row_mask, other=0.0
-                        ).to(tl.float32)
-
-                    hmask_k = (hv < H)[None, :]
-                    # Row indices arrive as int32; widen before the * H stride
-                    # so large expanded buffers cannot overflow int32.
-                    routed = tl.load(
-                        expanded_ptr + safe_rows[:, None].to(tl.int64) * H + hv[None, :],
-                        mask=hmask_k,
-                        other=0.0,
-                    ).to(tl.float32)
-                    if not BIAS_NULL:
-                        bias_row = tl.load(
-                            bias_ptr + safe_experts[:, None].to(tl.int64) * H + hv[None, :],
-                            mask=hmask_k,
-                            other=0.0,
-                        ).to(tl.float32)
-                        routed = routed + bias_row
-                    acc += scale[:, None] * tl.where(valid[:, None], routed, 0.0)
-
+                        expert = tl.load(expert_ptr + row * K + k)
+                        bias_offsets = tl.maximum(expert, 0).to(tl.int64) * H + cols
+                        routed += tl.load(bias_ptr + bias_offsets, valid_cols, other=0).to(tl.float32)
+                    routed = tl.where(source >= 0, routed, 0.0)
+                    if not SCALES_NULL:
+                        routed *= tl.load(scales_ptr + row * K + k).to(tl.float32)
+                    acc += routed
                 if ROUND_ROUTED:
-                    # Reference order: round routed sum to output dtype, scale by
-                    # MOE_SCALE, round again, then add the skips and round once
-                    # more.
-                    acc = acc.to(DTYPE).to(tl.float32)
-                    acc = acc * MOE_SCALE
-                    acc = acc.to(DTYPE).to(tl.float32)
+                    acc = (acc.to(DTYPE).to(tl.float32) * MOE_SCALE).to(DTYPE).to(tl.float32)
                     if not SKIP1_NULL:
-                        acc += tl.load(
-                            skip1_ptr + row_offsets + hv[None, :],
-                            mask=hmask,
-                            other=0.0,
-                        ).to(tl.float32)
+                        acc += tl.load(skip1_ptr + output_offsets, valid_cols, other=0).to(tl.float32)
                     if not SKIP2_NULL:
-                        acc += tl.load(
-                            skip2_ptr + row_offsets + hv[None, :],
-                            mask=hmask,
-                            other=0.0,
-                        ).to(tl.float32)
-                out = acc.to(DTYPE)
-
-                tl.store(out_ptr + row_offsets + hv[None, :], out, mask=hmask)
+                        acc += tl.load(skip2_ptr + output_offsets, valid_cols, other=0).to(tl.float32)
+                tl.store(out_ptr + output_offsets, acc.to(DTYPE), valid_cols)

@@ -157,15 +157,19 @@ class MoEGatingTopKSpec(BoundedPrimitiveSpec):
         return self.dims(problem)["T"]
 
     def _ub_bytes(self, problem, inner):
-        # Conservative sum of the existing preparation and selection budgets.
-        return inner["BLOCK_E"] * 192 + inner["BLOCK_K"] * 192 + inner["BLOCK_G"] * 128 + 5120
+        # Row-resident scores, indices and ping-pong pairs for the stable merge.
+        experts = int(problem.inputs[0].shape[1])
+        row_width = 1 << (experts - 1).bit_length()
+        return row_width * 64 + inner["BLOCK_E"] * 24 + inner["BLOCK_K"] * 64 + inner["BLOCK_G"] * 64 + 8192
 
     def _work(self, problem, selection, runtime):
         d, i = self.dims(problem), selection.inner_block
         p = problem.semantic_attrs
-        passes = 4 + p["k"] + 1 + p["has_bias"]
-        logical = d["T"] * d["E"] * passes
-        executed = d["T"] * p["group_count"] * p["group_stride"] * passes
+        # Count useful versus padded lanes in the row, workspace and winners.
+        row_width = 1 << (d["E"] - 1).bit_length()
+        copies = 1 + int(p["has_bias"])
+        logical = d["T"] * (d["E"] * (1 + copies) + p["k"])
+        executed = d["T"] * (row_width + copies * p["group_count"] * p["group_stride"] + i["BLOCK_K"])
         if p["out_mode"] == 1:
             logical += d["T"] * d["E"]
             executed += cdiv(d["T"] * d["E"], i["BLOCK_E"]) * i["BLOCK_E"]
