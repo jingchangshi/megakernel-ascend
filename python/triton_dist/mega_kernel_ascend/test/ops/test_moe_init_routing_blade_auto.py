@@ -426,18 +426,26 @@ class QuantizedRoutingTests(unittest.TestCase):
 
     def test_tiling_full_input_dependencies_and_complete_output_coverage(self):
         p, spec = _quantized_problem(), MOE_INIT_ROUTING_V3
-        selection = spec.baseline(p, TilingRequest())
+        selection = spec.baseline(p, TilingRequest(inner_block={"BLOCK_H": 256}))
         runtime = spec.resolve(p, selection)
         assert runtime.args["K"] == 8 and runtime.args["T"] * runtime.args["K"] == 64
         resolved = NS(runtime=runtime)
-        covered = []
         for tile in range(runtime.tilecnt):
             footprint = spec.tile_footprint(resolved, tile, p.outputs[0], role="output")
             assert footprint.sizes == tuple(p.outputs[0].shape)
-            rows = (64 + runtime.tilecnt - 1) // runtime.tilecnt
-            covered.extend(range(tile * rows, min((tile + 1) * rows, 64)))
             assert spec.tile_footprint(resolved, tile, p.inputs[0]).sizes == tuple(p.inputs[0].shape)
-        assert covered == list(range(64))
+
+    def test_scale_lines_belong_to_one_route_tile(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.moe_init_routing_v3 import routing_layout
+        for t, h, k, width in ((8, 6144, 8, 2048), (37, 320, 5, 256), (17, 1152, 7, 256)):
+            window, buckets, blocks = routing_layout(t, h, k, width)
+            owners = {}
+            for dst in range(t * k):
+                source = (dst * 7) % t
+                for scale in range(h // 32):
+                    owner = dst // window, source % buckets, scale // (width * blocks // 32)
+                    line = (dst * (h // 32) + scale) // 32
+                    assert owners.setdefault(line, owner) == owner
 
     def test_quantized_output_contract_rejects_float_output_and_short_workspace(self):
         p = _quantized_problem()
@@ -489,10 +497,8 @@ class QuantizedRoutingTests(unittest.TestCase):
 
         source = Path(__file__).resolve().parents[2] / "kernels/moe_init_routing_v3.py"
         tree = ast.parse(source.read_text())
-        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_routing_quantized")
-        loop = next(n for n in ast.walk(function) if isinstance(n, ast.For) and n.target.id == "start")
-        begin = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign) and n.targets[0].id == "exponent")
-        end = next(i for i, n in enumerate(loop.body) if isinstance(n, ast.Assign) and n.targets[0].id == "quantized")
+        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_quantize_block")
+        function.decorator_list = []
 
         class Value(torch.Tensor):
             def to(self, dtype, *, bitcast=False):
@@ -507,28 +513,31 @@ class QuantizedRoutingTests(unittest.TestCase):
                                         3*2**-18, -3*2**-19, -3*2**-18]).bfloat16()
         values[224:256] = torch.tensor([1], dtype=torch.int16).bitwise_left_shift(7).view(torch.bfloat16)[0]
         values[96], values[128], values[160] = float("inf"), -float("inf"), float("nan")
-        tl = NS(uint16=torch.uint16, int32=torch.int32, bfloat16=torch.bfloat16,
+        tl = NS(uint16=torch.uint16, int16=torch.int16, int32=torch.int32, bfloat16=torch.bfloat16,
                 float32=torch.float32, float8e4nv=torch.float8_e4m3fn,
                 where=torch.where, reshape=torch.reshape, abs=torch.abs,
                 max=lambda x, axis: x.max(dim=axis).values,
                 # Model the clamp using maxnum/minnum semantics.
                 maximum=lambda x, y: torch.fmax(x, torch.as_tensor(y, dtype=x.dtype)),
                 minimum=lambda x, y: torch.fmin(x, torch.as_tensor(y, dtype=x.dtype)))
-        namespace = dict(tl=tl, values=values.as_subclass(Value), BLOCK_H=256)
+        tl.constexpr = int
+        tl.uint8 = torch.uint8
+        namespace = dict(tl=tl)
         for node in tree.body:
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
                 if isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "constexpr":
                     namespace[node.targets[0].id] = ast.literal_eval(node.value.args[0])
-        exec(compile(ast.Module(body=loop.body[begin:end + 1], type_ignores=[]), str(source), "exec"), namespace)
-        out = namespace["quantized"].float().reshape(8, 32)
-        assert bool((namespace["scale_byte"][3:6] == 255).all())
-        payload = namespace["quantized"].view(torch.uint8).reshape(8, 32)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        quantized, scales = namespace["_quantize_block"](values.as_subclass(Value), 256)
+        out = quantized.float().reshape(8, 32)
+        assert bool((scales[3:6] == 255).all())
+        payload = quantized.view(torch.uint8).reshape(8, 32)
         assert bool((payload[3:6] == 0).all())  # +0, not NaN or negative zero.
         assert bool((out[:2] == 0).all())
-        assert bool((namespace["scale_byte"][:2] == 0).all())
+        assert bool((scales[:2] == 0).all())
         torch.testing.assert_close(out[6, :7], torch.tensor([256., 0., 0., 2**-9, 2**-8, -2**-9, -2**-8]), atol=0, rtol=0)
         # scale=0 alone must NOT zero a block with a nonzero exponent.
-        assert int(namespace["scale_byte"][7]) == 0
+        assert int(scales[7]) == 0
         assert bool((out[7] == 2).all())
         assert bool((out[2] == 256).all())
         assert bool(torch.isfinite(out[:3]).all())
@@ -548,7 +557,8 @@ class QuantizedRoutingTests(unittest.TestCase):
         assert task.op_type == "moe_init_routing_v3"
         from triton_dist.mega_kernel_ascend.models_blade.model_builder import _OP_KERNEL_TYPE
         assert _OP_KERNEL_TYPE[task.op_type] == 1
-        assert dict(b.tiling_table()[op].inner_block) == {"BLOCK_H": 256}
+        assert dict(b.tiling_table()[op].inner_block) == {"BLOCK_H": 2048}
+        assert b.tiling_table()[op].tilecnt == 24
         assert "quantized" not in task.extra_params
         assert "moe_init_routing_v3_compute(" in b._code_generator.generate_code(b._op_table)
         assert b.tiling_table()[op].runtime.args["T"] == 8
