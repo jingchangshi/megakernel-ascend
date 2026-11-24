@@ -35,7 +35,11 @@ import torch
 # (active_count == 1 edge); n65_top_k1 pins BLOCK_SORT=128 below the
 # 256-expert space (expert 255 still sorts above every pad);
 # n65_single_k1 runs BLOCK_SORT=128 with pad lanes leaking nowhere into
-# the histogram/active list.
+# the histogram/active list. The largest case stays at BLOCK_SORT=4096
+# (n2050_k2 / n3072_k6) because on the 950 the tl.sort lowering overflows
+# UB above 4096 elements (507035, "VEC to access UB is out of bounds",
+# reproduced with a standalone kernel), so N > 4096 shapes cannot run on
+# this backend even though the tiling envelope would accept them.
 CASES = {
     "n64_k8": (64, "random", 8),
     "n64_expert10_k8": (64, "expert10", 8),
