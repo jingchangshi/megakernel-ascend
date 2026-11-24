@@ -176,8 +176,8 @@ The table lists the current operator entry points. `prof.py` is a shared helper 
 | `moe-dispatch-udma.py` | UDMA MoE Dispatch | Full-recipe timing; per-iteration maximum across ranks; MoE parameter sweep |
 | `qkv-all2all-udma.py` | UDMA QKV All-to-All | `QKV_BENCH_S` / `QKV_BENCH_H` |
 | `qkv-all2all.py` | MTE QKV All-to-All | `QKV_BENCH_S` / `QKV_BENCH_H` |
-| `reverse-a2a-norm-matmul-2.py` | Fused Reverse A2A, RMSNorm, and MatMul using UDMA | Dual-input variant; `FUSED_RUN_BENCH=1` enables the shape sweep |
-| `reverse-a2a-norm-matmul.py` | Fused Reverse A2A, RMSNorm, and MatMul using UDMA | Single-input variant; `FUSED_RUN_BENCH=1` enables the shape sweep |
+| `reverse-a2a-norm-matmul-2.py` | Fused Reverse A2A, RMSNorm, and MatMul using UDMA | Dual-input variant; |
+| `reverse-a2a-norm-matmul.py` | Fused Reverse A2A, RMSNorm, and MatMul using UDMA | Single-input variant; |
 | `reverse-all2all-udma.py` | UDMA Reverse All-to-All | 45 × 11 shape combinations before sampling |
 | `reverse-all2all.py` | MTE Reverse All-to-All | Built-in sequence-length/head-count sweep |
 | `sp_ulysses_o_all2all_gemm.py` | Ulysses output All2All fused with GEMM | BF16/FP16 via `--dtype`; `ULYSSES_BENCH_S` / `ULYSSES_BENCH_H` |

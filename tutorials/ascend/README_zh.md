@@ -172,14 +172,11 @@ torchrun --standalone --nproc_per_node=2 \
 
 | 环境变量 | 默认值 | 作用 |
 | --- | ---: | --- |
-| `FUSED_RUN_BENCH` | 未设置 | 设为 `1` 时遍历脚本内置的全部 case，而不是单个 case |
 | `FUSED_S` | `128` | 单 case 的每 rank 序列长度 |
 | `FUSED_H` | `4` | 单 case 的每 rank hidden groups 数 |
 | `FUSED_D` | `128` | 单 case 的特征维度 |
-| `FUSED_N` | `128` | 输出维度（仅单输入版本；双输入版本固定 `N = D`） |
 | `FUSED_EPS` | `1e-6` | RMSNorm 的 epsilon |
 | `FUSED_ASH_SIZE_MB` | `1024` | 每 rank 的 shmem 堆大小，单位 MB（须为 2 的倍数） |
-| `FUSED_COMM_BLOCK_S` | `1024` | S 维度的通信分块大小 |
 
 ### AllToAllV-GMM
 

@@ -173,14 +173,11 @@ torchrun --standalone --nproc_per_node=2 \
 
 | Environment variable | Default | Description |
 | --- | ---: | --- |
-| `FUSED_RUN_BENCH` | unset | Set to `1` to sweep all built-in cases instead of the single case |
 | `FUSED_S` | `128` | Sequence length per rank for the single case |
 | `FUSED_H` | `4` | Hidden groups per rank for the single case |
 | `FUSED_D` | `128` | Feature dimension for the single case |
-| `FUSED_N` | `128` | Output dimension (single-input variant only; dual-input variant uses `N = D`) |
 | `FUSED_EPS` | `1e-6` | RMSNorm epsilon |
 | `FUSED_ASH_SIZE_MB` | `1024` | shmem heap size per rank, MB (positive multiple of 2) |
-| `FUSED_COMM_BLOCK_S` | `1024` | Communication block size along S |
 
 ### AllToAllV-GMM
 
