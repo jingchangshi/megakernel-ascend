@@ -12,8 +12,9 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 
 
 # Non-square weights expose accidental [K,N] validation in the wrapper.
-M, K, N = 2, 256, 512
-BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 128, 128, 64
+# Use more than one compiled M block so the runtime M loop is exercised.
+M, K, N = 18, 256, 512
+BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 16, 128, 512
 TILE_N = 128
 
 

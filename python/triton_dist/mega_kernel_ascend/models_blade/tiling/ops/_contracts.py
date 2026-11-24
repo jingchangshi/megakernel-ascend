@@ -28,7 +28,8 @@ def matmul_contract(*, n_only: bool = False) -> TilingContract:
         # L0/L1 inner blocks baked into the generated compute call.
         inner_block_fields=frozenset(
             {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"}),
-        # LM-head dispatch derives TILE_M=M and only selects the N window.
+        # LM-head dispatch derives TILE_M=M and only selects the N window;
+        # the compiled inner M block may be smaller than the runtime M.
         tile_geometry_fields=(
             frozenset({"TILE_N"}) if n_only
             else frozenset({"TILE_M", "TILE_N"})
