@@ -36,7 +36,9 @@ def moe_sort_expertidx_and_token_count_compute(
         expert_idx_ptr = tl.load(pointers + 0).to(tl.pointer_type(tl.int32))
         meta_ptr = tl.load(pointers + 1).to(tl.pointer_type(tl.int32))
         sorted_row_ptr = tl.load(pointers + 2).to(tl.pointer_type(tl.int32))
-        tokens_count_ptr = tl.load(pointers + 3).to(tl.pointer_type(tl.int64))
+        # expertTokensCount is int64[BLOCK_E]; it is addressed as int32
+        # throughout so no int64 value ever enters the vector path.
+        tokens_count_i32 = tl.load(pointers + 3).to(tl.pointer_type(tl.int32))
         active_experts_ptr = tl.load(pointers + 4).to(tl.pointer_type(tl.int32))
 
         rows = tl.arange(0, BLOCK_SORT)
@@ -78,8 +80,13 @@ def moe_sort_expertidx_and_token_count_compute(
         tl.store(meta_ptr + rows, sorted_expert, mask=lane_mask)
         tl.store(meta_ptr + align_n + rows, sorted_row, mask=lane_mask)
 
-        # Consume the forward map before another independent sort. No
-        # sorted_row value needs to survive the inverse sort's scratch.
+        # Invert the permutation with a second sort: ``dst`` is the K-major
+        # slot of the source row that landed at ``rows``, so ranking
+        # (BLOCK_SORT - 1 - dst) descending recovers, slot by slot, the
+        # source row. A masked scatter store would skip this sort, but on
+        # the 950 it runs off the end of its UB buffer (507035) at
+        # BLOCK_SORT 128 and 4096 -- only 512 survived -- so keep the sort,
+        # which is exact at every size.
         token_num = N // TOP_K
         token = sorted_row // TOP_K
         dst = (sorted_row - token * TOP_K) * token_num + token
@@ -89,41 +96,70 @@ def moe_sort_expertidx_and_token_count_compute(
         inv_sorted = al.sort(inv_key, dim=-1, descending=True)
         tl.store(sorted_row_ptr + rows, inv_sorted % BLOCK_SORT, mask=lane_mask)
 
-        # Count original routes independently of the sorted/decode path.
-        # Reload after the inverse sort rather than keeping input vectors
-        # live across it; explicitly exclude padding from the histogram.
-        count_experts = tl.load(expert_idx_ptr + rows, mask=lane_mask, other=EXPERT_END)
+        # Count routes per expert with a native histogram over the sorted
+        # ids, replacing the old 256-iteration per-expert sweep. Feed it
+        # 512-lane chunks: the same 950 miscompiles that break the scatter
+        # store and tl.cumsum have only been cleared up to that width.
+        # Padding decodes to EXPERT_END, one past the last bin, so park it
+        # in bin 0 and subtract the pad total afterwards.
         expert_lanes = tl.arange(0, BLOCK_E)
-        running = tl.full((1,), dispatch_zero, tl.float32)
-        e_vec = tl.full((1,), dispatch_zero, tl.int32)
-        active_count = tl.full((1,), dispatch_zero, tl.int32)
-        # Experts are visited in ascending order. Append each live expert
-        # to its rank with a vector one-hot, avoiding dynamic scatter and
-        # a final sort with metadata vectors live across its scratch use.
-        active_ids = tl.full((BLOCK_E,), dispatch_zero, tl.int32)
-        for _ in tl.range(0, BLOCK_E):
-            diff = count_experts - (EXPERT_START + e_vec)
-            hit = tl.where(
-                lane_mask, tl.maximum(1 - tl.maximum(diff, -diff), 0), dispatch_zero
-            )
-            hit2d = tl.reshape(hit.to(tl.float32), (BLOCK_SORT // 64, 64))
-            cnt = tl.sum(
-                tl.reshape(tl.sum(hit2d, axis=1),
-                           (1, BLOCK_SORT // 64)), axis=1)
-            running += cnt
-            # Keep the original per-expert int64 publication path. The
-            # vector accumulator/store rewrite regressed on the GLM run;
-            # its device-side failure mechanism has not been established.
-            tl.store(tokens_count_ptr + e_vec, running.to(tl.int64))
-            live = tl.minimum(tl.cast(cnt, tl.int32), 1)
-            ind = tl.maximum(
-                1
-                - tl.maximum(expert_lanes - active_count, active_count - expert_lanes),
-                0,
-            )
-            active_ids += live * e_vec * ind
-            active_count += live
-            e_vec += 1
+        _CHUNK: tl.constexpr = 512 if BLOCK_SORT >= 512 else BLOCK_SORT
+        _NCHUNK: tl.constexpr = BLOCK_SORT // _CHUNK
+        count = tl.full((BLOCK_E,), dispatch_zero, tl.int32)
+        for _c in tl.static_range(0, _NCHUNK):
+            _r = _c * _CHUNK + tl.arange(0, _CHUNK)
+            _ex = tl.gather(sorted_expert, _r, 0)
+            _bins = tl.where(_ex < EXPERT_END, _ex - EXPERT_START,
+                             dispatch_zero)
+            count = count + tl.histogram(_bins, BLOCK_E)
+        count = count - tl.where(expert_lanes == 0, BLOCK_SORT - N,
+                                 dispatch_zero)
+
+        # tl.cumsum is unusable here: its lowering runs past the end of
+        # its UB buffer on the 950 (507035, "VEC to access UB is out of
+        # bounds"), in both the 1D and the reshaped 2D form. Scan with a
+        # Hillis-Steele pass instead: step s adds the partial sum shifted
+        # by 2**s, so log2(BLOCK_E) gather-and-add steps cover the whole
+        # vector. Every value is an exact integer well inside the fp32
+        # mantissa (count and the running total are both bounded by N).
+        tl.static_assert(BLOCK_E == 256)
+        lanes_gs = tl.arange(0, BLOCK_E)
+        cumulative = count
+        for _s in tl.static_range(0, 8):
+            _step = 1 << _s
+            _sh = tl.gather(cumulative, tl.maximum(lanes_gs - _step, 0), 0)
+            cumulative = cumulative + tl.where(lanes_gs >= _step, _sh,
+                                               dispatch_zero)
+
+        # Publish int64 counts as two int32 halves. All totals are
+        # non-negative and below 2^31, so the high word is zero. This
+        # keeps int64 out of the vector path entirely; the zero word is
+        # derived from dispatch_zero because constant zero tensors get
+        # hoisted to megakernel entry and clobbered by native ops.
+        tl.store(tokens_count_i32 + 2 * expert_lanes, cumulative)
+        tl.store(tokens_count_i32 + 2 * expert_lanes + 1,
+                 tl.full((BLOCK_E,), dispatch_zero, tl.int32))
+
+        # Compact the live experts by sorting their lane ids instead of
+        # ranking them with a scan and scattering: a data-dependent
+        # scatter store is another 950 UB hazard (the very same 507035),
+        # and the sort keeps lanes ascending, which is the required
+        # published order. Keys of BLOCK_E sort after every real id and
+        # decode to zero, so unused lanes read as zero like the previous
+        # one-hot accumulation.
+        live = tl.minimum(tl.maximum(count, 0), 1)
+        # The active total is a plain sum now. Keep the same float32
+        # two-level reduction shape the rest of this kernel uses: 1D
+        # reductions return garbage on the 950.
+        active_count = tl.sum(
+            tl.reshape(tl.sum(tl.reshape(live.to(tl.float32), (BLOCK_E // 64, 64)),
+                              axis=1), (1, BLOCK_E // 64)), axis=1).to(tl.int32)
+        act_key = tl.where(live > 0, expert_lanes, BLOCK_E)
+        act_sorted = al.sort(act_key, dim=-1, descending=False)
+        act_ids = tl.where(act_sorted < BLOCK_E, act_sorted, dispatch_zero)
+        # The published ids are local expert indices (id - EXPERT_START),
+        # as in the AscendC loop.
+        tl.store(active_experts_ptr + 1 + expert_lanes, act_ids)
         tl.store(active_experts_ptr + tl.arange(0, 1), active_count)
 
         # expertTotalCount = N rides a pure-int one-hot (computed
@@ -140,6 +176,3 @@ def moe_sort_expertidx_and_token_count_compute(
         # Routing v3 always reads this fixed slot, even when fewer than
         # BLOCK_E experts are active. Do not gate it on active_count.
         tl.store(meta_ptr + align_n * 2 + BLOCK_E + tl.arange(0, 1), n1)
-
-        # Publish the already compacted list; unused lanes remain zero.
-        tl.store(active_experts_ptr + 1 + tl.arange(0, BLOCK_E), active_ids)
