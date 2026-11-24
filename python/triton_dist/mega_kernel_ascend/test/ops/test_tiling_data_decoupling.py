@@ -36,6 +36,9 @@ class _Tensor:
         self.shape = tuple(shape)
         self.ndim = len(self.shape)
         self._element_size = element_size
+        self.dtype = (
+            torch.float32 if element_size == 4 else torch.bfloat16
+        )
 
     def numel(self):
         result = 1

@@ -41,3 +41,28 @@ def matmul_contract(*, n_only: bool = False) -> TilingContract:
             "BLOCK_K": "BLOCK_SIZE_K",
         },
     )
+
+
+def mxfp8_matmul_contract() -> TilingContract:
+    """Create the MXFP8 two-level K tiling contract.
+
+    ``L1_BLOCK_SIZE_K`` is the GM-to-L1 resident K window, while
+    ``BLOCK_SIZE_K`` remains the L1-to-L0/dot K step.  Both are compile-time
+    values; the packed runtime ABI intentionally stays identical to matmul.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("M", "N", "K", "TILE_M", "TILE_N", "NUM_TILES_N"),
+        ),
+        inner_block_fields=frozenset({
+            "BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K",
+            "L1_BLOCK_SIZE_K",
+        }),
+        tile_geometry_fields=frozenset({"TILE_M", "TILE_N"}),
+        config_aliases={
+            "BLOCK_M": "BLOCK_SIZE_M",
+            "BLOCK_N": "BLOCK_SIZE_N",
+            "BLOCK_K": "BLOCK_SIZE_K",
+            "L1_BLOCK_K": "L1_BLOCK_SIZE_K",
+        },
+    )
