@@ -175,8 +175,8 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=297
 | `moe-dispatch-udma.py` | UDMA MoE Dispatch | 完整计算流程计时；每轮取各 rank 最大耗时；MoE 参数扫描 |
 | `qkv-all2all-udma.py` | UDMA QKV All-to-All | `QKV_BENCH_S` / `QKV_BENCH_H` |
 | `qkv-all2all.py` | MTE QKV All-to-All | `QKV_BENCH_S` / `QKV_BENCH_H` |
-| `reverse-a2a-norm-matmul-2.py` | 基于 UDMA 的 Reverse A2A、RMSNorm 与 MatMul 融合算子 | 双输入版本；`FUSED_RUN_BENCH=1` 开启 shape 扫描 |
-| `reverse-a2a-norm-matmul.py` | 基于 UDMA 的 Reverse A2A、RMSNorm 与 MatMul 融合算子 | 单输入版本；`FUSED_RUN_BENCH=1` 开启 shape 扫描 |
+| `reverse-a2a-norm-matmul-2.py` | 基于 UDMA 的 Reverse A2A、RMSNorm 与 MatMul 融合算子 | 双输入版本；|
+| `reverse-a2a-norm-matmul.py` | 基于 UDMA 的 Reverse A2A、RMSNorm 与 MatMul 融合算子 | 单输入版本；|
 | `reverse-all2all-udma.py` | UDMA Reverse All-to-All | 抽样前有 45 × 11 组 shape 组合 |
 | `reverse-all2all.py` | MTE Reverse All-to-All | 内置序列长度和头数扫描 |
 | `sp_ulysses_o_all2all_gemm.py` | Ulysses 输出 All2All 与 GEMM 融合算子 | BF16/FP16（`--dtype`）；`ULYSSES_BENCH_S` / `ULYSSES_BENCH_H` |

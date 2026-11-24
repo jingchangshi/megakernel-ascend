@@ -8,6 +8,9 @@ this script re-uses its kernel and golden functions and only adds event timing:
     ASCEND_RT_VISIBLE_DEVICES=0,1 \
     torchrun --standalone --nproc_per_node=2 \
       python/triton_dist/test/ascend/reverse-a2a-norm-matmul-2.py
+Other environment variables:
+    FUSED_EPS: epsilon for RMSNorm, default 1e-6
+    FUSED_ASH_SIZE_MB: shared memory size for each rank, default 1024 MB
 """
 
 import os
@@ -25,6 +28,7 @@ from prof import (
     run_options,
     select_cases,
     verify_enabled,
+    perf_enabled,
 )
 from utils import init_aclshmem
 
@@ -40,20 +44,19 @@ def run_single_case(
     D,
     eps,
     ash_size_mb,
-    comm_block_s,
-    buffer_num,
+    dtype,
 ):
     """Run one S/H/D case with N equal to D. Returns True on accuracy pass."""
     local_rank = int(os.environ["LOCAL_RANK"])
     N = D
-    comm_block_d = max(D, triton.next_power_of_2(D))
     peer_mem = None
     signal_mem = None
     try:
+        comm_block_s, consumer_block_s, comm_block_d = tut._select_matmul_blocks(S, D, N)
         S_total = S * rank_size
         peer_mem_elems = 2 * max(rank_size - 1, 1) * S * H * D
         peer_mem = ash.aclshmem_create_tensor(
-            [peer_mem_elems], dtype=torch.bfloat16, device_id=local_rank
+            [peer_mem_elems], dtype=dtype, device_id=local_rank
         )
         num_blocks_s = triton.cdiv(S, comm_block_s)
         signal_elements = num_blocks_s * rank_size * tut.SIG_STRIDE
@@ -62,14 +65,12 @@ def run_single_case(
         )
 
         torch.manual_seed(2026)
-        norm_weight = torch.randn([D], dtype=torch.bfloat16, device=device)
-        linear_weight = torch.randn([N, 2 * D], dtype=torch.bfloat16, device=device)
+        norm_weight = torch.randn([D], dtype=dtype, device=device)
+        linear_weight = torch.randn([N, 2 * D], dtype=dtype, device=device)
         torch.manual_seed(42 + rank)
-        tensor_1 = torch.randn([S_total, H, D], dtype=torch.bfloat16, device=device)
-        tensor_2 = torch.randn([S_total, H, D], dtype=torch.bfloat16, device=device)
-        recv_1 = torch.empty([S, H * rank_size, D], dtype=torch.bfloat16, device=device)
-        recv_2 = torch.empty_like(recv_1)
-        output = torch.empty([S, H * rank_size, N], dtype=torch.bfloat16, device=device)
+        tensor_1 = torch.randn([S_total, H, D], dtype=dtype, device=device)
+        tensor_2 = torch.randn([S_total, H, D], dtype=dtype, device=device)
+        output = torch.empty([S, H * rank_size, N], dtype=dtype, device=device)
 
         def golden_launch(return_received=True):
             send_1 = torch.cat(
@@ -102,16 +103,14 @@ def run_single_case(
                 norm_weight,
                 linear_weight,
                 output,
-                recv_1,
-                recv_2,
                 peer_mem,
                 signal_mem,
                 rank,
                 rank_size,
                 eps=eps,
-                buffer_num=buffer_num,
                 comm_block_s=comm_block_s,
                 comm_block_d=comm_block_d,
+                consumer_block_s=consumer_block_s
             )
 
         @prof(label="reverse_a2a_norm_matmul_2")
@@ -127,7 +126,8 @@ def run_single_case(
 
         golden, golden_recv_1, golden_recv_2 = run_golden()
         run_kernel()
-        prof_report(run_golden, run_kernel, context=f"S={S} H={H} D={D} N={N}")
+        if perf_enabled():
+            prof_report(run_golden, run_kernel, context=f"S={S} H={H} D={D} N={N} dtype={dtype}")
 
         if not verify_enabled():
             return True
@@ -183,6 +183,7 @@ def run_single_case(
 
 
 def main():
+    dtype = torch.bfloat16
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl")
@@ -191,25 +192,13 @@ def main():
     device = torch.device(f"npu:{local_rank}")
 
     # Same knobs and defaults as the tutorial.
-    bench_mode = "FUSED_RUN_BENCH" in os.environ
     eps = float(os.environ.get("FUSED_EPS", "1e-6"))
     ash_size_mb = int(os.environ.get("FUSED_ASH_SIZE_MB", str(tut.DEFAULT_ASH_SIZE_MB)))
-    comm_block_s = int(os.environ.get("FUSED_COMM_BLOCK_S", "1024"))
-    buffer_num = 2
-    if bench_mode:
-        cases = [
-            (S, tut.HIDDEN_GROUPS, D)
-            for S in tut.SEQUENCE_LENGTHS
-            for D in tut.FEATURE_DIMS
-        ]
-    else:
-        cases = [
-            (
-                int(os.environ.get("FUSED_S", "128")),
-                int(os.environ.get("FUSED_H", "4")),
-                int(os.environ.get("FUSED_D", "128")),
-            )
-        ]
+    cases = [
+        (S, tut.HIDDEN_GROUPS, D)
+        for S in tut.SEQUENCE_LENGTHS
+        for D in tut.FEATURE_DIMS
+    ]
 
     dist.barrier()
     init_aclshmem(rank, rank_size, ash_size_mb * 1024 * 1024, ash.OpEngineType.UDMA)
@@ -221,7 +210,7 @@ def main():
             N = D
             if rank == 0 and len(cases) > 1:
                 print(
-                    f"CASE {case_id + 1}/{len(cases)}: S={S} H={H} D={D} N={N}",
+                    f"CASE {case_id + 1}/{len(cases)}: S={S} H={H} D={D} N={N} dtype={dtype}",
                     flush=True,
                 )
             case_passed = run_single_case(
@@ -233,8 +222,7 @@ def main():
                 D,
                 eps,
                 ash_size_mb,
-                comm_block_s,
-                buffer_num,
+                dtype
             )
             if not case_passed:
                 failed_cases.append((S, H, D, N))
