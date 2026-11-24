@@ -8,11 +8,17 @@ from ...kernels.matmul_mxfp8 import matmul_mxfp8_compute, matmul_mxfp8_colmajor_
 
 def codegen_matmul_mxfp8(task: OpTask) -> str:
     """Emit the FP32 variant for physical Cube-NZ weight storage."""
+    use_two_level_k = (
+        task.inner_block["L1_BLOCK_SIZE_K"]
+        > task.inner_block["BLOCK_SIZE_K"]
+    )
     return f"""
 matmul_mxfp8_compute(ios, args, tileid, tilecnt,
                      BLOCK_SIZE_M={task.inner_block["BLOCK_SIZE_M"]},
                      BLOCK_SIZE_N={task.inner_block["BLOCK_SIZE_N"]},
                      BLOCK_SIZE_K={task.inner_block["BLOCK_SIZE_K"]},
+                     L1_BLOCK_SIZE_K={task.inner_block["L1_BLOCK_SIZE_K"]},
+                     USE_TWO_LEVEL_K={use_two_level_k},
                      WEIGHT_NK=False,
                      WEIGHT_NZ=True,
                      OUTPUT_BF16=False)
@@ -21,11 +27,17 @@ matmul_mxfp8_compute(ios, args, tileid, tilecnt,
 
 def codegen_matmul_mxfp8_colmajor(task: OpTask) -> str:
     """Emit the BF16 variant for contiguous model weight ``[N,K]``."""
+    use_two_level_k = (
+        task.inner_block["L1_BLOCK_SIZE_K"]
+        > task.inner_block["BLOCK_SIZE_K"]
+    )
     return f"""
 matmul_mxfp8_colmajor_compute(ios, args, tileid, tilecnt,
                      BLOCK_SIZE_M={task.inner_block["BLOCK_SIZE_M"]},
                      BLOCK_SIZE_N={task.inner_block["BLOCK_SIZE_N"]},
                      BLOCK_SIZE_K={task.inner_block["BLOCK_SIZE_K"]},
+                     L1_BLOCK_SIZE_K={task.inner_block["L1_BLOCK_SIZE_K"]},
+                     USE_TWO_LEVEL_K={use_two_level_k},
                      OUTPUT_BF16=True)
 """
 
