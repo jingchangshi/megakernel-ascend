@@ -148,7 +148,7 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
     """Tile complete head outputs over token and head windows."""
 
     key = "matmul_rope.token_heads"
-    policy_version = "v5"
+    policy_version = "v9"
     contract = MATMUL_ROPE_V1
     engine = "aic"
     buffer_depths = MappingProxyType({
@@ -159,8 +159,8 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
     )
     fixed_inner_block = MappingProxyType({
         "BLOCK_SIZE_M": 16,
-        # Match the Ascend-C Cube base width; N tails remain masked.
-        "BLOCK_SIZE_N": 128,
+        # Use a wider Cube block for the 512-column GLM5.2 projection.
+        "BLOCK_SIZE_N": 256,
         "BLOCK_SIZE_K": 64,
         "BLOCK_ROPE": 64,
     })
@@ -177,15 +177,15 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
 
         The ordering follows ordinary matmul's geometry search: start with
         progressively larger M windows, then try wider second-dimension
-        windows.  As with ``matmul.py``, candidates are not clipped to the
-        logical shape: an oversized final tile is legal and its masked tail is
-        accounted for by ``estimate_work``.  Keeping those values distinct
-        is important for analytical selection on small shapes.  Explicit caller
+        windows. M candidates are capped at the smallest block-aligned
+        range covering M; larger windows add inner-loop iterations without
+        reducing the token tile count. Head widths remain independent so the
+        selector can trade dispatch count for parallelism. Explicit caller
         pins are overlaid later by ``merge_geometry`` and therefore remain
         fully supported, including the non-block-aligned tail values used by
         the numerical tests.
         """
-        del inner_block
+        block_m = int(inner_block["BLOCK_SIZE_M"])
         m, heads, _, _, _ = _shapes(problem)
         shape_m = max(m, 1)
         shape_heads = max(heads, 1)
@@ -195,8 +195,9 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
             if item not in seen and len(candidates) < 8:
                 candidates.append(item)
                 seen.add(item)
+        max_tile_m = max(block_m, cdiv(shape_m, block_m) * block_m)
         return (
-            {"TILE_M": tile_m, "TILE_HEADS": tile_heads}
+            {"TILE_M": min(tile_m, max_tile_m), "TILE_HEADS": tile_heads}
             for tile_m, tile_heads in candidates
         )
 
@@ -245,7 +246,7 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
         rope_width = block_rope
         # CastX and RoPE run sequentially. CastX holds FP32 input and BF16
         # output blocks; the GM workspace does not occupy UB in its entirety.
-        ub = max(bm * bk * (4 + 2), bm * rope_width * (4 * 4 + 2))
+        ub = max(bm * 256 * (4 + 2), bm * rope_width * (4 * 4 + 2))
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=ub * self.buffer_depths["ub"],
