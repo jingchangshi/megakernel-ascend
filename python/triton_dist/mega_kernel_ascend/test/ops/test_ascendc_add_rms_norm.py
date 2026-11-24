@@ -117,6 +117,10 @@ def compare_td(device_id):
             td, native = outputs(), outputs()
             td_id = builder.make_add_rms_norm(*inputs, *td, rms_eps=1e-6, TILE_ROWS=64)
             expected_block_m = min(32, 1 << (rows - 1).bit_length())
+            # The N=6144 prefill shapes with at most 16 rows use the
+            # single-row inner block selected by the TD/AscendC tiling rule.
+            if rows <= 16:
+                expected_block_m = 1
             assert builder.tiling_table()[td_id].inner_block == {
                 "BLOCK_M": expected_block_m, "BLOCK_N": 64}
             native_id = builder.make_ascendc_add_rms_norm(*inputs, *native, rms_eps=1e-6)

@@ -31,7 +31,7 @@ class AddRMSNormSpec(RowTilingSpec):
     """Row-reduce scheduling and resident UB model for add_rms_norm."""
 
     key = "add_rms_norm.rows"
-    policy_version = "v4"
+    policy_version = "v5"
     contract = ROW_REDUCE_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -39,9 +39,75 @@ class AddRMSNormSpec(RowTilingSpec):
     _row_tiles = (1, 2, 4, 8, 16)
     _include_default_candidate = True
 
+    def _validate_problem(self, problem):
+        """Validate the exact tensor ABI consumed by the fused kernel."""
+        if len(problem.inputs) != 3 or len(problem.outputs) != 3:
+            raise ValueError(
+                f"{self.key} expects three inputs (x1, x2, gamma) and "
+                f"three outputs (y, x, rstd), got {len(problem.inputs)} "
+                f"inputs and {len(problem.outputs)} outputs")
+
+        x1, x2, gamma = problem.inputs
+        y, x, rstd = problem.outputs
+        if x1.ndim != 2:
+            raise ValueError(
+                f"{self.key} expects rank-2 x1, got {tuple(x1.shape)}")
+        m, n = map(int, x1.shape)
+        if m <= 0 or n <= 0:
+            raise ValueError(
+                f"{self.key} requires positive M and N, got M={m}, N={n}")
+
+        expected_shapes = (
+            ("x2", x2, (m, n)),
+            ("gamma", gamma, (n,)),
+            ("y", y, (m, n)),
+            ("x", x, (m, n)),
+            ("rstd", rstd, (m, 1)),
+        )
+        for name, tensor, expected in expected_shapes:
+            actual = tuple(int(value) for value in tensor.shape)
+            if actual != expected:
+                raise ValueError(
+                    f"{self.key} expects {name} shape {expected}, got {actual}")
+
+        expected_dtypes = (
+            ("x1", x1, "bfloat16"),
+            ("x2", x2, "bfloat16"),
+            ("gamma", gamma, "bfloat16"),
+            ("y", y, "bfloat16"),
+            ("x", x, "bfloat16"),
+            ("rstd", rstd, "float32"),
+        )
+        for name, tensor, expected in expected_dtypes:
+            actual = str(getattr(tensor, "dtype", "")).lower()
+            if actual.rsplit(".", 1)[-1] != expected:
+                raise TypeError(
+                    f"{self.key} expects {name} dtype {expected}, got {actual}")
+            contiguous = getattr(tensor, "is_contiguous", None)
+            if callable(contiguous) and not contiguous():
+                raise ValueError(f"{self.key} requires contiguous {name}")
+
+        tensors = tuple(
+            tensor for tensor in (x1, x2, gamma, y, x, rstd)
+            if not getattr(tensor, "_shape_only", False)
+        )
+        devices = [getattr(tensor, "device", None) for tensor in tensors]
+        known_devices = [device for device in devices if device is not None]
+        if known_devices and (
+            len(known_devices) != len(devices)
+            or any(device != known_devices[0] for device in known_devices[1:])
+        ):
+            raise ValueError(
+                f"{self.key} requires all inputs and outputs on the same "
+                f"device, got {devices}")
+        return m, n
+
     def _inner_block(self, problem):
-        rows, width = self._shape(problem)
-        block = {"BLOCK_M": min(32, 1 << (max(rows, 1) - 1).bit_length()),
+        rows, width = self._validate_problem(problem)
+        block_m = min(32, 1 << (max(rows, 1) - 1).bit_length())
+        if width == 6144 and rows <= 16:
+            block_m = 1
+        block = {"BLOCK_M": block_m,
                  "BLOCK_N": 64 if reduction_mode(rows, width) else 128}
         while problem.hardware is not None and block["BLOCK_M"] > 1 and not fits_hardware(
                 problem.hardware, self.estimate_resources(problem, block))[0]:
@@ -64,6 +130,7 @@ class AddRMSNormSpec(RowTilingSpec):
 
     def estimate_resources(self, problem, inner_block):
         """Estimate resident FP32 intermediates, metadata, and reduction state."""
+        self._validate_problem(problem)
         rows = int(inner_block["BLOCK_M"])
         cols = int(inner_block["BLOCK_N"])
         depth = int(self.buffer_depths["ub"])
@@ -87,7 +154,7 @@ class AddRMSNormSpec(RowTilingSpec):
         )
 
     def estimate_work(self, problem, selection, runtime):
-        m, n = self._shape(problem)
+        m, n = self._validate_problem(problem)
         tile_rows = int(selection.tile_geometry["TILE_ROWS"])
         block_m = int(selection.inner_block["BLOCK_M"])
         chunk = int(selection.inner_block["BLOCK_N"])
@@ -96,11 +163,20 @@ class AddRMSNormSpec(RowTilingSpec):
         executed_rows = full_tiles * cdiv(tile_rows, block_m) * block_m
         if tail_rows:
             executed_rows += cdiv(tail_rows, block_m) * block_m
+        # The kernel traverses N twice: add/reduce/store, then
+        # normalize/gamma/store.  Keep every WorkEstimate field in that same
+        # two-pass unit.  This corrects the absolute model without changing
+        # the relative ordering of the existing geometry candidates.
+        logical = 2 * m * n
+        executed = 2 * executed_rows * padded_n
+        tile_volume = (
+            2 * cdiv(min(m, tile_rows), block_m) * block_m * padded_n
+        )
         return WorkEstimate(
-            logical_work=m * n,
-            executed_work=executed_rows * padded_n,
-            tile_volume=cdiv(min(m, tile_rows), block_m) * block_m * padded_n,
-            padding=executed_rows * padded_n - m * n,
+            logical_work=logical,
+            executed_work=executed,
+            tile_volume=tile_volume,
+            padding=executed - logical,
         )
 
 

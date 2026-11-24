@@ -12,15 +12,16 @@ from ..types import (
     cdiv,
     require_pow2,
 )
-from ._contracts import matmul_contract
+from ._contracts import mxfp8_matmul_contract
+from ._selection import fixed_inner_candidates, fixed_selection
 from .matmul import MatmulMNSpec, _matmul_shapes
 
 
 MXFP8_GROUP_SIZE = 32
 _MXFP8_DATA_DTYPE = "float8_e4m3fn"
 _MXFP8_SCALE_DTYPES = frozenset({"int8", "uint8"})
-MATMUL_MXFP8_MN_NZ_V1 = matmul_contract()
-MATMUL_MXFP8_MN_NK_V1 = matmul_contract()
+MATMUL_MXFP8_MN_NZ_V1 = mxfp8_matmul_contract()
+MATMUL_MXFP8_MN_NK_V1 = mxfp8_matmul_contract()
 
 
 def _dtype_name(tensor) -> str:
@@ -35,12 +36,62 @@ def _require_contiguous(spec_key: str, name: str, tensor) -> None:
         raise ValueError(f"{spec_key} requires contiguous {name}")
 
 
+def _validate_k_hierarchy(
+    spec_key: str, block_k: int, l1_block_k: int
+) -> None:
+    """Validate the unique single/two-level K representation."""
+    require_pow2("BLOCK_SIZE_K", block_k)
+    require_pow2("L1_BLOCK_SIZE_K", l1_block_k)
+    if block_k % 64:
+        raise ValueError(
+            f"{spec_key} requires BLOCK_SIZE_K divisible by 64, "
+            f"got {block_k}")
+    if l1_block_k < block_k:
+        raise ValueError(
+            f"{spec_key} requires L1_BLOCK_SIZE_K >= "
+            f"BLOCK_SIZE_K={block_k}, got {l1_block_k}")
+    if l1_block_k % block_k:
+        raise ValueError(
+            f"{spec_key} requires L1_BLOCK_SIZE_K divisible by "
+            f"BLOCK_SIZE_K={block_k}, got {l1_block_k}")
+
+
+def _round_up(value: int, alignment: int) -> int:
+    return cdiv(value, alignment) * alignment
+
+
 @dataclass(frozen=True)
 class MatmulMxfp8Spec(MatmulMNSpec):
     """MN decomposition for E4M3 matrices with per-32 E8M0 scales."""
 
     scale_group_size: int = MXFP8_GROUP_SIZE
     output_dtype: str = "bfloat16"
+
+    def _inner_block(self, problem):
+        """Use two-level K only when every L1 window is complete."""
+        _, _, k = self._logical_shapes(problem)
+        if k >= 2048 and k % 2048 == 0:
+            return {
+                "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": 512, "L1_BLOCK_SIZE_K": 2048,
+            }
+        return {
+            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 256, "L1_BLOCK_SIZE_K": 256,
+        }
+
+    def baseline(self, problem, request):
+        inner = self._inner_block(problem)
+        return fixed_selection(
+            request, self.contract, inner,
+            self._golden_small_m_geometry(problem, inner) or {
+                "TILE_M": inner["BLOCK_SIZE_M"],
+                "TILE_N": inner["BLOCK_SIZE_N"],
+            })
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(
+            request, self.contract, self._inner_block(problem))
 
     def _logical_shapes(self, problem):
         """Return logical M/N/K from the operator's physical weight ABI."""
@@ -155,26 +206,23 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         block_m = int(selection.inner_block["BLOCK_SIZE_M"])
         block_n = int(selection.inner_block["BLOCK_SIZE_N"])
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
+        l1_block_k = int(selection.inner_block["L1_BLOCK_SIZE_K"])
         tile_m = int(selection.tile_geometry["TILE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
         for name, value in (
             ("BLOCK_SIZE_M", block_m),
             ("BLOCK_SIZE_N", block_n),
-            ("BLOCK_SIZE_K", block_k),
         ):
             require_pow2(name, value)
         if block_m % 16:
             raise ValueError(
                 f"{self.key} requires BLOCK_SIZE_M divisible by 16, "
                 f"got {block_m}")
-        if block_k % 64:
+        _validate_k_hierarchy(self.key, block_k, l1_block_k)
+        if self.weight_layout == "nz" and block_n not in (
+                2 * MXFP8_GROUP_SIZE, 4 * MXFP8_GROUP_SIZE):
             raise ValueError(
-                f"{self.key} requires BLOCK_SIZE_K divisible by 64, "
-                f"got {block_k}")
-        if self.weight_layout == "nz" and block_k != 64:
-            raise ValueError(f"{self.key} AIC NZ path requires BLOCK_SIZE_K=64")
-        if self.weight_layout == "nz" and block_n != MXFP8_GROUP_SIZE:
-            raise ValueError(f"{self.key} AIC NZ path requires BLOCK_SIZE_N=32")
+                f"{self.key} AIC NZ path requires BLOCK_SIZE_N=64 or 128")
         if block_n % MXFP8_GROUP_SIZE:
             raise ValueError(
                 f"{self.key} requires BLOCK_SIZE_N divisible by "
@@ -200,8 +248,42 @@ class MatmulMxfp8Spec(MatmulMNSpec):
             tilecnt=cdiv(m, tile_m) * num_tiles_n,
         )
 
+    def _golden_small_m_geometry(self, problem, inner_block):
+        """Mirror Golden's 16-worker split for latency-bound NZ prefill."""
+        m, n, k = self._logical_shapes(problem)
+        if m > 16:
+            return None
+        block_m = int(inner_block["BLOCK_SIZE_M"])
+        block_n = int(inner_block["BLOCK_SIZE_N"])
+        tuned_tile_n = {
+            (2048, 6144): 256,
+        }.get((n, k))
+        tile_n = (
+            tuned_tile_n
+            if tuned_tile_n is not None
+            else (128 if n // 128 <= 24 else cdiv(n, 16))
+        )
+        return {
+            "TILE_M": block_m,
+            "TILE_N": _round_up(tile_n, block_n),
+        }
+
+    def _default_geometry(self, problem):
+        inner = self._inner_block(problem)
+        geometry = self._golden_small_m_geometry(
+            problem, inner)
+        return geometry or {
+            "TILE_M": inner["BLOCK_SIZE_M"],
+            "TILE_N": inner["BLOCK_SIZE_N"],
+        }
+
     def _geometry_candidates(self, problem, inner_block):
-        """Include the compiled block, then reuse the common MN geometries."""
+        """Use Golden's small-M split; retain generic large-M candidates."""
+        geometry = self._golden_small_m_geometry(problem, inner_block)
+        if geometry is not None:
+            yield geometry
+            yield {**geometry, "TILE_N": geometry["TILE_N"] * 2}
+            return
         yield self._default_geometry(problem)
         yield from super()._geometry_candidates(problem, inner_block)
 
@@ -210,25 +292,27 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         self._validate_problem(problem)
         bm = int(inner_block["BLOCK_SIZE_M"])
         bn = int(inner_block["BLOCK_SIZE_N"])
-        if self.weight_layout == "nz":
-            # Ordinary NZ processes one contiguous 32-column slab at a time.
-            bn = MXFP8_GROUP_SIZE
         bk = int(inner_block["BLOCK_SIZE_K"])
+        l1_bk = int(inner_block["L1_BLOCK_SIZE_K"])
         if bk % self.scale_group_size:
             raise ValueError(
                 f"BLOCK_SIZE_K must be divisible by {self.scale_group_size}, "
                 f"got {bk}")
-        a_bytes = bm * bk
-        b_bytes = bk * bn
-        scale_bytes = (bm + bn) * (bk // self.scale_group_size)
+        l1_a_bytes = bm * l1_bk
+        l1_b_bytes = l1_bk * bn
+        # Scale groups are loaded for each L0 K slice; only one BK slice is
+        # resident even while the FP8 data keeps the wider L1 K window.
+        l1_scale_bytes = (bm + bn) * (bk // self.scale_group_size)
+        l0_a_bytes = bm * bk
+        l0_b_bytes = bk * bn
         return ResourceEstimate(
             engine=self.engine,
-            # Account for unpacked and packed Vector operands before L1 copy.
-            ub_bytes=0 if self.weight_layout == "nz" else 2 * (b_bytes + scale_bytes),
-            l1_bytes=(a_bytes + b_bytes) * self.buffer_depths["l1"]
-            + scale_bytes,
-            l0a_bytes=a_bytes * self.buffer_depths["l0a"],
-            l0b_bytes=b_bytes * self.buffer_depths["l0b"],
+            # The path stays Cube-only; GM loads are materialized in L1.
+            ub_bytes=0,
+            l1_bytes=(l1_a_bytes + l1_b_bytes + l1_scale_bytes)
+            * self.buffer_depths["l1"],
+            l0a_bytes=l0_a_bytes * self.buffer_depths["l0a"],
+            l0b_bytes=l0_b_bytes * self.buffer_depths["l0b"],
             l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
@@ -364,14 +448,66 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         self._validate_problem(problem)
         runtime = super().resolve(problem, selection)
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
-        if block_k % 64:
-            raise ValueError(
-                f"{self.key} requires BLOCK_SIZE_K divisible by 64, "
-                f"got {block_k}")
+        l1_block_k = int(selection.inner_block["L1_BLOCK_SIZE_K"])
+        _validate_k_hierarchy(self.key, block_k, l1_block_k)
         return runtime
 
+    def _inner_block(self, problem):
+        """Keep the verified direct-transB path for contiguous model weights."""
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        del m, n, k
+        return {
+            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 256, "L1_BLOCK_SIZE_K": 256,
+        }
+
+    def baseline(self, problem, request):
+        inner = self._inner_block(problem)
+        return fixed_selection(
+            request, self.contract, inner,
+            self._small_m_geometry(problem, inner) or {
+                "TILE_M": inner["BLOCK_SIZE_M"],
+                "TILE_N": inner["BLOCK_SIZE_N"],
+            })
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(
+            request, self.contract, self._inner_block(problem))
+
+    def _default_geometry(self, problem):
+        inner = self._inner_block(problem)
+        return self._small_m_geometry(problem, inner) or {
+            "TILE_M": inner["BLOCK_SIZE_M"],
+            "TILE_N": inner["BLOCK_SIZE_N"],
+        }
+
+    def _small_m_geometry(self, problem, inner_block):
+        """Keep one real M block and distribute transB loads over N."""
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        if m > 16:
+            return None
+        tuned_tile_n = {
+            (6144, 16384): 512,
+            (24576, 6144): 1024,
+        }.get((n, k))
+        workers = 24 if (n, k) == (6144, 2048) else 32
+        block_m = int(inner_block["BLOCK_SIZE_M"])
+        block_n = int(inner_block["BLOCK_SIZE_N"])
+        return {
+            "TILE_M": block_m,
+            "TILE_N": (
+                tuned_tile_n
+                if tuned_tile_n is not None
+                else _round_up(cdiv(n, workers), block_n)
+            ),
+        }
+
     def _geometry_candidates(self, problem, inner_block):
-        """Include the compiled block, then reuse the common MN geometries."""
+        """Avoid repeating each transB GM-to-L1 conversion for masked M."""
+        geometry = self._small_m_geometry(problem, inner_block)
+        if geometry is not None:
+            yield geometry
+            return
         yield self._default_geometry(problem)
         yield from super()._geometry_candidates(problem, inner_block)
 
@@ -381,19 +517,22 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         bm = int(inner_block["BLOCK_SIZE_M"])
         bn = int(inner_block["BLOCK_SIZE_N"])
         bk = int(inner_block["BLOCK_SIZE_K"])
+        l1_bk = int(inner_block["L1_BLOCK_SIZE_K"])
         if bk % self.scale_group_size:
             raise ValueError(
                 f"BLOCK_SIZE_K must be divisible by {self.scale_group_size}, "
                 f"got {bk}")
-        a_bytes = bm * bk
-        b_bytes = bk * bn
-        scale_bytes = (bm + bn) * (bk // self.scale_group_size)
+        l1_a_bytes = bm * l1_bk
+        l1_b_bytes = l1_bk * bn
+        l1_scale_bytes = (bm + bn) * (l1_bk // self.scale_group_size)
+        l0_a_bytes = bm * bk
+        l0_b_bytes = bk * bn
         return ResourceEstimate(
             engine=self.engine,
-            l1_bytes=(a_bytes + b_bytes) * self.buffer_depths["l1"]
-            + scale_bytes,
-            l0a_bytes=a_bytes * self.buffer_depths["l0a"],
-            l0b_bytes=b_bytes * self.buffer_depths["l0b"],
+            l1_bytes=(l1_a_bytes + l1_b_bytes + l1_scale_bytes)
+            * self.buffer_depths["l1"],
+            l0a_bytes=l0_a_bytes * self.buffer_depths["l0a"],
+            l0b_bytes=l0_b_bytes * self.buffer_depths["l0b"],
             l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
@@ -453,13 +592,15 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
 
 _MXFP8_NZ_INNER_BLOCK = {
     "BLOCK_SIZE_M": 16,
-    "BLOCK_SIZE_N": 32,
-    "BLOCK_SIZE_K": 64,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 512,
+    "L1_BLOCK_SIZE_K": 2048,
 }
 _MXFP8_COLMAJOR_INNER_BLOCK = {
     "BLOCK_SIZE_M": 16,
-    "BLOCK_SIZE_N": 64,
-    "BLOCK_SIZE_K": 64,
+    "BLOCK_SIZE_N": 128,
+    "BLOCK_SIZE_K": 256,
+    "L1_BLOCK_SIZE_K": 256,
 }
 _MXFP8_DEFAULT_GEOMETRY = ({"TILE_M": 16, "TILE_N": 64},)
 
@@ -470,6 +611,7 @@ MATMUL_MXFP8 = MatmulMxfp8Spec(
     output_dtype="float32",
     fixed_inner_block=_MXFP8_NZ_INNER_BLOCK,
     default_configs=_MXFP8_DEFAULT_GEOMETRY,
+    policy_version="mxfp8.nz.v2",
 )
 
 MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(
@@ -479,6 +621,7 @@ MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(
     output_dtype="bfloat16",
     fixed_inner_block=_MXFP8_COLMAJOR_INNER_BLOCK,
     default_configs=_MXFP8_DEFAULT_GEOMETRY,
+    policy_version="mxfp8.colmajor.v2",
 )
 
 TILING_SPECS = (MATMUL_MXFP8, MATMUL_MXFP8_COLMAJOR)
