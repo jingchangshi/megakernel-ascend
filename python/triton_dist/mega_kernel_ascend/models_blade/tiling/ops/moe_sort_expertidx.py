@@ -14,13 +14,21 @@ MoeSortExpertIdxAndTokenCountTilingData + VBSComputeTilingData layout:
                        and the kernel never reads these slots
 
 v1 guards (explicit errors, per the v1-from-narrow rule): BLOCK_SORT
-below 64 lanes (the histogram 2D-reduction floor, i.e. N <= 32) is
+below 64 lanes (N <= 32, degenerate routing -- the floor is retained to
+hold the accepted shape envelope, not because of a reduction width) is
 rejected, and so is BLOCK_SORT beyond the single-pass UB envelope of
 _max_sort_elements
 (no profile -> smallest preset UB, conservative) -- deliberately stricter
 than AscendC's per-pass sortLoopMaxElement because this kernel sorts
 the whole N in ONE tl.sort vector --, within the 65536 fp32 mantissa
-cap, and within the 2^24 - 1 CANN element cap. The v1 build pins
+cap, and within the 2^24 - 1 CANN element cap. In practice the UB
+envelope governs: it admits at most 16352 elements even on the 512 KB
+950 preset, so BLOCK_SORT = 8192 is the largest usable power of two.
+That envelope is necessary but not sufficient on the 950: tl.sort's
+lowering itself overflows UB above 4096 elements (507035, reproduced
+with a three-line standalone kernel on the current bishengir), so only
+BLOCK_SORT <= 4096 runs correctly there today.
+The v1 build pins
 expertStart=0 / expertEnd=256, keeping the v2 shard / multi-core
 contract ready without changing behavior.
 """
@@ -88,14 +96,16 @@ _E_LOCAL = _EXPERT_END - _EXPERT_START
 _SORT32_ALIGN_ELEMENT = 32
 _SORT_AIV_NUM = 1  # AscendC GetPlatformInfo pins aivNum=1
 # fp32 precision cap: log2(BLOCK_SORT) row bits + 8 expert bits must
-# fit the 24-bit mantissa; stricter of UB/precision governs.
+# fit the 24-bit mantissa; stricter of UB/precision governs. This bounds
+# the forward sort key (256 * BLOCK_SORT). The inverse map no longer
+# sorts -- it scatters -- so no key quadratic in BLOCK_SORT exists.
 _MAX_SORT_ELEMENTS = 65536
 _ROW_FIELD_ELEMENTS = (1 << 24) - 1  # CANN moe_init_routing_v2 element cap
 
-# Histogram 2D-reduction floor: the kernel reduces the per-expert match
-# vector as (BLOCK_SORT//64, 64) because 1D reductions return garbage on
-# 950; BLOCK_SORT < 64 reshapes to (0, 64) and cannot compile. N <= 32
-# is degenerate routing, out of v1 scope.
+# Floor retained from v1: N <= 32 is degenerate routing, out of scope.
+# The histogram's 2D reduction now spans BLOCK_E (fixed at 256), not
+# BLOCK_SORT, so the (0, 64) reshape hazard no longer applies; keep the
+# bound so the accepted shape envelope does not silently widen.
 _MIN_BLOCK_SORT = 64
 
 # No-profile fallback (default ModelBuilder() builtin path never queries
@@ -138,6 +148,10 @@ class MoeSortExpertIdxSpec:
 
         Without a hardware profile the smallest supported preset UB is
         assumed (conservative); an explicit profile must carry ub_bytes.
+        Note the envelope is necessary but not sufficient: on the 950 the
+        tl.sort lowering breaks above 4096 elements regardless of this
+        budget (507035, "VEC to access UB is out of bounds"), so 8192
+        shapes compile here yet return garbage and are not supported yet.
         """
         hardware = problem.hardware
         if hardware is None:
@@ -184,9 +198,9 @@ class MoeSortExpertIdxSpec:
         block_sort = _next_pow2(n)
         if block_sort < _MIN_BLOCK_SORT:
             raise ValueError(
-                f"{self.key} requires N >= {_MIN_BLOCK_SORT} (the histogram "
-                f"2D-reduction floor; N <= 32 is degenerate routing, out of "
-                f"v1 scope), got N={n} -> BLOCK_SORT={block_sort}")
+                f"{self.key} requires N >= {_MIN_BLOCK_SORT} (N <= 32 is "
+                f"degenerate routing, out of v1 scope), got N={n} -> "
+                f"BLOCK_SORT={block_sort}")
         if block_sort > max_elements:
             raise ValueError(
                 f"{self.key} v1 sorts at most {max_elements} elements in "
