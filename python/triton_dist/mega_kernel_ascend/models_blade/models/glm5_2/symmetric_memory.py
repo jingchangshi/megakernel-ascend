@@ -54,14 +54,10 @@ class SymmetricMemory:
     def graph_cache_key(self, layout, binding, cache):
         """Create a collective graph key for a graph preparation.
 
-        Pool addresses are rank-local; combine them in rank order rather than
-        requiring equality. Cached graphs keep their original pool bindings.
-
-        This method is deliberately collective. Stable replays must use the
-        key saved by the captured graph and must not call this method. Keeping
-        the local replay fast path here is unsafe: one rank can observe a new
-        KV binding while another rank observes a local hit, leaving the first
-        rank blocked in ``store.wait`` forever.
+        Pool addresses are rank-local and need not match. Every TP replay,
+        including local hits, participates: one rank can replace a KV binding
+        while another keeps its local pool. A local fast path would leave the
+        changing rank blocked in ``store.wait``.
         """
         binding_hash = hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
         peers = self._exchange("graph", {
@@ -74,7 +70,10 @@ class SymmetricMemory:
             raise RuntimeError("TP graph layout or cache capacity differs across ranks")
         if any(peer["cached"] != peers[0]["cached"] for peer in peers):
             raise RuntimeError("TP graph caches differ across ranks; clear caches on every rank")
-        identity = (peers[0]["layout"], [peer["binding"] for peer in peers])
+        # Binding hashes are used only for the rank rendezvous.  The cache key
+        # itself is layout-only: a pool replacement reuses the graph and asks
+        # the native Session to refresh its External IO addresses.
+        identity = peers[0]["layout"]
         return "tp/" + hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
 
     def invalidate_graph_cache_keys(self):

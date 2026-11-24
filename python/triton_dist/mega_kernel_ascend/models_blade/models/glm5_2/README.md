@@ -73,9 +73,10 @@ flags/epochs of `(tp_size + tilecnt) * 16` words. One non-waiting task publishes
 every window before dependent reduction tasks run. The adapter grows the
 1024-element window in multiples of 256 when needed to stay within the
 upstream limit of 768 reduction tiles. Every collective owns its workspaces.
-The runtime uses a host rendezvous when a graph is first captured, when its
-cache or persistent binding changes, and after invalidation; stable graph
-replays reuse the recorded collective key without another host wait. TD AllGather
+Every TP forward participates in a host rendezvous, including a local cache
+hit, so a pool switch or cache invalidation on one rank cannot leave peers
+replaying while that rank waits for agreement. This adds host synchronization
+to replay. TD AllGather
 requires a graph-owned symbolic input: its original producer buffer is
 allocated directly in symmetric memory. The native kernel writes
 `[tokens, tp_size * local_width]` with publication/completion barriers. There
@@ -95,15 +96,15 @@ entire requested recurrent chain; row selection precedes its shared head.
 
 The target cache has capacity 16 and FIFO eviction. Its shape key uses batch
 size, sequence size, block count, mask type and token count, matching the
-reference Golden cache. Target and MTP keys additionally distinguish persistent
-KV/index-cache pool bindings: on a single rank, a change of pool address
-captures a separate graph/Session. Under TP, all ranks must make the same cache
-lifecycle decision: a pool change with the same graph layout requires calling
-`clear_graph_cache()` collectively before capturing the new graph. This avoids
-one rank entering the host rendezvous while another rank replays a local hit;
-requests with a different graph layout can still create a separate entry after
-the collective preparation check. Persistent pools are never copied into one
-another during replay.
+reference Golden cache. Target and MTP track current persistent KV/index-cache
+addresses and layouts separately from graph layout. A compatible pool change
+rebinds the existing Session, including a return to the capture-time pool;
+it does not require recapture or copying pools into one another. The Session
+drains prior work and consumers before updating addresses and retains the new
+Tensor owners. MTP validates bindings across all steps before updating them.
+Conflicting aliases or incompatible pool layouts are rejected. Under TP, all
+ranks agree on graph reuse on every forward, even if only one rank's pool
+changed; a different graph layout can create a separate entry after agreement.
 Callback policy, static-fusion and provider selection
 belong to the facade instance rather than creating parallel graph entries. The
 default callback policy selects per captured graph; a callback override must
@@ -111,8 +112,13 @@ resolve to that graph's selected callback. Dump mode is
 chosen when the graph is first captured, as in Golden's process-wide dump mode.
 KV length values do not cause per-token recompilation. On a hit, request inputs
 and batch metadata are copied into the captured buffers to preserve their
-addresses. Persistent KV/index-cache pools retain their original bindings and
-are never copied by replay. Request-buffer layouts must remain compatible.
+addresses. Persistent KV/index-cache pools use the current Session bindings
+and are never copied by replay. Request-buffer layouts must remain compatible.
+Replay owns a snapshot of input container structure and validates constants,
+optional input presence and captured Tensor layouts before copying request
+data. A change such as supplying `inputs_embeds` after capture with `None`
+requires recapture and is rejected rather than silently ignored. An uncertain
+native address update quarantines the Session and requires a process restart.
 
 RuntimeContext binds and prepares parameters once. Consumed checkpoint tensors,
 including the original combined KV-B, are released from the runtime dictionary.

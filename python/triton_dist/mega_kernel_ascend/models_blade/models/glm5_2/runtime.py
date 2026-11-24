@@ -144,6 +144,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         self.export_options = dict(export_options or {})
         self.storage = None
         self._compiled = False
+        self._prepared_launch = None
 
     def _configure_dispatch(self):
         self.runtime_plan = self.runtime_plan.for_graph(
@@ -265,13 +266,26 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         return result
 
     def run_pipeline(self, *, device_id=0, callback_path=None):
+        if self._session_closed:
+            raise RuntimeError("builder is closed")
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
         if not self._compiled:
             raise RuntimeError("compile the captured graph before running it")
-        callback_path = self.runtime_plan.resolve_callback(callback_path)
+        if self._prepared_launch is not None:
+            plan, device, callback, storage = self._prepared_launch
+            if self.runtime_plan != plan or device_id != device or self.storage is not storage:
+                raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
+            if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
+                raise ValueError("callback_path differs from the prepared session")
+            callback_path = callback
+        else:
+            callback_path = self.runtime_plan.resolve_callback(callback_path)
         # Host extension compilation/loading is part of rank readiness too.
         # Finish it before the rendezvous, not after peers start collectives.
         from ...driver import MegaKernelDriver
-        MegaKernelDriver()
+        if self._runtime_session is None:
+            MegaKernelDriver()
         if self._runtime_session is None and self._world_size > 1:
             # Compilation may finish at different times on each rank. Do not
             # start device-side collectives while a peer is still compiling.
@@ -286,11 +300,19 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             )
         if self.runtime_plan.fusion_groups:
             raise NotImplementedError("fusion groups are not implemented by the TD driver")
-        self.run(
-            device_id=device_id,
-            callback_path=callback_path,
-            **self._callback_metadata,
-        )
+        if self._prepared_launch is not None:
+            self.run_prepared(device_id=device_id, callback_path=callback_path,
+                              **self._callback_metadata)
+        else:
+            self.run(
+                device_id=device_id,
+                callback_path=callback_path,
+                **self._callback_metadata,
+            )
+            # forward() keeps validating external bindings and updating request
+            # data; the framework can replay this immutable graph directly.
+            self._freeze_runtime()
+            self._prepared_launch = (self.runtime_plan, device_id, callback_path, self.storage)
 
     def close(self):
         try:
@@ -323,36 +345,224 @@ def _tensor_signature(value):
     return value
 
 
+def _tensor_layout_signature(value):
+    """Describe an external value without making its address part of layout."""
+    if isinstance(value, dict):
+        return tuple(sorted((str(key), _tensor_layout_signature(item))
+                            for key, item in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_tensor_layout_signature(v) for v in value)
+    if isinstance(value, torch.Tensor):
+        return (tuple(value.shape), str(value.dtype), str(value.device),
+                tuple(value.stride()))
+    return value
+
+
 _CACHE_BINDING_FIELDS = (
     "k_cache", "v_cache", "index_k_buffer", "index_k_scale_buffer",
 )
 
 
 def _cache_binding_signature(info):
-    """Identify persistent cache pools by their bound storage addresses."""
-    return tuple(
-        (name, _tensor_signature(getattr(info, name, None)))
-        for name in _CACHE_BINDING_FIELDS
-    )
+    """Read current addresses and layouts, including in-place pool changes.
+
+    Neither info identity nor Tensor identity protects against list mutation,
+    set_(), resize_() or as_strided_(). Do not memoize mutable tensor metadata.
+    """
+    def signature(value):
+        if value is None:
+            return None
+        if not isinstance(value, torch.Tensor):
+            raise ValueError("persistent cache bindings must contain tensors")
+        return (int(value.data_ptr()), int(value.nbytes), tuple(value.shape),
+                str(value.dtype), str(value.device), tuple(value.stride()))
+
+    identity = []
+    for name in _CACHE_BINDING_FIELDS:
+        values = getattr(info, name, None)
+        if isinstance(values, (list, tuple)):
+            identity.append((name, tuple(
+                signature(value)
+                for value in values)))
+        elif values is None:
+            identity.append((name, None))
+        else:
+            identity.append((name, signature(values)))
+    return tuple(identity)
 
 
-def graph_cache_key(ids, info):
+def _cache_binding_pairs(previous, current):
+    """Return captured/current KV and index tensors for Session rebinding."""
+    pairs, seen = [], set()
+    for name in _CACHE_BINDING_FIELDS:
+        old_values = getattr(previous, name, None)
+        new_values = getattr(current, name, None)
+        if isinstance(old_values, (list, tuple)) or isinstance(new_values, (list, tuple)):
+            if (not isinstance(old_values, (list, tuple)) or
+                    not isinstance(new_values, (list, tuple)) or
+                    len(old_values) != len(new_values)):
+                raise ValueError(f"persistent cache binding structure changed for {name!r}")
+            values = zip(old_values, new_values)
+        else:
+            values = ((old_values, new_values),)
+        for old, new in values:
+            if old is None or new is None:
+                if old is not new:
+                    raise ValueError(f"persistent cache binding presence changed for {name!r}")
+                continue
+            if not isinstance(old, torch.Tensor) or not isinstance(new, torch.Tensor):
+                raise ValueError(f"persistent cache binding {name!r} must contain tensors")
+            key = (id(old), id(new))
+            if key not in seen:
+                pairs.append((old, new))
+                seen.add(key)
+    return pairs
+
+
+def _path_value(value, path):
+    """Resolve one precomputed replay path without walking unrelated fields."""
+    for kind, key in path:
+        if kind == "field":
+            if not hasattr(value, key):
+                raise ValueError("replay input metadata field changed")
+            value = getattr(value, key)
+        elif kind == "index":
+            if not isinstance(value, (list, tuple)) or key >= len(value):
+                raise ValueError("replay input sequence changed")
+            value = value[key]
+        else:
+            if not isinstance(value, dict) or key not in value:
+                raise ValueError("replay input mapping changed")
+            value = value[key]
+    return value
+
+
+def _snapshot_replay_tree(value):
+    """Own container structure while sharing the captured Tensor storage."""
+    if isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, list):
+        return [_snapshot_replay_tree(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_replay_tree(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _snapshot_replay_tree(item) for key, item in value.items()}
+    if hasattr(value, "__dataclass_fields__"):
+        return replace(value, **{field.name: _snapshot_replay_tree(getattr(value, field.name))
+                                 for field in fields(value) if field.init})
+    return value
+
+
+class _ReplayPlan:
+    """Flatten a captured input tree for cheap, checked cache-hit updates.
+
+    The old replay path recursively rebuilt every list, mapping and dataclass
+    on every decode.  A plan records tensor leaves and container contracts once
+    during capture.  A hit then resolves only those paths, copies dynamic
+    tensors into their captured storage, and leaves persistent KV fields to the
+    binding-signature/update path.
+    """
+
+    def __init__(self, template):
+        self.template = _snapshot_replay_tree(template)
+        self._containers = []
+        self._tensors = []
+        self._constants = []
+        self._pools = []
+        self._compile(self.template, ())
+
+    def _compile(self, value, path):
+        if isinstance(value, torch.Tensor):
+            self._tensors.append((path, value, tuple(value.shape), value.dtype,
+                                  value.device, tuple(value.stride()), int(value.data_ptr())))
+            return
+        if isinstance(value, (list, tuple)):
+            self._containers.append((path, "sequence", type(value), len(value)))
+            for index, item in enumerate(value):
+                self._compile(item, path + (("index", index),))
+            return
+        if isinstance(value, dict):
+            keys = tuple(value.keys())
+            self._containers.append((path, "mapping", type(value), keys))
+            for key, item in value.items():
+                self._compile(item, path + (("key", key),))
+            return
+        if hasattr(value, "__dataclass_fields__"):
+            self._containers.append((path, "dataclass", type(value),
+                                     tuple(field.name for field in fields(value))))
+            for field in fields(value):
+                # KV/index pools are rebound separately and must never be
+                # copied as ordinary request metadata.
+                if field.name in _CACHE_BINDING_FIELDS:
+                    pool = getattr(value, field.name)
+                    self._pools.append((path + (("field", field.name),),
+                                        _tensor_signature(pool)))
+                    continue
+                self._compile(getattr(value, field.name),
+                              path + (("field", field.name),))
+            return
+        self._constants.append((path, type(value), value))
+
+    def apply(self, source):
+        for path, kind, expected_type, expected_shape in self._containers:
+            value = _path_value(source, path)
+            if kind == "sequence":
+                valid = (type(value) is expected_type and
+                         len(value) == expected_shape)
+            elif kind == "mapping":
+                valid = (type(value) is expected_type and
+                         value.keys() == dict.fromkeys(expected_shape).keys())
+            else:
+                valid = (type(value) is expected_type and
+                         tuple(field.name for field in fields(value)) == expected_shape)
+            if not valid:
+                raise ValueError("replay input structure changed for the same graph cache key")
+        for path, expected_type, expected in self._constants:
+            value = _path_value(source, path)
+            if type(value) is not expected_type or value != expected:
+                raise ValueError("replay input constant or optional input changed; recapture the graph")
+        for path, signature in self._pools:
+            if _tensor_signature(_path_value(self.template, path)) != signature:
+                raise ValueError("captured persistent cache storage or layout changed; recapture the graph")
+        copies = []
+        for path, target, shape, dtype, device, stride, address in self._tensors:
+            source_tensor = _path_value(source, path)
+            if (not isinstance(source_tensor, torch.Tensor) or
+                    tuple(source_tensor.shape) != shape or
+                    source_tensor.dtype != dtype or
+                    source_tensor.device != device or
+                    tuple(source_tensor.stride()) != stride):
+                raise ValueError("replay input layout changed for the same graph cache key")
+            if (tuple(target.shape) != shape or target.dtype != dtype or
+                    target.device != device or tuple(target.stride()) != stride or
+                    int(target.data_ptr()) != address):
+                raise ValueError("captured replay input storage or layout changed; recapture the graph")
+            if target.data_ptr() != source_tensor.data_ptr():
+                copies.append((target, source_tensor))
+        # Validate the whole tree before enqueuing any request copies.
+        for target, source_tensor in copies:
+            target.copy_(source_tensor)
+        return self.template
+
+
+def graph_cache_key(ids, info, *, binding_signature=None):
     """Return the shape key plus persistent KV-pool binding identity.
 
     Request metadata can be copied into a captured graph, but KV/index cache
-    tensors are graph-bound storage.  Two equal-shape requests using different
-    pools must therefore create separate sessions.
+    tensors are rebound on a layout hit. The binding part detects changes;
+    target/MTP remove it when selecting the reusable graph.
     """
     batch = int(getattr(info, "batch_size", None) or 1)
     count = int(ids.shape[0])
     return (batch, count // batch, int(info.num_blocks or 0),
-            int(info.mask_type or 0), count, _cache_binding_signature(info))
+            int(info.mask_type or 0), count,
+            _cache_binding_signature(info) if binding_signature is None else binding_signature)
 
 
 def external_signature(ids, positions, info):
     """A captured graph owns bindings, not copies of changing external inputs."""
-    return (_tensor_signature(ids), _tensor_signature(positions),
-            tuple((f.name, _tensor_signature(getattr(info, f.name))) for f in fields(info)
+    return (_tensor_layout_signature(ids), _tensor_layout_signature(positions),
+            tuple((f.name, _tensor_layout_signature(getattr(info, f.name))) for f in fields(info)
                   if getattr(info, f.name) is not None))
 
 
@@ -361,8 +571,8 @@ class GraphEntry:
                  collective_key=None):
         self.builder, self.outputs, self.bindings = builder, outputs, bindings
         self.model, self.owners = model, owners
-        # Assigned after all TP ranks agree during graph preparation. Stable
-        # replays use this key directly and skip host rendezvous.
+        # Assigned after TP agreement; reused graphs still rendezvous to catch
+        # a pool switch or cache invalidation that occurs on only one rank.
         self.collective_key = collective_key
 
     def close(self):
@@ -388,8 +598,10 @@ class ModelCache:
 
     def get(self, key, bindings):
         entry = self.entries.get(key)
-        if entry is not None and entry.bindings != bindings:
-            raise ValueError("cached graph binds external addresses; update the original buffers in place")
+        # Dynamic External addresses (KV/index pools and request buffers) are
+        # refreshed by Session.update_external_addrs() on a layout hit.  The
+        # binding record remains useful for diagnostics, but must not turn a
+        # pool replacement into a graph rebuild.
         return entry
 
     def put(self, key, entry):
@@ -417,7 +629,7 @@ class ModelCache:
         self.entries.clear()
 
 
-def _replay_input(target, source):
+def _replay_input(target, source, *, allow_cache_rebind=False, validate_layout=True):
     """Update a captured input buffer while preserving its device address.
 
     Golden's graph cache keeps one caller-owned input object per shape key and
@@ -427,36 +639,54 @@ def _replay_input(target, source):
     update to batch metadata, lists and dictionaries.
     """
     if isinstance(source, torch.Tensor):
-        if (not isinstance(target, torch.Tensor) or target.shape != source.shape
+        if validate_layout and (not isinstance(target, torch.Tensor)
+                or target.shape != source.shape
                 or target.dtype != source.dtype or target.device != source.device
                 or target.stride() != source.stride()):
             raise ValueError("replay input layout changed for the same graph cache key")
+        if not isinstance(target, torch.Tensor):
+            raise ValueError("replay input type changed for the same graph cache key")
         if target.data_ptr() != source.data_ptr():
             target.copy_(source)
         return target
     if isinstance(source, (list, tuple)):
+        if validate_layout and (type(target) is not type(source) or len(target) != len(source)):
+            raise ValueError("replay input structure changed for the same graph cache key")
         if type(target) is not type(source) or len(target) != len(source):
             raise ValueError("replay input structure changed for the same graph cache key")
-        return type(source)(_replay_input(old, new) for old, new in zip(target, source))
+        return type(source)(_replay_input(old, new,
+                                          allow_cache_rebind=allow_cache_rebind,
+                                          validate_layout=validate_layout)
+                           for old, new in zip(target, source))
     if isinstance(source, dict):
+        if validate_layout and (not isinstance(target, dict) or target.keys() != source.keys()):
+            raise ValueError("replay input mapping changed for the same graph cache key")
         if not isinstance(target, dict) or target.keys() != source.keys():
             raise ValueError("replay input mapping changed for the same graph cache key")
-        return {key: _replay_input(target[key], value) for key, value in source.items()}
+        return {key: _replay_input(target[key], value,
+                                   allow_cache_rebind=allow_cache_rebind,
+                                   validate_layout=validate_layout)
+                for key, value in source.items()}
     if hasattr(source, "__dataclass_fields__"):
+        if validate_layout and type(target) is not type(source):
+            raise ValueError("replay input metadata type changed for the same graph cache key")
         if type(target) is not type(source):
             raise ValueError("replay input metadata type changed for the same graph cache key")
         values = {}
         for field in fields(source):
             old, new = getattr(target, field.name), getattr(source, field.name)
             if field.name in _CACHE_BINDING_FIELDS:
-                if _tensor_signature(old) != _tensor_signature(new):
+                if (not allow_cache_rebind and
+                        _tensor_signature(old) != _tensor_signature(new)):
                     raise ValueError(
                         f"persistent cache binding changed for replay field {field.name!r}")
                 # Keep the captured cache object and its address.  Its
                 # contents are produced/updated by the graph itself.
                 values[field.name] = old
             else:
-                values[field.name] = _replay_input(old, new)
+                values[field.name] = _replay_input(
+                    old, new, allow_cache_rebind=allow_cache_rebind,
+                    validate_layout=validate_layout)
         return replace(target, **values)
     return source
 
@@ -574,9 +804,11 @@ class Glm52Runtime:
             self.context.symmetric_allocator = self.communication.allocate
             self.cache, self.mtp_cache = ModelCache(cache_entries), ModelCache(cache_entries)
             self._replay_inputs = {}
-            # Local layout/binding -> collective key. This index is consulted
-            # only for an already captured graph; new layouts go through the
-            # collective preparation path below.
+            # Per-entry pointer fingerprints avoid rebuilding KV binding pairs
+            # when the same pools are replayed on the next decode step.
+            self._replay_binding_signatures = {}
+            # Remember the latest local binding per collective graph. Host
+            # agreement still runs on every TP call, including local hits.
             self._collective_keys = {}
             # PR370 keeps launch-plan templates reusable across independent
             # graph captures. The model still owns GraphStorage; only the
@@ -719,45 +951,51 @@ class Glm52Runtime:
                     tuple(value.shape) != (input_ids.numel(), self.args.hidden_size)):
                 raise ValueError(f"{name} must be device-local BF16 [tokens,hidden_size]")
 
+    def _graph_cache_key(self, ids, info):
+        return graph_cache_key(ids, info)
+
     def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None,
                 intermediate_tensors=None, inputs_embeds=None):
+        if not hasattr(self, "_replay_binding_signatures"):
+            self._replay_binding_signatures = {}
         self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
         automatic = info is None
         info = self.state.batch(positions) if automatic else info
-        local_key = graph_cache_key(input_ids, info)
+        local_key = self._graph_cache_key(input_ids, info)
+        layout_key = local_key[:-1]
         key = self._collective_keys.get(local_key)
         collective_layout = collective_binding = None
         if self.args.tp_size > 1:
-            if key is None or key not in self.cache.entries:
-                if any(local[:-1] == local_key[:-1] for local in self._collective_keys):
-                    raise RuntimeError(
-                        "KV/index cache binding changed for an active graph; "
-                        "call clear_graph_cache() collectively on all TP ranks")
-                collective_layout, collective_binding = ("target", local_key[:-1]), local_key[-1]
-                key = self.communication.graph_cache_key(
-                    collective_layout, collective_binding, self.cache)
+            # A local hit cannot prove peer bindings/caches are unchanged.
+            # Every rank must take the same host rendezvous, including hits.
+            collective_layout, collective_binding = ("target", layout_key), local_key[-1]
+            key = self.communication.graph_cache_key(
+                collective_layout, collective_binding, self.cache)
         elif key is None:
-            key = local_key
+            key = layout_key
+        entry = self.cache.entries.get(key)
         replay = self._replay_inputs.get(key)
         if replay is None:
-            self._replay_inputs[key] = (
-                input_ids, positions, info, intermediate_tensors, inputs_embeds)
+            replay_inputs = (input_ids, positions, info, intermediate_tensors, inputs_embeds)
         else:
-            fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds = replay
-            input_ids = _replay_input(fixed_ids, input_ids)
-            positions = _replay_input(fixed_positions, positions)
-            info = _replay_input(fixed_info, info)
-            intermediate_tensors = _replay_input(fixed_intermediate, intermediate_tensors)
-            inputs_embeds = _replay_input(fixed_embeds, inputs_embeds)
-            self._replay_inputs[key] = (
-                input_ids, positions, info, intermediate_tensors, inputs_embeds)
-        bindings = (external_signature(input_ids, positions, info),
-                    _tensor_signature(intermediate_tensors), _tensor_signature(inputs_embeds))
-        # Preserve Golden's shape key within each KV pool.  Dumping
-        # is a process-wide capture mode in Golden; it is not a second graph
-        # configuration and must not create an aliasing cache entry here.
-        entry = self.cache.get(key, bindings)
+            current_inputs = (input_ids, positions, info, intermediate_tensors, inputs_embeds)
+            fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds = replay.apply(current_inputs)
+            if entry is not None:
+                binding = local_key[-1]
+                if self._replay_binding_signatures.get(key) != binding:
+                    entry.builder.update_external_addrs(
+                        _cache_binding_pairs(fixed_info, info), allow_unused=True)
+                    self._replay_binding_signatures[key] = binding
+            replay_inputs = current_inputs
+            input_ids, positions, info, intermediate_tensors, inputs_embeds = fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds
+        # Full binding signatures are needed only for a new capture.  A stable
+        # replay already passed its input contracts and current pool layout
+        # and address checks above.
+        entry = self.cache.entries.get(key)
         if entry is None:
+            bindings = (external_signature(input_ids, positions, info),
+                        _tensor_signature(intermediate_tensors),
+                        _tensor_signature(inputs_embeds))
             builder = self._builder()
             try:
                 model, logits = self._capture_forward(
@@ -772,16 +1010,24 @@ class Glm52Runtime:
                 evicted_key = self.cache.put(key, entry)
                 if evicted_key is not None:
                     self._replay_inputs.pop(evicted_key, None)
+                    self._replay_binding_signatures.pop(evicted_key, None)
                     for local, collective in tuple(self._collective_keys.items()):
                         if collective == evicted_key:
                             self._collective_keys.pop(local, None)
-                if collective_layout is not None:
-                    self._collective_keys[local_key] = key
                 self.model = model
+                self._replay_binding_signatures[key] = local_key[-1]
             except Exception:
                 self._replay_inputs.pop(key, None)
+                self._replay_binding_signatures.pop(key, None)
                 builder.close()
                 raise
+        if replay is None:
+            self._replay_inputs[key] = _ReplayPlan(replay_inputs)
+            self._replay_binding_signatures.setdefault(key, local_key[-1])
+        if collective_layout is not None:
+            self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
+                                     if collective != key}
+            self._collective_keys[local_key] = key
         try:
             entry.builder.run_pipeline(
                 device_id=self.context.device.index or 0,
@@ -796,6 +1042,7 @@ class Glm52Runtime:
             if self.args.tp_size > 1:
                 self.communication.invalidate_graph_cache_keys()
             self._replay_inputs.pop(key, None)
+            self._replay_binding_signatures.pop(key, None)
             self.last_outputs, self.last_builder = {}, None
             self.model = None
             raise
@@ -841,6 +1088,7 @@ class Glm52Runtime:
         self._collective_keys.clear()
         self.mtp_cache.clear()
         self._replay_inputs.clear()
+        self._replay_binding_signatures.clear()
         self._mtp_indices.clear()
         for name in ("_mtp_runner", "_mtp_phase_runner"):
             runner = getattr(self, name, None)
