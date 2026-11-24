@@ -12,10 +12,10 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 
 
 # Deliberately irregular dimensions exercise both outer tile axes and tails.
-# The fixed geometry dispatches 17 x 5 = 85 tiles.
+# The fixed geometry dispatches 17 x 3 = 51 tiles.
 M, K, N = 257, 289, 259
-BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 16, 64, 64
-TILE_M, TILE_N = 16, 64
+BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 16, 128, 256
+TILE_M, TILE_N = 16, 128
 
 
 def _inputs(device):

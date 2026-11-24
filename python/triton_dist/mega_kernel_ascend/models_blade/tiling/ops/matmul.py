@@ -18,7 +18,11 @@ from ..types import (
 )
 from ._base import FixedInnerBlockSpec
 from ._contracts import matmul_contract
-from ._selection import fixed_inner_candidates, fixed_selection, readonly_int_mapping
+from ._selection import (
+    fixed_inner_candidates,
+    fixed_selection,
+    readonly_int_mapping,
+)
 
 
 MATMUL_MN_KN_V1 = matmul_contract()
@@ -333,6 +337,41 @@ class MatmulNSpec(MatmulMNSpec):
 @dataclass(frozen=True)
 class MatmulF32Bf16Spec(MatmulMNSpec):
     """MN matmul with BF16 inputs and FP32 output."""
+
+    def _inner_block(self, problem):
+        """Use Golden's router specialization for the small-M large-K path."""
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        if m <= 16 and n <= 512 and k >= 2048:
+            return {
+                "BLOCK_SIZE_M": 16,
+                "BLOCK_SIZE_N": 16,
+                "BLOCK_SIZE_K": 1024,
+            }
+        return self.fixed_inner_block
+
+    def baseline(self, problem, request):
+        inner = self._inner_block(problem)
+        return fixed_selection(request, self.contract, inner, {
+            "TILE_M": inner["BLOCK_SIZE_M"],
+            "TILE_N": inner["BLOCK_SIZE_N"],
+        })
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(request, self.contract,
+                                      self._inner_block(problem))
+
+    def _default_geometry(self, problem):
+        inner = self._inner_block(problem)
+        return {
+            "TILE_M": inner["BLOCK_SIZE_M"],
+            "TILE_N": inner["BLOCK_SIZE_N"],
+        }
+
+    def _geometry_candidates(self, problem, inner_block):
+        if dict(inner_block) != dict(self.fixed_inner_block):
+            yield self._default_geometry(problem)
+            return
+        yield from super()._geometry_candidates(problem, inner_block)
 
     def _validate_problem(self, problem):
         """Validate the dtype contract before deriving runtime values."""
