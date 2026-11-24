@@ -57,10 +57,17 @@ def run_case(label, values, dtype, scalar, *, auto=False, repeat=False):
         builder.run(device_id=0)
         check_result(label, expected, output)
         if repeat:
+            prepared = builder.runtime_report()
+            builder._freeze_runtime()
+            x.copy_(host.flip(0).to(x.device))
+            expected = (host.flip(0) == scalar).to(torch.int8)
             output.fill_(SENTINEL)
             torch.npu.synchronize()
             builder.run(device_id=0)
             check_result(label + " / same builder again", expected, output)
+            replayed = builder.runtime_report()
+            for key in ("graph_id", "aic_context", "context_uploads", "callback_uploads"):
+                assert replayed[key] == prepared[key], (key, prepared[key], replayed[key])
     finally:
         builder.finalize()
 

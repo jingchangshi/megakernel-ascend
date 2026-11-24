@@ -131,6 +131,29 @@ def test_builder_reuses_session_and_rejects_changed_bindings():
                 assert build.call_args.kwargs["owners"] == (x, y)
                 metadata[0] = (id(x), x.data_ptr() + 128)
                 _assert_raises(RuntimeError, "changed", lambda: builder.run(callback, stream=stream))
+                metadata[0] = (id(x), x.data_ptr())
+                builder.run(callback, stream=stream)
+                builder._freeze_runtime()
+                with patch.object(builder, "_prepare_runtime", side_effect=AssertionError("reprepared")), \
+                     patch(module + ".resolve_callback", side_effect=AssertionError("rehash")):
+                    builder.run(callback, stream=stream, synchronize=True)
+                assert build.call_count == 1
+                _assert_raises(RuntimeError, "launch configuration changed",
+                               lambda: builder.run(callback, stream=stream, aicpu_block_dim=2))
+                _assert_raises(RuntimeError, "launch configuration changed",
+                               lambda: builder.run(callback, stream=stream, num_experts=8))
+                _assert_raises(ValueError, "stream must belong",
+                               lambda: builder.run(callback, stream=stream, device_id=1))
+                for mutate in (
+                    lambda: builder.make_op("abs", [x], [y]),
+                    lambda: builder.declare_tensor(x, "changed"),
+                    lambda: builder.set_configs("abs", ()),
+                    lambda: builder.set_tiling_spec("abs", None),
+                    lambda: builder.register_inactive_expert_group(0, 1, 2),
+                    lambda: builder.configure_inactive_expert_dispatch(False),
+                    builder.compile,
+                ):
+                    _assert_raises(RuntimeError, "runtime is frozen", mutate)
                 builder.finalize()
                 builder.finalize()
                 assert events[-1] == "close" and events.count("close") == 1
@@ -245,24 +268,28 @@ def test_separate_exports_are_reused_and_frozen_misses_do_not_build():
         with tempfile.TemporaryDirectory() as directory, \
              patch(package + ".model_builder.mega_target", return_value=SimpleNamespace(arch="Ascend950")), \
              patch.object(runtime, "device_bitcode_identity", return_value="device-bc"), \
-             patch("triton_dist.mega_kernel_ascend.test.compile_utils.subprocess.run") as build:
+             patch("triton_dist.mega_kernel_ascend.models_blade.compile_utils.subprocess.run") as build:
+            def exported(command, **kwargs):
+                Path(command[command.index("--output-dir") + 1]).mkdir(parents=True)
+
+            build.side_effect = exported
             for builder in builders:
                 builder.export_root = Path(directory)
             builders[0]._compile_exported()
-            assert build.call_count == 2  # CMake configure + build.
+            assert build.call_count == 1  # The exporter owns the CMake build.
             assert build.call_args.kwargs["env"]["TRITON_COMPILE_ONLY"] == "1"
             builders[1]._require_cached_dispatch = True
             builders[1]._compile_exported()
-            assert build.call_count == 2
+            assert build.call_count == 1
             assert builders[0].compile.call_args == builders[1].compile.call_args
             builders[1].export_options = {"abs": {"num_warps": 16}}
             _assert_raises(mega_compiler.DispatchNotPreparedError, "exports were not prepared",
                            builders[1]._compile_exported)
-            assert build.call_count == 2
+            assert build.call_count == 1
             # Standalone calls still configure/build on every invocation.
             for name in ("standalone_first", "standalone_second"):
                 compile_exported(builders[0], directory=Path(directory, name))
-            assert build.call_count == 6
+            assert build.call_count == 3
     finally:
         for builder in builders:
             builder.finalize()
@@ -322,6 +349,244 @@ def test_runtime_preparation_and_materialization_use_same_export_compiler():
         builder.close()
 
 
+def test_model_pipeline_replays_without_preparing_or_resolving_again():
+    from dataclasses import replace
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
+    module = "triton_dist.mega_kernel_ascend.models_blade"
+    communication = Mock()
+    builder = runtime.RuntimeModelBuilder(context=RuntimeContext({}, device="cpu"),
+                                          communication=communication, world_size=2)
+    x, y = torch.ones((8, 64)), torch.empty((8, 64))
+    builder.make_op("abs", [x], [y])
+    builder._compiled = True
+    builder._compiled_tiling = builder._tiling_signature()
+    builder._compiled_intended_block_dim = builder._intended_block_dim
+    builder._megakernel_o_path = "kernel.o"
+    builder._blade_kernel_type = 1
+    builder._compiled_op_kernel_types = {}
+    builder._callback_metadata = {}
+    storage = SimpleNamespace(resolve=lambda tensor: tensor, close=Mock())
+    builder.storage = storage
+    session = SimpleNamespace(run=Mock(side_effect=lambda stream: y.copy_(x.abs())), close=Mock())
+    stream = SimpleNamespace(device="npu:0", npu_stream=123)
+    fake_torch = SimpleNamespace(device=lambda value: value,
+                                 npu=SimpleNamespace(current_stream=lambda device: stream))
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            callback = Path(directory, "libdefault_callback.so")
+            callback.write_bytes(b"callback")
+            builder.runtime_plan = runtime.RuntimePlan(callback=str(callback))
+            with patch(module + ".model_builder.torch", fake_torch), \
+                 patch(module + ".model_builder.MegaKernelDriver") as driver, \
+                 patch(module + ".driver.MegaKernelDriver"), \
+                 patch.object(builder, "_runtime_tensor_metadata", return_value=[]) as metadata:
+                driver.return_value.launcher_cls.return_value.build.return_value = session
+                builder.run_pipeline()
+                with patch.object(builder, "_prepare_runtime", side_effect=AssertionError("reprepared")), \
+                     patch.object(builder, "resolve", side_effect=AssertionError("resolved again")), \
+                     patch(module + ".model_builder.resolve_callback", side_effect=AssertionError("rehash")):
+                    x.fill_(-7)
+                    builder.run_pipeline()
+                    torch.testing.assert_close(y, torch.full_like(y, 7))
+                assert session.run.call_count == 2
+                assert metadata.call_count == 1
+                communication.barrier.assert_called_once()
+                _assert_raises(RuntimeError, "configuration changed",
+                               lambda: builder.run_pipeline(device_id=1))
+                builder.runtime_plan = replace(builder.runtime_plan, static_fusion=True)
+                _assert_raises(RuntimeError, "configuration changed", builder.run_pipeline)
+                assert session.run.call_count == 2
+        builder.close()
+        session.close.assert_called_once()
+        storage.close.assert_called_once()
+        _assert_raises(RuntimeError, "closed", builder.run_pipeline)
+    finally:
+        builder.close()
+
+
+def test_model_cache_replay_updates_metadata_and_keeps_pool_identity():
+    from dataclasses import replace
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
+        ForwardBatchInfo, _replay_input, external_signature, graph_cache_key,
+    )
+    ids, positions = torch.tensor([1]), torch.tensor([49])
+    pool = torch.zeros((4, 128, 1, 656), dtype=torch.uint8)
+    info = ForwardBatchInfo(
+        batch_size=1, num_tokens=1, num_blocks=4, mask_type=1, k_cache=[pool],
+        q_seq_len=torch.tensor([1], dtype=torch.int32),
+        kv_seq_len=torch.tensor([50], dtype=torch.int32),
+        slot_mapping=torch.tensor([[49]]), block_tables=torch.tensor([[0, 1, 2, 3]]),
+        mla_cos_cache=torch.zeros((1, 64)), mla_sin_cache=torch.zeros((1, 64)))
+    key, bindings = graph_cache_key(ids, info), external_signature(ids, positions, info)
+    fresh = replace(info, q_seq_len=torch.tensor([1], dtype=torch.int32),
+                    kv_seq_len=torch.tensor([129], dtype=torch.int32),
+                    slot_mapping=torch.tensor([[256]]), block_tables=torch.tensor([[2, 0, 1, 3]]),
+                    mla_cos_cache=torch.ones((1, 64)), mla_sin_cache=torch.ones((1, 64)))
+    assert graph_cache_key(ids, fresh) == key  # Length growth/cross-page updates are data.
+    staged = _replay_input(info, fresh)
+    _replay_input(ids, torch.tensor([2]))
+    _replay_input(positions, torch.tensor([128]))
+    assert external_signature(ids, positions, staged) == bindings
+    assert ids.item() == 2 and positions.item() == 128
+    assert staged.k_cache[0] is pool and pool.count_nonzero().item() == 0
+    for name in ("kv_seq_len", "slot_mapping", "block_tables", "mla_cos_cache", "mla_sin_cache"):
+        torch.testing.assert_close(getattr(staged, name), getattr(fresh, name))
+    for changes in ({"batch_size": 2}, {"num_blocks": 8}, {"mask_type": 0}):
+        assert graph_cache_key(ids, replace(info, **changes)) != key
+    assert graph_cache_key(torch.ones(2, dtype=torch.int64), info) != key
+    other_pool = replace(fresh, k_cache=[torch.full_like(pool, 3)])
+    assert graph_cache_key(ids, other_pool) != key
+    _assert_raises(ValueError, "persistent cache binding changed",
+                   lambda: _replay_input(info, other_pool))
+    assert pool.count_nonzero().item() == 0
+
+
+def test_target_forward_reuses_graph_and_rebuilds_for_layout_only():
+    from dataclasses import replace
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
+
+    model = runtime.Glm52Runtime.__new__(runtime.Glm52Runtime)
+    model._mtp_only = False
+    model.args = SimpleNamespace(tp_size=1, hidden_size=2)
+    model.context = SimpleNamespace(device=torch.device("cpu"), outputs={})
+    model.cache = runtime.ModelCache()
+    model._collective_keys, model._replay_inputs = {}, {}
+    model.communication = Mock()
+    builders = []
+
+    def capture(builder, ids, info, **kwargs):
+        logits = torch.empty((ids.numel(), 1))
+        model.context.outputs = {"logits": logits}
+        builder.run_pipeline.side_effect = lambda **launch: logits.copy_(ids[:, None])
+        return object(), logits
+
+    def make_builder():
+        builder = Mock(resolve=lambda value: value)
+        builders.append(builder)
+        return builder
+
+    model._builder = make_builder
+    model._capture_forward = capture
+    ids, positions = torch.tensor([1]), torch.tensor([7])
+    pool = torch.zeros(8)
+    info = runtime.ForwardBatchInfo(num_tokens=1, num_blocks=1, k_cache=[pool],
+                                    kv_seq_len=torch.tensor([8], dtype=torch.int32))
+    try:
+        first = model.forward(ids, positions, info=info)
+        entry = next(iter(model.cache.entries.values()))
+        second = model.forward(torch.tensor([3]), torch.tensor([8]),
+                               info=replace(info, kv_seq_len=torch.tensor([9], dtype=torch.int32)))
+        assert second is first and len(builders) == 1
+        assert next(iter(model.cache.entries.values())) is entry
+        assert entry.builder is builders[0]
+        assert first.item() == 3 and info.kv_seq_len.item() == 9
+        assert builders[0].run_pipeline.call_count == 2
+        builders[0].update_external_addrs.assert_not_called()
+        model.forward(torch.tensor([4]), torch.tensor([9]), info=replace(info, num_blocks=2))
+        assert len(builders) == 2
+        other_pool = torch.full_like(pool, 5)
+        model.forward(torch.tensor([6]), torch.tensor([10]), info=replace(info, k_cache=[other_pool]))
+        assert len(builders) == 2 and pool.count_nonzero().item() == 0
+        assert other_pool.tolist() == [5] * 8
+        builders[0].update_external_addrs.assert_called_once()
+
+        # TP rendezvous keeps the layout key stable while each rank refreshes
+        # its rank-local pool addresses.
+        model.args.tp_size = 2
+        local = runtime.graph_cache_key(ids, info)
+        model._collective_keys = {local: "collective"}
+        model.cache.entries["collective"] = entry
+        model.communication.graph_cache_key.return_value = "collective"
+        model.forward(ids, positions, info=replace(info, k_cache=[other_pool]))
+        model.communication.graph_cache_key.assert_called_once()
+    finally:
+        model.cache.entries.pop("collective", None)
+        model.cache.clear()
+
+
+def test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts():
+    from dataclasses import replace
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.modules.glm5_2_mtp_graph import (
+        Glm52MTPGraphRunner,
+    )
+
+    model = SimpleNamespace(context=SimpleNamespace(device=torch.device("cpu"), outputs={}),
+                            args=SimpleNamespace(tp_size=1),
+                            mtp_args=SimpleNamespace(num_nextn_predict_layers=1))
+    builders, captured = [], []
+
+    def make_builder():
+        builder = Mock(resolve=lambda value: value)
+        builders.append(builder)
+        return builder
+
+    def capture(builder, infos, ids, positions, hidden, sample, steps, **kwargs):
+        captured.append((infos, ids, positions, hidden, sample))
+        final = torch.empty_like(hidden)
+        draft = torch.zeros((steps, sample.numel()), dtype=torch.int32)
+        result = SimpleNamespace(final_hidden_states=final, final_positions=positions,
+                                 first_topk_indices=None, step_logits=None)
+        builder.run_pipeline.side_effect = lambda **launch: final.copy_(hidden + ids[:, None])
+        return object(), object(), result, draft, sample
+
+    model._builder = make_builder
+    runner = Glm52MTPGraphRunner(runtime=model)
+    runner._capture = capture
+    pool = torch.zeros(8)
+    info = runtime.ForwardBatchInfo(num_tokens=1, num_blocks=1, k_cache=[pool],
+                                    kv_seq_len=torch.tensor([8], dtype=torch.int32),
+                                    index_rope_positions=torch.tensor([7]))
+    later = replace(info, kv_seq_len=torch.tensor([9], dtype=torch.int32),
+                    index_rope_positions=torch.tensor([8]))
+    hidden, sample = torch.ones((1, 2)), torch.tensor([0])
+    try:
+        first = runner(info, torch.tensor([1]), torch.tensor([7]), hidden, sample, 2,
+                       next_batch_infos=[later])
+        second = runner(replace(info, kv_seq_len=torch.tensor([10], dtype=torch.int32)),
+                        torch.tensor([3]), torch.tensor([9]), hidden * 5, sample.clone(), 2,
+                        next_batch_infos=[replace(later, kv_seq_len=torch.tensor([11], dtype=torch.int32),
+                                                  index_rope_positions=torch.tensor([10]))])
+        assert first is second and len(builders) == 1
+        torch.testing.assert_close(second.final_hidden_states, torch.full_like(hidden, 8))
+        assert captured[0][0][0].kv_seq_len.item() == 10
+        assert captured[0][0][1].kv_seq_len.item() == 11
+        assert captured[0][0][1].index_rope_positions.item() == 10
+        assert pool.count_nonzero().item() == 0
+        for steps, following, logits in ((1, None, False), (2, [later], True),
+                                        (2, [replace(later, num_blocks=2)], False)):
+            runner(info, torch.tensor([1]), torch.tensor([7]), hidden, sample, steps,
+                   next_batch_infos=following, return_step_logits=logits)
+        assert len(builders) == 4
+    finally:
+        runner.clear()
+
+
+def test_model_close_keeps_storage_when_session_completion_is_unknown():
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
+
+    communication = Mock()
+    builder = runtime.RuntimeModelBuilder(context=RuntimeContext({}, device="cpu"),
+                                          communication=communication)
+    storage = Mock()
+    builder.storage = storage
+    builder._runtime_session = Mock()
+    builder._runtime_session.close.side_effect = RuntimeError("completion unknown")
+    count = len(runtime._QUARANTINED_GRAPH_STORAGES)
+    try:
+        _assert_raises(RuntimeError, "completion unknown", builder.close)
+        storage.close.assert_not_called()
+        communication.quarantine.assert_called_once()
+        assert builder._session_quarantined
+        assert runtime._QUARANTINED_GRAPH_STORAGES[-1] == (storage, communication)
+        _assert_raises(RuntimeError, "closed", builder.run_pipeline)
+        builder._runtime_session.run.assert_not_called()
+    finally:
+        del runtime._QUARANTINED_GRAPH_STORAGES[count:]
+
+
 def main():
     tests = (
         test_runtime_payloads_are_per_op_and_unpadded,
@@ -337,6 +602,11 @@ def main():
         test_separate_exports_are_reused_and_frozen_misses_do_not_build,
         test_graph_compilation_links_exports_through_pr360_options,
         test_runtime_preparation_and_materialization_use_same_export_compiler,
+        test_model_pipeline_replays_without_preparing_or_resolving_again,
+        test_model_cache_replay_updates_metadata_and_keeps_pool_identity,
+        test_target_forward_reuses_graph_and_rebuilds_for_layout_only,
+        test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts,
+        test_model_close_keeps_storage_when_session_completion_is_unknown,
     )
     for test in tests:
         test()
