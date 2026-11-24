@@ -38,15 +38,20 @@ def matmul_rope_compute(
         head_tile = tileid % NUM_TILES_HEADS
         token_start = token_tile * TILE_M
         head_start = head_tile * TILE_HEADS
+        active_m = tl.minimum(TILE_M, M - token_start)
+        active_heads = tl.minimum(TILE_HEADS, NUM_HEADS - head_start)
         input_head_stride = MATMUL_K + ROPE_K
-        for head_inner in tl.range(0, TILE_HEADS):
+        # Cast a full projection row per transfer and give each companion
+        # disjoint heads. Both companions still publish the Cube handoff.
+        CAST_K: tl.constexpr = 256
+        for head_inner in tl.range(al.sub_vec_id().to(tl.int32), active_heads, 2):
             head = head_start + head_inner
             head_mask = (tileid < tilecnt) & (head < NUM_HEADS)
-            for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+            for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
                 rows = token_start + m_inner + tl.arange(0, BLOCK_SIZE_M)
                 active_rows = ((rows < M) & (rows < token_start + TILE_M)) & head_mask
-                for k_inner in tl.range(0, MATMUL_K, BLOCK_SIZE_K):
-                    cols_k = k_inner + tl.arange(0, BLOCK_SIZE_K)
+                for k_inner in tl.range(0, MATMUL_K, CAST_K):
+                    cols_k = k_inner + tl.arange(0, CAST_K)
                     k_mask = cols_k < MATMUL_K
                     x_offsets = (
                         rows[:, None] * NUM_HEADS * input_head_stride
@@ -64,8 +69,7 @@ def matmul_rope_compute(
                     tl.store(
                         workspace_ptr + workspace_offsets,
                         x.to(tl.bfloat16),
-                        mask=(al.sub_vec_id() == 0)
-                        & active_rows[:, None] & k_mask[None, :],
+                        mask=active_rows[:, None] & k_mask[None, :],
                     )
         al.sync_block_set("vector", "cube", 0,
                           al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE2)
@@ -96,13 +100,15 @@ def matmul_rope_compute(
         head_tile = tileid % NUM_TILES_HEADS
         token_start = token_tile * TILE_M
         head_start = head_tile * TILE_HEADS
+        active_m = tl.minimum(TILE_M, M - token_start)
+        active_heads = tl.minimum(TILE_HEADS, NUM_HEADS - head_start)
         input_head_stride = MATMUL_K + ROPE_K
         output_head_stride = MATMUL_N + ROPE_K
 
-        for head_inner in tl.range(0, TILE_HEADS):
+        for head_inner in tl.range(0, active_heads):
             head = head_start + head_inner
             head_mask = (tileid < tilecnt) & (head < NUM_HEADS)
-            for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+            for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
                 rows = token_start + m_inner + tl.arange(0, BLOCK_SIZE_M)
                 row_mask = (rows < M) & (rows < token_start + TILE_M)
                 active_rows = row_mask & head_mask
@@ -169,13 +175,15 @@ def matmul_rope_compute(
         head_tile = tileid % NUM_TILES_HEADS
         token_start = token_tile * TILE_M
         head_start = head_tile * TILE_HEADS
+        active_m = tl.minimum(TILE_M, M - token_start)
+        active_heads = tl.minimum(TILE_HEADS, NUM_HEADS - head_start)
         input_head_stride = MATMUL_K + ROPE_K
         output_head_stride = MATMUL_N + ROPE_K
 
-        for head_inner in tl.range(0, TILE_HEADS):
+        for head_inner in tl.range(al.sub_vec_id().to(tl.int32), active_heads, 2):
             head = head_start + head_inner
             head_mask = (tileid < tilecnt) & (head < NUM_HEADS)
-            for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+            for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
                 rows = token_start + m_inner + tl.arange(0, BLOCK_SIZE_M)
                 row_mask = (rows < M) & (rows < token_start + TILE_M)
                 active_rows = row_mask & head_mask
@@ -188,16 +196,14 @@ def matmul_rope_compute(
                         rows[:, None] * NUM_HEADS * input_head_stride
                         + head * input_head_stride + MATMUL_K
                     )
-                    even = tl.load(
-                        x_ptr + input_base + 2 * pair[None, :],
-                        mask=active_rows[:, None] & pair_mask[None, :],
-                        other=0.0)
-                    odd = tl.load(
-                        x_ptr + input_base + 2 * pair[None, :] + 1,
-                        mask=active_rows[:, None] & pair_mask[None, :],
-                        other=0.0)
-                    even = even.to(tl.bfloat16).to(tl.float32)
-                    odd = odd.to(tl.bfloat16).to(tl.float32)
+                    # Keep GM transfers contiguous; split/interleave in registers.
+                    rope_cols = 2 * rope_inner + tl.arange(0, BLOCK_ROPE)
+                    rotary = tl.load(
+                        x_ptr + input_base + rope_cols[None, :],
+                        mask=active_rows[:, None] & (rope_cols[None, :] < ROPE_K),
+                        other=0.0).to(tl.bfloat16).to(tl.float32)
+                    even, odd = tl.split(tl.reshape(
+                        rotary, (BLOCK_SIZE_M, BLOCK_ROPE // 2, 2)))
                     coeff_base = rows[:, None] * ROPE_K
                     cos_first = tl.load(
                         cos_ptr + coeff_base + pair[None, :],
@@ -223,10 +229,6 @@ def matmul_rope_compute(
                     first = even * cos_first - odd * sin_first
                     second = odd * cos_second + even * sin_second
                     tl.store(
-                        output_ptr + out_base + 2 * pair[None, :],
-                        first.to(tl.bfloat16),
-                        mask=active_rows[:, None] & pair_mask[None, :])
-                    tl.store(
-                        output_ptr + out_base + 2 * pair[None, :] + 1,
-                        second.to(tl.bfloat16),
-                        mask=active_rows[:, None] & pair_mask[None, :])
+                        output_ptr + out_base + rope_cols[None, :],
+                        tl.interleave(first, second).to(tl.bfloat16),
+                        mask=active_rows[:, None] & (rope_cols[None, :] < ROPE_K))

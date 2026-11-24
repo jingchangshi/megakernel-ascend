@@ -2,7 +2,7 @@
 """Tiling plugins for Blade matmul kernel variants."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
 from ..types import (
@@ -18,7 +18,7 @@ from ..types import (
 )
 from ._base import FixedInnerBlockSpec
 from ._contracts import matmul_contract
-from ._selection import readonly_int_mapping
+from ._selection import fixed_inner_candidates, fixed_selection, readonly_int_mapping
 
 
 MATMUL_MN_KN_V1 = matmul_contract()
@@ -204,28 +204,72 @@ class MatmulMNSpec(FixedInnerBlockSpec):
 
 
 @dataclass(frozen=True)
+class MatmulColmajorSpec(MatmulMNSpec):
+    """Use narrow parallel Cube tiles for small-token indexer projections."""
+
+    def _narrow_projection(self, problem):
+        """Match the small-M projections handled by AscendC's narrow tiling."""
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        return 0 < m <= 16 and 0 < n <= 512 and k >= 2048
+
+    def _inner_block(self, problem):
+        """Reduce K-loop overhead while distributing narrow N windows."""
+        if self._narrow_projection(problem):
+            return {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 2048}
+        return self.fixed_inner_block
+
+    def baseline(self, problem, request):
+        """Apply caller pins to the shape-specific compiled block."""
+        return fixed_selection(request, self.contract, self._inner_block(problem),
+                               self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem, request):
+        """Use the same compiled block for baseline and candidate selection."""
+        return fixed_inner_candidates(request, self.contract, self._inner_block(problem))
+
+    def _default_geometry(self, problem):
+        """Assign one compiled block to each runtime tile."""
+        block = self._inner_block(problem)
+        return {"TILE_M": block["BLOCK_SIZE_M"], "TILE_N": block["BLOCK_SIZE_N"]}
+
+    def _geometry_candidates(self, problem, inner_block):
+        """Keep the narrow N windows parallel under analytical pruning."""
+        if self._narrow_projection(problem):
+            return (self._default_geometry(problem),)
+        return super()._geometry_candidates(problem, inner_block)
+
+    def estimate_resources(self, problem, inner_block):
+        """Reserve compiler-managed L0 tiles separately from the L1 K block."""
+        estimate = super().estimate_resources(problem, inner_block)
+        if self._narrow_projection(problem):
+            # L1Mmad subdivides the 2048-element load into physical L0 tiles,
+            # as in LM-head. Reserve the complete L0A/L0B ping-pong regions.
+            return replace(estimate, l0a_bytes=64 * 1024, l0b_bytes=64 * 1024)
+        return estimate
+
+
+@dataclass(frozen=True)
 class MatmulNSpec(MatmulMNSpec):
     """N-only tile-id decomposition used by the LM-head kernel."""
 
     def _default_geometry(self, problem):
-        """Use one compiled N block as the baseline LM-head tile."""
-        del problem
-        return {"TILE_N": self.fixed_inner_block["BLOCK_SIZE_N"]}
+        """Balance vocabulary windows across the compiled launch width."""
+        n = int(problem.inputs[1].shape[0])
+        block_n = int(self.fixed_inner_block["BLOCK_SIZE_N"])
+        cores = max(int(problem.intended_block_dim), 1)
+        return {"TILE_N": cdiv(n, cores * block_n) * block_n}
 
     def _geometry_candidates(self, problem, inner_block):
         """Return ordered N-only tile candidates for LM-head dispatch."""
-        del problem, inner_block
-        return ({"TILE_N": value} for value in (128, 256, 512, 1024))
+        del inner_block
+        balanced = self._default_geometry(problem)["TILE_N"]
+        return ({"TILE_N": value} for value in (128, 256, 512, 1024, balanced))
 
     def resolve(self, problem, selection):
         """Validate the N-only geometry and derive its runtime arguments."""
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
-        bm = int(selection.inner_block["BLOCK_SIZE_M"])
         bn = int(selection.inner_block["BLOCK_SIZE_N"])
         tile_n = int(selection.tile_geometry["TILE_N"])
-        if m > bm:
-            raise ValueError(
-                f"{self.key} needs M <= BLOCK_SIZE_M={bm}, got M={m}")
         if tile_n <= 0 or tile_n % bn:
             raise ValueError(
                 f"TILE_N must be a positive multiple of "
@@ -240,21 +284,34 @@ class MatmulNSpec(MatmulMNSpec):
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Estimate padded MAC work without padding the single M window."""
+        """Account for each compiled M block inside the single M window."""
         del runtime
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        block_m = int(selection.inner_block["BLOCK_SIZE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
+        padded_m = cdiv(m, block_m) * block_m
         padded_n = cdiv(n, tile_n) * tile_n
         padded_k = cdiv(k, block_k) * block_k
         logical = m * n * k
-        executed = m * padded_n * padded_k
+        executed = padded_m * padded_n * padded_k
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
             tile_volume=m * tile_n * block_k,
             padding=executed - logical,
         )
+
+    def estimate_resources(self, problem, inner_block):
+        """Separate the L1 reduction block from compiler-managed L0 tiling.
+
+        On A5, mma_tile_* lowers to L1Mmad, which subdivides the L1 K block
+        using the full 64 KiB L0A/L0B ping-pong regions. BLOCK_SIZE_K is the
+        L1 load extent; treating it as an unsplit L0 block rejects valid
+        512-element loads. Reserve both complete L0 regions conservatively.
+        """
+        estimate = super().estimate_resources(problem, inner_block)
+        return replace(estimate, l0a_bytes=64 * 1024, l0b_bytes=64 * 1024)
 
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
@@ -348,7 +405,7 @@ MATMUL_F32_BF16 = MatmulF32Bf16Spec(
     default_configs=({"TILE_M": 64, "TILE_N": 128},),
     policy_version="f32_bf16.v2",
 )
-MATMUL_MN_NK = MatmulMNSpec(
+MATMUL_MN_NK = MatmulColmajorSpec(
     key="matmul.mn.nk",
     contract=MATMUL_MN_NK_V1,
     weight_layout="nk",
@@ -356,6 +413,7 @@ MATMUL_MN_NK = MatmulMNSpec(
         "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128,
     },
     default_configs=({"TILE_M": 16, "TILE_N": 128},),
+    policy_version="colmajor-small-m-n.v2",
 )
 MATMUL_MN_NK_FC1 = MatmulMNSpec(
     key="matmul.mn.nk.fc1",
@@ -380,9 +438,12 @@ MATMUL_N = MatmulNSpec(
     contract=MATMUL_N_V1,
     weight_layout="nk",
     fixed_inner_block={
-        "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64,
+        # Decode LM-heads are usually M=1..8. The 16-row cube block keeps an
+        # aligned shape while avoiding masked 128-row accumulation.
+        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 512,
     },
     default_configs=({"TILE_N": 128},),
+    policy_version="lmhead-small-m-large-k.v4",
 )
 
 TILING_SPECS = (

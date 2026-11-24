@@ -80,10 +80,12 @@ def matmul_colmajor_compute(
 
         pid_m = tileid // NUM_TILES_N
         pid_n = tileid % NUM_TILES_N
-        for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+        active_m = tl.minimum(TILE_M, M - pid_m * TILE_M)
+        active_n = tl.minimum(TILE_N, N - pid_n * TILE_N)
+        for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
             offs_m = pid_m * TILE_M + m_inner + tl.arange(0, BLOCK_SIZE_M)
             m_mask = (offs_m < M) & (offs_m < (pid_m + 1) * TILE_M)
-            for n_inner in tl.range(0, TILE_N, BLOCK_SIZE_N):
+            for n_inner in tl.range(0, active_n, BLOCK_SIZE_N):
                 offs_n = pid_n * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
                 n_mask = (offs_n < N) & (offs_n < (pid_n + 1) * TILE_N)
                 accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -94,7 +96,7 @@ def matmul_colmajor_compute(
                                 mask=m_mask[:, None] & k_mask[None, :], other=0.0)
                     weight = tl.load(weight_ptr + offs_n[:, None] * K + offs_k[None, :],
                                     mask=n_mask[:, None] & k_mask[None, :], other=0.0)
-                    accumulator += tl.dot(a, weight.T)
+                    accumulator = tl.dot(a, weight.T, acc=accumulator)
                 tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
                 out_offsets = offs_m[:, None] * N + offs_n[None, :]
                 tl.store(out_ptr + out_offsets, accumulator.to(tl.bfloat16),
@@ -180,7 +182,13 @@ def matmul_lmhead_compute(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    """LM-head N tile; ``MatmulN`` guarantees M fits BLOCK_SIZE_M."""
+    """LM-head N tile with a small-M cube block.
+
+    LM-head decode commonly has only a handful of rows while the vocabulary
+    dimension is large. Keep the compiled M block small and walk the runtime
+    M extent inside each N tile; this avoids doing a 128-row cube operation
+    whose masked rows are discarded for every vocabulary tile.
+    """
     with al.scope(core_mode="cube"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
@@ -192,21 +200,23 @@ def matmul_lmhead_compute(
         b_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
         c_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
 
-        for n_inner in tl.range(0, TILE_N, BLOCK_SIZE_N):
-            offs_m = tl.arange(0, BLOCK_SIZE_M)
-            offs_n = tileid * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
+        for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+            offs_m = m_inner + tl.arange(0, BLOCK_SIZE_M)
             m_mask = offs_m < M
-            n_mask = (offs_n < N) & (offs_n < (tileid + 1) * TILE_N)
-            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-            for k in tl.range(0, K, BLOCK_SIZE_K):
-                offs_k = k + tl.arange(0, BLOCK_SIZE_K)
-                k_mask = offs_k < K
-                a = tl.load(a_ptr + offs_m[:, None] * K + offs_k[None, :],
-                            mask=m_mask[:, None] & k_mask[None, :], other=0.0)
-                b = tl.load(b_ptr + offs_n[:, None] * K + offs_k[None, :],
-                            mask=n_mask[:, None] & k_mask[None, :], other=0.0).T
-                accumulator += tl.dot(a, b)
-            tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
-            out_offsets = offs_m[:, None] * N + offs_n[None, :]
-            tl.store(c_ptr + out_offsets, accumulator.to(tl.bfloat16),
-                    mask=m_mask[:, None] & n_mask[None, :])
+            for n_inner in tl.range(0, TILE_N, BLOCK_SIZE_N):
+                offs_n = tileid * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
+                n_mask = (offs_n < N) & (offs_n < (tileid + 1) * TILE_N)
+                accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                for k in tl.range(0, K, BLOCK_SIZE_K):
+                    offs_k = k + tl.arange(0, BLOCK_SIZE_K)
+                    k_mask = offs_k < K
+                    a = tl.load(a_ptr + offs_m[:, None] * K + offs_k[None, :],
+                                mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+                    b = tl.load(b_ptr + offs_n[:, None] * K + offs_k[None, :],
+                                mask=n_mask[:, None] & k_mask[None, :], other=0.0).T
+                    # Carry FP32 C across K blocks, matching AscendC Mmad.
+                    accumulator = tl.dot(a, b, acc=accumulator)
+                tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
+                out_offsets = offs_m[:, None] * N + offs_n[None, :]
+                tl.store(c_ptr + out_offsets, accumulator.to(tl.bfloat16),
+                        mask=m_mask[:, None] & n_mask[None, :])
