@@ -731,6 +731,30 @@ static std::vector<int> op_io_ids(const triton_dist::OpNode &op) {
     return ids;
 }
 
+// Refresh the address-bearing part of the skip-inactive callback payload after
+// a Session external binding update.  The callback stores the routed GMM
+// addresses separately from the OpHandle IO table, so rebinding only the
+// handles would leave the callback with stale pointers.
+static void refresh_skip_callback_context(PlanData &plan) {
+    triton_dist::callbacks::SkipInactiveCtx ctx;
+    if (!ctx.deserialize(plan.serializedCbCtx.data()))
+        throw std::runtime_error("invalid cached skip callback context");
+    std::vector<uint64_t> active(ctx.opCount, 0);
+    for (uint32_t i = 0; i < ctx.opCount; ++i) {
+        uint32_t up = ctx.gmmByProducer[i];
+        if (up == UINT32_MAX) continue;
+        if (up >= ctx.opCount)
+            throw std::runtime_error("invalid cached expert op");
+        const int input = up < plan.activeExpertInputByOp.size()
+            ? plan.activeExpertInputByOp[up] : -1;
+        if (input < 0 || static_cast<size_t>(input) >= triton_dist::OpHandle::kIoCapacity)
+            throw std::runtime_error("cached skip callback active-expert input mapping is missing");
+        active[up] = reinterpret_cast<uint64_t>(plan.opHandles.at(up).io[input]);
+    }
+    ctx.activeExpertAddrs = active.data();
+    plan.serializedCbCtx.blob = ctx.serialize();
+}
+
 static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
                             const triton_dist::OpGraph &graph, int kernel_type,
                             const std::vector<int> &op_kernel_types = {}) {
@@ -1527,7 +1551,14 @@ static void prepare_context(GraphContext &env, PlanData &plan,
 struct SessionResources {
     GraphContext env;
     PlanData plan;
+    // Tensor ids in the same order as each OpHandle's IO array.  Keeping
+    // this table in the live Session lets us rebind only declared External
+    // tensors without rebuilding the graph or launch plan.
+    std::vector<std::vector<int>> opIoTensorIds;
+    std::vector<bool> externalTensor;
+    bool skipCallback = false;
     py::tuple owners;
+    std::unordered_map<int, py::object> externalOwners;
     aclrtStream callerStream = nullptr; // borrowed; never destroy it
     std::unordered_map<aclrtStream, aclrtEvent> consumerEvents;
     std::unordered_set<aclrtStream> pendingConsumers;
@@ -1659,6 +1690,15 @@ public:
                 for (auto &tensor : unbound.tensors) tensor.desc.externalAddr = nullptr;
                 rebind_plan(planTemplate->plan, unbound, context == 2);
             }
+            state->opIoTensorIds.clear();
+            state->opIoTensorIds.reserve(graph.ops.size());
+            state->externalTensor.assign(graph.tensors.size(), false);
+            for (const auto &tensor : graph.tensors)
+                state->externalTensor.at(static_cast<size_t>(tensor.id)) =
+                    tensor.desc.poolHint == triton_dist::MemoryPool::External;
+            for (const auto &op : graph.ops)
+                state->opIoTensorIds.push_back(op_io_ids(op));
+            state->skipCallback = context == 2;
             if (tilingData.size() != graph.ops.size())
                 throw std::invalid_argument("tiling table must cover every op");
             for (size_t i = 0; i < graph.ops.size(); ++i) {
@@ -1778,6 +1818,75 @@ public:
         }
         if (!profile_metadata.is_none())
             profile_metadata.attr("update")(profileMetadata);
+    }
+
+    // Refresh external device addresses for an already-built graph.  This is
+    // the TD equivalent of Golden/BlockRT updateExternalAddrs(): topology,
+    // tensor metadata, tiling and callback selection remain frozen, while
+    // caller-owned External buffers may move (for example after a KV-pool
+    // replacement).  The previous launch and registered consumers are drained
+    // before changing the device context, so no in-flight kernel can observe a
+    // partially rebound IO table.
+    void updateExternalAddrs(const py::dict &updates, const py::dict &owners) {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        if (updates.empty()) return;
+        if (owners.size() != updates.size())
+            throw std::invalid_argument("external address updates require matching tensor owners");
+        std::unordered_map<int, void *> changed;
+        auto nextOwners = state->externalOwners;
+        for (const auto &item : updates) {
+            const int tensorId = py::cast<int>(item.first);
+            const uint64_t address = py::cast<uint64_t>(item.second);
+            if (tensorId < 0 || static_cast<size_t>(tensorId) >= state->externalTensor.size())
+                throw std::invalid_argument("external address update has an invalid tensor id");
+            if (!state->externalTensor[static_cast<size_t>(tensorId)])
+                throw std::invalid_argument("external address update targets a managed tensor");
+            if (address == 0)
+                throw std::invalid_argument("external address update cannot bind a null pointer");
+            if (!owners.contains(item.first) || owners[item.first].is_none())
+                throw std::invalid_argument("external address update is missing its tensor owner");
+            py::object owner = py::reinterpret_borrow<py::object>(owners[item.first]);
+            if (py::cast<uint64_t>(owner.attr("data_ptr")()) != address)
+                throw std::invalid_argument("external tensor owner does not match its address");
+            nextOwners[tensorId] = std::move(owner);
+            changed[tensorId] = reinterpret_cast<void *>(static_cast<uintptr_t>(address));
+        }
+
+        auto nextPlan = state->plan;
+        std::unordered_set<int> rebound;
+        for (size_t opId = 0; opId < state->opIoTensorIds.size(); ++opId) {
+            const auto &ids = state->opIoTensorIds[opId];
+            auto &handle = nextPlan.opHandles.at(opId);
+            for (size_t io = 0; io < ids.size(); ++io) {
+                auto it = changed.find(ids[io]);
+                if (it == changed.end()) continue;
+                handle.io[io] = it->second;
+                rebound.insert(ids[io]);
+            }
+        }
+        if (rebound.size() != changed.size())
+            throw std::invalid_argument("external address update targets an unused tensor");
+        if (state->skipCallback)
+            refresh_skip_callback_context(nextPlan);
+
+        // prepare_context drains any prior staging upload, refreshes the
+        // callback payload and copies the new OpHandle IO table to device
+        // memory.  This is a one-time cost on a pool switch, not a per-replay
+        // graph compilation or Session construction.
+        try {
+            DeviceScope device(deviceId);
+            state->drain();
+            // Old owners stay pinned until all old work and consumers finish.
+            // New owners must be in state before any asynchronous upload, so
+            // quarantine retains them too if the upload fails partway through.
+            state->externalOwners = std::move(nextOwners);
+            state->plan = std::move(nextPlan);
+            prepare_context(state->env, state->plan, blockDim, tilingData);
+        } catch (...) {
+            quarantine();
+            throw std::runtime_error("external address refresh failed; session resources retained, restart this process");
+        }
     }
 
     void recordConsumer(uint64_t stream_address) {
@@ -1930,7 +2039,10 @@ PYBIND11_MODULE(megakernel_driver, m) {
              py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{},
              py::arg("cached_plan") = nullptr,
              py::arg("callback_context") = -1)
-        .def("run", &Session::run, py::arg("stream_address"), py::arg("profile_metadata") = py::none())
+        .def("run", &Session::run, py::arg("stream_address"),
+             py::arg("profile_metadata") = py::none())
+        .def("update_external_addrs", &Session::updateExternalAddrs,
+             py::arg("updates"), py::arg("owners"))
         .def("io_addresses", &Session::ioAddresses)
         .def("cached_plan", &Session::cachedPlan)
         .def_property_readonly("quarantined", &Session::isQuarantined)

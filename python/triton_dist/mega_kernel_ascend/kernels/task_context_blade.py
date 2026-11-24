@@ -94,6 +94,24 @@ class TaskBaseInfo:
         self.TILING_OFFSET = tl.constexpr(60)
 
     @triton.jit
+    def get_dispatch_header(self):
+        return tl.load(
+            (self.v_ref.to(tl.uint64) + self.DISPATCH_HEADER_OFFSET).to(tl.pointer_type(tl.uint64))
+        )
+
+    @triton.jit
+    def args_offset(self):
+        return tl.load(
+            (self.v_ref.to(tl.uint64) + self.ARGS_OFFSET).to(tl.pointer_type(tl.uint32))
+        )
+
+    @triton.jit
+    def tiling_offset(self):
+        return tl.load(
+            (self.v_ref.to(tl.uint64) + self.TILING_OFFSET).to(tl.pointer_type(tl.uint32))
+        )
+
+    @triton.jit
     def get_opId(self):
         return tl.load(
             (self.v_ref.to(tl.uint64) + self.OP_ID_OFFSET).to(tl.pointer_type(tl.uint16))

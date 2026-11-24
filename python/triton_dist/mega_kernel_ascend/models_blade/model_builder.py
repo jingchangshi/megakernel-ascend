@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace as _dataclass_replace
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 import logging
 import math
@@ -284,6 +284,10 @@ class ModelBuilder:
     ):
         self._runtime_session = None
         self._runtime_signature = None
+        self._runtime_frozen = False
+        self._prepared_run = None
+        self._runtime_tensor_ids = None
+        self._runtime_bound_addrs = {}
         self._session_closed = False
         # Sticky when native cleanup cannot confirm completion.
         # External graph storage must then remain owned until the process is
@@ -375,6 +379,7 @@ class ModelBuilder:
         external_addr: int = 0,
     ) -> None:
         """Pin OpGraph wire metadata for ``tensor`` (name / pool / addr)."""
+        self._require_mutable_runtime()
         self._graph.declare_tensor(
             tensor, name, pool_hint=pool_hint, external_addr=external_addr
         )
@@ -486,6 +491,7 @@ class ModelBuilder:
         external: Optional[bool] = None,
     ) -> int:
         """Resolve tiling, then append the graph node and OpTask."""
+        self._require_mutable_runtime()
         spec = get_op_spec(op_type)
         graph_op_type = wire_op_name or spec.wire_op_name or op_type
         inputs, outputs = io_tensors
@@ -736,6 +742,26 @@ class ModelBuilder:
     # Tiling decisions bake these in, so a later change would silently
     # invalidate every already-committed op (design section 3).
     _FROZEN_AFTER_FIRST_OP = ("_hardware", "_intended_block_dim", "_mix_mode")
+
+    def _require_mutable_runtime(self):
+        if self._runtime_frozen:
+            raise RuntimeError("prepared runtime is frozen; capture a new graph instead")
+
+    def _freeze_runtime(self):
+        """Opt an owned graph into replay after its first validated run.
+
+        The caller must keep checking mutable external bindings before run(),
+        as the model runtime does. Input contents may change on the caller
+        stream; graph configuration and captured storage must stay fixed.
+        Standalone run() keeps its full validation unless explicitly frozen.
+        """
+        if self._session_closed or self._session_quarantined or self._prepared_run is None:
+            raise RuntimeError("prepare an open session before freezing runtime")
+        if not self._runtime_frozen:
+            # ResolvedTiling already owns immutable args and selection maps.
+            self._tiling = MappingProxyType(dict(self._tiling))
+            self._inactive_expert_groups = tuple(self._inactive_expert_groups)
+            self._runtime_frozen = True
 
     def __setattr__(self, name, value):
         if name in self._FROZEN_AFTER_FIRST_OP and getattr(self, "_tiling_frozen", False):
@@ -1173,6 +1199,7 @@ class ModelBuilder:
         The table is normalised here so a config that does not fit this op's
         contract fails at registration rather than at the first ``make_*()``.
         """
+        self._require_mutable_runtime()
         spec = get_op_spec(op_type)
         contract = get_tiling_spec(spec.tiling_spec_key).contract
         configs = list(configs)
@@ -1182,6 +1209,7 @@ class ModelBuilder:
 
     def set_tiling_spec(self, op_type: str, tiling_spec: OpTilingSpec) -> None:
         """Override the default tiling plugin for ``op_type`` on this builder."""
+        self._require_mutable_runtime()
         spec = get_op_spec(op_type)
         contract = get_tiling_spec(spec.tiling_spec_key).contract
         validate_spec(
@@ -5386,10 +5414,12 @@ class ModelBuilder:
 
     def register_inactive_expert_group(self, producer, up, down):
         """Declare init-routing -> native expert-lane chain for skip callback."""
+        self._require_mutable_runtime()
         self._inactive_expert_groups.append((int(producer), int(up), int(down)))
 
     def configure_inactive_expert_dispatch(self, enabled=True):
         """Select the callback graph before compilation and storage planning."""
+        self._require_mutable_runtime()
         if getattr(self, "_compiled_intended_block_dim", None) is not None:
             raise RuntimeError("configure inactive expert dispatch before compile()")
         self._inactive_experts_enabled = bool(enabled)
@@ -5642,6 +5672,7 @@ class ModelBuilder:
         Returning the source matches the scoreboard builder's call sites, which
         do ``src = builder.compile()`` and assert on the dispatch table.
         """
+        self._require_mutable_runtime()
         # Plan terminal checks come first: a mismatched or partly unused plan
         # must not produce a binary (design section 7). Compaction precedes
         # them: it relabels ids, and every id consumer below runs after it.
@@ -5828,19 +5859,9 @@ class ModelBuilder:
         return tuple(
             t for n in self._graph._nodes for group in n.io_tensors for t in group)
 
-    def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
-            *, stream=None, synchronize=False, num_experts=0, skip_steps=0,
-            moe_experts_per_tile=1, inactive_expert_groups=()):
-        """Submit on the caller's NPU stream; keep the prepared context for replay.
-
-        Input work must precede this call on that stream (or be joined by an
-        event). Outputs are ordered on the same stream. synchronize=True is an
-        explicit host wait; the default follows the source Session::run model.
-        """
-        if self._session_closed:
-            raise RuntimeError("builder is closed")
-        if self._session_quarantined:
-            raise RuntimeError("session completion unknown; storage retained, restart this process")
+    def _prepare_runtime(self, callback_path, block_dim, aicpu_block_dim, device_id,
+                         num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
+        """Validate the graph and prepare its address-bound native Session."""
         self._check_compiled_tiling_is_current()
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
@@ -5867,10 +5888,6 @@ class ModelBuilder:
             block_dim = intended
         elif int(block_dim) != intended:
             raise ValueError(f"block_dim={block_dim} differs from compiled intended_block_dim={intended}")
-        if stream is None:
-            stream = torch.npu.current_stream(device_id)
-        if stream.device != torch.device(f"npu:{device_id}"):
-            raise ValueError("run stream must belong to device_id")
         tensor_metadata = self._runtime_tensor_metadata(device_id)
         object_path = self._megakernel_o_path
         # The native session owns the loaded device copy. Keep its validated
@@ -5933,9 +5950,170 @@ class ModelBuilder:
             if plan_cache_key is not None:
                 self._graph_plan_cache.put(plan_cache_key, self._runtime_session.cached_plan())
             self._runtime_signature = runtime_signature
+            self._runtime_tensor_ids = self._build_runtime_tensor_ids()
+            self._runtime_bound_addrs = dict(self._runtime_tensor_ids["addresses"])
+        self._prepared_run = (
+            None if callback_path is None else os.fspath(callback_path), callback,
+            (device_id, block_dim, aicpu_block_dim, self._blade_kernel_type,
+             num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups))
+
+    def _build_runtime_tensor_ids(self):
+        """Map captured external tensors to native OpGraph tensor ids.
+
+        ``build_opgraph_from_graph`` returns wire descriptors, not the
+        original PyTorch tensors.  Their address lives in
+        ``Tensor.desc.external_addr``; calling ``data_ptr``/``nbytes`` on the
+        descriptor itself is invalid and breaks the first prepared launch.
+        Only externally bound tensors need this map for Session rebinding.
+        """
+        from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
+
+        opgraph = build_opgraph_from_graph(self._graph)
+        external = {int(t.id): int(t.desc.external_addr)
+                    for t in opgraph.tensors
+                    if t.desc.pool_hint == MemoryPool.External and t.desc.external_addr}
+        result = {"objects": {}, "storage": {}, "addresses": external, "layouts": {},
+                  "used_storage": set()}
+        # Use the actual port -> tensor-id mapping. Distinct dtype/shape views
+        # of a shared storage may intentionally share one wire tensor id.
+        for node, op in zip(self._graph._nodes, opgraph.ops):
+            for group, tensor_ids in zip(node.io_tensors, (op.inputs, op.outputs)):
+                for tensor, tensor_id in zip(group, tensor_ids):
+                    address = int(tensor.data_ptr())
+                    result["used_storage"].add((address, int(tensor.nbytes)))
+                    if tensor_id not in external:
+                        continue
+                    shape = tuple(int(x) for x in tensor.shape)
+                    stride = tuple(int(x) for x in tensor.stride())
+                    result["objects"][id(tensor)] = tensor_id
+                    result["layouts"][id(tensor)] = (shape, tensor.dtype, tensor.device, stride)
+                    # Match the wire graph's storage identity as well as
+                    # exact port objects: caller pools may use a different
+                    # reshape/dtype view of the same buffer than the op port.
+                    result["storage"][(address, int(tensor.nbytes))] = tensor_id
+        return result
+
+    def update_external_addrs(self, bindings, *, allow_unused=False):
+        """Rebind caller-owned External tensors on a prepared Session.
+
+        ``bindings`` is an iterable of ``(captured_tensor, current_tensor)``
+        pairs.  Shapes, dtypes, strides and devices must remain identical;
+        only the device address may change.  The native Session drains prior
+        work and refreshes its IO/context table before returning. The Session
+        retains current owners until the next completed rebind or close.
+        ``allow_unused`` permits model cache pools absent from all graph ports;
+        a graph-used tensor must still be declared External.
+        """
+        if self._runtime_session is None or self._session_closed:
+            raise RuntimeError("update external addresses after Session preparation")
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
+        if self._runtime_tensor_ids is None:
+            self._runtime_tensor_ids = self._build_runtime_tensor_ids()
+        bound = getattr(self, "_runtime_bound_addrs", None)
+        if not bound:
+            bound = dict(self._runtime_tensor_ids["addresses"])
+        updates, owners = {}, {}
+        for captured, current in bindings:
+            if not isinstance(captured, torch.Tensor) or not isinstance(current, torch.Tensor):
+                raise TypeError("external address bindings must contain tensors")
+            layout = self._runtime_tensor_ids["layouts"].get(id(captured))
+            if layout is None:
+                layout = (tuple(captured.shape), captured.dtype, captured.device, tuple(captured.stride()))
+            if layout != (tuple(current.shape), current.dtype, current.device, tuple(current.stride())):
+                raise ValueError("external tensor layout changed; rebuild the graph")
+            tensor_id = self._runtime_tensor_ids["objects"].get(id(captured))
+            if tensor_id is None:
+                tensor_id = self._runtime_tensor_ids["storage"].get(
+                    (int(captured.data_ptr()), int(captured.nbytes)))
+            if tensor_id is None:
+                if (allow_unused and
+                        (int(captured.data_ptr()), int(captured.nbytes)) not in
+                        self._runtime_tensor_ids["used_storage"]):
+                    continue
+                raise ValueError("external tensor is not part of the captured graph")
+            previous = updates.get(tensor_id)
+            address = int(current.data_ptr())
+            if previous is not None and previous != address:
+                raise ValueError("one graph tensor maps to multiple external addresses")
+            updates[tensor_id] = address
+            owners[tensor_id] = current
+        if updates:
+            # Include unchanged aliases in conflict validation above, even
+            # when an alias still points at its capture-time storage.
+            changed = {tid: address for tid, address in updates.items() if bound.get(tid) != address}
+            if changed:
+                try:
+                    self._runtime_session.update_external_addrs(
+                        changed, {tid: owners[tid] for tid in changed})
+                except Exception:
+                    self._session_quarantined = bool(self._runtime_session.quarantined)
+                    raise
+                bound.update(changed)
+                self._runtime_bound_addrs = bound
+
+    def _check_prepared_launch(self, callback_path, block_dim, aicpu_block_dim, device_id,
+                               num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
+        """Check launch options without walking the frozen graph or its tensors."""
+        request, callback, launch = self._prepared_run
+        requested = None if callback_path is None else os.fspath(callback_path)
+        if requested not in (request, callback.path):
+            if resolve_callback(callback_path) != callback:
+                raise RuntimeError("prepared session callback changed; rebuild the builder")
+        requested_launch = (
+            device_id, self._compiled_intended_block_dim if block_dim is None else int(block_dim),
+            aicpu_block_dim, self._blade_kernel_type, num_experts, skip_steps,
+            moe_experts_per_tile, tuple(tuple(group) for group in inactive_expert_groups))
+        if requested_launch != launch:
+            raise RuntimeError("prepared session launch configuration changed; rebuild the builder")
+
+    def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
+            *, stream=None, synchronize=False, num_experts=0, skip_steps=0,
+            moe_experts_per_tile=1, inactive_expert_groups=()):
+        """Submit on the caller stream after preparation or frozen-launch checks.
+
+        Input work must precede this call on that stream (or be joined by an
+        event). Native Session::run retains input-ready/completion events.
+        """
+        if self._session_closed:
+            raise RuntimeError("builder is closed")
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
+        if stream is None:
+            stream = torch.npu.current_stream(device_id)
+        if stream.device != torch.device(f"npu:{device_id}"):
+            raise ValueError("run stream must belong to device_id")
+        prepare = self._check_prepared_launch if self._runtime_frozen else self._prepare_runtime
+        prepare(callback_path, block_dim, aicpu_block_dim, device_id,
+                num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
         run_profiled_session(self._runtime_session, int(stream.npu_stream))
         if synchronize:
             self._runtime_session.synchronize()
+
+    def run_prepared(self, callback_path=None, device_id=0, *, stream=None,
+                     num_experts=0, skip_steps=0, moe_experts_per_tile=1,
+                     inactive_expert_groups=()):
+        """Submit an already prepared Session without rebuilding launch state.
+
+        The capture path performs graph, tiling, tensor and callback checks in
+        ``_prepare_runtime``.  Cache hits only need the immutable launch guard
+        and the native stream handoff; calling the generic ``run`` method here
+        needlessly re-enters its preparation dispatch.
+        """
+        if self._session_closed:
+            raise RuntimeError("builder is closed")
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
+        if self._prepared_run is None:
+            raise RuntimeError("prepared Session is not available")
+        if stream is None:
+            stream = torch.npu.current_stream(device_id)
+        if stream.device != torch.device(f"npu:{device_id}"):
+            raise ValueError("run stream must belong to device_id")
+        self._check_prepared_launch(
+            callback_path, None, 1, device_id, num_experts, skip_steps,
+            moe_experts_per_tile, inactive_expert_groups)
+        run_profiled_session(self._runtime_session, int(stream.npu_stream))
 
     def _runtime_tensor_metadata(self, device_id):
         result = []

@@ -88,27 +88,27 @@ def kernel(ctxData):
         if last_cond != dmb_low:
             idx = last_cond % TASK_RING_SIZE
             ring = lctx.fetch_task(idx)
-            op_id = ring.get_opId()
+            header = ring.get_dispatch_header()
+            op_id = (header >> 48).to(tl.int32)
 
             if op_id == QUIT_OPCODE:
                 running = False
             else:
                 # Read the dispatch fields from the ring TaskEle; args come
                 # from TaskEle.data (or the op's tiling region when data==0).
-                tileid = ring.get_tileid()
-                tilecnt = ring.get_tilecnt()
-                opctx = ctx.opcontext_ref(op_id)
+                tileid = ((header >> 32) & 0xFFFF).to(tl.int32)
+                tilecnt = ((header >> 16) & 0xFFFF).to(tl.int32)
 
                 # === wait_deps wrapper only for A3 ===
                 # lctx.wait_deps(depend_info)
 
-                ios = ctxData + opctx.args_offset()
+                ios = ctxData + ring.args_offset()
                 data = ring.get_data()
                 # Use tl.uint64 to avoid the source and type check of tl.if
                 if data != 0:
                     args = data
                 else:
-                    args = (ctxData + opctx.tiling_offset()).to(tl.uint64)
+                    args = (ctxData + ring.tiling_offset()).to(tl.uint64)
 
                 # TODO: replace op_id with task_type
                 {dispatch_code}

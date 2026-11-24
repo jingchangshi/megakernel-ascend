@@ -848,8 +848,13 @@ class _ReplayInputs:
         self.mtp_layouts = {}
         self.binding_layouts = {}
 
-    def prepare(self, ids, positions, info, *, invalidate=None):
+    def prepare(self, ids, positions, info, *, invalidate=None, stage=True):
         key = _batch_key(ids, info)
+        if not stage:
+            # TD owns the captured buffers and performs its own replay copy.
+            # Avoid walking the full metadata tree a second time in the caller.
+            self.buffers[key] = (ids, positions, info)
+            return ids, positions, info
         # Only persistent KV/index pool addresses belong to the binding
         # signature.  kv_seq_len, slot_mapping and RoPE metadata change on
         # every decode step and must be copied into the captured buffers.
@@ -865,7 +870,7 @@ class _ReplayInputs:
                 invalidate()
             self.buffers.pop(key, None)
             self.binding_layouts.pop(key, None)
-        if key in self.buffers:
+        if key in self.buffers and stage:
             fixed_ids, fixed_positions, fixed_info = self.buffers[key]
             ids = self._update(fixed_ids, ids)
             positions = self._update(fixed_positions, positions)
@@ -874,11 +879,14 @@ class _ReplayInputs:
         self.binding_layouts[key] = binding
         return ids, positions, info
 
-    def prepare_mtp(self, ids, positions, hidden, infos, steps, *, invalidate=None):
+    def prepare_mtp(self, ids, positions, hidden, infos, steps, *, invalidate=None, stage=True):
         # BlockRT's MTP capture key contains row counts and step count. Keep
         # every external input (including recurrent metadata) stable for it.
         key = ("mtp", ids.numel(), steps)
         inputs = (ids, positions, hidden, tuple(infos))
+        if not stage:
+            self.buffers[key] = inputs
+            return inputs
         layout = self._layout(inputs)
         old_layout = self.mtp_layouts.get(key)
         if old_layout is not None and old_layout != layout:
@@ -889,7 +897,7 @@ class _ReplayInputs:
             if invalidate is not None:
                 invalidate()
             self.buffers.pop(key, None)
-        if key in self.buffers:
+        if key in self.buffers and stage:
             inputs = self._update(self.buffers[key], inputs)
         self.buffers[key], self.mtp_layouts[key] = inputs, layout
         return inputs
@@ -975,6 +983,7 @@ class _LaunchHistory:
         self.kind, self.rank, self.output = kind, rank, output
         self.events, self.invalidations = [], []
         self.identities, self.boundaries = {}, {}
+        self.reports = {}
 
     def invalidate_mtp(self):
         self.identities = {key: value for key, value in self.identities.items() if key[0] != "mtp"}
@@ -991,15 +1000,20 @@ class _LaunchHistory:
         event = dict(rank=self.rank, step=step, phase=phase, cache_key=key)
         identity = (id(graph),)
         if self.kind == "td":
-            report = graph.runtime_report()
+            report = self.reports.get(key)
+            if report is None:
+                report = graph.runtime_report()
+                self.reports[key] = {
+                    name: report[name] for name in (
+                        "graph_id", "aic_context", "aic_stream", "host_staging",
+                        "context_uploads", "callback_uploads", "device_graphs",
+                    )
+                }
+                self.reports[key]["compilation"] = graph.compilation_report()
             # Keep compilation identity beside the phase/Session identity.
             # Cache-hit flags describe this graph's initial preparation;
             # cache_reused below distinguishes later Session replays.
-            event["compilation"] = graph.compilation_report()
-            event.update({name: report[name] for name in (
-                "graph_id", "aic_context", "aic_stream", "host_staging",
-                "context_uploads", "callback_uploads", "device_graphs",
-            )})
+            event.update(report)
             identity += tuple(event[name] for name in (
                 "graph_id", "aic_context", "aic_stream", "host_staging",
                 "context_uploads", "callback_uploads",
@@ -1010,7 +1024,6 @@ class _LaunchHistory:
         event["cache_reused"] = previous is not None
         self.identities[key] = identity
         self.events.append(event)
-        self.save()
         label = "TD_LAUNCH_COMPLETE" if self.kind == "td" else "GOLDEN_LAUNCH_COMPLETE"
         print(f"[{label}] " + json.dumps(event, sort_keys=True), flush=True)
 
@@ -1221,7 +1234,10 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
     def prepare(ids, positions, hidden, infos, steps):
         fixed = replay.prepare_mtp(
             ids, positions, hidden, infos, steps,
-            invalidate=invalidate if kind == "blockrt" else None)
+            invalidate=invalidate if kind == "blockrt" else None,
+            # Golden owns caller-side staging; TD's runtime owns the captured
+            # buffers and performs the only replay copy.
+            stage=kind == "blockrt")
         ids, positions, hidden, infos = fixed
         key = ("mtp", ids.numel(), steps,
                tuple(_batch_key(info.index_rope_positions, info) for info in infos))
@@ -1507,6 +1523,23 @@ def _worker(args):
         replay_inputs = _ReplayInputs()
         mtp_replay = _ReplayInputs()
         history = _LaunchHistory(kind, rank, output)
+        # Keep TD reference requests in memory so disk I/O does not occur in
+        # the decode/MTP hot loop. Requests are persisted after inference.
+        reference_decode = {}
+        reference_mtp = {}
+        if kind == "td":
+            reference_rank = args.reference_case / f"rank_{rank}"
+            for decode_step in range(conditions["decode_steps"]):
+                reference_decode[decode_step] = torch.load(
+                    reference_rank / f"decode_{decode_step}_request.pt",
+                    map_location="cpu", weights_only=True)
+            if conditions["mtp_steps"]:
+                for mtp_step in range(conditions["decode_steps"] + 1):
+                    _, _, request_name = _mtp_names(mtp_step)
+                    reference_mtp[mtp_step] = torch.load(
+                        reference_rank / request_name,
+                        map_location="cpu", weights_only=True)
+        pending_requests = {}
 
         def invalidate_target():
             if kind == "blockrt":
@@ -1521,19 +1554,19 @@ def _worker(args):
                     ids = logits[-1:].argmax(dim=-1).to(torch.int32)
                     positions = torch.tensor([len(conditions["tokens"]) + step - 1], dtype=torch.int64, device=device)
                 else:
-                    saved = torch.load(
-                        args.reference_case / f"rank_{rank}/decode_{step - 1}_request.pt",
-                        map_location="cpu",
-                        weights_only=True,
-                    )
+                    saved = reference_decode[step - 1]
                     ids, positions = saved["input_ids"].to(device), saved["positions"].to(device)
                 info = _step_info(info, device_rope, positions, device)
                 name = f"decode_{step - 1}_request.pt"
-                torch.save({"input_ids": ids.cpu(), "positions": positions.cpu()}, output / name)
+                pending_requests[name] = {
+                    "input_ids": ids.detach().cpu().clone(),
+                    "positions": positions.detach().cpu().clone(),
+                }
                 requests.append(name)
             ids, positions, info = replay_inputs.prepare(
                 ids, positions, info,
-                invalidate=invalidate_target if kind == "blockrt" else None)
+                invalidate=invalidate_target if kind == "blockrt" else None,
+                stage=kind == "blockrt")
             print(f"[FORWARD] kind={kind} rank={rank}/{size} phase={prefix or 'prefill'}", flush=True)
             retain_storage = conditions["scope"] == "boundaries"
             graph_dump = output / f"{prefix or 'prefill'}graphs" if retain_storage else None
@@ -1582,16 +1615,19 @@ def _worker(args):
             if conditions["mtp_steps"]:
                 _, _, request_name = _mtp_names(step)
                 mtp_request = (_mtp_request(ids, positions, hidden, logits)
-                               if kind == "blockrt" else torch.load(
-                                   args.reference_case / f"rank_{rank}" / request_name,
-                                   map_location="cpu", weights_only=True))
-                torch.save(mtp_request, output / request_name)
+                               if kind == "blockrt" else reference_mtp[step])
+                pending_requests[request_name] = {
+                    name: value.detach().cpu().clone() if torch.is_tensor(value) else value
+                    for name, value in mtp_request.items()
+                }
                 requests.append(request_name)
                 _run_mtp_round(
                     kind, rank, step, conditions, draft_runner, mtp_args, first,
                     mtp_request, device_rope, device, bridge, output, outputs,
                     mtp_replay, history, performance)
         performance.inference_loop_s = time.perf_counter() - inference_started
+        for name, payload in pending_requests.items():
+            torch.save(payload, output / name)
         history.finish(conditions)
         _save_outputs(output, key, rank, outputs, requests)
         print(f"[OUTPUT_DONE] kind={kind} rank={rank} tensors={len(outputs)} output={output}", flush=True)
