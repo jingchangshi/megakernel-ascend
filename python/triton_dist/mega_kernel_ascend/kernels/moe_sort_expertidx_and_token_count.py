@@ -155,7 +155,10 @@ def moe_sort_expertidx_and_token_count_compute(
             tl.reshape(tl.sum(tl.reshape(live.to(tl.float32), (BLOCK_E // 64, 64)),
                               axis=1), (1, BLOCK_E // 64)), axis=1).to(tl.int32)
         act_key = tl.where(live > 0, expert_lanes, BLOCK_E)
-        act_sorted = al.sort(act_key, dim=-1, descending=False)
+        # IDs and the padding sentinel lie in [0, 256], exactly representable
+        # in FP32. The INT32 ascending sort can hang when linked with QLI.
+        act_sorted = al.sort(
+            act_key.to(tl.float32), dim=-1, descending=False).to(tl.int32)
         act_ids = tl.where(act_sorted < BLOCK_E, act_sorted, dispatch_zero)
         # The published ids are local expert indices (id - EXPERT_START),
         # as in the AscendC loop.
