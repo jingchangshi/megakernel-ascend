@@ -48,7 +48,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         f"BLOCK_M=8, BLOCK_N={block_n}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
         "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)"
     ) in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
     assert 0 < tile_rows <= M
     assert block_n % 32 == 0, block_n

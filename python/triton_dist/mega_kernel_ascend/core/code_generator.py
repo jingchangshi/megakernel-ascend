@@ -98,6 +98,7 @@ def kernel(ctxData):
                 # from TaskEle.data (or the op's tiling region when data==0).
                 tileid = ((header >> 32) & 0xFFFF).to(tl.int32)
                 tilecnt = ((header >> 16) & 0xFFFF).to(tl.int32)
+                dispatch_type = ring.get_dispatch_type()
 
                 # === wait_deps wrapper only for A3 ===
                 # lctx.wait_deps(depend_info)
@@ -115,6 +116,7 @@ def kernel(ctxData):
 
                 # === notify wrapper for A3 ===
                 # lctx.release_tile(scoreboard, tile_id)
+                tl.debug_barrier()
 
                 al.set_cond(last_cond + 1)
                 last_cond = last_cond + 1
@@ -158,44 +160,28 @@ def _generate_for_each_task(task: OpTask) -> str:
     return code
 
 
-def _dispatch_guard(ids: List[int]) -> str:
-    """One condition covering every op_id of a merged group (ids ascending).
-
-    Contiguous groups (the builder's compaction guarantees them) collapse to
-    a single range test; foreign tables fall back to an or-chain. Bitwise
-    joins follow the kernel style for runtime-scalar conditions.
-    """
-    if len(ids) == 1:
-        return f"op_id == {ids[0]}"
-    if ids[-1] - ids[0] + 1 == len(ids):
-        return f"(op_id >= {ids[0]}) & (op_id < {ids[-1] + 1})"
-    return " | ".join(f"(op_id == {op_id})" for op_id in ids)
-
-
 def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
-    """Merge nodes with identical branch bodies, then bound AST depth.
+    """Generate a bisection tree on dispatch_type (dense per-body ID).
 
-    ``exported_calls`` maps op IDs to PrebuiltCall objects, emitted as external calls.
+    OpTask.dispatch_type is assigned by ModelBuilder._register_op from the
+    codegen body hash: ops sharing (kernel, constexpr, template) share one
+    type ID and one branch. Adding instances of existing types keeps the
+    ID set (and therefore the generated source) unchanged, so the dispatch
+    artifact cache hits without recompilation. Changing a constexpr changes
+    the body hash, producing a new ID and a new branch — cache miss.
 
-    op_id is the graph node index, so one op type used N times yields N
-    branches -- and Triton reprocesses every branch, identical or not. When
-    ``codegen_<op>`` emits byte-identical bodies (same compute call plus the
-    same baked constexpr), those nodes share a single branch: per-node
-    geometry still flows through ios/args at dispatch time, so sharing is
-    behaviour-preserving. Bodies that embed per-node values never compare
-    equal and simply stay separate.
-
-    ModelBuilder._compact_dispatch_ids relabels ids so each group is one
-    contiguous range; there the bisection below is plain middle-splitting
-    (groups are disjoint ranges, so any split between groups routes every
-    id to the partition holding its body). Tables with a non-contiguous
-    group skip the bisection and emit flat or-guards, which is correct for
-    any input. Python represents ``elif`` as a nested If node, so both paths
-    bound the chain length.
+    The bisection bounds depth at O(log K) where K = distinct bodies; the
+    leaf level uses plain equality on dispatch_type.
     """
-    groups: Dict[str, List[int]] = {}
+    # Collect distinct branches: type_id -> body. Generate the FULL body
+    # for every op (including exported symbol / mix wrapper) before
+    # deduplicating, then verify that same-tid ops produce identical
+    # bodies — a mismatch means the registration-time hash missed export
+    # metadata and the dispatch would silently route to the wrong kernel.
+    branches: Dict[int, str] = {}
     for op_id in sorted(op_table):
         task = op_table[op_id]
+        tid = task.dispatch_type
         is_mix = False
         if exported_calls is not None and op_id in exported_calls:
             call = exported_calls[op_id]
@@ -205,34 +191,41 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping
                 f"[ios, args, tileid, tilecnt], bind_sub_block={call.bind_sub_block})"
             )
         else:
-            #TODO: We should remove support for inling op task in dispatch arms.
             body = _generate_for_each_task(task)
         if is_mix:
-            body = f"mix_task_sync()\n{body}\nmix_task_sync()"
-        else:
-            # Every task must finish its local work before publishing COND.
-            body = f"{body}\ntl.debug_barrier()"
-        groups.setdefault(body, []).append(op_id)
-    parts = sorted(groups.items(), key=lambda item: item[1][0])
-    contiguous = all(ids[-1] - ids[0] + 1 == len(ids) for _, ids in parts)
+            body = f"mix_task_sync()\n{body}"
+
+        if tid in branches:
+            if branches[tid] != body:
+                raise ValueError(
+                    f"dispatch_type {tid} collision: op {op_id} "
+                    f"({task.op_type}) produces a different body than the "
+                    f"first op with this type — likely exported vs inline "
+                    f"or different function.symbol/mode. The kernel would "
+                    f"silently route to the wrong branch.")
+            continue
+        branches[tid] = body
+
+    ids = sorted(branches.keys())
 
     def emit(entries):
-        if contiguous and len(entries) > 4:
-            middle = len(entries) // 2
-            bound = entries[middle][1][0]
-            return (f"if op_id < {bound}:\n"
-                    + textwrap.indent(emit(entries[:middle]), "    ")
+        """Bisect on the entries parameter, never on the outer ids list."""
+        if len(entries) > 4:
+            mid = len(entries) // 2
+            bound = entries[mid][0]
+            return (f"if dispatch_type < {bound}:\n"
+                    + textwrap.indent(emit(entries[:mid]), "    ")
                     + "\nelse:\n"
-                    + textwrap.indent(emit(entries[middle:]), "    "))
+                    + textwrap.indent(emit(entries[mid:]), "    "))
         lines = []
-        for i, (body, ids) in enumerate(entries):
+        for i, (tid, body) in enumerate(entries):
             kw = "if" if i == 0 else "elif"
-            lines.append(f"{kw} {_dispatch_guard(ids)}:")
+            lines.append(f"{kw} dispatch_type == {tid}:")
             lines.append(textwrap.indent(body, "    "))
         return "\n".join(lines)
 
     indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
-    return textwrap.indent(emit(parts), indent)
+    return textwrap.indent(emit(list(zip(ids, [branches[t] for t in ids]))), indent)
 
 
 def make_mega_kernel_src(op_table: Union[OpTable, list], *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:

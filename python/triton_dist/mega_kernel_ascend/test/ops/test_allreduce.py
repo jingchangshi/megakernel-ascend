@@ -94,8 +94,7 @@ def _worker(rank, world_size):
         dist.barrier()
     # Codegen sanity before touching the device. allreduce is the first op,
     # so its dispatch branch is `if`; later ops would be `elif`.
-    assert (f"if op_id == {reduce_id}:" in src
-            or f"elif op_id == {reduce_id}:" in src)
+    assert f"elif dispatch_type == {reduce_id}:" in src
     assert (
         "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=8192, "
         f"WORLD_SIZE={world_size})" in op_src

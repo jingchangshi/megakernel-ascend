@@ -29,7 +29,7 @@ def check_codegen(src: str) -> None:
     """The dispatch branch must route to the AscendC wrapper kernel."""
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert "ascendc_moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt)" in src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
 
 def main():

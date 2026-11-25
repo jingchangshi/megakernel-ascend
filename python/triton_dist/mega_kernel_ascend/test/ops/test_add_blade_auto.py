@@ -39,7 +39,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
 
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert "add_compute(ios, args, tileid, tilecnt, BLOCK_M=32, BLOCK_N=256)" in op_src
-    assert "if op_id == 0:" in src
+    assert "if dispatch_type == 0:" in src
 
     # Every row must belong to a tile, including the tail.
     assert 0 < tile_rows <= M
