@@ -92,9 +92,11 @@ def _worker(rank, world_size):
     src, op_src = compile_exported(builder)
     if rank == 0:
         dist.barrier()
-    # Codegen sanity before touching the device. allreduce is the first op,
-    # so its dispatch branch is `if`; later ops would be `elif`.
-    assert f"elif dispatch_type == {reduce_id}:" in src
+    # Codegen sanity before touching the device. dispatch_type is the dense
+    # per-body ID, not the graph op_id. A branch is emitted once; the `if`
+    # substring also matches an `elif` line.
+    reduce_type = builder._op_table[reduce_id].dispatch_type
+    assert f"if dispatch_type == {reduce_type}:" in src
     assert (
         "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=8192, "
         f"WORLD_SIZE={world_size})" in op_src
