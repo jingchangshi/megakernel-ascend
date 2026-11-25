@@ -52,6 +52,7 @@ from .tiling.plan import (
     profile_to_json, EXPORTABLE_ORIGINS,
     tensor_shape_key,
 )
+from .tiling.ops.allreduce import ALLREDUCE_BLOCK_N
 from .tiling.selector import (
     HardwareProfile, SelectionSourceChain, TilingDecision, TilingOptions,
     candidate_key, candidate_score, estimate_resources, fits_hardware,
@@ -171,7 +172,6 @@ _OP_KERNEL_TYPE = {
     "abs": _BLADE_KERNEL_TYPE["aiv"],
     "all_gather": _BLADE_KERNEL_TYPE["aiv"],
     "allreduce": _BLADE_KERNEL_TYPE["aiv"],
-    "allreduce_publish": _BLADE_KERNEL_TYPE["aiv"],
     "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
     "batchmatmul": _BLADE_KERNEL_TYPE["mix"],
     "compact_active_experts": _BLADE_KERNEL_TYPE["aiv"],
@@ -5272,31 +5272,29 @@ class ModelBuilder:
         return self._unsupported("barrier_all_intra_node")
 
     def make_allreduce(self, input, output, stage_shmem, sync_shmem,
-                       layer_id: int = 0, block_size: int = 1024) -> int:
-        """Sum ``input`` across all ranks into ``output``.
+                       layer_id: int = 0, block_size: int = ALLREDUCE_BLOCK_N) -> int:
+        """Fused one-shot allreduce: each tile pushes, waits, then reduces one window.
 
-        A single non-waiting publish task sends every window before local
-        reduction tiles become ready. This avoids waiting for work that
-        is still queued behind occupied cores.
+        One op registers ``tilecnt`` co-resident tiles. Tile j pushes its own
+        ``TILE_N`` slice of ``input`` to every card's stage row ``rank``,
+        waits only for window j from every peer, then reduces window j. The
+        copy of one window overlaps the Add of every other window, so no
+        op-level fence is needed.
 
-        ``input`` is any regular local bf16 tensor -- ``putmem_signal``
-        pushes each tile's window to every card, so no symmetric
-        placement is required. ``stage_shmem`` is a symmetric bf16 tensor
-        of at least ``world_size * numel(input)`` elements: every card
-        ends up holding every rank's copy (the price of a remote-free
-        reduce). ``sync_shmem`` is a symmetric int32 flag area of at
-        least ``(world_size + tilecnt) * 16`` words, where
-        ``tilecnt = ceil(numel / TILE_N)``: the head slots are per-rank
-        ADD counters (never reset; value after round k is k * tilecnt)
-        and the tail slots are per-tile generation epochs. Rounds must
-        be serialized by the caller (host barrier between run() calls),
-        as the vendor harness does. ``sync_shmem`` must be zeroed before
-        the first launch on every rank: the kernel derives each round's
-        wait target from the persisted epochs, so garbage lets the wait
-        pass early (reading a half-written stage) or hang forever --
-        zero at allocation and synchronize before any rank's first run.
-        At most 768 reduction tiles fit the publisher's successor list;
-        increase ``block_size`` for larger tensors.
+        ``tilecnt`` is capped at the resident block budget: every tile must
+        be co-resident, otherwise a waiting tile can starve its peer's
+        publisher and deadlock. Larger tensors therefore grow ``TILE_N``
+        instead of oversubscribing the block pool.
+
+        ``input`` is any regular local bf16 tensor. ``stage_shmem`` is a
+        symmetric bf16 tensor of at least ``world_size * numel(input)``
+        elements: every card ends up holding every rank's copy (the price of
+        a remote-free reduce). ``sync_shmem`` is a symmetric int32 area of at
+        least ``(world_size + 1) * tilecnt * 16`` words in window-major
+        layout: slot ``(window j, source rank r)`` is a monotonic ADD counter
+        (after round k it holds k) and the tail holds one generation epoch
+        per window. Zero it before the first launch and serialize rounds
+        with the caller's host barrier, as the vendor harness does.
         """
         del layer_id
         assert input.shape == output.shape, f"allreduce io shape mismatch: {input.shape} vs {output.shape}"
@@ -5307,15 +5305,22 @@ class ModelBuilder:
         assert self._world_size >= 1
         n = input.numel()
         block_size = int(block_size)
-        if n <= 0 or block_size <= 0 or block_size % 256:
-            raise ValueError("allreduce needs nonempty input and block_size a positive multiple of 256")
-        tilecnt = (n + block_size - 1) // block_size
-        # Shared stage/sync tensors yield one dependency per reduction tile.
-        # driver.cpp limits each successor list to COUNTER_DEP_MAX_NUM=768.
-        if tilecnt > 768:
+        if n <= 0 or block_size <= 0 or block_size % ALLREDUCE_BLOCK_N:
             raise ValueError(
-                "allreduce supports at most 768 reduction tiles; "
-                "increase block_size to reduce the tile count")
+                "allreduce needs nonempty input and block_size a positive "
+                f"multiple of {ALLREDUCE_BLOCK_N}")
+        budget = max(1, int(self._intended_block_dim))
+        tilecnt = (n + block_size - 1) // block_size
+        if tilecnt > budget:
+            # Keep every tile co-resident: widen the window instead of
+            # oversubscribing the block pool (pipelined waits would deadlock).
+            block_size = ((n + budget - 1) // budget + ALLREDUCE_BLOCK_N - 1) // ALLREDUCE_BLOCK_N * ALLREDUCE_BLOCK_N
+            tilecnt = (n + block_size - 1) // block_size
+        if tilecnt > budget:
+            raise ValueError(
+                f"allreduce needs {tilecnt} co-resident tiles but the block "
+                f"budget is {budget}; increase block_size to at most "
+                f"{budget} tiles")
         assert stage_shmem.dtype == torch.bfloat16, (
             f"stage_shmem must be bf16, got {stage_shmem.dtype}")
         assert stage_shmem.numel() >= self._world_size * n, (
@@ -5323,10 +5328,10 @@ class ModelBuilder:
             f"{self._world_size * n} elements, got {stage_shmem.numel()}")
         assert sync_shmem.dtype == torch.int32, (
             f"sync_shmem must be int32, got {sync_shmem.dtype}")
-        assert sync_shmem.numel() >= (self._world_size + tilecnt) * 16, (
-            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
-            f"{(self._world_size + tilecnt) * 16} words, "
-            f"got {sync_shmem.numel()}")
+        sync_words = (self._world_size + 1) * tilecnt * 16
+        assert sync_shmem.numel() >= sync_words, (
+            f"sync_shmem needs >= (world_size + 1) * tilecnt * 16 = "
+            f"{sync_words} words, got {sync_shmem.numel()}")
         assert input.is_contiguous() and output.is_contiguous() and \
             stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), \
             "allreduce requires contiguous input, output, stage_shmem and sync_shmem"
@@ -5334,15 +5339,9 @@ class ModelBuilder:
             "allreduce", [input, output, stage_shmem, sync_shmem])
         self._claim_comm_workspace(stage_shmem, "allreduce stage_shmem")
         self._claim_comm_workspace(sync_shmem, "allreduce sync_shmem")
-        self._register_op(
-            "allreduce_publish",
-            [[input], [stage_shmem, sync_shmem]],
-            tiling_fields={"TILE_N": block_size},
-            extra_params={"world_size": self._world_size},
-        )
         return self._register_op(
             "allreduce",
-            [[stage_shmem, sync_shmem], [output]],
+            [[input, stage_shmem, sync_shmem], [output]],
             tiling_fields={"TILE_N": block_size},
             extra_params={"world_size": self._world_size},
         )
