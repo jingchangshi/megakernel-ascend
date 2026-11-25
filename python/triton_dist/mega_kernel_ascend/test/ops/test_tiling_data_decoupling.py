@@ -25,6 +25,9 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul import (
     MATMUL_MN,
     MATMUL_MN_KN_V1,
 )
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import (
+    MATMUL_MXFP8,
+)
 from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import (
     estimate_resources,
     resolve_request,
@@ -100,6 +103,27 @@ def test_matmul_geometry_does_not_change_compilation_or_resources():
         estimate_resources(tiling_spec, problem, small.selection)
         == estimate_resources(tiling_spec, problem, large.selection)
     )
+
+
+def test_mxfp8_nz_tail_work():
+    problem = TilingProblem(
+        "matmul_mxfp8",
+        (
+            torch.empty((1, 64), dtype=torch.float8_e4m3fn),
+            torch.empty((1, 4, 16, 32), dtype=torch.float8_e4m3fn),
+            torch.empty((1, 2), dtype=torch.uint8),
+            torch.empty((32, 2), dtype=torch.uint8),
+        ),
+        (torch.empty((1, 32), dtype=torch.float32),),
+        HardwareProfile.pinned("950"), 28,
+    )
+    request = TilingRequest(tile_geometry={"TILE_M": 256, "TILE_N": 256})
+    resolved = resolve_request(MATMUL_MXFP8, problem, request)
+    work = MATMUL_MXFP8.estimate_work(problem, resolved.selection, resolved.runtime)
+    block = resolved.inner_block
+    # The valid M/N window fits one inner block inside the 256x256 outer tile.
+    block_work = block["BLOCK_SIZE_M"] * block["BLOCK_SIZE_N"] * block["BLOCK_SIZE_K"]
+    assert work.executed_work == work.tile_volume == block_work
 
 
 def test_dispatch_signature_ignores_abi_padding_fields():
@@ -222,6 +246,7 @@ def test_requests_require_canonical_names_and_config_aliases_are_isolated():
 def main():
     tests = (
         test_matmul_geometry_does_not_change_compilation_or_resources,
+        test_mxfp8_nz_tail_work,
         test_dispatch_signature_ignores_abi_padding_fields,
         test_inner_block_changes_source_and_compile_signature,
         test_builder_geometry_changes_tilegraph_without_changing_source,

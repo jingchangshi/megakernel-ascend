@@ -178,9 +178,10 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def _compile_exported(self):
         from ... import model_builder
 
-        root = self.export_root or Path(__file__).resolve().parents[6] / "build" / "mk-export-tests"
-        root.mkdir(parents=True, exist_ok=True)
-        directory = Path(tempfile.mkdtemp(prefix="graph-", dir=root))
+        root = self.export_root
+        if root is not None:
+            root.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="graph-", dir=root)).resolve()
         manifest = self.export_ops(directory / "exports.py", options=self.export_options)
         declarations = manifest.read_text()
         key = (str(model_builder.mega_target().arch), device_bitcode_identity(), declarations)
