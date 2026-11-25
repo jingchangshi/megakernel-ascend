@@ -30,10 +30,11 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 from triton_dist.test.ascend.api.conftest import run_dist_test
 
 g_ash_size = 1024 * 1024 * 1024
-# Oversubscribed execution is covered separately by test_allreduce_progress.
+# The fused op keeps every tile co-resident; over-budget tile counts are
+# rejected (see test_allreduce_tiling_host).
 hidden_size = 5120
 intermediate_size = 256
-BLOCK_SIZE = 1024
+BLOCK_SIZE = 8192
 WORLD_SIZE = int(os.environ.get("ALLREDUCE_WORLD_SIZE", "2"))
 NUM_ITERS = int(os.environ.get("ALLREDUCE_ITERS", "3"))
 
@@ -74,7 +75,7 @@ def _worker(rank, world_size):
         [1, world_size * hidden_size], dtype=torch.bfloat16, device_id=rank)
     tilecnt = (hidden_size + BLOCK_SIZE - 1) // BLOCK_SIZE
     sync = ash.aclshmem_create_tensor(
-        [(world_size + tilecnt) * 16], dtype=torch.int32, device_id=rank)
+        [(world_size + 1) * tilecnt * 16], dtype=torch.int32, device_id=rank)
     sync.zero_()
     torch.npu.synchronize()   # counters must read 0 before the first launch
     gemm_weight = torch.rand(intermediate_size, hidden_size, dtype=torch.bfloat16,
@@ -91,11 +92,12 @@ def _worker(rank, world_size):
     src, op_src = compile_exported(builder)
     if rank == 0:
         dist.barrier()
-    # Codegen sanity before touching the device.
-    assert "allreduce_publish_compute(ios, args, tileid, tilecnt, " in op_src
-    assert f"elif op_id == {reduce_id}:" in src
+    # Codegen sanity before touching the device. allreduce is the first op,
+    # so its dispatch branch is `if`; later ops would be `elif`.
+    assert (f"if op_id == {reduce_id}:" in src
+            or f"elif op_id == {reduce_id}:" in src)
     assert (
-        "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=256, "
+        "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=8192, "
         f"WORLD_SIZE={world_size})" in op_src
     )
     assert (
@@ -107,13 +109,9 @@ def _worker(rank, world_size):
     # Structural check BEFORE launching: the allreduce -> linear tile edges
     # must exist -- they are what the AICPU readiness scheduler orders on.
     tg = builder._tilegraph()
-    pub_tiles = {n.id for n in tg.nodes if n.op_id == reduce_id - 1}
     ar_tiles = {n.id for n in tg.nodes if n.op_id == reduce_id}
     lin_tiles = {n.id for n in tg.nodes if n.op_id == linear_id}
-    assert len(pub_tiles) == 1
     assert len(ar_tiles) == tilecnt
-    assert all(any(e.src in pub_tiles and e.dst == tile for e in tg.edges)
-               for tile in ar_tiles), "every reduction tile must wait for publication"
     assert any(e.src in ar_tiles and e.dst in lin_tiles for e in tg.edges), (
         f"expected allreduce->linear tile edges, got "
         f"{[(e.src, e.dst) for e in tg.edges]}")

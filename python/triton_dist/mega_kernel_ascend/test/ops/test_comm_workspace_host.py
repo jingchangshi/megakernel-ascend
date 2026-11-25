@@ -57,45 +57,48 @@ def test_tile_dependencies_preserve_distinct_predecessors():
     builder.finalize()
 
 
-def test_allreduce_publish_dependencies():
-    # Exercise the real wrapper, registry and graph at the runtime fan-out
-    # limit, including a tail and more reduction tiles than resident cores.
+def test_allreduce_fused_tiles_stay_resident():
+    # Fused one-shot: tilecnt follows block_size up to the resident budget,
+    # and the workspace inputs create no internal producer edges.
     for prune in (False, True):
         builder = ModelBuilder(world_size=2, prune=prune,
-                               hardware=HardwareProfile.pinned("950"))
-        x = torch.empty(768 * 1024 - 1, dtype=torch.bfloat16)
+                               hardware=HardwareProfile.pinned("950"),
+                               intended_block_dim=8)
+        budget = builder._intended_block_dim
+        n = budget * 8192 - 1
+        x = torch.empty(n, dtype=torch.bfloat16)
         output = torch.empty_like(x)
-        stage = torch.empty(2 * x.numel(), dtype=torch.bfloat16)
-        sync = torch.empty((2 + 768) * 16, dtype=torch.int32)
+        stage = torch.empty(2 * n, dtype=torch.bfloat16)
+        sync = torch.empty((2 + 1) * budget * 16, dtype=torch.int32)
         with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
-            reduce_id = builder.make_allreduce(x, output, stage, sync)
-        published, reduced = builder.tiling_table().values()
-        assert published.tilecnt == 1 and reduced.tilecnt == 768
-        assert published.packed_args == reduced.packed_args
+            op_id = builder.make_allreduce(x, output, stage, sync, block_size=8192)
+        entries = list(builder.tiling_table().values())
+        assert len(entries) == 1
+        assert entries[0].tilecnt == budget
         graph = builder._tilegraph()
-        reducers = {node.id for node in graph.nodes if node.op_id == reduce_id}
-        assert len(graph.edges) == 768
-        assert {edge.src for edge in graph.edges} == {0}
-        assert {edge.dst for edge in graph.edges} == reducers
+        assert {node.id for node in graph.nodes if node.op_id == op_id}
+        assert not graph.edges  # stage/sync workspaces have no producer
         assert builder.tile_dependency_gap() is None
         builder.finalize()
 
-    builder = ModelBuilder(world_size=2)
-    too_large = torch.empty(768 * 1024 + 1, dtype=torch.bfloat16)
-    try:
-        builder.make_allreduce(too_large, too_large, None, None)
-    except ValueError as error:
-        assert "increase block_size" in str(error)
-    else:
-        raise AssertionError("AllReduce exceeded the runtime successor limit")
-    assert not builder._op_table and not builder._comm_workspace_ranges
+    # An over-budget request widens TILE_N instead of oversubscribing.
+    builder = ModelBuilder(world_size=2, intended_block_dim=4)
+    n = 4 * 8192 * 8
+    x = torch.empty(n, dtype=torch.bfloat16)
+    output = torch.empty_like(x)
+    stage = torch.empty(2 * n, dtype=torch.bfloat16)
+    sync = torch.empty((2 + 1) * 32 * 16, dtype=torch.int32)
+    with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
+        builder.make_allreduce(x, output, stage, sync, block_size=8192)
+    entry = next(iter(builder.tiling_table().values()))
+    assert entry.tilecnt <= 4
     builder.finalize()
 
 
 def main():
     """Run the checks through testFramework's direct Python entry point."""
     for test in (test_comm_workspace_ranges, test_tile_dependencies_preserve_distinct_predecessors,
-                 test_allreduce_publish_dependencies):
+                 test_allreduce_fused_tiles_stay_resident):
         test()
         print(f"[PASS] {test.__name__}")
 
