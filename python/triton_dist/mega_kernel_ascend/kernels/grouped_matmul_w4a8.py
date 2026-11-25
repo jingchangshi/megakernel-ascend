@@ -5,6 +5,23 @@ import triton.extension.buffer.language as bl
 
 
 @triton.jit
+def _load_scales(ptr, rows, valid_rows, scale_ks, row_stride, num_scales):
+    return tl.load(
+        ptr + rows[:, None] * row_stride + scale_ks[None, :],
+        mask=valid_rows[:, None] & (scale_ks[None, :] < num_scales),
+        other=127,
+    )
+
+
+@triton.jit
+def _stage_scale_pairs(scales, dest, ROWS: tl.constexpr, BLOCK_K: tl.constexpr):
+    # L1 order for MX scales is [row/16, K/64, row_inner, pair_inner].
+    pairs = scales.reshape(ROWS // 16, 16, BLOCK_K // 64, 2)
+    nz = pairs.trans(0, 2, 1, 3).reshape(ROWS, BLOCK_K // 32)
+    al.copy(bl.to_buffer(nz, al.ascend_address_space.UB), dest)
+
+
+@triton.jit
 def grouped_matmul_w4a8_compute(
     ios,
     args,
@@ -13,6 +30,7 @@ def grouped_matmul_w4a8_compute(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
+    FULL_SCALE_PAIRS: tl.constexpr = False,
 ):
     """Compute one scheduler task's output blocks for MX W4A8 grouped matmul.
 
@@ -60,14 +78,14 @@ def grouped_matmul_w4a8_compute(
     # Pad each scale row to a pair of E8M0 bytes.
     scale_row_stride = (tl.cdiv(K, 64) * 2).to(tl.int64)
 
-    # Reusable L1 storage for one K tile of unpacked weights and both scales.
-    # b_l1 is declared 2D, but Vector packs its contents in Cube's NZ order:
-    # [BLOCK_SIZE_N // 32, BLOCK_SIZE_K // 32, 32, 32].
-    # Event 0: Vector finished all three L1 writes; Cube may read the buffers.
-    # Event 1: Cube finished reading; Vector may overwrite the buffers.
-    b_l1 = bl.alloc(tl.float8e4nv, [BLOCK_SIZE_K, BLOCK_SIZE_N], al.ascend_address_space.L1)
-    a_scale_l1 = bl.alloc(tl.uint8, [BLOCK_SIZE_M, BLOCK_SIZE_K // 32], al.ascend_address_space.L1)
-    b_scale_l1 = bl.alloc(tl.uint8, [BLOCK_SIZE_N, BLOCK_SIZE_K // 32], al.ascend_address_space.L1)
+    # NZ weights are already in [K/32, N, 32] order after unpacking.
+    # The RHS transpose on Cube consumes this layout directly.
+    b_l1 = bl.alloc(tl.float8e4nv, [BLOCK_SIZE_N, BLOCK_SIZE_K], al.ascend_address_space.L1)
+    if not FULL_SCALE_PAIRS:
+        # An odd number of K scales leaves an unused byte in the final pair.
+        # Pack it as the neutral exponent before the Cube reads it.
+        a_scale_l1 = bl.alloc(tl.uint8, [BLOCK_SIZE_M, BLOCK_SIZE_K // 32], al.ascend_address_space.L1)
+        b_scale_l1 = bl.alloc(tl.uint8, [BLOCK_SIZE_N, BLOCK_SIZE_K // 32], al.ascend_address_space.L1)
     with al.scope(core_mode="cube"):
         # The buffers are initially free. Let Vector's first event-1 wait proceed.
         al.sync_block_set("cube", "vector", 1, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
@@ -90,112 +108,63 @@ def grouped_matmul_w4a8_compute(
                 first_row = tile_row * BLOCK_SIZE_M
                 first_col = tile_col * BLOCK_SIZE_N
                 with al.scope(core_mode="vector"):
+                    # Exact E2M1 -> E4M3 bit patterns, including signed zero.
+                    codes = tl.arange(0, 16)
+                    magnitude = codes & 7
+                    fp8_codes = (((codes & 8) << 4) | tl.where(
+                        magnitude > 1, 0x30 + (magnitude << 2), magnitude * 0x30
+                    )).to(tl.uint16)
                     for k_start in range(0, K, BLOCK_SIZE_K):
                         al.sync_block_wait(
                             "cube", "vector", 1, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3
                         )
-                        # One sub-block owns the shared L1 write; both signal/wait.
-                        if al.sub_vec_id() == 0:
-                            cols = first_col + tl.arange(0, BLOCK_SIZE_N)
-                            # View packed NZ as [K/32, N*16] bytes for a regular 2D load.
-                            # Each row holds N runs of 16 bytes (32 adjacent K values).
-                            # Loading in storage order avoids a per-element address gather.
-                            k_blocks = (k_start >> 5) + tl.arange(
-                                0, BLOCK_SIZE_K // 32
-                            ).to(tl.int64)
-                            packed_cols = (first_col << 4) + tl.arange(
-                                0, BLOCK_SIZE_N * 16
-                            ).to(tl.int64)
-                            b_byte_offsets = (
-                                cur_group * K * N // 2
-                                + k_blocks[:, None] * (N << 4)
-                                + packed_cols[None, :]
-                            )
-                            packed_b = tl.load(
-                                device_b + b_byte_offsets,
-                                mask=(k_blocks[:, None] < (K >> 5))
-                                & (packed_cols[None, :] < (N << 4)),
-                                other=0,
-                            )
-                            # Low/high nibbles become adjacent K values; restore [K,N].
-                            b_fp4_bits = tl.join(packed_b & 15, packed_b >> 4)
-                            b_fp4_bits = b_fp4_bits.reshape(
-                                BLOCK_SIZE_K // 32, BLOCK_SIZE_N // 16, 16, 32
-                            )
-                            b_fp4_bits = b_fp4_bits.trans(0, 3, 1, 2).reshape(
-                                BLOCK_SIZE_K, BLOCK_SIZE_N
-                            )
-                            # Exact E2M1 -> E4M3 encoding, including signed zero.
-                            b_fp4_bits = b_fp4_bits.to(tl.uint32)
-                            magnitude = b_fp4_bits & 7
-                            magnitude_bits = tl.where(
-                                magnitude == 0,
-                                0,
-                                tl.where(magnitude == 1, 0x30, (magnitude << 2) + 0x30),
-                            )
-                            b_fp8_bits = ((b_fp4_bits & 0x8) << 4) | magnitude_bits
-                            b_fp8 = b_fp8_bits.to(tl.uint8).to(
-                                tl.float8e4nv, bitcast=True
-                            )
-                            # Cube reads RHS in [N/32, K/32, K_inner, N_inner] order.
-                            b_nz = b_fp8.reshape(
-                                BLOCK_SIZE_K, BLOCK_SIZE_N // 32, 32
-                            ).trans(1, 0, 2)
-                            b_nz = b_nz.reshape(BLOCK_SIZE_K, BLOCK_SIZE_N)
-                            al.copy(
-                                bl.to_buffer(b_nz, al.ascend_address_space.UB), b_l1
-                            )
-                            rows_in_group = first_row + tl.arange(0, BLOCK_SIZE_M)
-                            rows_in_buffer = row_start + rows_in_group
-                            valid_rows = (rows_in_group < group_m) & (
-                                rows_in_buffer < M
-                            )
-                            scale_ks = k_start // 32 + tl.arange(0, BLOCK_SIZE_K // 32)
-                            a_scale_ptrs = (
-                                mx_scale_a
-                                + rows_in_buffer[:, None] * scale_row_stride
-                                + scale_ks[None, :]
-                            )
-                            a_scales = tl.load(
-                                a_scale_ptrs,
-                                mask=valid_rows[:, None]
-                                & (scale_ks[None, :] < num_k_scales),
-                                other=127,
-                            )
-                            # dot_scaled expects RHS scales in [N, K / 32] order.
-                            b_scale_rows = cur_group * N.to(tl.int64) + cols
-                            b_scale_ptrs = (
-                                mx_scale_b
-                                + b_scale_rows[:, None] * scale_row_stride
-                                + scale_ks[None, :]
-                            )
-                            b_scales = tl.load(
-                                b_scale_ptrs,
-                                mask=(cols[:, None] < N)
-                                & (scale_ks[None, :] < num_k_scales),
-                                other=127,
-                            )
-                            # E8M0 pairs use [rows/16, K/64, row_inner, pair_inner].
-                            a_scale_nz = a_scales.reshape(
-                                BLOCK_SIZE_M // 16, 16, BLOCK_SIZE_K // 64, 2
-                            )
-                            a_scale_nz = a_scale_nz.trans(0, 2, 1, 3).reshape(
-                                BLOCK_SIZE_M, BLOCK_SIZE_K // 32
-                            )
-                            b_scale_nz = b_scales.reshape(
-                                BLOCK_SIZE_N // 16, 16, BLOCK_SIZE_K // 64, 2
-                            )
-                            b_scale_nz = b_scale_nz.trans(0, 2, 1, 3).reshape(
-                                BLOCK_SIZE_N, BLOCK_SIZE_K // 32
-                            )
-                            al.copy(
-                                bl.to_buffer(a_scale_nz, al.ascend_address_space.UB),
-                                a_scale_l1,
-                            )
-                            al.copy(
-                                bl.to_buffer(b_scale_nz, al.ascend_address_space.UB),
-                                b_scale_l1,
-                            )
+                        # Each Vector sub-block expands half the packed K blocks in storage order.
+                        subblock = al.sub_vec_id()
+                        k_blocks = (
+                            k_start // 32 + subblock * (BLOCK_SIZE_K // 64)
+                            + tl.arange(0, BLOCK_SIZE_K // 64).to(tl.int64)
+                        )
+                        packed_cols = first_col * 16 + tl.arange(0, BLOCK_SIZE_N * 16).to(tl.int64)
+                        offsets = (
+                            cur_group * K * N // 2
+                            + k_blocks[:, None] * (N * 16)
+                            + packed_cols[None, :]
+                        )
+                        packed = tl.load(
+                            device_b + offsets,
+                            mask=(k_blocks[:, None] < K // 32) & (packed_cols[None, :] < N * 16),
+                            other=0,
+                        )
+                        # Each byte supplies adjacent E2M1 values, low nibble first.
+                        # Widen for the local vector gather. The input in GM stays byte-packed.
+                        lanes = tl.arange(0, BLOCK_SIZE_N * BLOCK_SIZE_K // 2)
+                        pairs = tl.gather(
+                            packed.reshape(BLOCK_SIZE_N * BLOCK_SIZE_K // 4).to(tl.uint16), lanes // 2, 0
+                        )
+                        nibbles = (pairs >> ((lanes & 1) * 4).to(tl.uint8)) & 15
+                        fp8 = tl.gather(fp8_codes, nibbles.to(tl.int32), 0).to(tl.uint8)
+                        half_tile = fp8.to(tl.float8e4nv, bitcast=True).reshape(BLOCK_SIZE_N // 2, BLOCK_SIZE_K)
+                        dest = bl.subview(
+                            b_l1, [subblock * (BLOCK_SIZE_N // 2), 0], [BLOCK_SIZE_N // 2, BLOCK_SIZE_K], [1, 1]
+                        )
+                        al.copy(bl.to_buffer(half_tile, al.ascend_address_space.UB), dest)
+                        if not FULL_SCALE_PAIRS:
+                            if subblock == 0:
+                                cols = first_col + tl.arange(0, BLOCK_SIZE_N)
+                                rows_in_group = first_row + tl.arange(0, BLOCK_SIZE_M)
+                                rows_in_buffer = row_start + rows_in_group
+                                valid_rows = (rows_in_group < group_m) & (
+                                    rows_in_buffer < M
+                                )
+                                scale_ks = k_start // 32 + tl.arange(0, BLOCK_SIZE_K // 32)
+                                a_scales = _load_scales(
+                                    mx_scale_a, rows_in_buffer, valid_rows, scale_ks, scale_row_stride, num_k_scales
+                                )
+                                b_scales = _load_scales(
+                                    mx_scale_b, cur_group * N + cols, cols < N, scale_ks, scale_row_stride, num_k_scales
+                                )
+                                _stage_scale_pairs(a_scales, a_scale_l1, BLOCK_SIZE_M, BLOCK_SIZE_K)
+                                _stage_scale_pairs(b_scales, b_scale_l1, BLOCK_SIZE_N, BLOCK_SIZE_K)
                         al.sync_block_set(
                             "vector", "cube", 0, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1
                         )
@@ -214,15 +183,27 @@ def grouped_matmul_w4a8_compute(
                             mask=valid_rows[:, None] & (ks[None, :] < K),
                             other=0.0,
                         )
+                        if FULL_SCALE_PAIRS:
+                            # Cube can load complete E8M0 pairs directly from GM.
+                            scale_ks = k_start // 32 + tl.arange(0, BLOCK_SIZE_K // 32)
+                            a_scales = _load_scales(
+                                mx_scale_a, rows_in_buffer, valid_rows, scale_ks, scale_row_stride, num_k_scales
+                            )
+                            b_scales = _load_scales(
+                                mx_scale_b, cur_group * N + cols, cols < N, scale_ks, scale_row_stride, num_k_scales
+                            )
+                        else:
+                            a_scales = bl.to_tensor(a_scale_l1)
+                            b_scales = bl.to_tensor(b_scale_l1)
                         al.sync_block_wait(
                             "vector", "cube", 0, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1
                         )
                         acc = tl.dot_scaled(
                             a,
-                            bl.to_tensor(a_scale_l1),
+                            a_scales,
                             "e4m3",
-                            bl.to_tensor(b_l1),
-                            bl.to_tensor(b_scale_l1),
+                            tl.trans(bl.to_tensor(b_l1)),
+                            b_scales,
                             "e4m3",
                             acc=acc,
                         )

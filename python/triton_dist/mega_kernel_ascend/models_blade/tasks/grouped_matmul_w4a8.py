@@ -7,11 +7,12 @@ from ...kernels.grouped_matmul_w4a8 import grouped_matmul_w4a8_compute
 
 
 def codegen_grouped_matmul_w4a8(task: OpTask) -> str:
+    full_scale_pairs = task.io_tensors[0][0].shape[-1] % 64 == 0
     return (
         "\ngrouped_matmul_w4a8_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_SIZE_M={task.inner_block['BLOCK_SIZE_M']}, "
         f"BLOCK_SIZE_N={task.inner_block['BLOCK_SIZE_N']}, "
-        f"BLOCK_SIZE_K={task.inner_block['BLOCK_SIZE_K']})\n"
+        f"BLOCK_SIZE_K={task.inner_block['BLOCK_SIZE_K']}, FULL_SCALE_PAIRS={full_scale_pairs})\n"
     )
 
 

@@ -3,6 +3,7 @@
 
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_gather_v2_blade_auto -v
 
+from dataclasses import replace
 import struct
 import unittest
 
@@ -54,7 +55,7 @@ class GatherV2AutoTilingTests(unittest.TestCase):
                 if configs is not None:
                     self.assertIn(rows, [config["TILE_ROWS"] for config in configs])
                     self.assertNotEqual(m % rows, 0)
-                self.assertEqual(resolved.inner_block, {"BLOCK_M": 1, "BLOCK_N": 256})
+                self.assertEqual(resolved.inner_block, {"BLOCK_M": 1, "BLOCK_N": 1024})
                 self.assertEqual(
                     resolved.runtime.args, {"M": m, "N": n, "TILE_ROWS": rows}
                 )
@@ -96,12 +97,12 @@ class GatherV2AutoTilingTests(unittest.TestCase):
         """Count masked column lanes without charging for rows the kernel skips."""
         # M, N, TILE_ROWS, expected (logical, executed, tile volume, padding).
         cases = (
-            # 513 columns use three 256-lane blocks; the fifth tile has 3 rows.
-            (19, 513, 4, WorkEstimate(9747, 14592, 3072, 4845)),
+            # 513 columns use one masked 1024-lane block; the fifth tile has 3 rows.
+            (19, 513, 4, WorkEstimate(9747, 19456, 4096, 9709)),
             # Larger row tiles change per-tile volume, not total visited rows.
-            (19, 513, 8, WorkEstimate(9747, 14592, 6144, 4845)),
+            (19, 513, 8, WorkEstimate(9747, 19456, 8192, 9709)),
             # A tile larger than M still visits only 19 rows.
-            (19, 513, 32, WorkEstimate(9747, 14592, 14592, 4845)),
+            (19, 513, 32, WorkEstimate(9747, 19456, 19456, 9709)),
             # Aligned columns have no masked lanes, even with a row-tile tail.
             (19, 512, 4, WorkEstimate(9728, 9728, 2048, 0)),
             # One valid element still uses one column block, not eight rows.
@@ -126,6 +127,24 @@ class GatherV2AutoTilingTests(unittest.TestCase):
                     problem, resolved.selection, resolved.runtime
                 )
                 self.assertEqual(work, expected)
+
+    def test_embedding_row_copy_and_legacy_pin(self):
+        weight = torch.empty((1, 6144), dtype=torch.bfloat16)
+        indices = torch.zeros(8, dtype=torch.int32)
+        y = torch.empty((8, 6144), dtype=weight.dtype)
+        problem = TilingProblem(op_type="gather_v2", inputs=(weight, indices),
+                                outputs=(y,), hardware=HardwareProfile.pinned("950"),
+                                intended_block_dim=24)
+        for pin, expected in ((None, 8192), ({"BLOCK_N": 256}, 256)):
+            request = TilingRequest(inner_block=pin)
+            resolved = resolve_request(GATHER_V2, problem, request)
+            self.assertEqual(resolved.inner_block["BLOCK_N"], expected)
+            self.assertEqual(resolved.tilecnt, 8)
+            self.assertEqual(GATHER_V2.generate_inner_blocks(problem, request),
+                             (resolved.inner_block,))
+
+        narrow_ub = replace(problem, hardware=HardwareProfile(ub_bytes=16 * 1024))
+        self.assertEqual(resolve_request(GATHER_V2, narrow_ub, TilingRequest()).inner_block["BLOCK_N"], 256)
 
     def test_indirect_weight_edges_use_resolved_tile_counts(self):
         """Check every Gather tile depends on all tiles producing its weight table."""
