@@ -13,10 +13,9 @@ MoeSortExpertIdxAndTokenCountTilingData + VBSComputeTilingData layout:
                        v1 pins the Tinlig4VBSOneCoreCompute encoding
                        and the kernel never reads these slots
 
-v1 guards (explicit errors, per the v1-from-narrow rule): BLOCK_SORT
-below 64 lanes (N <= 32, degenerate routing -- the floor is retained to
-hold the accepted shape envelope, not because of a reduction width) is
-rejected, and so is BLOCK_SORT beyond the single-pass UB envelope of
+v1 guards (explicit errors, per the v1-from-narrow rule): BLOCK_SORT is
+padded to at least 64 lanes for the vector sort, and is rejected beyond
+the single-pass UB envelope of
 _max_sort_elements
 (no profile -> smallest preset UB, conservative) -- deliberately stricter
 than AscendC's per-pass sortLoopMaxElement because this kernel sorts
@@ -102,10 +101,9 @@ _SORT_AIV_NUM = 1  # AscendC GetPlatformInfo pins aivNum=1
 _MAX_SORT_ELEMENTS = 65536
 _ROW_FIELD_ELEMENTS = (1 << 24) - 1  # CANN moe_init_routing_v2 element cap
 
-# Floor retained from v1: N <= 32 is degenerate routing, out of scope.
-# The histogram's 2D reduction now spans BLOCK_E (fixed at 256), not
-# BLOCK_SORT, so the (0, 64) reshape hazard no longer applies; keep the
-# bound so the accepted shape envelope does not silently widen.
+# The histogram's reduction spans BLOCK_E (fixed at 256), not BLOCK_SORT.
+# BLOCK_SORT is still padded to 64 so the sort and its masked tail use a
+# stable minimum vector width; this also covers one-token decode (N=TOP_K).
 _MIN_BLOCK_SORT = 64
 
 # No-profile fallback (default ModelBuilder() builtin path never queries
@@ -132,7 +130,7 @@ class MoeSortExpertIdxSpec:
     """Single-tile whole-array sort with fixed count metadata outputs."""
 
     key = "moe_sort_expertidx.1d"
-    policy_version = "v1"
+    policy_version = "v1.1"
     contract = MOE_SORT_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
@@ -196,11 +194,6 @@ class MoeSortExpertIdxSpec:
                 f"row field capacity), got N={n}")
         max_elements = self._max_sort_elements(problem)
         block_sort = _next_pow2(n)
-        if block_sort < _MIN_BLOCK_SORT:
-            raise ValueError(
-                f"{self.key} requires N >= {_MIN_BLOCK_SORT} (N <= 32 is "
-                f"degenerate routing, out of v1 scope), got N={n} -> "
-                f"BLOCK_SORT={block_sort}")
         if block_sort > max_elements:
             raise ValueError(
                 f"{self.key} v1 sorts at most {max_elements} elements in "

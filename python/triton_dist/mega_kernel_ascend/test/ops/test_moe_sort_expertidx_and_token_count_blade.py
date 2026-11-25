@@ -27,6 +27,8 @@ import struct
 import torch
 
 # (N, mode, TOP_K); N = tokens * topK rides args[0], TOP_K rides args[1].
+# Decode uses N=TOP_K for a single token; it shares the 64-lane padded
+# kernel shape with every other N below 64.
 # Each case pins one distinct behavior: n2050 exercises every pad lane
 # (tl.sort 2050 -> 4096 and the workspace Align8(N) ragged tail) under
 # random full-space routing; n3072 runs a second TOP_K through the same
@@ -41,6 +43,7 @@ import torch
 # reproduced with a standalone kernel), so N > 4096 shapes cannot run on
 # this backend even though the tiling envelope would accept them.
 CASES = {
+    "n8_k8": (8, "random", 8),
     "n64_k8": (64, "random", 8),
     "n64_expert10_k8": (64, "expert10", 8),
     "n64_ties_k8": (64, "ties", 8),
