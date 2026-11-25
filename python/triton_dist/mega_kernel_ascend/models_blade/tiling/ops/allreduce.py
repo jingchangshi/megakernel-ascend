@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Tiling plugin for the flattened allreduce kernel."""
+"""Tiling plugin for the fused one-shot allreduce kernel."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -30,10 +30,32 @@ ALLREDUCE_1D_V1 = TilingContract(
     tile_geometry_fields=frozenset({"TILE_N"}),
 )
 
+# Keep at least one 4 KiB window per tile so small tensors do not turn into
+# tiny DMA transfers just to fill every resident block.
+ALLREDUCE_BLOCK_N = 8192
+MIN_TILE_N = ALLREDUCE_BLOCK_N
+
+
+def _pow2_ceil(value: int, floor: int = 256) -> int:
+    """Smallest power of two >= ``value`` (and >= ``floor``)."""
+    result = max(int(floor), 1)
+    while result < int(value):
+        result <<= 1
+    return result
+
+
+def _budget(problem: TilingProblem) -> int:
+    return max(1, int(problem.intended_block_dim))
+
+
+def _tile_n_for_budget(n: int, budget: int) -> int:
+    """Largest useful window that still keeps tilecnt <= the block budget."""
+    return max(MIN_TILE_N, _pow2_ceil(cdiv(max(n, 1), max(budget, 1)), 256))
+
 
 @dataclass(frozen=True)
 class AllReduce1DSpec(FixedInnerBlockSpec):
-    """Flattened allreduce scheduling with a runtime N window."""
+    """Fused push/wait/reduce scheduling with a runtime N window."""
 
     key = "allreduce.1d"
     policy_version = "v1"
@@ -41,8 +63,7 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    fixed_inner_block = MappingProxyType({"BLOCK_N": 256})
-    _tiles = (256, 512, 1024, 2048)
+    fixed_inner_block = MappingProxyType({"BLOCK_N": ALLREDUCE_BLOCK_N})
 
     def _numel(self, problem: TilingProblem) -> int:
         """Return the flattened element count of the reduced tensor."""
@@ -50,19 +71,24 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
         return int(ref.numel())
 
     def _default_geometry(self, problem):
-        """Return the baseline one-dimensional tile width."""
-        del problem
-        return {"TILE_N": 1024}
+        """One tile per window, sized so tilecnt fits the resident budget."""
+        return {"TILE_N": _tile_n_for_budget(self._numel(problem), _budget(problem))}
 
     def _geometry_candidates(self, problem, inner_block):
-        """Return ordered one-dimensional tile-width candidates."""
-        del problem, inner_block
-        return ({"TILE_N": value} for value in self._tiles)
+        """Offer the budget-sized window and a few larger (fewer-tile) ones."""
+        del inner_block
+        base = _tile_n_for_budget(self._numel(problem), _budget(problem))
+        values = []
+        for value in (base, base * 2, base * 4, base * 8):
+            value = min(value, max(base, 262144))
+            if value not in values:
+                values.append(value)
+        return ({"TILE_N": value} for value in values)
 
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
     ) -> RuntimeTiling:
-        """Derive the one-dimensional runtime ABI and total tile count."""
+        """Derive the runtime ABI and reject tile counts above the budget."""
         n = self._numel(problem)
         tile_n = int(selection.tile_geometry["TILE_N"])
         block_n = int(selection.inner_block["BLOCK_N"])
@@ -70,9 +96,16 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
             raise ValueError(
                 f"TILE_N must be a positive multiple of BLOCK_N={block_n}, "
                 f"got {tile_n}")
+        tilecnt = cdiv(n, tile_n)
+        budget = _budget(problem)
+        if tilecnt > budget:
+            raise ValueError(
+                f"allreduce needs {tilecnt} co-resident tiles but the block "
+                f"budget is {budget}; increase block_size (TILE_N) to at most "
+                f"{budget} tiles")
         return RuntimeTiling(
             args={"N": n, "TILE_N": tile_n},
-            tilecnt=cdiv(n, tile_n),
+            tilecnt=tilecnt,
         )
 
     def estimate_resources(self, problem, inner_block):
@@ -97,16 +130,13 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Stage/sync inputs are whole-tensor; output uses the tile window."""
-        if role == "input":
-            del resolved, tile_id
-            return TileFootprint.whole(tensor)
+        """Data tensors use the tile window; workspaces stay whole."""
         n = int(resolved.runtime.args["N"])
         tile_n = int(resolved.runtime.args["TILE_N"])
         shape = tuple(int(x) for x in tensor.shape)
         if (not shape or tensor.numel() != n or shape[-1] != n
                 or tile_n <= 0):
-            return None
+            return TileFootprint.whole(tensor)
         num_tiles_n = cdiv(n, tile_n)
         row_id, n_tile_id = divmod(int(tile_id), num_tiles_n)
         n_start = n_tile_id * tile_n
@@ -126,47 +156,4 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
 
 
 ALLREDUCE_1D = AllReduce1DSpec()
-
-
-@dataclass(frozen=True)
-class AllReducePublish1DSpec(AllReduce1DSpec):
-    """One non-waiting publisher supplies all reduction windows."""
-
-    key = "allreduce_publish.1d"
-    contract = TilingContract(
-        packed_layout=PackedLayout(fields=("N", "TILE_N")),
-        tile_geometry_fields=frozenset({"TILE_N"}),
-    )
-    fixed_inner_block = MappingProxyType({})
-
-    def _numel(self, problem):
-        return int(problem.inputs[0].numel())
-
-    def resolve(self, problem, selection):
-        n = self._numel(problem)
-        tile_n = int(selection.tile_geometry["TILE_N"])
-        if n <= 0 or tile_n <= 0:
-            raise ValueError("allreduce publisher needs positive N and TILE_N")
-        return RuntimeTiling(args={"N": n, "TILE_N": tile_n}, tilecnt=1)
-
-    def estimate_resources(self, problem, inner_block):
-        del problem, inner_block
-        # The wrapper submits scalar-address transfers without local vector
-        # arrays. The shared SHMEM runtime owns its transfer buffers.
-        return ResourceEstimate(engine=self.engine, ub_bytes=0,
-                                aiv_parallelism_limit=1)
-
-    def estimate_work(self, problem, selection, runtime):
-        del runtime
-        n = self._numel(problem)
-        tile_n = int(selection.tile_geometry["TILE_N"])
-        executed = cdiv(n, tile_n) * tile_n
-        return WorkEstimate(n, executed, executed, executed - n)
-
-    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
-        del resolved, tile_id, role, index
-        return TileFootprint.whole(tensor)
-
-
-ALLREDUCE_PUBLISH_1D = AllReducePublish1DSpec()
-TILING_SPECS = (ALLREDUCE_1D, ALLREDUCE_PUBLISH_1D)
+TILING_SPECS = (ALLREDUCE_1D,)
