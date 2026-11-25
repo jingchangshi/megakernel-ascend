@@ -24,10 +24,10 @@ def moe_sort_expertidx_and_token_count_compute(
         EXPERT_START = tl.load(arg_ptr + 2)
         EXPERT_END = tl.load(arg_ptr + 3)
 
-        # Validated tiling requires N > 32, so this is zero for every
-        # supported invocation. Keep initialization dependent on this
-        # dispatch's args load: constant zero tensors can be hoisted to
-        # megakernel entry and their UB storage clobbered by native ops.
+        # N may be smaller than the compile-time sort width (notably the
+        # one-token decode case); masked lanes must still derive zero from
+        # this dispatch's args load so constant tensors are not hoisted to
+        # megakernel entry and clobbered by native ops.
         dispatch_zero = tl.minimum(N, 0)
 
         # ios1 (sortExpertAndTokenCount) is both the sorted-ids output
