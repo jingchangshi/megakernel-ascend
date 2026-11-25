@@ -319,22 +319,26 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Model full compiled K blocks, including the masked final block."""
-        self._validate_problem(problem)
+        """Count the inner blocks that overlap the NZ tile's valid MN window."""
+        m, n, k = self._validate_problem(problem)
         del runtime
-        m, n, k = self._logical_shapes(problem)
         tile_m = int(selection.tile_geometry["TILE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
+        block_m = int(selection.inner_block["BLOCK_SIZE_M"])
+        block_n = int(selection.inner_block["BLOCK_SIZE_N"])
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
-        padded_m = cdiv(m, tile_m) * tile_m
-        padded_n = cdiv(n, tile_n) * tile_n
-        padded_k = cdiv(k, block_k) * block_k
+        # NZ stops its MN loops at the valid extent of each outer tile.
+        padded_m = _round_up(m, block_m)
+        padded_n = _round_up(n, block_n)
+        padded_k = _round_up(k, block_k)
+        max_tile_m = _round_up(min(m, tile_m), block_m)
+        max_tile_n = _round_up(min(n, tile_n), block_n)
         logical = m * n * k
         executed = padded_m * padded_n * padded_k
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
-            tile_volume=tile_m * tile_n * padded_k,
+            tile_volume=max_tile_m * max_tile_n * padded_k,
             padding=executed - logical,
         )
 
@@ -611,7 +615,7 @@ MATMUL_MXFP8 = MatmulMxfp8Spec(
     output_dtype="float32",
     fixed_inner_block=_MXFP8_NZ_INNER_BLOCK,
     default_configs=_MXFP8_DEFAULT_GEOMETRY,
-    policy_version="mxfp8.nz.v2",
+    policy_version="mxfp8.nz.v3",
 )
 
 MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(

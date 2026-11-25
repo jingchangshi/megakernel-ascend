@@ -983,7 +983,6 @@ class _LaunchHistory:
         self.kind, self.rank, self.output = kind, rank, output
         self.events, self.invalidations = [], []
         self.identities, self.boundaries = {}, {}
-        self.reports = {}
 
     def invalidate_mtp(self):
         self.identities = {key: value for key, value in self.identities.items() if key[0] != "mtp"}
@@ -1000,23 +999,16 @@ class _LaunchHistory:
         event = dict(rank=self.rank, step=step, phase=phase, cache_key=key)
         identity = (id(graph),)
         if self.kind == "td":
-            report = self.reports.get(key)
-            if report is None:
-                report = graph.runtime_report()
-                self.reports[key] = {
-                    name: report[name] for name in (
-                        "graph_id", "aic_context", "aic_stream", "host_staging",
-                        "context_uploads", "callback_uploads", "device_graphs",
-                    )
-                }
-                self.reports[key]["compilation"] = graph.compilation_report()
-            # Keep compilation identity beside the phase/Session identity.
-            # Cache-hit flags describe this graph's initial preparation;
-            # cache_reused below distinguishes later Session replays.
-            event.update(report)
-            identity += tuple(event[name] for name in (
+            report = graph.runtime_report()
+            event.update({name: report[name] for name in (
                 "graph_id", "aic_context", "aic_stream", "host_staging",
-                "context_uploads", "callback_uploads",
+                "context_uploads", "callback_uploads", "device_graphs",
+            )})
+            event["compilation"] = graph.compilation_report()
+            # Address rebinding can upload the context and callback again.
+            # The device can also grow its shared host staging allocation.
+            identity += tuple(event[name] for name in (
+                "graph_id", "aic_context", "aic_stream",
             ))
         previous = self.identities.get(key)
         if previous is not None and previous != identity:
