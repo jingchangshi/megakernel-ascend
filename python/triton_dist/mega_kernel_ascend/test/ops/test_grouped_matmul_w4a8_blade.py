@@ -49,6 +49,10 @@ def make_inputs(counts, n, k):
     w = (nz[..., 0::2] | (nz[..., 1::2] << 4)).contiguous()
     sa = torch.randint(123, 130, (m, pairs, 2), dtype=torch.uint8)
     sb = torch.randint(123, 130, (g, n, pairs, 2), dtype=torch.uint8)
+    if k % 64:
+        # The unused member of the last E8M0 pair must not affect the dot.
+        sa[:, -1, 1] = 255
+        sb[:, :, -1, 1] = 255
     endpoints = torch.tensor(counts, dtype=torch.int64).cumsum(0)
     active = torch.tensor([g, *range(g)], dtype=torch.int32)
     depend = torch.empty(g, dtype=torch.int64)

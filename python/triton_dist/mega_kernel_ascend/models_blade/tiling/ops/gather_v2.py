@@ -9,12 +9,13 @@ import torch
 from ..types import ResourceEstimate, TileFootprint, WorkEstimate, cdiv
 from ._base import RowTilingSpec
 from ._contracts import row_contract
+from ._selection import fixed_selection
 
 
 @dataclass(frozen=True)
 class GatherV2Spec(RowTilingSpec):
     key = "gather_v2.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
@@ -52,6 +53,21 @@ class GatherV2Spec(RowTilingSpec):
         if any(not t.is_contiguous() for t in tensors):
             raise ValueError("gather_v2 tensors must be contiguous")
         return m, n
+
+    def baseline(self, problem, request):
+        _, width = self._shape(problem)
+        # Cover one contiguous row per copy when it fits in the vector tile.
+        cols = min(8192, max(256, 1 << (width - 1).bit_length()))
+        block = {"BLOCK_M": 1, "BLOCK_N": cols}
+        capacity = problem.hardware.ub_bytes if problem.hardware else None
+        if request.get("BLOCK_N") == 256 or (
+            capacity is not None and self.estimate_resources(problem, block).ub_bytes > capacity
+        ):
+            block = self.fixed_inner_block
+        return fixed_selection(request, self.contract, block, self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem, request):
+        return (self.baseline(problem, request).inner_block,)
 
     def estimate_resources(self, problem, inner_block):
         rows = int(inner_block["BLOCK_M"])
