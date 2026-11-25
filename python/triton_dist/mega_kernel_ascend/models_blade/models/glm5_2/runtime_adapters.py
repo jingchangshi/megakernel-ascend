@@ -664,20 +664,22 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         self._validate_collective(x)
         if x.dtype != torch.bfloat16:
             raise NotImplementedError("TD allreduce currently supports BF16 only")
-        # The upstream publisher can release at most 768 reduction tiles.
-        # Keep 1024-element windows for ordinary shapes, growing in 256-element
-        # units only when the model tensor would exceed that successor limit.
-        minimum = (x.numel() + 767) // 768
-        block_size = max(1024, ((minimum + 255) // 256) * 256)
-        tilecnt = (x.numel() + block_size - 1) // block_size
+        # One co-resident tile per window. Target the resident block budget
+        # (never more) but keep at least ~1 rank's worth of parallelism and a
+        # >= 4 KiB window so small decode tensors do not become tiny DMAs.
+        n = x.numel()
+        budget = max(1, int(getattr(self, "_intended_block_dim", 24)))
+        min_chunk = 2048
+        target = min(budget, max(self._world_size, (n + min_chunk - 1) // min_chunk))
+        block_size = max(8192, ((n + target - 1) // target + 8191) // 8192 * 8192)
+        tilecnt = (n + block_size - 1) // block_size
         output = tensor(x.shape, x.dtype)
         stage = tensor((self._world_size * x.numel(),), x.dtype)
-        sync = tensor(((self._world_size + tilecnt) * 16,), torch.int32, value=0)
+        sync = tensor(((self._world_size + 1) * tilecnt * 16,), torch.int32, value=0)
         self._symmetric(stage)
         self._symmetric(sync)
-        # make_allreduce registers a non-waiting publisher and reductions that
-        # depend on both stage and sync. Upstream deduplicates those edges.
-        # Cached replays retain the host rendezvous and distinct workspaces.
+        # make_allreduce registers one fused push/wait/reduce op whose tiles
+        # must stay co-resident; stage/sync are its symmetric workspaces.
         ModelBuilder.make_allreduce(self, x, output, stage, sync, block_size=block_size)
         return output
 
