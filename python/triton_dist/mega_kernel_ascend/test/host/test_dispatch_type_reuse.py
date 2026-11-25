@@ -21,20 +21,30 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import (
 import triton_dist.mega_kernel_ascend.models_blade.tasks  # noqa: F401  (registrations)
 
 
+class _ShapeTensor:
+    """Minimal tensor metadata for codegen that reads routing shapes."""
+
+    def __init__(self, shape):
+        self.shape = shape
+
+
 def _moe_layer(op_id, block_h=128):
     """Two ops of one MoE routing layer.
 
-    Both codegens read only ``inner_block``, so the body (and therefore the
-    dispatch variant) is fully determined by the compiled widths.
+    ``moe_init_routing_v3`` reads the routing shapes, while the sort codegen
+    reads only ``inner_block``. The body is fully determined by the compiled
+    widths, so the shapes stay constant across variants.
     """
     specs = (
-        ("moe_init_routing_v3", {"BLOCK_H": block_h}),
-        ("moe_sort_expertidx_and_token_count", {"BLOCK_SORT": 512, "BLOCK_E": 64}),
+        ("moe_init_routing_v3", {"BLOCK_H": block_h},
+         [[_ShapeTensor((8, 6144)), _ShapeTensor((8, 8))], []]),
+        ("moe_sort_expertidx_and_token_count", {"BLOCK_SORT": 512, "BLOCK_E": 64},
+         [[], []]),
     )
     return [
-        OpTask(op_id=op_id + index, op_type=op_type, io_tensors=[[], []],
+        OpTask(op_id=op_id + index, op_type=op_type, io_tensors=io_tensors,
                extra_params={}, inner_block=inner_block)
-        for index, (op_type, inner_block) in enumerate(specs)
+        for index, (op_type, inner_block, io_tensors) in enumerate(specs)
     ]
 
 
