@@ -119,7 +119,8 @@ def test_builder_reuses_session_and_rejects_changed_bindings():
         callback = Path(directory, "callback.so")
         callback.write_bytes(b"callback")
         try:
-            with patch(module + ".torch", SimpleNamespace(device=lambda value: value)), \
+            with patch.dict("os.environ", {"ENABLE_PROFILE_AICORE": "0", "PROFILE_FILTER_LEVEL": "0"}), \
+                 patch(module + ".torch", SimpleNamespace(device=lambda value: value)), \
                  patch(module + ".MegaKernelDriver") as driver, \
                  patch.object(builder, "_runtime_tensor_metadata", return_value=metadata):
                 build = driver.return_value.launcher_cls.return_value.build
@@ -138,6 +139,18 @@ def test_builder_reuses_session_and_rejects_changed_bindings():
                      patch(module + ".resolve_callback", side_effect=AssertionError("rehash")):
                     builder.run(callback, stream=stream, synchronize=True)
                 assert build.call_count == 1
+                for compiled_profile in (False, True):
+                    builder._compiled_aicore_profile = compiled_profile
+                    for replay in (builder.run, builder.run_prepared):
+                        count = len(events)
+                        with patch(module + ".aicore_profile_enabled", return_value=not compiled_profile):
+                            _assert_raises(RuntimeError, "ENABLE_PROFILE_AICORE changed after compile()",
+                                           lambda: replay(callback, stream=stream))
+                        assert len(events) == count
+                        with patch(module + ".aicore_profile_enabled", return_value=compiled_profile):
+                            replay(callback, stream=stream)
+                        assert events[count:] == [("run", 123)]
+                builder._compiled_aicore_profile = False
                 _assert_raises(RuntimeError, "launch configuration changed",
                                lambda: builder.run(callback, stream=stream, aicpu_block_dim=2))
                 _assert_raises(RuntimeError, "launch configuration changed",
@@ -290,6 +303,22 @@ def test_separate_exports_are_reused_and_frozen_misses_do_not_build():
             for name in ("standalone_first", "standalone_second"):
                 compile_exported(builders[0], directory=Path(directory, name))
             assert build.call_count == 3
+
+            runtime._EXPORT_ARTIFACT_CACHE.clear()
+            builders[0].export_root = None
+            install = Path(directory, "installation")
+            runtime_file = install / "python/triton_dist/mega_kernel_ascend/models_blade/models/glm5_2/runtime.py"
+            temp_root = Path(directory, "temp")
+            temp_root.mkdir()
+            temp_link = Path(directory, "temp-link")
+            temp_link.symlink_to(temp_root, target_is_directory=True)
+            with patch.object(runtime, "__file__", str(runtime_file)), \
+                 patch.object(tempfile, "tempdir", str(temp_link)):
+                builders[0]._compile_exported()
+            assert not install.exists()
+            artifacts = builders[0].compile.call_args.kwargs["export_dir"]
+            assert artifacts.resolve().is_relative_to(temp_root.resolve())
+            assert build.call_count == 4
     finally:
         for builder in builders:
             builder.finalize()

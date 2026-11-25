@@ -6054,6 +6054,8 @@ class ModelBuilder:
     def _check_prepared_launch(self, callback_path, block_dim, aicpu_block_dim, device_id,
                                num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
         """Check launch options without walking the frozen graph or its tensors."""
+        if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
+            raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
         request, callback, launch = self._prepared_run
         requested = None if callback_path is None else os.fspath(callback_path)
         if requested not in (request, callback.path):
