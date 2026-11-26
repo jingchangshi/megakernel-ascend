@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
+from ...memory import tensors_overlap
+from ...input_shapes import physical_tensor
 
 from ..types import (
     PackedLayout,
@@ -77,7 +79,7 @@ class BatchMatmulSpec(FixedInnerBlockSpec):
         k_pad = cdiv(k, 32) * 32
         n_pad = cdiv(n, 16) * 16
         expected_b_bytes = batch * k_pad * n_pad // 2
-        if b.numel() != expected_b_bytes:
+        if physical_tensor(b).numel() != expected_b_bytes:
             raise ValueError(
                 "packed B must contain exactly "
                 f"B*roundup(K,32)*roundup(N,16)/2={expected_b_bytes} bytes")
@@ -93,12 +95,8 @@ class BatchMatmulSpec(FixedInnerBlockSpec):
         if len({tensor.device for tensor in tensors}) != 1:
             raise ValueError("all batchmatmul tensors must share one device")
         # Output writes must not clobber operands still read by other tiles.
-        output_start = output.data_ptr()
-        output_end = output_start + output.numel() * output.element_size()
         for name, tensor in zip(("a", "b", "mx_scale_a", "mx_scale_b"), tensors[:-1]):
-            start = tensor.data_ptr()
-            end = start + tensor.numel() * tensor.element_size()
-            if output_start < end and start < output_end:
+            if tensors_overlap(physical_tensor(output), physical_tensor(tensor)):
                 raise ValueError(f"batchmatmul output must not overlap {name}")
         return batch, m, n, k, k_pad, n_pad, scale_k
 

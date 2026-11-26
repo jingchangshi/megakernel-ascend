@@ -1,15 +1,25 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_tiling_dispatch
+# CONDITION: ASCEND
 """Host-side checks for the phase-one packed runtime-args ABI.
 
 These tests intentionally do not initialize an NPU.  Device execution remains
 covered by the existing operator smoke tests on the test machine.
 """
+if __name__ == "__main__":
+    if __package__:
+        from ._memory_test_runner import run_with_timeout
+    else:
+        from _memory_test_runner import run_with_timeout
+    run_with_timeout(__file__, 120)
+
 import struct
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -19,6 +29,7 @@ from triton_dist.mega_kernel_ascend.models_blade.graph_cache import GraphCache
 from triton_dist.mega_kernel_ascend.models_blade.runtime_artifacts import launch_plan_identity
 from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
 from triton_dist.mega_kernel_ascend.models_blade import compiler as mega_compiler
+from triton_dist.mega_kernel_ascend.models_blade.tiling.types import PackedLayout
 
 
 def _assert_raises(exception_type, message, callback):
@@ -45,6 +56,14 @@ def test_runtime_payloads_are_per_op_and_unpadded():
     packed = _builder_with(
         struct.pack("<3i", 4, 8, 2), b"\x01\x02")._pack_tiling_data()
     assert packed == [struct.pack("<3i", 4, 8, 2), b"\x01\x02"]
+
+    builder = _builder_with(b"x")
+    builder._tiling[0] = SimpleNamespace(
+        tile_geometry={"BLOCK_M": 16}, tilecnt=2,
+        contract=SimpleNamespace(packed_layout=PackedLayout(("M:i64", ":pad4", "N:u16", "flag:u8"))),
+        runtime=SimpleNamespace(args={"M": 1 << 34, "N": 128, "flag": 1}))
+    assert builder._dispatch_signature() == {
+        0: ((("BLOCK_M", 16),), (("M", 1 << 34), ("N", 128), ("flag", 1)), 2)}
 
 
 def test_runtime_payloads_have_no_capacity_limit():
@@ -77,6 +96,7 @@ def test_launcher_forwards_tilegraph_and_packed_args():
     launcher.create_session = create_session
     payload = [b"runtime-args", b"\x01\x02"]
     owners = (object(),)
+    manager = object()
     cached_plan = object()
     with tempfile.TemporaryDirectory() as directory:
         callback = Path(directory, "callback.so").resolve()
@@ -86,10 +106,10 @@ def test_launcher_forwards_tilegraph_and_packed_args():
                  kernel_type=2, tilegraph_path="tile.bin", tiling_data=payload,
                  owners=owners, num_experts=8, skip_steps=1,
                  moe_experts_per_tile=2, inactive_expert_groups=((0, 1, 2),),
-                 skip_pre_dispatch_ops=(1, 2), cached_plan=cached_plan)
+                 skip_pre_dispatch_ops=(1, 2), memory_manager=manager, cached_plan=cached_plan)
         assert captured == [(
             0, 24, 1, "kernel.o", "op.bin", "tile.bin", str(callback), 2, payload, [], [],
-            owners, identity, 8, 1, 2, [(0, 1, 2)], [1, 2], cached_plan,
+            owners, identity, 8, 1, 2, [(0, 1, 2)], [1, 2], manager, cached_plan,
         )]
         assert result is session
         assert events == ["create_session", "build"]
@@ -101,6 +121,7 @@ def test_builder_reuses_session_and_rejects_changed_bindings():
     builder = ModelBuilder(plan_cache=GraphCache())
     x, y = torch.empty((8, 64)), torch.empty((8, 64))
     builder.make_op("abs", [x], [y])
+    builder._compiled_dispatch = builder._dispatch_signature()
     builder._compiled_tiling = builder._tiling_signature()
     builder._compiled_intended_block_dim = builder._intended_block_dim
     builder._megakernel_o_path = "kernel.o"
@@ -204,6 +225,7 @@ def test_builder_preserves_quarantine_when_build_returns_no_session():
         builder = ModelBuilder()
         x, y = torch.empty((8, 64)), torch.empty((8, 64))
         builder.make_op("abs", [x], [y])
+        builder._compiled_dispatch = builder._dispatch_signature()
         builder._compiled_tiling = builder._tiling_signature()
         builder._compiled_intended_block_dim = builder._intended_block_dim
         builder._megakernel_o_path = "kernel.o"
@@ -282,14 +304,13 @@ def test_separate_exports_are_reused_and_frozen_misses_do_not_build():
              patch(package + ".model_builder.mega_target", return_value=SimpleNamespace(arch="Ascend950")), \
              patch.object(runtime, "device_bitcode_identity", return_value="device-bc"), \
              patch("triton_dist.mega_kernel_ascend.models_blade.compile_utils.subprocess.run") as build:
-            def exported(command, **kwargs):
-                Path(command[command.index("--output-dir") + 1]).mkdir(parents=True)
-
-            build.side_effect = exported
+            def build_exports(command, **kwargs):
+                Path(command[command.index("--output-dir") + 1]).mkdir(parents=True, exist_ok=True)
+            build.side_effect = build_exports
             for builder in builders:
-                builder.export_root = Path(directory)
+                builder.export_root = Path(directory).resolve()
             builders[0]._compile_exported()
-            assert build.call_count == 1  # The exporter owns the CMake build.
+            assert build.call_count == 1  # The export CLI builds all selected operators.
             assert build.call_args.kwargs["env"]["TRITON_COMPILE_ONLY"] == "1"
             builders[1]._require_cached_dispatch = True
             builders[1]._compile_exported()
@@ -368,14 +389,150 @@ def test_runtime_preparation_and_materialization_use_same_export_compiler():
              patch.object(builder, "_compile_exported") as compile_exports, \
              patch.object(builder, "compile") as inline_compile, \
              patch.object(builder, "compilation_report", return_value={}), \
-             patch(package + ".GraphStorage") as storage:
+             patch.object(builder, "prepare", return_value={
+                 "pools": {"ShmemPersistent": 0, "ShmemRecyclable": 0}}) as prepare:
             builder.compile_dispatch()
-            storage.assert_not_called()
+            prepare.assert_not_called()
             builder.compile_pipeline()
             assert compile_exports.call_count == 2
             inline_compile.assert_not_called()
     finally:
         builder.close()
+
+
+def test_glm_skip_callback_with_planned_capture():
+    from triton_dist.mega_kernel_ascend.test.models.test_glm5_2_grouped_matmul import GroupedMatmulModelTests
+
+    # Keep the model's callback regression on this Host suite's CI entry point.
+    GroupedMatmulModelTests(
+        "test_compile_pipeline_selects_skip_callback_for_td_fused_expert_chain").debug()
+
+
+def test_tile_optimization_supports_external_and_planned():
+    for policy, optimize in (("external", True), ("planned", True)):
+        builder = ModelBuilder(memory_policy=policy, optimize_tile_graph=optimize)
+        try:
+            x, hidden, output = (torch.empty((1, 64)) for _ in range(3))
+            builder.make_op("abs", [x], [hidden])
+            builder.make_op("abs", [hidden], [output])
+            graph = builder._tilegraph()
+            assert {node.op_id for node in graph.nodes if node.op_id != 65535} == {0, 1}
+            assert graph.edges
+        finally:
+            builder.finalize()
+
+
+def test_automatic_inline_fusion_preserves_compile_options():
+    from triton.backends.compiler import GPUTarget
+    from triton_dist.mega_kernel_ascend.core.registry import registry
+    from triton_dist.mega_kernel_ascend.models_blade.tasks import dynamic_mx_quant, norm  # noqa: F401
+
+    package = "triton_dist.mega_kernel_ascend.models_blade"
+    builder = ModelBuilder(memory_policy="planned", enable_static_fusion=True)
+    mega_compiler.clear_dispatch_artifact_cache()
+    try:
+        for kind in ("add", "add_rms_norm", "dynamic_mx_quant", "planned_allreduce", "ascendc_add"):
+            assert registry.get_op_mapping(kind).static_fusion
+        assert not registry.get_op_mapping("dynamic_mx_quant_3d").static_fusion
+        x, rhs, hidden, normalized, added = (torch.empty((4, 64), dtype=torch.bfloat16) for _ in range(5))
+        gamma = torch.empty((64,), dtype=torch.bfloat16)
+        rstd = torch.empty((4, 1), dtype=torch.float32)
+        quantized = torch.empty((4, 64), dtype=torch.float8_e4m3fn)
+        scales = torch.empty((4, 1, 2), dtype=torch.uint8)
+        builder.make_add(x, rhs, hidden)
+        builder.make_add_rms_norm(hidden, rhs, gamma, normalized, added, rstd)
+        builder.make_dynamic_mx_quant(normalized, quantized, scales)
+        program = builder._execution_program()
+        assert len(program._op_table) == 1
+        assert tuple(task.op_type for task in program._op_table[0].fusion.tasks) == (
+            "add", "add_rms_norm", "dynamic_mx_quant")
+        compiled = SimpleNamespace(metadata_group={"kernel.npubin": "kernel.npubin"},
+                                   metadata=SimpleNamespace(mix_mode="aiv"))
+        with patch(package + ".model_builder.mega_target", return_value=GPUTarget("npu-mega", "Ascend950", 0)), \
+             patch(package + ".model_builder.compile_fusion_groups", return_value=({}, (), {"inline_groups": 1})), \
+             patch.object(mega_compiler, "device_bitcode_identity", return_value="device-bc"), \
+             patch("triton.compile", return_value=compiled) as compile_fn:
+            builder.compile()
+        assert compile_fn.call_args.kwargs["options"]["num_stages"] == 1
+        assert compile_fn.call_args.kwargs["options"]["enable_fp_fusion"] is False
+        assert builder._pack_tiling_data() == [program._op_table[0].fusion.payload]
+        assert builder._compiled_dispatch == {0: ((), (), program._op_table[0].fusion.schedule.workers)}
+        _assert_raises(ValueError, "incompatible compiler options", lambda:
+                       mega_compiler.inline_fusion_options(program._op_table, registry, {}, {"num_stages": 2}))
+    finally:
+        builder.finalize()
+        mega_compiler.clear_dispatch_artifact_cache()
+
+
+def test_fused_dispatch_types_follow_native_entries():
+    from triton_dist.mega_kernel_ascend.core.code_generator import make_mega_kernel_src
+
+    builder = ModelBuilder(memory_policy="planned")
+    try:
+        x, rhs = (torch.empty((4, 64)) for _ in range(2))
+        value = x
+        for index in range(4):
+            output = builder.intermediate(f"dispatch_{index}", like=x)
+            builder.make_add(value, rhs, output)
+            value = output
+        builder.fuse_ops((0, 1))
+        builder.fuse_ops((2, 3))
+        program = builder._execution_program()
+        capture_ids = tuple(builder._op_table)
+        mapping = dict(program._registration_to_execution)
+        entries = {0: ("td_mk_fused_first", "vector"),
+                   1: ("td_mk_fused_second", "vector")}
+        program.refresh_dispatch_types(entries)
+        types = [task.dispatch_type for _, task in sorted(program._op_table.items())]
+        assert types == [0, 1]
+        assert [op.attrs.items["dispatch_type"][1] for op in program._graph.export().ops] == types
+        source = make_mega_kernel_src(program._op_table, entries)
+        assert "if dispatch_type == 0:" in source and "elif dispatch_type == 1:" in source
+        assert "_td_mk_fused_first(" in source and "_td_mk_fused_second(" in source
+        program.refresh_dispatch_types(entries)
+        assert [task.dispatch_type for _, task in sorted(program._op_table.items())] == types
+        assert tuple(builder._op_table) == capture_ids
+        assert program._registration_to_execution == mapping
+    finally:
+        builder.finalize()
+
+
+def test_runtime_defaults_and_replay_rendezvous():
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import RuntimeModelBuilder, RuntimePlan
+
+    assert not RuntimePlan().static_fusion
+    assert RuntimePlan(fusion_groups=((0, 1),)).fusion_groups == ((0, 1),)
+    _assert_raises(ValueError, "static_fusion=False",
+                   lambda: RuntimePlan(static_fusion=True, fusion_groups=((0, 1),)))
+    with tempfile.TemporaryDirectory() as directory:
+        callback = Path(directory, "libdefault_callback.so").resolve()
+        callback.write_bytes(b"callback")
+        builder = RuntimeModelBuilder(context=RuntimeContext({}, device="cpu"), communication=Mock(),
+                                      world_size=2, runtime_plan=RuntimePlan(callback=str(callback)))
+        try:
+            assert not builder._enable_static_fusion
+            builder._compiled = True
+            builder._callback_metadata = {}
+
+            def submit(**kwargs):
+                builder._runtime_session = Mock()
+                builder._prepared_run = ()
+
+            with patch.object(builder, "run", side_effect=submit) as run, \
+                 patch.object(builder, "run_prepared") as replay, \
+                 patch.object(builder, "synchronize") as synchronize, \
+                 patch("triton_dist.mega_kernel_ascend.models_blade.driver.MegaKernelDriver"), \
+                 patch.dict(os.environ, GLM52_TRACE_REPLAY="0"):
+                builder.run_pipeline()
+                builder.run_pipeline()
+                builder.run_pipeline(synchronize=True)
+            builder.communication.barrier.assert_called_once_with()
+            run.assert_called_once_with(device_id=0, callback_path=str(callback), synchronize=False)
+            assert replay.call_args_list == [call(device_id=0, callback_path=str(callback))] * 2
+            synchronize.assert_called_once_with()
+        finally:
+            builder.close()
 
 
 def test_model_pipeline_replays_without_preparing_or_resolving_again():
@@ -395,8 +552,9 @@ def test_model_pipeline_replays_without_preparing_or_resolving_again():
     builder._blade_kernel_type = 1
     builder._compiled_op_kernel_types = {}
     builder._callback_metadata = {}
-    storage = SimpleNamespace(resolve=lambda tensor: tensor, close=Mock())
-    builder.storage = storage
+    memory = SimpleNamespace(native=Mock(), owners=(x, y), device_id=0, close=Mock())
+    builder._prepared_memory = memory
+    builder._prepared_structure = builder._session_structure()
     session = SimpleNamespace(run=Mock(side_effect=lambda stream: y.copy_(x.abs())), close=Mock())
     stream = SimpleNamespace(device="npu:0", npu_stream=123)
     fake_torch = SimpleNamespace(device=lambda value: value,
@@ -421,6 +579,8 @@ def test_model_pipeline_replays_without_preparing_or_resolving_again():
                 assert session.run.call_count == 2
                 assert metadata.call_count == 1
                 communication.barrier.assert_called_once()
+                with patch(module + ".model_builder.aicore_profile_enabled", return_value=True):
+                    _assert_raises(RuntimeError, "ENABLE_PROFILE_AICORE changed", builder.run_pipeline)
                 _assert_raises(RuntimeError, "configuration changed",
                                lambda: builder.run_pipeline(device_id=1))
                 builder.runtime_plan = replace(builder.runtime_plan, static_fusion=True)
@@ -428,7 +588,7 @@ def test_model_pipeline_replays_without_preparing_or_resolving_again():
                 assert session.run.call_count == 2
         builder.close()
         session.close.assert_called_once()
-        storage.close.assert_called_once()
+        memory.close.assert_called_once()
         _assert_raises(RuntimeError, "closed", builder.run_pipeline)
     finally:
         builder.close()
@@ -599,21 +759,22 @@ def test_model_close_keeps_storage_when_session_completion_is_unknown():
     communication = Mock()
     builder = runtime.RuntimeModelBuilder(context=RuntimeContext({}, device="cpu"),
                                           communication=communication)
-    storage = Mock()
-    builder.storage = storage
+    memory = Mock()
+    builder._prepared_memory = memory
     builder._runtime_session = Mock()
     builder._runtime_session.close.side_effect = RuntimeError("completion unknown")
-    count = len(runtime._QUARANTINED_GRAPH_STORAGES)
     try:
         _assert_raises(RuntimeError, "completion unknown", builder.close)
-        storage.close.assert_not_called()
+        memory.close.assert_not_called()
         communication.quarantine.assert_called_once()
         assert builder._session_quarantined
-        assert runtime._QUARANTINED_GRAPH_STORAGES[-1] == (storage, communication)
+        assert builder._prepared_memory is memory
         _assert_raises(RuntimeError, "closed", builder.run_pipeline)
         builder._runtime_session.run.assert_not_called()
     finally:
-        del runtime._QUARANTINED_GRAPH_STORAGES[count:]
+        builder._session_quarantined = False
+        builder._runtime_session.close.side_effect = None
+        builder.close()
 
 
 def main():
@@ -631,6 +792,13 @@ def main():
         test_separate_exports_are_reused_and_frozen_misses_do_not_build,
         test_graph_compilation_links_exports_through_pr360_options,
         test_runtime_preparation_and_materialization_use_same_export_compiler,
+        test_glm_skip_callback_with_planned_capture,
+        test_tile_optimization_supports_external_and_planned,
+        test_automatic_inline_fusion_preserves_compile_options,
+        test_fused_dispatch_types_follow_native_entries,
+        test_runtime_defaults_and_replay_rendezvous,
+
+
         test_model_pipeline_replays_without_preparing_or_resolving_again,
         test_model_cache_replay_updates_metadata_and_keeps_pool_identity,
         test_target_forward_reuses_graph_and_rebuilds_for_layout_only,

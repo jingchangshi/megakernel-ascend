@@ -143,6 +143,10 @@ pybind11::class_<Cls> &td_field(pybind11::class_<Cls> &cls,
     py::class_<triton_dist::TensorDesc>(m, "TensorDesc")              \
         .def(py::init<>())                                            \
         .def_readwrite("shape", &triton_dist::TensorDesc::shape)      \
+        .def_readwrite("stride", &triton_dist::TensorDesc::stride)    \
+        .def("set_layout", [](triton_dist::TensorDesc &d, int layout) { \
+            d.layout = static_cast<triton_dist::LayoutTag>(layout);  \
+        })                                                          \
         .def("set_dtype", [](triton_dist::TensorDesc &d, int dtype) { \
             d.dtype = static_cast<triton_dist::DType>(dtype);         \
         })                                                            \

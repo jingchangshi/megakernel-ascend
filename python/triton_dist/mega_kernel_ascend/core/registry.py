@@ -17,13 +17,39 @@ class OpIOPolicy:
     """Stable tensor-registration policy for one Blade op."""
 
     external: bool = False
+    # Input ports intentionally updated through an output alias.
+    alias_input_indices: FrozenSet[int] = frozenset()
     weight_input_indices: FrozenSet[int] = frozenset()
+    # Semantic scratch buffers remain in their existing kernel IO slots.
+    workspace_input_indices: FrozenSet[int] = frozenset()
+    workspace_output_indices: FrozenSet[int] = frozenset()
+    # Variable port lists derive the first scratch output from existing attrs.
+    workspace_output_start: Optional[Callable[[dict], int]] = None
+    # Communication scratch still belongs to the caller's symmetric heap.
+    borrowed_workspace_inputs: FrozenSet[int] = frozenset()
+    borrowed_workspace_outputs: FrozenSet[int] = frozenset()
+    requires_bf16_io: bool = False
 
     def __post_init__(self) -> None:
+        aliases = frozenset(self.alias_input_indices)
+        if any(type(index) is not int or index < 0 for index in aliases):
+            raise ValueError("alias_input_indices requires nonnegative integer IO indices")
+        object.__setattr__(self, "alias_input_indices", aliases)
         object.__setattr__(
             self, "weight_input_indices",
             frozenset(int(index) for index in self.weight_input_indices),
         )
+        for field in ("workspace_input_indices", "workspace_output_indices",
+                      "borrowed_workspace_inputs", "borrowed_workspace_outputs"):
+            indices = frozenset(getattr(self, field))
+            if any(type(index) is not int or index < 0 for index in indices):
+                raise ValueError(f"{field} requires nonnegative integer IO indices")
+            object.__setattr__(self, field, indices)
+        if (not self.borrowed_workspace_inputs <= self.workspace_input_indices or
+                not self.borrowed_workspace_outputs <= self.workspace_output_indices):
+            raise ValueError("borrowed workspaces must also be declared as workspaces")
+        if self.workspace_output_start is not None and not callable(self.workspace_output_start):
+            raise TypeError("workspace_output_start must resolve the scratch boundary from op attrs")
 
 
 @dataclass(frozen=True)
@@ -55,6 +81,11 @@ class OpSpec:
     opgraph_omit_attrs: bool = True   # skip exporting this op's attrs to OpGraph
     opgraph_omit_deps: bool = True    # skip exporting its dependency edges
     compiler_options: Dict[str, Any] = field(default_factory=dict)  # Default compiler options for this op.
+    # Opt into Session's graph-driven grouping; manual fusion is independent.
+    static_fusion: bool = False
+    # Equivalent scalar C ABI entry for independently compiled native fusion.
+    # Empty keeps arbitrary Triton computes on the existing inline path.
+    native_fusion_symbol: str = ""
 
 
 class Registry:
@@ -68,16 +99,23 @@ class Registry:
                     wire_op_name: Optional[str] = None, opgraph_omit_attrs: bool = True,
                     opgraph_omit_deps: bool = True, tiling_spec_key: str = "",
                     io_policy: Optional[OpIOPolicy] = None,
+                    static_fusion: bool = False, native_fusion_symbol: str = "",
                     compiler_options: Optional[Dict[str, Any]] = None) -> OpSpec:
         if op_type in self._op_mapping:
             raise ValueError(f"duplicate blade op registration for op_type={op_type!r}")
         if not isinstance(tiling_spec_key, str) or not tiling_spec_key:
             raise TypeError(
                 f"op_type={op_type!r} must declare a non-empty tiling_spec_key")
+        if type(static_fusion) is not bool:
+            raise TypeError("static_fusion must be bool")
+        if not isinstance(native_fusion_symbol, str) or (native_fusion_symbol and not native_fusion_symbol.isidentifier()):
+            raise ValueError("native_fusion_symbol must be an empty string or a C identifier")
         spec = OpSpec(compute=compute, codegen_func=codegen_func,
                       wire_op_name=wire_op_name, opgraph_omit_attrs=opgraph_omit_attrs,
                       opgraph_omit_deps=opgraph_omit_deps,
                       tiling_spec_key=tiling_spec_key,
+                      static_fusion=static_fusion,
+                      native_fusion_symbol=native_fusion_symbol,
                       io_policy=io_policy or OpIOPolicy(),
                       compiler_options=dict(compiler_options or {}))
 

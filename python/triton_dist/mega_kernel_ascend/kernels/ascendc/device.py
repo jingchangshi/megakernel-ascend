@@ -9,7 +9,7 @@
 # pairs with MegakernelExtra.cpp the same way libaclshmem_device.py pairs
 # with bishengir's Shmem.cpp).
 #
-# Call sites inside @triton.jit kernels, e.g. the task wrappers in ops.py:
+# JIT kernels call Python builtin bindings, e.g. the task wrappers in ops.py:
 #     from .device import add
 #     add(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
 from triton.language import core as tlc
@@ -20,6 +20,12 @@ CORE_TYPE = {
     "dtile_profile_begin": "cube_or_vector",
     "dtile_profile_end": "cube_or_vector",
     "dtile_profile_finish": "cube_or_vector",
+    "td_mk_fusion_wait_v1": "cube_and_vector",
+    "td_mk_fusion_notify_v1": "cube_and_vector",
+    "td_mk_all_gather_v4": "vector",
+    "td_mk_all_reduce_v4": "vector",
+    "td_mk_allreduce_tiles_v4": "vector",
+    "td_mk_allgather_rows_v4": "vector",
     # __DAV_VEC__ wrappers -- aiv / mix.aiv halves only.
     "dtile_ascendc_abs": "vector",
     "dtile_ascendc_add": "vector",
@@ -66,7 +72,7 @@ CORE_TYPE = {
 
 
 @builtin
-def call(symbol, args, ret_dtype=None, is_pure=False, _semantic=None):
+def call(symbol, args, ret_dtype=None, is_pure=False, core_type=None, _semantic=None):
     """Extern entry for AscendC device functions in megakernel_op.*.bc.
 
     Goes through distributed::ExternCallOp -> hivm.custom with `symbol`, so
@@ -74,8 +80,8 @@ def call(symbol, args, ret_dtype=None, is_pure=False, _semantic=None):
     the device cpp plus an extern "C" wrapper named _mlir_ciface_<symbol>
     (scalar ABI) in MegakernelExtra.cpp.
 
-    Example:
-        ascendc.call("dtile_ascendc_add", [ios_u64, args_u64, t_id_i32, t_cnt_i32])
+    Python builtin bindings supply the symbol and placement as Python metadata;
+    JIT kernels pass only runtime scalar arguments through those bindings.
 
     All args must be scalars (ExternCallOp restriction). is_pure must stay
     False for anything reading/writing GM.
@@ -85,11 +91,6 @@ def call(symbol, args, ret_dtype=None, is_pure=False, _semantic=None):
     MegakernelExtra.cpp. Unregistered symbols fail loudly instead of
     silently defaulting onto the wrong core.
     """
-    # Literal metadata passed directly from a JIT kernel arrives wrapped in
-    # constexpr. The pybind builder and the placement table require Python values.
-    symbol = tlc._unwrap_if_constexpr(symbol)
-    ret_dtype = tlc._unwrap_if_constexpr(ret_dtype)
-    is_pure = tlc._unwrap_if_constexpr(is_pure)
     dispatch_args = [_semantic.to_tensor(a) for a in args]
     for a in dispatch_args:
         assert not a.type.is_block(), "only support scalar args"
@@ -99,7 +100,10 @@ def call(symbol, args, ret_dtype=None, is_pure=False, _semantic=None):
         [a.handle for a in dispatch_args],
         [t.to_ir(_semantic.builder) for t in ret_types],
         is_pure)
-    core_type = CORE_TYPE.get(symbol)
+    registered = CORE_TYPE.get(symbol)
+    assert core_type is None or (symbol.startswith("td_mk_fused_") and core_type in ("cube", "vector")), (
+        "explicit placement is reserved for independently compiled pure-core fusion entries")
+    core_type = registered if core_type is None else core_type
     assert core_type is not None, (
         f"{symbol!r} is not registered in CORE_TYPE (device.py); add it with "
         "the placement matching its MegakernelExtra.cpp wrapper segment")
@@ -154,20 +158,54 @@ def add_rms_norm(ios, args, tile_id, tile_cnt, _semantic=None):
                 _semantic=_semantic)
 
 
-def _extern_op(symbol):
+def _extern_op(symbol, *, core_type=None):
     """Build the standard 4-arg sugar for one extern AscendC entry.
 
-    Only routes the call; the symbol's core-type placement is declared once
-    in CORE_TYPE above and applied by call().
+    Fixed entries use CORE_TYPE; compiled fusion entries bind their placement
+    in Python. Both routes share call()'s scalar ABI and placement checks.
     """
     @builtin
     def op(ios, args, tile_id, tile_cnt, _semantic=None):
         return call(symbol, [ios, args, tile_id, tile_cnt],
-                    _semantic=_semantic)
-    op.__name__ = symbol[len("dtile_ascendc_"):]
+                    core_type=core_type, _semantic=_semantic)
+    op.__name__ = symbol.removeprefix("dtile_ascendc_")
     op.__qualname__ = op.__name__
     op.__doc__ = f"AscendC {op.__name__} ({symbol}); ios/args uint64."
     return op
+
+
+def bind_fusion(symbol, core_type):
+    """Bind a compiled fusion entry before the generated JIT kernel is parsed."""
+    if (not isinstance(symbol, str) or not symbol.isidentifier() or
+            not symbol.startswith("td_mk_fused_") or core_type not in ("cube", "vector")):
+        raise ValueError("fusion binding requires a td_mk_fused_ symbol and cube/vector placement")
+    return _extern_op(symbol, core_type=core_type)
+
+
+@builtin
+def fusion_wait(sync, inner, _semantic=None):
+    return call("td_mk_fusion_wait_v1", [sync, inner], _semantic=_semantic)
+
+
+@builtin
+def fusion_notify(sync, inner, _semantic=None):
+    return call("td_mk_fusion_notify_v1", [sync, inner], _semantic=_semantic)
+
+
+@builtin
+def planned_allreduce_tiles(ios, args, tile, tiles, rank, ranks, _semantic=None):
+    return call("td_mk_allreduce_tiles_v4", [ios, args, tile, tiles, rank, ranks],
+                _semantic=_semantic)
+
+
+@builtin
+def planned_allgather_rows(ios, args, tile, tiles, rank, ranks, elem_bytes, _semantic=None):
+    return call("td_mk_allgather_rows_v4", [ios, args, tile, tiles, rank, ranks, elem_bytes],
+                _semantic=_semantic)
+
+
+planned_all_gather = _extern_op("td_mk_all_gather_v4")
+planned_all_reduce = _extern_op("td_mk_all_reduce_v4")
 
 
 abs = _extern_op("dtile_ascendc_abs")

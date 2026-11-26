@@ -28,6 +28,7 @@ registry.register_op(op_type="add_rms_norm", compute=add_rms_norm_compute,
                      wire_op_name="add_rms_norm",
                      tiling_spec_key="add_rms_norm.rows",
                      compiler_options={"enable_fp_fusion": False},
+                     static_fusion=True,
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({2})))
 
@@ -50,7 +51,7 @@ registry.register_op(op_type="rms_norm_rope_scatter",
                      wire_op_name="rms_norm_rope_scatter",
                      tiling_spec_key="rms_norm_rope_scatter.rows",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), alias_input_indices=frozenset({4})))
 
 
 def codegen_indexer_rope(task: OpTask) -> str:

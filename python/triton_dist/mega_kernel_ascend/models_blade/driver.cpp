@@ -124,7 +124,7 @@ struct GraphContext {
     size_t contextUploads = 0, callbackUploads = 0;
 };
 
-// Serialize graph activation, replay and teardown on each shared device runtime.
+// Recursive for session teardown -> last BufferManager owner destruction.
 static std::recursive_mutex g_launchMutex;
 static std::unordered_set<int> g_failedDevices;
 static std::unordered_map<int, std::shared_ptr<DeviceResources>> g_devices;
@@ -741,7 +741,17 @@ static std::vector<int> op_io_ids(const triton_dist::OpNode &op) {
     std::vector<int> ids(op.inputs.begin(), op.inputs.end());
     ids.insert(ids.end(), op.outputs.begin(), op.outputs.end());
     ids.insert(ids.end(), op.workspaces.begin(), op.workspaces.end());
-    return ids;
+    const auto found = op.attrs.items.find("td_io_order");
+    if (found == op.attrs.items.end()) return ids;
+    const auto *order = std::get_if<std::vector<int64_t>>(&found->second);
+    if (!order || order->size() != ids.size())
+        throw std::invalid_argument("td_io_order must be a permutation of operator IO");
+    std::vector<int64_t> expected(ids.begin(), ids.end()), actual(*order);
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    if (expected != actual)
+        throw std::invalid_argument("td_io_order must be a permutation of operator IO");
+    return std::vector<int>(order->begin(), order->end());
 }
 
 // Refresh the address-bearing part of the skip-inactive callback payload after
@@ -800,7 +810,8 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
         printf("[bind] op%d %-16s kernel_type=0x%x\n",
                op.id, op.type.c_str(), kt | TRITON_FLAG);
         size_t ioIdx = 0;
-        // Preserve the registered input/output/workspace order.
+        // Existing TD kernels keep their original slots when capture moves a
+        // scratch input/output into the semantic workspace list.
         for (int tid : op_io_ids(op))
             handle.io[ioIdx++] = tensorAddrs.at(tid);
     }
@@ -1490,6 +1501,8 @@ struct DeviceScope {
     ~DeviceScope() { if (switched && previous >= 0) (void)aclrtSetDevice(previous); }
 };
 
+#include "buffer_manager.h"
+
 
 // Called with the launch lock held. A copy event protects both pinned regions
 // across graphs/devices; no graph can destroy an outstanding copy's host source.
@@ -1591,6 +1604,8 @@ struct SessionResources {
     std::vector<bool> externalTensor;
     bool skipCallback = false;
     py::tuple owners;
+    py::tuple pendingOwners;
+    std::shared_ptr<BufferManager> memory;
     std::unordered_map<int, py::object> externalOwners;
     aclrtStream callerStream = nullptr; // borrowed; never destroy it
     std::unordered_map<aclrtStream, aclrtEvent> consumerEvents;
@@ -1633,6 +1648,7 @@ struct SessionResources {
             }
             env.device.reset();
         }
+        if (memory) { memory->detach(); memory.reset(); }
     }
 };
 
@@ -1647,6 +1663,7 @@ class Session {
     bool buildStarted = false;
     bool built = false;
     bool quarantined = false;
+    uint64_t rebindCount = 0;
 
     void requireOpen() const {
         if (!state || !built) throw std::runtime_error("session is not built or is closed");
@@ -1673,6 +1690,7 @@ public:
                uint32_t num_experts, uint32_t skip_steps, uint32_t expert_lanes,
                const std::vector<std::array<uint32_t, 3>> &expert_groups,
                const std::vector<uint32_t> &skip_pre_dispatch_ops,
+               std::shared_ptr<BufferManager> memory,
                std::shared_ptr<PlanTemplate> cached_plan, int callback_context) {
         std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
         if (buildStarted) throw std::runtime_error("session build already started or session is closed");
@@ -1696,9 +1714,15 @@ public:
         std::string err;
         if (!triton_dist::load_opgraph_from_file(graph_path, graph, &err))
             throw std::runtime_error("load_opgraph failed: " + err);
+        if (!memory && !graph.tensorInitData.empty())
+            throw std::invalid_argument("tensor init data requires a native BufferManager");
         DeviceScope device(deviceId);
         state = std::make_unique<SessionResources>();
         try {
+            if (memory) {
+                memory->acquire(graph, deviceId);
+                state->memory = std::move(memory);
+            }
             state->owners = std::move(owners);
             const auto graphIdentity = plan_graph_identity(graph);
             const auto tileIdentity = tile_file_identity(tilegraph_path);
@@ -1740,12 +1764,9 @@ public:
             for (size_t i = 0; i < graph.ops.size(); ++i) {
                 const auto &op = graph.ops[i];
                 const auto ids = op_io_ids(op);
-                for (size_t j = 0; j < ids.size(); ++j) {
-                    const auto &shape = graph.tensors.at(ids[j]).desc.shape;
-                    if (!state->plan.opHandles[i].io[j] &&
-                        std::find(shape.begin(), shape.end(), 0) == shape.end())
-                        throw std::invalid_argument("unbound op IO; provide an External tensor");
-                }
+                for (size_t j = 0; j < ids.size(); ++j)
+                    if (!state->plan.opHandles[i].io[j] && graph.tensors.at(ids[j]).desc.bytes())
+                        throw std::invalid_argument("unbound op IO; use planned memory or provide an External tensor");
             }
             state->env.callbackIdentity = callback_identity.empty() ? callbackPath : callback_identity;
             state->env.callbackContext = context;
@@ -1854,6 +1875,34 @@ public:
         }
         if (!profile_metadata.is_none())
             profile_metadata.attr("update")(profileMetadata);
+    }
+
+    void rebindExternal(const py::dict &bindings, py::tuple owners) {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        if (!state->memory) throw std::runtime_error("rebind_external requires a native BufferManager");
+        auto graph = state->memory->reboundGraph(bindings);
+        auto bound = graph;
+        state->memory->resolve(bound);
+        PlanData next = state->plan;
+        rebind_plan(next, bound, planTemplate->callbackContext == 2);
+        // Old owners survive the drain. New owners survive even if cleanup
+        // fails after uploading some of their addresses into the context.
+        state->pendingOwners = owners;
+        synchronize();
+        DeviceScope device(deviceId);
+        try {
+            prepare_context(state->env, next, blockDim, tilingData);
+            state->memory->commitBindings(std::move(graph), owners);
+            state->plan = std::move(next);
+            state->owners = std::move(owners);
+            state->pendingOwners = py::tuple();
+            ++rebindCount;
+        } catch (...) {
+            try { state->drain(); state->release(); state.reset(); }
+            catch (...) { quarantine(); }
+            throw;
+        }
     }
 
     // Refresh external device addresses for an already-built graph.  This is
@@ -1982,6 +2031,7 @@ public:
         report["callback_uploads"] = env.callbackUploads;
         report["counter_interval"] = COUNTER_INTERVAL;
         report["plan_cache_hit"] = planCacheHit;
+        report["rebind_count"] = rebindCount;
         report["tensor_dump_enabled"] = kTensorDumpEnabled;
 #if defined(ENABLE_PLATFORM_A5)
         report["platform"] = "A5";
@@ -2008,6 +2058,22 @@ public:
         }
     }
 
+    void copyTo(const py::object &key, const py::bytes &data) {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        if (!state->memory) throw std::runtime_error("session has no native BufferManager");
+        synchronize();
+        DeviceScope device(deviceId);
+        state->memory->upload(state->memory->tensorId(key), data.cast<std::string>());
+    }
+    py::bytes copyFrom(const py::object &key) {
+        std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
+        requireOpen();
+        if (!state->memory) throw std::runtime_error("session has no native BufferManager");
+        synchronize();
+        DeviceScope device(deviceId);
+        return state->memory->download(state->memory->tensorId(key));
+    }
     std::vector<std::vector<uint64_t>> ioAddresses() const {
         std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
         requireOpen();
@@ -2063,6 +2129,18 @@ PYBIND11_MODULE(megakernel_driver, m) {
     m.attr("TENSOR_DUMP_ENABLED") = kTensorDumpEnabled;
     m.def("release_device", &release_device, py::arg("device_id"));
     py::class_<PlanTemplate, std::shared_ptr<PlanTemplate>>(m, "PlanTemplate");
+    py::class_<BufferManager, std::shared_ptr<BufferManager>>(m, "BufferManager")
+        .def(py::init<const std::string &, const py::dict &, int, py::tuple, uint64_t, uint64_t, py::object>(),
+             py::arg("graph_bytes"), py::arg("plan"), py::arg("device_id"),
+             py::arg("owners") = py::tuple(), py::arg("shmem_base") = 0,
+             py::arg("shmem_size") = 0, py::arg("shmem_owner") = py::none())
+        .def("allocate", &BufferManager::allocate)
+        .def("rebind_external", &BufferManager::rebindExternal, py::arg("bindings"), py::arg("owners"))
+        .def("device_ptr", &BufferManager::devicePtr, py::arg("tensor"))
+        .def("memory_report", &BufferManager::memoryReport)
+        .def("copy_to", &BufferManager::copyTo, py::arg("tensor"), py::arg("data"))
+        .def("copy_from", &BufferManager::copyFrom, py::arg("tensor"))
+        .def("close", &BufferManager::close);
     py::class_<Session>(m, "Session")
         .def("build", &Session::build,
              py::arg("device_id"), py::arg("block_dim"), py::arg("aicpu_block_dim"),
@@ -2073,13 +2151,15 @@ PYBIND11_MODULE(megakernel_driver, m) {
              py::arg("skip_steps") = 0, py::arg("moe_experts_per_tile") = 1,
              py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
              py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{},
-             py::arg("cached_plan") = nullptr,
+             py::arg("memory_manager") = nullptr, py::arg("cached_plan") = nullptr,
              py::arg("callback_context") = -1)
-        .def("run", &Session::run, py::arg("stream_address"),
-             py::arg("profile_metadata") = py::none())
+        .def("run", &Session::run, py::arg("stream_address"), py::arg("profile_metadata") = py::none())
+        .def("copy_to", &Session::copyTo, py::arg("tensor"), py::arg("data"))
+        .def("copy_from", &Session::copyFrom, py::arg("tensor"))
         .def("update_external_addrs", &Session::updateExternalAddrs,
              py::arg("updates"), py::arg("owners"))
         .def("io_addresses", &Session::ioAddresses)
+        .def("rebind_external", &Session::rebindExternal, py::arg("bindings"), py::arg("owners"))
         .def("cached_plan", &Session::cachedPlan)
         .def_property_readonly("quarantined", &Session::isQuarantined)
         .def("runtime_report", &Session::runtimeReport)

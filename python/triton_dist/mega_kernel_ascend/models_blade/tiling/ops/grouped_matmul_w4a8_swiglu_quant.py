@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
+from ...memory import tensors_overlap
 
 from ..types import (
     PackedLayout,
@@ -190,15 +191,10 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
         # the view's storage offset. Sharing storage is allowed when the
         # intervals are disjoint. Meta tensors have no physical addresses.
         if x.device.type != "meta":
-            ranges = []
-            for name, tensor in tensors:
-                start = tensor.data_ptr()
-                end = start + tensor.numel() * tensor.element_size()
-                ranges.append((name, start, end))
-            for index in range(len(problem.inputs), len(ranges)):
-                name, start, end = ranges[index]
-                for other_name, other_start, other_end in ranges[:index]:
-                    if start < other_end and other_start < end:
+            for index in range(len(problem.inputs), len(tensors)):
+                name, tensor = tensors[index]
+                for other_name, other in tensors[:index]:
+                    if tensors_overlap(tensor, other):
                         raise ValueError(
                             f"{_OP} {name} must not overlap {other_name}")
 

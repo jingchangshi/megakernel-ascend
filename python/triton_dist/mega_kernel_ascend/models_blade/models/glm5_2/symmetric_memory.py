@@ -5,11 +5,12 @@ import os
 import socket
 
 import torch
+from ...shmem import ShmemHeap
 
 
 class SymmetricMemory:
     """Own the shared symmetric heap until every cached graph closes."""
-    def __init__(self, rank, world_size, device, group=None):
+    def __init__(self, rank, world_size, device, group=None, *, heap_bytes=None):
         self.rank, self.world_size, self.device = rank, world_size, torch.device(device)
         self.group = group
         self.ash = None
@@ -17,6 +18,12 @@ class SymmetricMemory:
         self._host_sequence = 0
         self._heap_bytes = None
         self._quarantined = False
+        self._barrier_sequence = 0
+        self.heap = None
+        self.heap_bytes = int(os.environ.get("GLM52_PLANNED_SHMEM_BYTES",
+                              heap_bytes if heap_bytes is not None else 256 * 1024 * 1024))
+        if self.heap_bytes <= 0 or self.heap_bytes % 128:
+            raise ValueError("planned SHMEM heap size must be a positive multiple of 128 bytes")
 
     def _host_store(self):
         if self._store is None:
@@ -126,21 +133,20 @@ class SymmetricMemory:
             self._heap_bytes = attr.local_mem_size
             print(f"[TD_SHMEM] rank={self.rank} heap_bytes={self._heap_bytes}", flush=True)
 
-    def allocate(self, symbol):
+    def bind(self, builder):
+        """Share one initialized TD heap across target and MTP sessions."""
         self.initialize()
-        try:
-            value = self.ash.aclshmem_create_tensor(list(symbol.shape), dtype=symbol.dtype,
+        if self.heap is None:
+            value = self.ash.aclshmem_create_tensor([self.heap_bytes], dtype=torch.uint8,
                                                    device_id=self.device.index or 0)
-            if value is None:
-                raise RuntimeError("aclshmem_create_tensor returned no tensor")
-        except RuntimeError as error:
-            raise RuntimeError(
-                f"SHMEM allocation failed: rank={self.rank}, heap_bytes={self._heap_bytes}, "
-                f"requested_bytes={symbol.nbytes}, shape={tuple(symbol.shape)}, "
-                f"dtype={symbol.dtype}; cached graphs retain independent collective "
-                "workspaces. Check GLM52_SHMEM_BYTES and available device memory."
-            ) from error
-        return value, self.ash.aclshmem_free_tensor
+            try:
+                heap = ShmemHeap(value, rank=self.rank, world_size=self.world_size)
+                heap.initialize(barrier=self.barrier)
+            except BaseException:
+                self.ash.aclshmem_free_tensor(value)
+                raise
+            self.heap = heap
+        builder.bind_shmem(self.heap)
 
     def quarantine(self):
         """Keep the heap resident when a graph's completion is unknown."""
@@ -150,5 +156,8 @@ class SymmetricMemory:
         if self._quarantined:
             raise RuntimeError("SHMEM completion unknown; heap retained, restart this process")
         if self.ash is not None:
-            ash, self.ash = self.ash, None
-            ash.aclshmem_finalize()
+            if self.heap is not None:
+                self.ash.aclshmem_free_tensor(self.heap.tensor)
+                self.heap = None
+            self.ash.aclshmem_finalize()
+            self.ash = None

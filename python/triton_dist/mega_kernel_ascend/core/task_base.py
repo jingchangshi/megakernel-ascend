@@ -27,10 +27,13 @@ class OpTask:
     # Dense dispatch-type ID (per distinct codegen body). Written by
     # ModelBuilder._register_op from the codegen body hash
     dispatch_type: int = 0
+    # Native static fusion keeps original tasks and emits their compiled calls.
+    fusion: Any = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.inner_block, type(MappingProxyType({}))):
             self.inner_block = MappingProxyType(dict(self.inner_block))
+
 
     def __str__(self):
         return (f"{self.__class__.__name__}(op_id={self.op_id}, op_type={self.op_type}, "

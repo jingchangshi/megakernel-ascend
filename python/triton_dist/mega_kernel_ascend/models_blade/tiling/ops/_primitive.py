@@ -7,6 +7,8 @@ from numbers import Integral, Real
 
 import torch
 from types import MappingProxyType
+from ...memory import storage_key, storage_offset, tensors_overlap
+from ...input_shapes import physical_tensor
 from ..hardware import fits_hardware
 from ..types import (
     ResourceEstimate,
@@ -49,15 +51,13 @@ def real(value, name, *, positive=False):
 
 
 def overlap(a, b):
+    a, b = physical_tensor(a), physical_tensor(b)
     if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
         # Metadata pointers identify graph values, not device addresses.
         # Reject direct object reuse here; distinct symbolic-view aliases
         # belong to the model's graph/storage planner.
         return a is b
-    return a.device == b.device and max(a.data_ptr(), b.data_ptr()) < min(
-        a.data_ptr() + a.numel() * a.element_size(),
-        b.data_ptr() + b.numel() * b.element_size(),
-    )
+    return tensors_overlap(a, b)
 
 
 def tensors(inputs, outputs, *, inplace=None):
@@ -77,11 +77,14 @@ def tensors(inputs, outputs, *, inplace=None):
         for source in (*inputs, *outputs[:i]):
             if overlap(output, source) and not (
                 inplace is not None
-                and output is inplace[1]
-                and source is inplace[0]
-                and (output is source or (
-                    isinstance(output, torch.Tensor) and isinstance(source, torch.Tensor)
-                    and output.data_ptr() == source.data_ptr()))
+                and physical_tensor(output) is physical_tensor(inplace[1])
+                and physical_tensor(source) is physical_tensor(inplace[0])
+                and (physical_tensor(output) is physical_tensor(source) or (
+                    isinstance(physical_tensor(output), torch.Tensor)
+                    and isinstance(physical_tensor(source), torch.Tensor)
+                    and storage_key(physical_tensor(output)) == storage_key(physical_tensor(source))
+                    and storage_offset(physical_tensor(output)) * output.element_size() ==
+                        storage_offset(physical_tensor(source)) * source.element_size()))
             ):
                 raise ValueError("operator output overlaps another port")
 

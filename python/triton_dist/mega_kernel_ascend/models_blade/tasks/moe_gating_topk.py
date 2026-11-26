@@ -39,7 +39,7 @@ registry.register_op(
     codegen_func=codegen_moe_gating_topk,
     wire_op_name="moe_gating_topk",
     tiling_spec_key="moe_gating_topk.rows",
-    io_policy=OpIOPolicy(external=True),
+    io_policy=OpIOPolicy(external=True, workspace_output_start=lambda attrs: 2 + bool(attrs["out_mode"])),
     opgraph_omit_attrs=False,
     opgraph_omit_deps=False,
 )

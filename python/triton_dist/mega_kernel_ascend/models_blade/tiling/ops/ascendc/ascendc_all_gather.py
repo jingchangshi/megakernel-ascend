@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tiling plugin for the AscendC-route all_gather (bitcode entry).
 
-Transparent-forward design (see ascendc_add_rms_norm): the vendor
-tiling logic lives ONLY in the C++ tiling func; resolve() calls
-the prebuilt ext and forwards its field values verbatim.
+External mode forwards the vendor C++ tiling fields. Planned mode packs
+the same len/rank/rankSize/numTokens ABI for the native corrected protocol,
+with separate stage/flags IO slots and no vendor extension call.
 """
 from __future__ import annotations
 
@@ -25,8 +25,7 @@ ASCENDC_ALL_GATHER_V1 = ascendc_all_gather_contract()
 
 @dataclass(frozen=True)
 class AscendCAllGatherRowsSpec(RowTilingSpec):
-    """Rank-per-tile scheduling whose packed args are
-    AllGatherTilingData (vendor-tiling passthrough)."""
+    """Rank-per-tile AllGatherTilingData for native planned or vendor external."""
 
     key = "ascendc_all_gather.rows"
     policy_version = "v1"
@@ -42,14 +41,18 @@ class AscendCAllGatherRowsSpec(RowTilingSpec):
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
     ) -> RuntimeTiling:
-        """Forward the ext's tiling fields verbatim; geometry is
-        vendor-owned (see the add_rms_norm spec for the pattern)."""
+        """Pack native planned fields or forward the external vendor fields."""
         del selection
         attrs = {
             "rank": int((problem.semantic_attrs or {}).get("rank", 0)),
             "rank_size": int((problem.semantic_attrs or {}).get(
                 "rank_size", 1)),
         }
+        if (problem.semantic_attrs or {}).get("planned_collective"):
+            x = problem.inputs[0]
+            return RuntimeTiling(args={"len": int(x.numel() * x.element_size()),
+                                       "rank": attrs["rank"], "rankSize": attrs["rank_size"],
+                                       "numTokens": int(x.shape[0])}, tilecnt=attrs["rank_size"])
         ctx = make_ctx("all_gather", list(problem.inputs),
                        list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("all_gather")

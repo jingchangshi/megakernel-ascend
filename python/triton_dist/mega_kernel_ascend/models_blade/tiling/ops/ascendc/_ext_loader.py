@@ -53,7 +53,7 @@ def load_op_tiling_ext(op_name):
     return ext
 
 
-def make_ctx(op_type: str, inputs, outputs, *, attrs=None):
+def make_ctx(op_type: str, inputs, outputs, *, attrs=None, input_shape_overrides=None):
     """Build an ``OpTilingContext`` from torch tensors.
 
     dtypes use the OpGraph DType enum values (op_graph.py::_dtype_to_enum),
@@ -62,6 +62,8 @@ def make_ctx(op_type: str, inputs, outputs, *, attrs=None):
     getter is exact-typed, so a mismatch would throw).
     """
     ext = load_op_tiling_ext(op_type)
+    from ....input_shapes import normalize_input_shapes, resolve_input_tensors
+    inputs = resolve_input_tensors(inputs, normalize_input_shapes(inputs, input_shape_overrides))
     ctx = ext.OpTilingContext()
     ctx.type = op_type
     ctx.inputs = [_desc_tensor(ext, t) for t in inputs]
@@ -81,8 +83,11 @@ def make_ctx(op_type: str, inputs, outputs, *, attrs=None):
 def _desc_tensor(ext, t):
     """torch tensor -> bound TensorDesc (only the fields tiling reads)."""
     from triton_dist.mega_triton_kernel.core.op_graph import _dtype_to_enum
+    from ....input_shapes import tensor_layout
 
     d = ext.TensorDesc()
     d.shape = list(t.shape)
+    d.stride = list(t.stride())
+    d.set_layout(int(tensor_layout(t)))
     d.set_dtype(int(_dtype_to_enum(t.dtype)))
     return d

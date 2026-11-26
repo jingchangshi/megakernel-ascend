@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
+from ...memory import tensors_overlap
+from ...input_shapes import physical_tensor
 
 from ..types import (
     PackedLayout,
@@ -67,7 +69,7 @@ class GroupedMatmulW4A8Spec(FixedInnerBlockSpec):
             )
         k = int(x.shape[-1])
         m = int(x.numel()) // max(k, 1)
-        g, kb, nb, ni, packed_ki = map(int, w.shape)
+        g, kb, nb, ni, packed_ki = map(int, physical_tensor(w).shape)
         n = nb * 16
         if any(d <= 0 or d > 2**32 - 1 for d in (m, n, k, g)) or g > 65535:
             raise ValueError("W4A8 requires positive uint32 dimensions and at most 65535 groups")
@@ -146,12 +148,8 @@ class GroupedMatmulW4A8Spec(FixedInnerBlockSpec):
 
         for output_index in (7, 8):
             output = tensors[output_index]
-            output_start = output.data_ptr()
-            output_end = output_start + output.numel() * output.element_size()
             for name, tensor in zip(names[:output_index], tensors[:output_index]):
-                start = tensor.data_ptr()
-                end = start + tensor.numel() * tensor.element_size()
-                if output_start < end and start < output_end:
+                if tensors_overlap(physical_tensor(output), physical_tensor(tensor)):
                     raise ValueError(f"W4A8 output must not overlap {name}")
 
         return m, n, k, g

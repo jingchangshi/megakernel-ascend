@@ -5,7 +5,7 @@ import torch
 
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.all_gather import all_gather_compute
+from ...kernels.all_gather import all_gather_compute, planned_all_gather_compute
 
 
 def _data_dtype(tensor: torch.Tensor) -> str:
@@ -19,6 +19,9 @@ def _data_dtype(tensor: torch.Tensor) -> str:
 def codegen_all_gather(task: OpTask) -> str:
     local = task.io_tensors[0][0]
     extra = task.extra_params or {}
+    if extra.get("planned_collective"):
+        return ("planned_all_gather_compute(ios, args, tileid, tilecnt, "
+                f"RANK={extra['rank']}, RANKS={extra['world_size']}, ELEM_BYTES={local.element_size()})")
     return (
         "\nall_gather_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
@@ -36,4 +39,10 @@ registry.register_op(
     wire_op_name="all_gather",
     tiling_spec_key="all_gather.rows",
     io_policy=OpIOPolicy(external=True),
+)
+
+registry.register_op(
+    op_type="planned_all_gather", compute=planned_all_gather_compute, codegen_func=codegen_all_gather,
+    wire_op_name="planned_all_gather", tiling_spec_key="planned_all_gather.rows",
+    io_policy=OpIOPolicy(external=True, workspace_output_indices={1, 2}, borrowed_workspace_outputs={1, 2}),
 )
