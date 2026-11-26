@@ -264,23 +264,16 @@ class ReferenceModelBuilder(ModelBuilder):
         # ``tensor_allocator=None`` explicitly for a real standalone run.
         kwargs.setdefault("tensor_allocator", tensor)
         super().__init__(*args, **kwargs)
-        self._shared = {}
         self.set_tiling_spec("ascendc_grouped_matmul_down", Glm52GroupedMatmulW4a8Spec())
         self.set_tiling_spec(
             "ascendc_grouped_matmul_gateup_swiglu", Glm52GroupedMatmulGateupSwigluW4a8Spec(),
         )
 
-    def _ascendc_tiling(self, op, inputs, outputs, attrs=None):
+    def _ascendc_tiling(self, op, inputs, outputs, attrs=None, *, input_shape_overrides=None):
         if op in GROUPED_W4A8_OPS:
             inputs = grouped_w4a8_tiling_inputs(inputs)
-        return super()._ascendc_tiling(op, inputs, outputs, attrs=attrs)
-
-    def _symmetric(self, symbol):
-        from .context import current_context
-        ctx = current_context()
-        if ctx is None or not hasattr(ctx, "symmetric_allocator"):
-            raise RuntimeError("model collective requires a runtime symmetric allocator")
-        self._shared[symbol._allocation.data_ptr()] = ctx.symmetric_allocator
+        return super()._ascendc_tiling(op, inputs, outputs, attrs=attrs,
+                                      input_shape_overrides=input_shape_overrides)
 
     def _register_op(self, op_type, io_tensors, **kwargs):
         if op_type.startswith("ascendc_") and kwargs.get("tiling_options") is None:
@@ -545,15 +538,14 @@ class ReferenceModelBuilder(ModelBuilder):
         self._validate_collective(x)
         if x.dtype != torch.bfloat16:
             raise ValueError("AscendC all_reduce requires BF16 input")
+        output = tensor(x.shape, x.dtype)
+        if self._memory_policy == "planned":
+            super().make_ascendc_all_reduce(x, output)
+            return output
         if x.numel() % self._world_size:
             raise ValueError("AscendC all_reduce requires equal-sized rank chunks")
-        output, stage = tensor(x.shape, x.dtype), tensor(x.shape, x.dtype)
+        stage = tensor(x.shape, x.dtype)
         sync = tensor((256,), torch.int32, value=0)
-        # Each graph op owns its staging and persistent generation counters.
-        # GraphStorage pins symmetric allocations; run_pipeline coordinates
-        # ranks before every replay so no peer overwrites an unfinished read.
-        self._symmetric(stage)
-        self._symmetric(sync)
         super().make_ascendc_all_reduce(x, output, stage, sync)
         return output
 
@@ -561,13 +553,15 @@ class ReferenceModelBuilder(ModelBuilder):
         if self._world_size == 1:
             return x
         self._validate_collective(x)
+        output = tensor((x.shape[0], self._world_size * x.shape[1]), x.dtype)
+        if self._memory_policy == "planned":
+            super().make_ascendc_all_gather(x, output)
+            return output
         # The vendor byte-copy kernel stores flags at offset 99 MiB.
         if x.nbytes > 99 * 1024 * 1024:
             raise ValueError("AscendC all_gather input overlaps its 99 MiB flag area")
-        output = tensor((x.shape[0], self._world_size * x.shape[1]), x.dtype)
         staging = tensor((100 * 1024 * 1024,), torch.uint8, value=0)
         rank_carrier = tensor((self._world_size,), torch.bfloat16)
-        self._symmetric(staging)
         # AscendC writes token-major vocabulary columns directly.
         super().make_ascendc_all_gather(
             x, output, staging, rank_carrier=rank_carrier)

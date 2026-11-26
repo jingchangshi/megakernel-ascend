@@ -1,4 +1,4 @@
-"""GLM5.2 capture, FIFO graph ownership and reference external-buffer contract."""
+"""GLM5.2 capture and replay using TD's native planned memory."""
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
@@ -24,19 +24,14 @@ from .glm5_2_model import Glm52MegaModel
 from .model_args import ForwardBatchInfo, ModelArgsGLM5
 from .weight_loader import load_glm5_2_weights, infer_mlp_quantization, shard_weights
 from .mtp_weights import prepare_mtp_weights
-from .memory import GraphStorage
-from .graph_builder import ShapeTensor
 from ...graph_cache import GraphCache
+from ...memory import ALIGNMENT, SHMEM_PREFIX_BYTES, canonical_tensor, storage_offset, storage_key
+from .graph_builder import ShapeTensor
 from ...tiling import HardwareProfile, TilingOptions
 
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
 DEFAULT_MODEL_PATH = os.environ.get("GLM52_MODEL_PATH")
 
-# A quarantined native Session deliberately detaches its ownership chain when
-# completion is unknown.  Keep the corresponding GraphStorage reachable too;
-# its SHMEM release callbacks must not run while the device may still touch
-# those addresses.  A process restart is required after this condition.
-_QUARANTINED_GRAPH_STORAGES = []
 _EXPORT_ARTIFACT_CACHE = {}
 _EXPORT_CACHE_MISS = object()
 _EMPTY_TA_ARTIFACTS = object()
@@ -60,6 +55,10 @@ class RuntimePlan:
     skip_steps: int = 0
     moe_experts_per_tile: int = 1
     fusion_groups: tuple = ()
+
+    def __post_init__(self):
+        if self.static_fusion and self.fusion_groups:
+            raise ValueError("manual fusion_groups require static_fusion=False")
 
     def cache_key(self):
         return (
@@ -89,7 +88,7 @@ class RuntimePlan:
             home = os.environ.get("MEGA_KERNEL_HOME")
             if not home:
                 raise RuntimeError(
-                    "MEGA_KERNEL_HOME is required to resolve the Golden callback "
+                    "MEGA_KERNEL_HOME is required to resolve the TD callback "
                     f"{self.callback!r}"
                 )
             configured = Path(home) / configured
@@ -104,12 +103,12 @@ class RuntimePlan:
         configured, path = configured.resolve(), path.resolve()
         if callback is not None and path != configured:
             raise ValueError(
-                "callback_path differs from the Golden callback configured for "
+                "callback_path differs from the TD callback configured for "
                 f"this captured graph: {path} != {configured}"
             )
         if not configured.is_file():
             raise FileNotFoundError(
-                f"Golden callback is missing: {configured}; build/install "
+                f"TD callback is missing: {configured}; build/install "
                 f"{self.callback} in MEGA_KERNEL_HOME"
             )
         return str(configured)
@@ -135,16 +134,50 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def __init__(self, *, context, communication, hardware="950", prune=True,
                  op_backends=None, world_size=1, rank=0, runtime_plan=None,
                  plan_cache=None, export_root=None, export_options=None):
-        super().__init__(auto_declare=False, hardware=HardwareProfile.pinned(hardware),
+        self.runtime_plan = runtime_plan or RuntimePlan()
+        super().__init__(memory_policy="planned", auto_declare=True, hardware=HardwareProfile.pinned(hardware),
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
-                         world_size=world_size, rank=rank, plan_cache=plan_cache)
+                         world_size=world_size, rank=rank, plan_cache=plan_cache,
+                         enable_static_fusion=self.runtime_plan.static_fusion)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
         self.export_options = dict(export_options or {})
-        self.storage = None
         self._compiled = False
         self._prepared_launch = None
+
+    def _register_op(self, op_type, io_tensors, **kwargs):
+        self._retain_reinterpreted_outputs(io_tensors)
+        op_id = super()._register_op(op_type, io_tensors, **kwargs)
+        for group in io_tensors:
+            for tensor in group:
+                if storage_key(tensor) in self.context._capture_no_reuse:
+                    self._retain_captured_output(tensor)
+        self._retain_reinterpreted_outputs(io_tensors)
+        return op_id
+
+    def _retain_captured_output(self, tensor):
+        # Semantic boundaries can be detached/dtype/reshape views which have
+        # no descriptor of their own. Retain their recorded storage writers.
+        for writer in self._graph._overlapping_writers(tensor):
+            if writer[1] >= 0:
+                self.retain_output(self._graph._write_tensor(writer))
+
+    def _retain_reinterpreted_outputs(self, groups):
+        # Raw-word zeroing and packed quantization scales use dtype aliases.
+        # Keep those allocations through TD's existing retain contract, before
+        # an input consumer could release the original eager storage.
+        for tensor in (t for group in groups for t in group):
+            base = canonical_tensor(tensor)
+            original_dtype = self.context._capture_dtypes.get(storage_key(tensor), base.dtype)
+            if (tensor.dtype == original_dtype == base.dtype and
+                    storage_offset(tensor) == storage_offset(base)):
+                continue
+            if self._graph.is_released(tensor):
+                continue
+            writers = self._graph._overlapping_writers(tensor)
+            if writers and writers[-1][1] >= 0:
+                self.retain_output(self._graph._write_tensor(writers[-1]))
 
     def _configure_dispatch(self):
         self.runtime_plan = self.runtime_plan.for_graph(
@@ -164,16 +197,20 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             raise ValueError("expert callback metadata requires libskip_inactive_callback.so")
 
     def compile_dispatch(self):
-        """Compile a symbolic capture without GraphStorage or a native Session.
+        """Compile a capture without materializing planned pools or a native Session.
 
-        Use a disposable builder: normal execution still plans storage before
-        compile(), preserving its registration-order lifetime analysis.
+        Use a disposable builder; execution prepares planned pools separately.
         """
-        if self.storage is not None or self._runtime_session is not None:
+        if self._prepared_memory is not None or self._runtime_session is not None:
             raise RuntimeError("dispatch preparation requires an unmaterialized builder")
         self._configure_dispatch()
+        self._apply_fusion_groups()
         self._compile_exported()
         return self.compilation_report()
+
+    def _apply_fusion_groups(self):
+        for group in self.runtime_plan.fusion_groups:
+            self.fuse_ops(group, num_cores=self._intended_block_dim)
 
     def _compile_exported(self):
         from ... import model_builder
@@ -209,73 +246,45 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         if self._compiled:
             return
         self._configure_dispatch()
-        # Golden pins only explicit graph outputs in normal mode. Semantic
-        # boundaries become retained storage only for a dump capture; keeping
-        # every context output pinned during ordinary execution changes the
-        # allocator/lifetime contract and prevents the same reuse decisions.
-        retained = list(outputs) + list(self.context.retained_outputs)
-        if self.context.dump:
-            retained.extend(self.context.allocations)
-        self.storage = GraphStorage(self, self.context.allocations, retained,
-                                    device=self.context.device, shared=self._shared)
-        if dump_dir:
-            root = Path(dump_dir)
-            root.mkdir(parents=True, exist_ok=True)
-            self.save_opgraph(str(root / "opgraph.bin"))
-            self.save_tilegraph(str(root / "tilegraph.bin"))
-            from .visualize import tiling_report_json
-            (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
-            (root / "memory.json").write_text(json.dumps(self.storage.report, indent=2), encoding="utf-8")
         try:
+            for output in (*outputs, *self.context.retained_outputs):
+                self._retain_captured_output(output)
+            self._apply_fusion_groups()
             self._compile_exported()
+            report = self.prepare(plan_only=True)
+            if report["pools"]["ShmemPersistent"] or report["pools"]["ShmemRecyclable"]:
+                self.communication.bind(self)
+            self.prepare(device_id=self.context.device.index or 0)
             self._compiled = True
+            if dump_dir:
+                root = Path(dump_dir)
+                root.mkdir(parents=True, exist_ok=True)
+                self.save_opgraph(str(root / "opgraph.bin"))
+                self.save_tilegraph(str(root / "tilegraph.bin"))
+                from .visualize import tiling_report_json
+                (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
+                (root / "memory.json").write_text(json.dumps(self.memory_report(), indent=2), encoding="utf-8")
         except Exception:
             self.close()
             raise
 
     def resolve(self, tensor):
-        if self.storage is None:
-            raise RuntimeError("graph storage has not been materialized")
-        return self.storage.resolve(tensor)
+        if not self._compiled:
+            raise RuntimeError("graph has not been prepared")
+        if self._graph.is_released(tensor):
+            raise ValueError("retain public outputs before their first consumer")
+        return tensor
 
-    def _session_owners(self):
-        """Pin materialized buffers, not only symbolic ShapeTensor metadata."""
-        owners = [self.storage, self.communication]
-        for node in self._graph._nodes:
-            for group in node.io_tensors:
-                for tensor in group:
-                    owners.append(self.resolve(tensor) if isinstance(tensor, ShapeTensor)
-                                  else tensor)
-        return tuple(owners)
-
-    def _runtime_tensor_metadata(self, device_id):
-        # GraphStorage binds synthetic graph identities to real NPU buffers.
-        # Validate those bindings, not ShapeTensor's synthetic data_ptr().
-        result = []
-        for node in self._graph._nodes:
-            for group in node.io_tensors:
-                for tensor in group:
-                    actual = self.resolve(tensor)
-                    address = int(actual.data_ptr())
-                    declared = self._declared.get(id(tensor))
-                    if declared is not None and declared[2] and declared[2] != address:
-                        raise RuntimeError("materialized tensor storage changed; rebuild the builder")
-                    if actual.device != torch.device(f"npu:{device_id}"):
-                        raise ValueError("run tensors must belong to device_id")
-                    result.append((id(tensor), address, str(actual.dtype),
-                                   tuple(actual.shape), tuple(actual.stride())))
-        return result
-
-    def run_pipeline(self, *, device_id=0, callback_path=None):
-        if self._session_closed:
+    def run_pipeline(self, *, device_id=0, callback_path=None, synchronize=False):
+        if self._session_closed or self._memory_closed:
             raise RuntimeError("builder is closed")
         if self._session_quarantined:
             raise RuntimeError("session completion unknown; storage retained, restart this process")
         if not self._compiled:
             raise RuntimeError("compile the captured graph before running it")
         if self._prepared_launch is not None:
-            plan, device, callback, storage = self._prepared_launch
-            if self.runtime_plan != plan or device_id != device or self.storage is not storage:
+            plan, device, callback, memory = self._prepared_launch
+            if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
                 raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
             if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
                 raise ValueError("callback_path differs from the prepared session")
@@ -291,46 +300,37 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             # Compilation may finish at different times on each rank. Do not
             # start device-side collectives while a peer is still compiling.
             self.communication.barrier()
-        # PR370 records input-ready/completion events on the caller stream.
-        # Replay uses stream events, without a device-wide synchronize.
-        # TP cache agreement already happens before capture/replay selection.
-        if self.runtime_plan.static_fusion:
-            raise NotImplementedError(
-                "static fusion is reserved in RuntimePlan but is not implemented "
-                "by the TD driver"
-            )
-        if self.runtime_plan.fusion_groups:
-            raise NotImplementedError("fusion groups are not implemented by the TD driver")
+        trace = os.environ.get("GLM52_TRACE_REPLAY") == "1"
+        if trace:
+            print(f"[rank{self._rank}] [TD_REPLAY_BEGIN]", flush=True)
         if self._prepared_launch is not None:
             self.run_prepared(device_id=device_id, callback_path=callback_path,
                               **self._callback_metadata)
+            if synchronize or trace:
+                self.synchronize()
         else:
             self.run(
                 device_id=device_id,
                 callback_path=callback_path,
+                synchronize=synchronize or trace,
                 **self._callback_metadata,
             )
             # forward() keeps validating external bindings and updating request
             # data; the framework can replay this immutable graph directly.
             self._freeze_runtime()
-            self._prepared_launch = (self.runtime_plan, device_id, callback_path, self.storage)
+            self._prepared_launch = (self.runtime_plan, device_id, callback_path, self._prepared_memory)
+        if trace:
+            print(f"[rank{self._rank}] [TD_REPLAY_END]", flush=True)
 
     def close(self):
         try:
             self.finalize()
         except Exception:
-            # Session::quarantine() has detached the native ownership chain;
-            # retain GraphStorage as well so ordinary and symmetric buffers
-            # cannot be freed while the device may still access them.
-            if self.storage is not None:
-                _QUARANTINED_GRAPH_STORAGES.append((self.storage, self.communication))
-                self.storage = None
-            self.communication.quarantine()
+            # Native quarantine retains planned storage and its borrowed owners.
+            if self.communication is not None:
+                self.communication.quarantine()
             self._session_quarantined = True
             raise
-        storage, self.storage = self.storage, None
-        if storage is not None:
-            storage.close()
         self._compiled = False
 
 
@@ -577,9 +577,7 @@ class GraphEntry:
         self.collective_key = collective_key
 
     def close(self):
-        # Golden's ModelCache owns the graph object until eviction.  Releasing
-        # the TD equivalent must therefore close GraphStorage first and drop
-        # every Python reference which can keep an address-bound buffer alive.
+        # Eviction drains the native session before dropping its public tensors.
         builder, self.builder = self.builder, None
         try:
             if builder is not None:
@@ -591,7 +589,7 @@ class GraphEntry:
 
 
 class ModelCache:
-    """Reference FIFO model cache, default capacity 16; hits do not promote."""
+    """FIFO of captured model entries; allocation is owned by TD sessions."""
     def __init__(self, capacity=16):
         if capacity < 1:
             raise ValueError("cache capacity must be positive")
@@ -769,7 +767,7 @@ class Glm52Runtime:
                  capacity=4096, cache_entries=16,
                  workspace_bytes=None, tp_group=None, rope_tables=None, op_backends=None,
                  weights_rank_local=False, _mtp_only=False, runtime_plan=None,
-                 export_root=None, export_options=None):
+                 export_root=None, export_options=None, shmem_bytes=None):
         if args.tp_size > 1:
             import torch.distributed as dist
             if not dist.is_initialized() or (dist.get_world_size(tp_group), dist.get_rank(tp_group)) != (args.tp_size, args.tp_rank):
@@ -787,14 +785,14 @@ class Glm52Runtime:
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
         self.export_options = dict(export_options or {})
-        if self.runtime_plan.static_fusion:
-            raise NotImplementedError(
-                "static fusion is reserved in RuntimePlan but is not implemented "
-                "by the TD driver"
-            )
         self.op_backends = dict(op_backends or {})
         self._dispatch_frozen = False
-        self.communication = SymmetricMemory(args.tp_rank, args.tp_size, device, group=tp_group)
+        # One borrowed heap covers the largest BF16 model collective up to the
+        # configured token capacity, including graphs captured after prefill.
+        stage_bytes = int(capacity) * max(args.hidden_size, args.vocab_size // args.tp_size) * 2
+        heap_bytes = ((SHMEM_PREFIX_BYTES + stage_bytes + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT
+        self.communication = SymmetricMemory(args.tp_rank, args.tp_size, device,
+                                             group=tp_group, heap_bytes=heap_bytes if shmem_bytes is None else shmem_bytes)
         try:
             if args.tp_size > 1:
                 self.communication.initialize()
@@ -802,7 +800,7 @@ class Glm52Runtime:
             self.context = RuntimeContext(local_weights,
                                           device=device,
                                           workspace_bytes=workspace_bytes)
-            self.context.symmetric_allocator = self.communication.allocate
+            self.plan_cache = GraphCache()
             self.cache, self.mtp_cache = ModelCache(cache_entries), ModelCache(cache_entries)
             self._replay_inputs = {}
             # Per-entry pointer fingerprints avoid rebuilding KV binding pairs
@@ -811,10 +809,8 @@ class Glm52Runtime:
             # Remember the latest local binding per collective graph. Host
             # agreement still runs on every TP call, including local hits.
             self._collective_keys = {}
-            # PR370 keeps launch-plan templates reusable across independent
-            # graph captures. The model still owns GraphStorage; only the
-            # immutable driver launch plan is shared here.
-            self.launch_plan_cache = GraphCache(max(64, int(cache_entries)))
+            # Planned memory and immutable launch templates share this cache.
+            self.launch_plan_cache = self.plan_cache
             self._mtp_indices = {}
             self._mtp_proposer = None
             self._mtp_runner = None
@@ -865,7 +861,7 @@ class Glm52Runtime:
                                       communication=self.communication, op_backends=self.op_backends,
                                       world_size=self.args.tp_size, rank=self.args.tp_rank,
                                       runtime_plan=self.runtime_plan,
-                                      plan_cache=self.launch_plan_cache,
+                                      plan_cache=self.plan_cache,
                                       export_root=self.export_root,
                                       export_options=self.export_options)
         builder._require_cached_dispatch = getattr(self, "_dispatch_frozen", False)
@@ -897,7 +893,7 @@ class Glm52Runtime:
             raise RuntimeError("dispatch preparation is closed; prepare layouts before freeze_dispatch()")
         if context.capturing:
             raise RuntimeError("cannot prepare dispatch during model capture")
-        saved = (context.outputs, context.retained_outputs, context.allocations, context.dump)
+        saved = (context.outputs, context.retained_outputs, context.dump)
         builder = self._builder()
         try:
             yield builder
@@ -906,11 +902,11 @@ class Glm52Runtime:
                 builder.close()
             finally:
                 (context.outputs, context.retained_outputs,
-                 context.allocations, context.dump) = saved
+                 context.dump) = saved
 
     def _capture_forward(self, builder, input_ids, info, *, intermediate_tensors=None,
                          inputs_embeds=None, dump=False):
-        with self.context.capture(dump=dump):
+        with self.context.capture(builder, dump=dump):
             model = Glm52MegaModel(builder, self.args, run_attention=True)
             logits = model(info, input_ids, intermediate_tensors=intermediate_tensors,
                            inputs_embeds=inputs_embeds)
@@ -1089,6 +1085,7 @@ class Glm52Runtime:
         self._collective_keys.clear()
         self.mtp_cache.clear()
         self._replay_inputs.clear()
+        self.plan_cache.clear()
         self._replay_binding_signatures.clear()
         self._mtp_indices.clear()
         for name in ("_mtp_runner", "_mtp_phase_runner"):

@@ -23,7 +23,7 @@ registry.register_op(
     codegen_func=codegen_moe_init_routing,
     wire_op_name="moe_init_routing",
     tiling_spec_key="moe_init_routing.rows",
-    io_policy=OpIOPolicy(external=True),
+    io_policy=OpIOPolicy(external=True, workspace_output_indices={3}),
     opgraph_omit_attrs=False,
     opgraph_omit_deps=False,
 )

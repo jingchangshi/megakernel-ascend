@@ -4,16 +4,18 @@ Validate logical tensor ids before storage planning, whose address reuse can
 otherwise make unrelated layers appear connected. The native driver checks
 the callback's tile/dependency contract, without recognizing model operators.
 """
-from triton_dist.mega_triton_kernel.core.op_graph import (
-    DType, build_opgraph_from_graph,
-)
+from triton_dist.mega_triton_kernel.core.op_graph import DType
 
 
 def validate_inactive_expert_ops(builder, metadata):
+    """Validate registration-ID groups against the original logical graph."""
     groups = metadata["inactive_expert_groups"]
     if not groups:
         return
-    graph = build_opgraph_from_graph(builder._graph)
+    # configure_inactive_expert_dispatch() returns registration IDs. The public
+    # build_opgraph() exports the execution program, where fusion renumbers ops.
+    # Keep tensor identities and operator contracts from the captured graph.
+    graph = builder._graph.export()
     descriptors = {tensor.id: tensor.desc for tensor in graph.tensors}
     for producer, up, down in groups:
         init_op, up_op, down_op = (graph.ops[i] for i in (producer, up, down))

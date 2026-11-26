@@ -8,6 +8,9 @@
 from .compiler import MEGA_BACKEND, MegaKernelBackend, mega_target
 from .driver import MegaKernelDriver
 from .model_builder import ModelBuilder
+from .memory import TensorRef
+from .shmem import ShmemHeap
+from .graph_cache import GraphCache
 
 
 def _register_mega_backend():
@@ -34,7 +37,8 @@ from .tiling import (
 
 __all__ = [
     "MEGA_BACKEND", "MegaKernelBackend", "MegaKernelDriver",
-    "ModelBuilder",
+    "ModelBuilder", "TensorRef", "ShmemHeap",
+    "GraphCache",
     "HardwareProfile", "TilingOptions", "TilingDecision",
     "TilingRequest", "TilingSelection", "RuntimeTiling",
 ]

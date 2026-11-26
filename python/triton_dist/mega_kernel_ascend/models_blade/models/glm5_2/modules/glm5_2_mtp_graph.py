@@ -70,7 +70,7 @@ class Glm52MTPGraphRunner:
                  token_indices_to_sample, num_spec_steps, *, return_step_logits=False,
                  position_zero=None, dump=False, symbolic_buffers=False):
         context = self.runtime.context
-        with context.capture(dump=dump):
+        with context.capture(builder, dump=dump):
             if symbolic_buffers:
                 draft = context.tensor((num_spec_steps, token_indices_to_sample.numel()), torch.int32)
                 later = context.tensor((token_indices_to_sample.numel(),), torch.int64)

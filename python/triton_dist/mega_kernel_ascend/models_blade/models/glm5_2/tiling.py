@@ -41,10 +41,15 @@ def grouped_w4a8_tiling_inputs(inputs):
     never replace the actual weight in graph registration or memory planning.
     """
     x, weight = inputs[:2]
+    logical = grouped_w4a8_logical_shape(x, weight)
+    strides = [1]
+    for dim in reversed(logical[1:]):
+        strides.insert(0, strides[0] * dim)
     descriptor = SimpleNamespace(
-        shape=grouped_w4a8_logical_shape(x, weight),
+        shape=logical,
         dtype=weight.dtype, device=weight.device,
         _shape_only=getattr(weight, "_shape_only", False),
+        stride=lambda: tuple(strides),
     )
     return (x, descriptor, *inputs[2:])
 
