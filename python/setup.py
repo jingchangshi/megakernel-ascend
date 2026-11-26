@@ -1272,6 +1272,7 @@ def get_package_data():
         }, "triton/language/extra": sum(
             ([f"{os.path.relpath(p, b.language_dir)}/*" for p, _, _, in os.walk(b.language_dir)] for b in backends), []),
         "triton_dist/mega_kernel_ascend/models_blade": ["driver.cpp", "include/*.h"],
+        "triton_dist/mega_kernel_ascend/models_blade/tiling/ops/ascendc": ["_prebuilt/*.so*"],
         '': ['*.so*', '*.a']
     }
 
@@ -1379,9 +1380,15 @@ def get_packages():
             "triton_dist/mega_triton_kernel/tasks",
             "triton_dist/mega_kernel_ascend",
             "triton_dist/mega_kernel_ascend/core",
+            "triton_dist/mega_kernel_ascend/dev_tools",
             "triton_dist/mega_kernel_ascend/kernels",
+            "triton_dist/mega_kernel_ascend/kernels/ascendc",
             "triton_dist/mega_kernel_ascend/models",
             "triton_dist/mega_kernel_ascend/models_blade",
+            "triton_dist/mega_kernel_ascend/models_blade/tasks",
+            "triton_dist/mega_kernel_ascend/models_blade/tiling",
+            "triton_dist/mega_kernel_ascend/models_blade/tiling/ops",
+            "triton_dist/mega_kernel_ascend/models_blade/tiling/ops/ascendc",
             "triton_dist/mega_kernel_ascend/models_blade/models",
             "triton_dist/mega_kernel_ascend/models_blade/models/glm5_2",
             "triton_dist/mega_kernel_ascend/models_blade/models/glm5_2/modules",

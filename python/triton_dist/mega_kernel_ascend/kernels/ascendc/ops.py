@@ -15,6 +15,8 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 
 from .device import (
+    planned_all_gather,
+    planned_all_reduce,
     abs,
     add,
     add_rms_norm,
@@ -330,3 +332,14 @@ def ascendc_scatter_update_scalar_compute(ios, args, tileid, tilecnt):
     scatter_update_scalar_impl entry."""
     with al.scope(core_mode="vector"):
         scatter_update_scalar(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+@triton.jit
+def ascendc_planned_all_gather_compute(ios, args, tileid, tilecnt):
+    with al.scope(core_mode="vector"):
+        planned_all_gather(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_planned_all_reduce_compute(ios, args, tileid, tilecnt):
+    with al.scope(core_mode="vector"):
+        planned_all_reduce(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)

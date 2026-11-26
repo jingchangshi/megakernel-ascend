@@ -34,13 +34,14 @@ information that is *not* recoverable from the JSON topology dump.
 The binary format produced by :func:`serialize_opgraph` is the exact wire
 format consumed by the header-only C++ reader/writer in
 ``include/TritonDistributed/OpGraph.h``. Keep both sides in sync with
-``_BINARY_MAGIC`` / ``_BINARY_VERSION`` and the record layouts documented
+``_BINARY_MAGIC`` and the record layouts documented
 below.
 """
-from dataclasses import dataclass, field, is_dataclass, asdict
+from dataclasses import dataclass, field, is_dataclass, asdict, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union
 import logging
+import math
 import struct
 
 if TYPE_CHECKING:
@@ -75,6 +76,23 @@ class MemoryPool(IntEnum):
     Recyclable = 1
     External = 2
     ShmemRecyclable = 3
+    ShmemPersistent = 4
+
+
+_MAX_INT64 = (1 << 63) - 1
+_DTYPE_SIZES = (2, 2, 4, 4, 8, 1, 1, 1, 1)
+
+
+def dtype_size(dtype: DType) -> int:
+    """Physical element size, including U8 storage for packed FP4 pairs."""
+    if not isinstance(dtype, int) or not 0 <= dtype < len(_DTYPE_SIZES):
+        raise ValueError(f"unsupported tensor dtype: {dtype}")
+    return _DTYPE_SIZES[dtype]
+
+
+def _validate_shape(shape):
+    if any(type(d) is not int or not 0 <= d <= _MAX_INT64 for d in shape):
+        raise ValueError("tensor dimensions must be nonnegative int64 values")
 
 
 # AttrValue wire tags (match C++ AttrValue variant order)
@@ -95,6 +113,39 @@ class TensorDesc:
     layout: LayoutTag = LayoutTag.RowMajor
     pool_hint: MemoryPool = MemoryPool.Persistent
     external_addr: int = 0  # 0 == nullptr
+
+    def numel(self) -> int:
+        _validate_shape(self.shape)
+        count = math.prod(self.shape)
+        if count > _MAX_INT64:
+            raise ValueError("tensor element count overflows int64")
+        return count
+
+    def bytes(self) -> int:
+        # Source TensorDesc uses element count, not the strided storage span.
+        size = self.numel() * dtype_size(self.dtype)
+        if size > _MAX_INT64:
+            raise ValueError("tensor byte size overflows int64")
+        return size
+
+    @staticmethod
+    def default_stride(shape, layout=LayoutTag.RowMajor) -> List[int]:
+        _validate_shape(shape)
+        layout = LayoutTag(layout)
+        result, product = [0] * len(shape), 1
+        dims = range(len(shape) - 1, -1, -1) if layout == LayoutTag.RowMajor else range(len(shape))
+        for dim in dims:
+            if product > _MAX_INT64:
+                raise ValueError("tensor stride overflows int64")
+            result[dim] = product
+            product *= shape[dim]
+        return result
+
+    @classmethod
+    def make(cls, shape, dtype, *, layout=LayoutTag.RowMajor, pool_hint=MemoryPool.Persistent):
+        shape = list(shape)
+        return cls(shape=shape, stride=cls.default_stride(shape, layout),
+                   dtype=dtype, layout=layout, pool_hint=pool_hint)
 
 
 @dataclass
@@ -121,6 +172,8 @@ class OpNode:
     coarse: bool = False
     depend_ops_id: List[int] = field(default_factory=list)    # predecessors
     depended_ops_id: List[int] = field(default_factory=list)  # successors
+    # Logical shape of each input use; missing trailing entries use physical shape.
+    input_shapes: List[List[int]] = field(default_factory=list)
 
 
 @dataclass
@@ -128,6 +181,33 @@ class OpGraph:
     tensors: List[Tensor] = field(default_factory=list)
     ops: List[OpNode] = field(default_factory=list)
     tensor_init_data: Dict[int, bytes] = field(default_factory=dict)
+
+
+def resolve_op_input_shape(graph: OpGraph, op: OpNode, index: int):
+    """Source resolveOpInputShape; never rewrite the registered TensorDesc."""
+    if not 0 <= index < len(op.inputs):
+        raise IndexError("op input index out of range")
+    if index < len(op.input_shapes):
+        return op.input_shapes[index]
+    if not 0 <= op.inputs[index] < len(graph.tensors):
+        raise IndexError("tensor id out of range")
+    return graph.tensors[op.inputs[index]].desc.shape
+
+
+def resolve_op_input_descs(graph: OpGraph, op: OpNode):
+    """Source descriptor copies: replace changed shapes and their default strides."""
+    result = []
+    for index, tid in enumerate(op.inputs):
+        if not 0 <= tid < len(graph.tensors):
+            raise IndexError("tensor id out of range")
+        original = graph.tensors[tid].desc
+        desc = replace(original, shape=list(original.shape), stride=list(original.stride))
+        shape = list(resolve_op_input_shape(graph, op, index))
+        if desc.shape != shape:
+            desc.shape = shape
+            desc.stride = TensorDesc.default_stride(shape, desc.layout)
+        result.append(desc)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -201,11 +281,16 @@ def build_opgraph_from_graph(graph: "Graph") -> OpGraph:
             name = hint_name
             pool = MemoryPool.Persistent
             addr = int(t.data_ptr())
+        shape, stride = [int(s) for s in t.shape], [int(s) for s in t.stride()]
+        # Match planned export so logical overrides resolve the same strides
+        # in the graph and in the native tiling context.
+        layout = (LayoutTag.ColMajor if stride != TensorDesc.default_stride(shape) and
+                  stride == TensorDesc.default_stride(shape, LayoutTag.ColMajor) else LayoutTag.RowMajor)
         desc = TensorDesc(
-            shape=[int(s) for s in t.shape],
-            stride=[int(s) for s in t.stride()],
+            shape=shape,
+            stride=stride,
             dtype=_dtype_to_enum(t.dtype),
-            layout=LayoutTag.RowMajor,
+            layout=layout,
             pool_hint=pool,
             external_addr=addr,
         )
@@ -236,6 +321,9 @@ def build_opgraph_from_graph(graph: "Graph") -> OpGraph:
         op_name = extra.get("opgraph_op_name", default_name)
         inputs = [intern_tensor(t, f"{default_name}_in{idx}") for idx, t in enumerate(in_tensors)]
         outputs = [intern_tensor(t, f"{default_name}_out{idx}") for idx, t in enumerate(out_tensors)]
+        input_shapes = [list(shape) for shape in extra.get("opgraph_input_shapes", ())]
+        if not input_shapes and any(list(t.shape) != tensors[tid].desc.shape for t, tid in zip(in_tensors, inputs)):
+            input_shapes = [[int(dim) for dim in t.shape] for t in in_tensors]
         if extra.get("opgraph_omit_attrs"):
             attrs = OpAttributes(items={})
         else:
@@ -246,6 +334,7 @@ def build_opgraph_from_graph(graph: "Graph") -> OpGraph:
             inputs=inputs, outputs=outputs, workspaces=[],
             attrs=attrs, coarse=False,
             depend_ops_id=[], depended_ops_id=[],
+            input_shapes=input_shapes,
         ))
 
     for i, n in enumerate(nodes):
@@ -335,18 +424,17 @@ def _build_attrs(n, t0, op_type: str, layer_id: int, task_id: int, num_tasks: in
 # ---------------------------------------------------------------------------
 # Binary serialization
 # ---------------------------------------------------------------------------
-# Layout (records 4-byte aligned). Multi-byte fields use the endianness declared
+# Records are packed without alignment padding. Multi-byte fields use the endianness declared
 # by `endian` in the header; the Python writer always emits little-endian.
 # Keep in sync with include/TritonDistributed/OpGraph.h.
 #
-# header (28 bytes):
-#   magic        : 8 bytes  = "OPGRAPH1"
+# header (24 bytes):
+#   magic        : 8 bytes  = "OPGRAPH\0"
 #   endian       : uint8   = 0 (LE wire) or 1 (BE wire); endian-independent
 #   reserved     : 3 bytes = 0
-#   version      : uint32  = 2   (read using `endian`)
 #   num_tensors  : uint32
 #   num_ops      : uint32
-#   num_init_data: uint32   = 0 (tensorInitData reserved; currently empty)
+#   num_init_data: uint32
 #
 # tensor record (variable):
 #   id           : int32
@@ -367,6 +455,7 @@ def _build_attrs(n, t0, op_type: str, layer_id: int, task_id: int, num_tasks: in
 #   num_outputs:uint32 ; outputs : int32[num_outputs]
 #   num_workspaces:uint32 ; workspaces : int32[num_workspaces]
 #   coarse : uint8
+#   input_shapes: uint32 count, then (uint8 rank, int64 dims[rank])
 #   num_depend_ops:uint32 ; depend_ops_id : int32[]
 #   num_deped_ops:uint32 ; depended_ops_id : int32[]
 #   num_attrs : uint32
@@ -378,8 +467,8 @@ def _build_attrs(n, t0, op_type: str, layer_id: int, task_id: int, num_tasks: in
 #       1: double(8)
 #       2: val_len:uint16 ; val : utf8
 #       3: count:uint32 ; int64[count]
-_BINARY_MAGIC = b"OPGRAPH1"
-_BINARY_VERSION = 2
+# After all op records: tensor_id:int32, byte_count:uint64, data:uint8[count].
+_BINARY_MAGIC = b"OPGRAPH\x00"
 _ENDIAN_LE = 0
 _ENDIAN_BE = 1
 
@@ -427,12 +516,37 @@ def _pack_attr_value(tag: int, value) -> bytes:
     raise ValueError(f"bad attr tag {tag}")
 
 
+def _validate_init_data(opgraph: OpGraph):
+    if not opgraph.tensor_init_data:
+        return
+    tensors = {tensor.id: tensor.desc for tensor in opgraph.tensors}
+    if len(tensors) != len(opgraph.tensors):
+        raise ValueError("OpGraph: duplicate tensor ID with init data")
+    for tid, data in opgraph.tensor_init_data.items():
+        if type(tid) is not int or tid < 0 or tid not in tensors:
+            raise ValueError("OpGraph: invalid init tensor ID")
+        if not isinstance(data, bytes):
+            raise ValueError("OpGraph: init data must be bytes")
+        if len(data) > tensors[tid].bytes():
+            raise ValueError("OpGraph: init data length exceeds tensor byte size")
+
+
 def serialize_opgraph(opgraph: OpGraph) -> bytes:
+    _validate_init_data(opgraph)
+    for op in opgraph.ops:
+        if len(op.input_shapes) > len(op.inputs):
+            raise ValueError("OpGraph: input_shapes count exceeds input count")
+        for shape in op.input_shapes:
+            if len(shape) > 255:
+                raise ValueError("OpGraph: input shape rank exceeds uint8")
+            _validate_shape(shape)
     parts = [struct.pack(_PRE_FMT, _BINARY_MAGIC, _ENDIAN_LE, b"\x00\x00\x00"),
-             struct.pack("<IIII", _BINARY_VERSION, len(opgraph.tensors),
+             struct.pack("<III", len(opgraph.tensors),
                          len(opgraph.ops), len(opgraph.tensor_init_data))]
     for t in opgraph.tensors:
         d = t.desc
+        if len(d.shape) != len(d.stride):
+            raise ValueError("OpGraph: tensor shape/stride ndim mismatch")
         b_name = t.name.encode("utf-8")
         parts.append(struct.pack(_I32, int(t.id)))
         parts.append(struct.pack(_U16, len(b_name)) + b_name)
@@ -455,6 +569,10 @@ def serialize_opgraph(opgraph: OpGraph) -> bytes:
         parts.append(_pack_i32_list(op.outputs))
         parts.append(_pack_i32_list(op.workspaces))
         parts.append(struct.pack(_U8, 1 if op.coarse else 0))
+        parts.append(struct.pack(_U32, len(op.input_shapes)))
+        for shape in op.input_shapes:
+            parts.append(struct.pack(_U8, len(shape)))
+            parts.extend(struct.pack(_I64, dim) for dim in shape)
         parts.append(_pack_i32_list(op.depend_ops_id))
         parts.append(_pack_i32_list(op.depended_ops_id))
         parts.append(struct.pack(_U32, len(op.attrs.items)))
@@ -462,6 +580,9 @@ def serialize_opgraph(opgraph: OpGraph) -> bytes:
             parts.append(_pack_str(k))
             parts.append(struct.pack(_U8, tag))
             parts.append(_pack_attr_value(tag, value))
+    for tid, data in sorted(opgraph.tensor_init_data.items()):
+        parts.append(struct.pack("<iQ", tid, len(data)))
+        parts.append(data)
     return b"".join(parts)
 
 
@@ -471,6 +592,7 @@ def serialize_opgraph_to_dict(opgraph: OpGraph) -> dict:
         "format": "opgraph_v1",
         "num_tensors": len(opgraph.tensors),
         "num_ops": len(opgraph.ops),
+        "tensor_init_data": {str(tid): data.hex() for tid, data in opgraph.tensor_init_data.items()},
         "tensors": [
             {"id": t.id, "name": t.name,
              "shape": t.desc.shape, "stride": t.desc.stride,
@@ -483,6 +605,7 @@ def serialize_opgraph_to_dict(opgraph: OpGraph) -> dict:
             {"id": op.id, "type": op.type, "name": op.name,
              "inputs": op.inputs, "outputs": op.outputs,
              "workspaces": op.workspaces, "coarse": op.coarse,
+             "input_shapes": op.input_shapes,
              "depend_ops_id": op.depend_ops_id,
              "depended_ops_id": op.depended_ops_id,
              "attrs": {k: [tag, v] for k, (tag, v) in op.attrs.items.items()}}
@@ -503,6 +626,8 @@ class _Reader:
     def _r(self, fmt: str):
         full = self.e + fmt
         sz = struct.calcsize(full)
+        if sz > len(self.data) - self.off:
+            raise ValueError("OpGraph: unexpected end of buffer")
         v = struct.unpack_from(full, self.data, self.off)
         self.off += sz
         return v
@@ -517,9 +642,14 @@ class _Reader:
 
     def read_str(self) -> str:
         n = self.u16()
-        s = self.data[self.off:self.off + n].decode("utf-8")
+        return self.read_bytes(n).decode("utf-8")
+
+    def read_bytes(self, n) -> bytes:
+        if n > len(self.data) - self.off:
+            raise ValueError("OpGraph: unexpected end of buffer")
+        result = self.data[self.off:self.off + n]
         self.off += n
-        return s
+        return result
 
     def read_i32_list(self) -> List[int]:
         n = self.u32()
@@ -539,7 +669,7 @@ class _Reader:
 
 
 def deserialize_opgraph(data: bytes) -> OpGraph:
-    if len(data) < _PRE_SIZE + 16:
+    if len(data) < _PRE_SIZE + 12:
         raise ValueError("buffer too small for OpGraph header")
     magic, endian, _pad = struct.unpack_from(_PRE_FMT, data, 0)
     if magic != _BINARY_MAGIC:
@@ -547,11 +677,11 @@ def deserialize_opgraph(data: bytes) -> OpGraph:
     if endian not in (_ENDIAN_LE, _ENDIAN_BE):
         raise ValueError(f"bad endian flag: {endian}")
     e = "<" if endian == _ENDIAN_LE else ">"
-    version, num_tensors, num_ops, _num_init = struct.unpack_from(e + "IIII", data, _PRE_SIZE)
-    if version != _BINARY_VERSION:
-        raise ValueError(f"unsupported OpGraph version {version}")
+    num_tensors, num_ops, num_init = struct.unpack_from(e + "III", data, _PRE_SIZE)
+    if num_init > num_tensors:
+        raise ValueError("OpGraph: init count exceeds tensor count")
 
-    r = _Reader(data, off=_PRE_SIZE + 16, e=e)
+    r = _Reader(data, off=_PRE_SIZE + 12, e=e)
     tensors: List[Tensor] = []
     for _ in range(num_tensors):
         tid = r.i32()
@@ -576,6 +706,14 @@ def deserialize_opgraph(data: bytes) -> OpGraph:
         outputs = r.read_i32_list()
         workspaces = r.read_i32_list()
         coarse = r.u8()
+        input_shapes = []
+        count = r.u32()
+        if count > len(inputs):
+            raise ValueError("OpGraph: input_shapes count exceeds input count")
+        for _ in range(count):
+            shape = [r.i64() for _ in range(r.u8())]
+            _validate_shape(shape)
+            input_shapes.append(shape)
         depend_ops_id = r.read_i32_list()
         depended_ops_id = r.read_i32_list()
         num_attrs = r.u32()
@@ -587,10 +725,21 @@ def deserialize_opgraph(data: bytes) -> OpGraph:
         ops.append(OpNode(id=oid, type=otype, name=oname, inputs=inputs,
                           outputs=outputs, workspaces=workspaces,
                           attrs=OpAttributes(items=items), coarse=bool(coarse),
+                          input_shapes=input_shapes,
                           depend_ops_id=depend_ops_id,
                           depended_ops_id=depended_ops_id))
 
-    return OpGraph(tensors=tensors, ops=ops, tensor_init_data={})
+    init_data = {}
+    for _ in range(num_init):
+        tid, size = r.i32(), r.u64()
+        if tid in init_data:
+            raise ValueError("OpGraph: duplicate init tensor ID")
+        init_data[tid] = r.read_bytes(size)
+    if r.off != len(data):
+        raise ValueError("OpGraph: trailing bytes")
+    graph = OpGraph(tensors=tensors, ops=ops, tensor_init_data=init_data)
+    _validate_init_data(graph)
+    return graph
 
 
 def save_opgraph_to_file(opgraph: OpGraph, path: str) -> None:

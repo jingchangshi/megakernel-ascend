@@ -11,7 +11,7 @@ def driver_include_paths(directory=None):
     directory = (Path(__file__).parent if directory is None else Path(directory)).resolve()
     local = directory / "include"
     required = ("OpGraph.h", "TileGraph.h", "WireEndian.h")
-    if (local / "TritonDistributed").is_dir():
+    if (local / "TritonDistributed").exists():
         if all((local / "TritonDistributed" / name).is_file() for name in required):
             return (local,)
         raise RuntimeError("megakernel wire headers are missing; reinstall the complete TD package")

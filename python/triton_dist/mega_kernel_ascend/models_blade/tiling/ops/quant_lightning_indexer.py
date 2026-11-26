@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
+from ...memory import tensors_overlap
 
 from ..types import (
     PackedLayout,
@@ -206,14 +207,10 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
             output = tensors[i]
             if output.numel() == 0:
                 continue
-            output_start = output.data_ptr()
-            output_end = output_start + output.numel() * output.element_size()
             for name, tensor in zip(names[:i], tensors[:i]):
                 if tensor.numel() == 0:
                     continue
-                start = tensor.data_ptr()
-                end = start + tensor.numel() * tensor.element_size()
-                if output_start < end and start < output_end:
+                if tensors_overlap(output, tensor):
                     raise ValueError(f"QLI {names[i]} must not overlap {name}")
         layout_code = 2 if key_layout == "PA_BSND" else 0
         block_size = int(key.shape[1]) if layout_code == 2 else 0

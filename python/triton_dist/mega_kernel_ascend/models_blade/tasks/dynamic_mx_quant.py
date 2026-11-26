@@ -31,6 +31,7 @@ registry.register_op(
     # (bf16 in / fp8 out + per-32-block scale scratch) differs from affine ops.
     tiling_spec_key="dynamic_mx_quant.rows",
     io_policy=OpIOPolicy(external=True),
+    static_fusion=True,
 )
 
 registry.register_op(

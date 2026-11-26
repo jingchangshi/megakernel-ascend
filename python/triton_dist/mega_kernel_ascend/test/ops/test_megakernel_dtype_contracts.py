@@ -1,4 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_megakernel_dtype_contracts
+# CONDITION: ASCEND
 """Host regressions for I64 operands and mixed cache descriptors.
 
 Run this file directly with Python; no Triton, PyTorch or NPU is required.
@@ -104,6 +106,16 @@ def function(path, name):
         argument.annotation = None
     node.returns = None
     namespace = {"torch": DTYPES, "math": math}
+    if name == "_assert_no_io_overlap":
+        memory_name = "_megakernel_dtype_test_memory"
+        if memory_name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(
+                memory_name, ROOT / "models_blade/memory.py"
+            )
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[memory_name] = module
+            spec.loader.exec_module(module)
+        namespace["tensors_overlap"] = sys.modules[memory_name].tensors_overlap
     if name == "make_index":
         namespace["_assert_no_io_overlap"] = function(
             "models_blade/model_builder.py", "_assert_no_io_overlap"
