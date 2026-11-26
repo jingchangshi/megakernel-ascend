@@ -155,5 +155,41 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
         )
 
 
+@dataclass(frozen=True)
+class PlannedAllReduce1DSpec(AllReduce1DSpec):
+    """The native protocol publishes the entire input before reducing tiles."""
+
+    key = "planned_allreduce.1d"
+    fixed_inner_block = MappingProxyType({"BLOCK_N": 256})
+    _tiles = (256, 512, 1024, 2048)
+
+    def _default_geometry(self, problem):
+        return {"TILE_N": 1024}
+
+    def _geometry_candidates(self, problem, inner_block):
+        return ({"TILE_N": value} for value in self._tiles)
+
+    def resolve(self, problem, selection):
+        n = self._numel(problem)
+        tile_n = int(selection.tile_geometry["TILE_N"])
+        block_n = int(selection.inner_block["BLOCK_N"])
+        if tile_n <= 0 or tile_n % block_n:
+            raise ValueError(f"TILE_N must be a positive multiple of BLOCK_N={block_n}, got {tile_n}")
+        return RuntimeTiling(args={"N": n, "TILE_N": tile_n}, tilecnt=cdiv(n, tile_n))
+
+    def estimate_resources(self, problem, inner_block):
+        del inner_block
+        hardware = getattr(problem, "hardware", None)
+        return ResourceEstimate(engine=self.engine,
+                                ub_bytes=getattr(hardware, "ub_bytes", None) or 512 * 1024,
+                                aiv_parallelism_limit=getattr(hardware, "aiv_count", None))
+
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        if role == "input":
+            return TileFootprint.whole(tensor)
+        return super().tile_footprint(resolved, tile_id, tensor, role=role, index=index)
+
+
 ALLREDUCE_1D = AllReduce1DSpec()
-TILING_SPECS = (ALLREDUCE_1D,)
+PLANNED_ALLREDUCE_1D = PlannedAllReduce1DSpec()
+TILING_SPECS = (ALLREDUCE_1D, PLANNED_ALLREDUCE_1D)

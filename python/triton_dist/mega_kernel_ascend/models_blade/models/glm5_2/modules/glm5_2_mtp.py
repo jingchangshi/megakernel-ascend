@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import torch
 
-from ..context import record
+from ..context import record, retain_output
 from ..graph_builder import tensor
 from ..glm5_2_model import Embedding
 from ..glm5_2_layer import Glm52DecoderLayer
@@ -270,6 +270,8 @@ class Glm52MTPProposer:
             sampled_hidden = (logits_hidden if identity_sampling else
                               self._select_rows(self.builder, logits_hidden, indices))
             logits = self.mtp_model.compute_logits(sampled_hidden, step)
+            if return_step_logits:
+                retain_output(logits)
             token = tensor((batch_size,), torch.int32)
             self.builder.make_arg_max_v2(
                 logits, self.builder.context.workspace("argmax", 1), token)
@@ -290,6 +292,7 @@ class Glm52MTPProposer:
                 selected_topk = self._select_rows(self.builder, topk, indices)
                 first_topk = selected_topk.reshape(
                     batch_size, 1, *selected_topk.shape[1:])
+                retain_output(first_topk)
             pos = (selected_pos.reshape(-1)
                    if step + 1 == num_spec_steps else next_pos.reshape(-1))
             ids, indices = token, (later_sample_indices

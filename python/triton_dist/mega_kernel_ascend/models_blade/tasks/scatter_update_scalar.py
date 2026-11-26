@@ -47,5 +47,5 @@ registry.register_op(
     codegen_func=codegen_scatter_update_scalar,
     wire_op_name="scatter_update_scalar",
     tiling_spec_key="scatter_update_scalar.rows",
-    io_policy=OpIOPolicy(external=True),
+    io_policy=OpIOPolicy(external=True, alias_input_indices=frozenset({0})),
 )

@@ -5,11 +5,70 @@ expert rows cannot be described by static row footprints: consecutive stages
 share a lane, while consumers outside the chain wait for its terminal stage.
 This graph must also be used by storage planning, before binding addresses.
 """
-from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge, TileGraph
+from collections import Counter
+from dataclasses import replace
+
+from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge
+
+
+def remap_expert_groups(groups, registration_to_phase):
+    """Resolve stable registration IDs to the final callback's op/lane ABI.
+
+    SkipInactiveCtx recognizes complete native ops, not phases inside a static
+    kernel, and addresses down as up + skipSteps. Keep those constraints after
+    fusion removes other ops and renumbers the execution graph.
+    """
+    result = []
+    for producer, up, down in groups:
+        if not 0 <= producer < up < down < len(registration_to_phase):
+            raise ValueError("inactive expert group requires producer < up < down")
+        ids = (producer, *range(up, down + 1))
+        mapped = [registration_to_phase[i] for i in ids]
+        if any(phase is not None for _, phase in mapped):
+            raise ValueError("inactive expert callback ops must remain independent, not fused phases")
+        final_producer, final_up, final_down = mapped[0][0], mapped[1][0], mapped[-1][0]
+        if (not final_producer < final_up < final_down or
+                [op for op, _ in mapped[1:]] != list(range(final_up, final_down + 1))):
+            raise ValueError("inactive expert chain must retain consecutive execution ops")
+        result.append((final_producer, final_up, final_down))
+    return tuple(result)
+
+
+def execution_groups(builder):
+    mapping = getattr(builder, "_registration_to_phase", None)
+    if mapping is None:
+        order = (builder._registration_ordered_ids() if hasattr(builder, "_registration_ordered_ids")
+                 else sorted(builder._op_table))
+        mapping = {i: (op, None) for i, op in enumerate(order)}
+    return remap_expert_groups(getattr(builder, "_inactive_expert_groups", ()), mapping)
+
+
+def validate_fusion_groups(builder, groups):
+    """Reject only groups which erase a node required by SkipInactiveCtx."""
+    if not getattr(builder, "_inactive_experts_enabled", False):
+        return
+    order = builder._registration_ordered_ids()
+    protected = set()
+    graph = builder._graph.export()
+    for producer, up, down in builder._inactive_expert_groups:
+        if not 0 <= producer < up < down < len(order):
+            raise ValueError("inactive expert group requires producer < up < down")
+        protected.update(order[i] for i in (producer, *range(up, down + 1)))
+        # Source prepare() also identifies the sort/count ancestor by native
+        # type and its group-list binding. A fused wrapper loses that type.
+        inputs = graph.ops[order[up]].inputs
+        if len(inputs) > 5:
+            for op in order[:producer]:
+                outputs = graph.ops[op].outputs
+                if (builder._op_table[op].op_type == "ascendc_moe_sort_expertidx_and_token_count" and
+                        len(outputs) >= 4 and outputs[2] == inputs[2] and outputs[3] == inputs[5]):
+                    protected.add(op)
+    if any(protected.intersection(group) for group in groups):
+        raise ValueError("static fusion cannot absorb a native routing/sort/expert op required by the skip callback")
 
 
 def callback_metadata(builder):
-    groups = tuple(getattr(builder, "_inactive_expert_groups", ()))
+    groups = execution_groups(builder)
     experts, lanes, steps, occupied = set(), set(), set(), set()
     for producer, up, down in groups:
         if not 0 <= producer < up < down < len(builder._op_table):
@@ -87,7 +146,16 @@ def build_inactive_tilegraph(builder, graph):
         for op in range(up, down):
             for src, dst in zip(by_op[op], by_op[op + 1]):
                 add(src, dst, EdgeOrigin.Exact)
-    return TileGraph(nodes=graph.nodes, edges=list(edges.values()))
+    result = replace(graph, edges=list(edges.values()))
+    if hasattr(graph, "coarse_bindings"):
+        # This callback changes scheduling semantics (full -> matching lane),
+        # unlike edge pruning/star reduction. Drop invalidated full barriers at
+        # construction time; never invent new bindings from callback fanout.
+        counts = Counter((graph.nodes[e.src].op_id, graph.nodes[e.dst].op_id)
+                         for e in result.edges)
+        result.coarse_bindings = tuple((src, dst) for src, dst in graph.coarse_bindings
+                                       if counts[src, dst] == len(by_op[src]) * len(by_op[dst]))
+    return result
 
 
 def skip_pre_dispatch_ops(graph, groups):

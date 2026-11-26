@@ -12,8 +12,16 @@
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_all_gather
 
+if __name__ == "__main__":
+    if __package__:
+        from ._memory_test_runner import run_with_timeout
+    else:
+        from _memory_test_runner import run_with_timeout
+    run_with_timeout(__file__, 1800)
+
 import os
 import struct
+import sys
 
 import pytest
 import torch
@@ -23,6 +31,8 @@ import shmem as ash
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.test.ascend.api.conftest import run_dist_test
+from triton_dist.mega_kernel_ascend.test.ops._planned_collective_replay import check_planned_replay
+from triton_dist.mega_kernel_ascend.test.ops._memory_test_runner import run_command
 
 g_ash_size = 1024 * 1024 * 1024
 M, N = 4, 2048
@@ -94,7 +104,9 @@ def _worker(rank, world_size):
     print(f"[rank {rank}] [PASS] ascendc all_gather "
           f"([{M},{N}] bf16 x {world_size} ranks -> [{M},{N * world_size}])")
 
+    builder.finalize()
     ash.aclshmem_free_tensor(shmem_buf)
+    check_planned_replay(torch, dist, ash, ModelBuilder, rank, world_size, "gather")
     _ = ash.aclshmem_finalize()
 
 
@@ -105,7 +117,7 @@ def main():
 
 @pytest.mark.dist
 def test_ascendc_all_gather():
-    main()
+    assert run_command([sys.executable, __file__, "--memory-test-worker"], 1800) == 0
 
 
 if __name__ == "__main__":

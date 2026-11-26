@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 OpTable = Mapping[int, OpTask]
 
 _DISPATCH_PLACEHOLDER = "{dispatch_code}"
+_FUSION_BINDINGS_PLACEHOLDER = "{fusion_bindings}"
 
 def aicore_profile_enabled() -> bool:
     return os.getenv("ENABLE_PROFILE_AICORE", "").lower() in ("1", "on", "true")
@@ -42,7 +43,11 @@ from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
     QUIT_OPCODE, TASK_RING_SIZE,
 )
 from triton_dist.mega_kernel_ascend.kernels import *
+from triton_dist.mega_kernel_ascend.kernels.memory_fusion import fusion_wait, fusion_notify, fusion_fence
+from triton_dist.mega_kernel_ascend.kernels.ascendc.device import bind_fusion
 import triton.language.extra.cann.extension as al
+
+{fusion_bindings}
 
 @triton_dist.jit
 def mix_task_sync():
@@ -111,6 +116,10 @@ def kernel(ctxData):
                 else:
                     args = (ctxData + ring.tiling_offset()).to(tl.uint64)
 
+                # Invalidate this core's entire data cache before reading any
+                # op input, so recycled-pool scalar reads never hit stale lines.
+                dl.ascend.dcci(lctx.v_ref, 1, 0)
+
                 # TODO: replace op_id with task_type
                 {dispatch_code}
 
@@ -145,8 +154,22 @@ def _normalize_op_table(op_table: Union[OpTable, list]) -> Dict[int, OpTask]:
     return table
 
 
-def _generate_for_each_task(task: OpTask) -> str:
+def _fusion_binding_name(entry):
+    symbol, core = entry
+    if (not isinstance(symbol, str) or not symbol.isidentifier() or
+            not symbol.startswith("td_mk_fused_") or core not in ("cube", "vector")):
+        raise ValueError("fusion entry requires a td_mk_fused_ symbol and cube/vector placement")
+    return "_" + symbol
+
+
+def _generate_for_each_task(task: OpTask, fusion_entry=None) -> str:
     """Run this op's ``codegen_<op>`` and sanity-check what it emitted."""
+    if getattr(task, "fusion", None) is not None:
+        if fusion_entry is None:
+            return task.fusion.codegen()
+        name = _fusion_binding_name(fusion_entry)
+        return (f"with al.scope(core_mode={fusion_entry[1]!r}):\n"
+                f"    {name}(ios.to(tl.uint64), args.to(tl.uint64), tileid.to(tl.int32), tilecnt.to(tl.int32))")
     code = registry.get_codegen(task.op_type)(task)
     if not isinstance(code, str) or not code.strip():
         raise ValueError(f"codegen for op_type={task.op_type!r} (op_id={task.op_id}) returned no code")
@@ -160,7 +183,19 @@ def _generate_for_each_task(task: OpTask) -> str:
     return code
 
 
-def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
+def _generate_dispatch_body(task: OpTask, fusion_entry=None, exported_call=None) -> str:
+    if exported_call is not None:
+        body = (
+            f"dl.ascend.extern_call_prebuilt_ta(_export_{exported_call.function.symbol}, "
+            f"[ios, args, tileid, tilecnt], bind_sub_block={exported_call.bind_sub_block})"
+        )
+        if exported_call.function.mode == "mix":
+            body = f"mix_task_sync()\n{body}"
+        return body
+    return _generate_for_each_task(task, fusion_entry)
+
+
+def _generate_dispatch_code(op_table: Dict[int, OpTask], fusion_entries=None, *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
     """Generate a bisection tree on dispatch_type (dense per-body ID).
 
     OpTask.dispatch_type is assigned by ModelBuilder._register_op from the
@@ -182,18 +217,8 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping
     for op_id in sorted(op_table):
         task = op_table[op_id]
         tid = task.dispatch_type
-        is_mix = False
-        if exported_calls is not None and op_id in exported_calls:
-            call = exported_calls[op_id]
-            is_mix = call.function.mode == "mix"
-            body = (
-                f"dl.ascend.extern_call_prebuilt_ta(_export_{call.function.symbol}, "
-                f"[ios, args, tileid, tilecnt], bind_sub_block={call.bind_sub_block})"
-            )
-        else:
-            body = _generate_for_each_task(task)
-        if is_mix:
-            body = f"mix_task_sync()\n{body}"
+        body = _generate_dispatch_body(task, (fusion_entries or {}).get(op_id),
+                                       (exported_calls or {}).get(op_id))
 
         if tid in branches:
             if branches[tid] != body:
@@ -228,7 +253,7 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask], exported_calls: Mapping
     return textwrap.indent(emit(list(zip(ids, [branches[t] for t in ids]))), indent)
 
 
-def make_mega_kernel_src(op_table: Union[OpTable, list], *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
+def make_mega_kernel_src(op_table: Union[OpTable, list], fusion_entries=None, *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
     """Generate megakernel source from ``op_id`` (Graph node index) -> OpTask.
     """
     table = _normalize_op_table(op_table)
@@ -236,9 +261,15 @@ def make_mega_kernel_src(op_table: Union[OpTable, list], *, exported_calls: Mapp
     # Replace the whole placeholder line so multi-line dispatch keeps one indent source.
     source = _MEGA_KERNEL_TEMPLATE.replace(
         f"{indent}{_DISPATCH_PLACEHOLDER}",
-        _generate_dispatch_code(table, exported_calls),
+        _generate_dispatch_code(table, fusion_entries, exported_calls=exported_calls),
         1,
     )
+    # Resolve symbol/placement in ordinary Python. The JIT body only sees
+    # bound builtin functions and runtime scalar IO, never constexpr metadata.
+    bindings = dict.fromkeys((fusion_entries or {}).values())
+    source = source.replace(_FUSION_BINDINGS_PLACEHOLDER, "\n".join(
+        f"{_fusion_binding_name(entry)} = bind_fusion({entry[0]!r}, {entry[1]!r})"
+        for entry in bindings), 1)
     # Compile-time opt-in: ordinary kernels have no timer calls or extra barriers.
     if aicore_profile_enabled():
         source = source.replace("import triton_dist.language as dl", """import triton_dist.language as dl
@@ -259,6 +290,6 @@ from triton_dist.mega_kernel_ascend.kernels.ascendc.device import (
 class CodeGenerator:
     """Builds Blade megakernel Triton source from a compute op table."""
 
-    def generate_code(self, op_table: Union[OpTable, list], *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
+    def generate_code(self, op_table: Union[OpTable, list], fusion_entries=None, *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
         """Generate megakernel source from registered compute mapping."""
-        return make_mega_kernel_src(op_table, exported_calls=exported_calls)
+        return make_mega_kernel_src(op_table, fusion_entries, exported_calls=exported_calls)

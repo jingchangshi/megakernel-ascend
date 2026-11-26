@@ -85,15 +85,19 @@ class AscendCDynamicMxQuantRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Whole-tensor: the mk entry re-splits outer tiles (perCore =
-        ceil(totalTiles/tCnt), dynamic_mx_quant.cpp:608-611) over a 2-D
-        inner grid (coreRowIdx = tid / colTileNum, coreColIdx =
-        tid % colTileNum, GetGmParams :152-153), so a tile's coverage is
-        neither contiguous nor row-only; the scale output adds its own
-        column geometry. Conservative whole until a 2-D decode is
-        modelled."""
-        del resolved, tile_id, role, index
-        return TileFootprint.whole(tensor)
+        """Source 2-D tiling splits rows only, including the scale output."""
+        del role, index
+        args = resolved.runtime.args
+        shape = tuple(int(dim) for dim in tensor.shape)
+        rows = int(args["TILE_ROWS"])
+        if (len(shape) < 2 or shape[0] != int(args["rowNum"]) or rows <= 0 or
+                int(args["colTileNum"]) != 1 or
+                any(int(args[name]) != resolved.tilecnt for name in ("totalTiles", "rowTileNum", "usedCoreNum")) or
+                not 0 <= tile_id < resolved.tilecnt):
+            return TileFootprint.whole(tensor)
+        start = int(tile_id) * rows
+        return TileFootprint((start,) + (0,) * (len(shape) - 1),
+                             (max(0, min(rows, shape[0] - start)),) + shape[1:])
 
 
 ASCENDC_DYNAMIC_MX_QUANT_ROWS = AscendCDynamicMxQuantRowsSpec()

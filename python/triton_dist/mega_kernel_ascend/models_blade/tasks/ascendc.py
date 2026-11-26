@@ -12,6 +12,8 @@ from ...kernels.ascendc import (
     ascendc_add_compute,
     ascendc_add_rms_norm_compute,
     ascendc_all_gather_compute,
+    ascendc_planned_all_gather_compute,
+    ascendc_planned_all_reduce_compute,
     ascendc_all_reduce_compute,
     ascendc_arg_max_v2_compute,
     ascendc_concat_d_compute,
@@ -39,8 +41,20 @@ from ...kernels.ascendc import (
 )
 
 
+def _register_op(*, compute, **kwargs):
+    # These wrappers call one scalar native entry with TD's four-argument ABI.
+    name = compute.__name__.removesuffix("_compute")
+    symbol = {
+        "ascendc_index_3d": "dtile_ascendc_index",
+        "ascendc_concat_d": "dtile_ascendc_concat_D",
+        "ascendc_planned_all_gather": "td_mk_all_gather_v4",
+        "ascendc_planned_all_reduce": "td_mk_all_reduce_v4",
+    }.get(name, "dtile_" + name)
+    return registry.register_op(compute=compute, native_fusion_symbol=symbol, **kwargs)
+
+
 def _codegen(compute):
-    """Branch body: one dispatch line; geometry is runtime-only."""
+    """Call the existing TD four-argument AscendC entry."""
     def codegen(task: OpTask) -> str:
         del task
         return f"\nascendc.{compute.__name__}(ios, args, tileid, tilecnt)\n"
@@ -112,27 +126,42 @@ _MTP_OPS = (
      "ascendc_scatter_update_scalar.rows"),
 )
 
+# Only buffers whose kernel contract treats them as scratch are managed.
+_MEMORY_IO_POLICIES = {
+    "ascendc_scatter_update": OpIOPolicy(external=True, alias_input_indices={0}),
+    "ascendc_scatter_update_scalar": OpIOPolicy(external=True, alias_input_indices={0}),
+    "ascendc_rms_norm_rope_scatter": OpIOPolicy(external=True, alias_input_indices={4}),
+    "ascendc_moe_gating_topk": OpIOPolicy(external=True, workspace_input_indices={2}),
+    "ascendc_all_reduce": OpIOPolicy(external=True, workspace_output_indices={1, 2},
+                                    borrowed_workspace_outputs={1, 2}),
+    "ascendc_all_gather": OpIOPolicy(external=True, workspace_input_indices={1},
+                                    workspace_output_indices={1}, borrowed_workspace_outputs={1}),
+}
+
 for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS + _MTP_OPS:
-    registry.register_op(
+    _register_op(
         op_type=_op_type,
         compute=_compute,
         codegen_func=_codegen(_compute),
         wire_op_name=_wire,
         tiling_spec_key=_spec_key,
-        io_policy=OpIOPolicy(external=True))
+        io_policy=_MEMORY_IO_POLICIES.get(_op_type, OpIOPolicy(external=True)),
+        static_fusion=_wire in {"all_reduce", "dynamic_mx_quant"})
 
-registry.register_op(op_type="ascendc_add", compute=ascendc_add_compute,
+_register_op(op_type="ascendc_add", compute=ascendc_add_compute,
                      codegen_func=_codegen(ascendc_add_compute),
                      wire_op_name="Add",
                      tiling_spec_key="ascendc_add.rows",
-                     io_policy=OpIOPolicy(external=True))
+                     io_policy=OpIOPolicy(external=True),
+                     static_fusion=True)
 
-registry.register_op(op_type="ascendc_add_rms_norm",
+_register_op(op_type="ascendc_add_rms_norm",
                      compute=ascendc_add_rms_norm_compute,
                      codegen_func=_codegen(ascendc_add_rms_norm_compute),
                      wire_op_name="add_rms_norm",
                      tiling_spec_key="ascendc_add_rms_norm.rows",
-                     io_policy=OpIOPolicy(external=True))
+                     io_policy=OpIOPolicy(external=True),
+                     static_fusion=True)
 
 from ...kernels.ascendc import (  # noqa: E402
     ascendc_matmul_mxfp8_compute,
@@ -148,80 +177,106 @@ from ...kernels.ascendc import (  # noqa: E402
     ascendc_quant_lightning_indexer_compute,
 )
 
-registry.register_op(
+_register_op(
     op_type="ascendc_matmul_mxfp8",
     compute=ascendc_matmul_mxfp8_compute,
     codegen_func=_codegen(ascendc_matmul_mxfp8_compute),
     wire_op_name="matmul_mxfp8",
     tiling_spec_key="ascendc_matmul_mxfp8.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_matmulA5",
     compute=ascendc_matmulA5_compute,
     codegen_func=_codegen(ascendc_matmulA5_compute),
     wire_op_name="matmulA5",
     tiling_spec_key="ascendc_matmulA5.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_matmul_lmheadA5",
     compute=ascendc_matmul_lmheadA5_compute,
     codegen_func=_codegen(ascendc_matmul_lmheadA5_compute),
     wire_op_name="matmul_lmheadA5",
     tiling_spec_key="ascendc_matmul_lmheadA5.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_matmulA5_f32_bf16",
     compute=ascendc_matmulA5_f32_bf16_compute,
     codegen_func=_codegen(ascendc_matmulA5_f32_bf16_compute),
     wire_op_name="matmulA5_f32_bf16",
     tiling_spec_key="ascendc_matmulA5_f32_bf16.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_matmulA5_fp8_transB",
     compute=ascendc_matmulA5_fp8_transB_compute,
     codegen_func=_codegen(ascendc_matmulA5_fp8_transB_compute),
     wire_op_name="matmulA5_fp8_transB",
     tiling_spec_key="ascendc_matmulA5_fp8_transB.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_matmul_transpose",
     compute=ascendc_matmul_transpose_compute,
     codegen_func=_codegen(ascendc_matmul_transpose_compute),
     wire_op_name="matmul_transpose",
     tiling_spec_key="ascendc_matmul_transpose.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_grouped_matmul_down",
     compute=ascendc_grouped_matmul_w4a8_compute,
     codegen_func=_codegen(ascendc_grouped_matmul_w4a8_compute),
     wire_op_name="tiled_grouped_matmul_down_w4a8",
     tiling_spec_key="tiled_grouped_matmul_down_w4a8.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_grouped_matmul_gateup_swiglu",
     compute=ascendc_grouped_matmul_w4a8_swiglu_compute,
     codegen_func=_codegen(ascendc_grouped_matmul_w4a8_swiglu_compute),
     wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8",
     tiling_spec_key="tiled_grouped_matmul_gateup_swiglu_w4a8.rows",
     io_policy=OpIOPolicy(external=True))
-registry.register_op(
+_register_op(
     op_type="ascendc_matmul_rope",
     compute=ascendc_matmul_rope_compute,
     codegen_func=_codegen(ascendc_matmul_rope_compute),
     wire_op_name="matmul_rope",
     tiling_spec_key="ascendc_matmul_rope.rows",
-    io_policy=OpIOPolicy(external=True))
-registry.register_op(
+    io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
+_register_op(
     op_type="ascendc_kv_quant_sparse_flash_attention",
     compute=ascendc_kv_quant_sparse_flash_attention_compute,
     codegen_func=_codegen(ascendc_kv_quant_sparse_flash_attention_compute),
     wire_op_name="kv_quant_sparse_flash_attention",
     tiling_spec_key="ascendc_kv_quant_sparse_flash_attention.rows",
-    io_policy=OpIOPolicy(external=True))
-registry.register_op(
+    io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
+_register_op(
     op_type="ascendc_quant_lightning_indexer",
     compute=ascendc_quant_lightning_indexer_compute,
     codegen_func=_codegen(ascendc_quant_lightning_indexer_compute),
     wire_op_name="quant_lightning_indexer",
     tiling_spec_key="ascendc_quant_lightning_indexer.rows",
-    io_policy=OpIOPolicy(external=True))
+    io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
+
+
+def _planned_all_gather_codegen(task):
+    del task
+    return "ascendc.ascendc_planned_all_gather_compute(ios, args, tileid, tilecnt)"
+
+
+_register_op(
+    op_type="planned_ascendc_all_gather", compute=ascendc_planned_all_gather_compute,
+    codegen_func=_planned_all_gather_codegen, wire_op_name="td_planned_ascendc_all_gather",
+    tiling_spec_key="ascendc_all_gather.rows",
+    io_policy=OpIOPolicy(external=True, workspace_input_indices={1},
+                        workspace_output_indices={1, 2}, borrowed_workspace_outputs={1, 2}))
+
+
+def _planned_all_reduce_codegen(task):
+    del task
+    return "ascendc.ascendc_planned_all_reduce_compute(ios, args, tileid, tilecnt)"
+
+
+_register_op(
+    op_type="planned_ascendc_all_reduce", compute=ascendc_planned_all_reduce_compute,
+    codegen_func=_planned_all_reduce_codegen, wire_op_name="td_planned_ascendc_all_reduce",
+    tiling_spec_key="ascendc_all_reduce.rows",
+    io_policy=OpIOPolicy(external=True, workspace_output_indices={1, 2}, borrowed_workspace_outputs={1, 2}),
+    static_fusion=True)

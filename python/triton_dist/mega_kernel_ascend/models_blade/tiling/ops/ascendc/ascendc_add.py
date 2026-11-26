@@ -8,6 +8,7 @@ from types import MappingProxyType
 from ...types import (
     ResourceEstimate,
     RuntimeTiling,
+    TileFootprint,
     TilingProblem,
     TilingSelection,
     cdiv,
@@ -70,6 +71,13 @@ class AscendCAddRowsSpec(RowTilingSpec):
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None),
         )
+
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        # Source add schema deliberately reads all of x2, including the
+        # non-broadcast case; only x1 and y use the output's row partition.
+        if role == "input" and index == 1:
+            return TileFootprint.whole(tensor)
+        return super().tile_footprint(resolved, tile_id, tensor, role=role, index=index)
 
 
 ASCENDC_ADD_ROWS = AscendCAddRowsSpec()

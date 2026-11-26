@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 from triton.backends.driver import DriverBase
+from .memory import check_tensor_dump_support
 from .runtime_artifacts import resolve_callback, driver_include_paths
 
 _dir = Path(__file__).parent
@@ -84,6 +85,7 @@ class MegaKernelUtils:
         if hasattr(self, 'create_session'):
             if (os.environ.get("BLADE_TENSOR_DUMP") == "1") != self.tensor_dump_enabled:
                 raise RuntimeError("BLADE_TENSOR_DUMP changed after loading the driver; restart the process")
+            check_tensor_dump_support(self.module)
             return
         from triton.runtime.cache import get_cache_manager
         import importlib.util
@@ -136,10 +138,11 @@ class MegaKernelUtils:
         spec = importlib.util.spec_from_file_location("megakernel_driver", cache_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.tensor_dump_enabled = bool(mod.TENSOR_DUMP_ENABLED)
+        self.tensor_dump_enabled = check_tensor_dump_support(mod)
         if self.tensor_dump_enabled != ("ENABLE_TENSOR_DUMP" in defines):
             raise RuntimeError("loaded driver Dump capability differs from its build configuration; rebuild and restart")
         self.module = mod
+        self.buffer_cls = mod.BufferManager
         self.create_session = mod.create_session
 
 
@@ -161,7 +164,7 @@ class MegaKernelLauncher:
                 object_path, graph_path, callback_path, kernel_type=2,
                 tilegraph_path="", tiling_data=(), op_kernel_types=(),
                 dispatch_types=(), owners=(), num_experts=0, skip_steps=0,
-                moe_experts_per_tile=1, inactive_expert_groups=(), skip_pre_dispatch_ops=(),
+                moe_experts_per_tile=1, inactive_expert_groups=(), skip_pre_dispatch_ops=(), memory_manager=None,
                 cached_plan=None):
         callback = resolve_callback(callback_path)
         session = None
@@ -172,7 +175,7 @@ class MegaKernelLauncher:
                           callback.path, kernel_type, tiling_data,
                           list(op_kernel_types), list(dispatch_types), tuple(owners), callback.identity,
                           num_experts, skip_steps, moe_experts_per_tile,
-                          list(inactive_expert_groups), list(skip_pre_dispatch_ops), cached_plan)
+                          list(inactive_expert_groups), list(skip_pre_dispatch_ops), memory_manager, cached_plan)
             return session
         except Exception as error:
             raise SessionPreparationError(

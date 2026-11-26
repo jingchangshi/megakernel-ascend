@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 
 from .weight_layout import convert_parameter
+from ...memory import storage_key
 
 _CURRENT = ContextVar("glm52_context", default=None)
 
@@ -33,7 +34,7 @@ class ShapeOnlyContext:
         self.outputs = {}
         # Golden's DAGCapture distinguishes public graph outputs from semantic
         # diagnostics. Keep that distinction in the TD capture context too;
-        # GraphStorage pins only this list in normal execution.
+        # RuntimeContext retains these boundaries through the TD builder.
         self.retained_outputs = []
 
     @contextmanager
@@ -85,32 +86,43 @@ class RuntimeContext(ShapeOnlyContext):
         self.derived_sources = {}
         self.scratch = {}
         self.capturing = False
-        self.allocations = []
+        self.builder = None
+        self._capture_workspaces = {}
+        self._capture_dtypes = {}
+        self._capture_no_reuse = set()
         self.dump = False
 
     @contextmanager
-    def capture(self, *, dump=False):
-        """Capture symbolic temporaries; device storage is planned after liveness."""
+    def capture(self, builder, *, dump=False):
+        """Let TD capture eager outputs and release recyclable storage."""
         if self.capturing:
             raise RuntimeError("nested model capture")
-        self.capturing, self.dump = True, bool(dump)
-        self.outputs, self.retained_outputs, self.allocations = {}, [], []
+        if builder._memory_policy != "planned":
+            raise ValueError("GLM5.2 runtime requires TD planned memory")
+        self.capturing, self.dump, self.builder = True, bool(dump), builder
+        self.outputs, self.retained_outputs = {}, []
+        self._capture_workspaces = {}
+        self._capture_dtypes = {}
+        self._capture_no_reuse = set()
         try:
             with self.activate():
                 yield self
         finally:
             self.capturing = False
+            self.builder = None
+            self._capture_workspaces.clear()
+            self._capture_dtypes.clear()
+            self._capture_no_reuse.clear()
 
     def tensor(self, shape, dtype, *, name="", value=None, no_reuse=False):
         """Allocate real storage and initialize constants instead of fake pointers."""
-        if self.capturing:
-            from .graph_builder import ShapeTensor
-            output = ShapeTensor(shape, dtype, name=name, value=value,
-                                 no_reuse=no_reuse)
-            output._device = self.device
-            self.allocations.append(output)
-            return output
         output = torch.empty(tuple(shape), dtype=dtype, device=self.device)
+        if self.capturing:
+            # Torch dtype views detach their _base chain. Preserve only the
+            # original dtype needed by TD's alias-retention safeguards.
+            self._capture_dtypes[storage_key(output)] = dtype
+            if no_reuse:
+                self._capture_no_reuse.add(storage_key(output))
         if value is not None:
             output.copy_(torch.as_tensor(value, dtype=dtype, device=self.device).expand(output.shape))
         return output
@@ -141,7 +153,7 @@ class RuntimeContext(ShapeOnlyContext):
         """Declare private graph scratch or obtain a standalone runtime slot.
 
         During capture every call has its own logical allocation, even when
-        names match across layers. GraphStorage alone decides whether the
+        names match across layers. TD memory planning decides whether the
         tile dependencies permit physical reuse. Never borrow a real cached
         scratch buffer from another graph while capturing.
 
@@ -160,11 +172,18 @@ class RuntimeContext(ShapeOnlyContext):
                     f"workspace {name!r} already allocated with {existing.numel()} bytes; "
                     f"requested {size} bytes")
             return existing
-        self.scratch[name] = torch.empty((size,), dtype=torch.uint8, device=self.device)
+        self.scratch[name] = self.tensor((size,), torch.uint8, name=name)
         return self.scratch[name]
+
+    def retain_output(self, value):
+        super().retain_output(value)
+        if self.capturing:
+            self.builder._retain_captured_output(value)
+        return value
 
     def record(self, name, value):
         if self.dump or name in ("logits", "final_hidden", "component_output"):
+            self.retain_output(value)
             self.outputs[name] = value
         return value
 

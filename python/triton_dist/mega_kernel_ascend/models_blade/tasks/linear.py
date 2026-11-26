@@ -58,50 +58,50 @@ registry.register_op(op_type="matmul_colmajor", compute=matmul_colmajor_compute,
                      codegen_func=codegen_matmul_colmajor, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="mlp_fc1", compute=matmul_colmajor_compute,
                      codegen_func=codegen_mlp_fc1, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk.fc1",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="mlp_fc2", compute=matmul_colmajor_compute,
                      codegen_func=codegen_mlp_fc2, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk.fc2",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="qkv_proj", compute=matmul_colmajor_compute,
                      codegen_func=codegen_qkv_proj, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="o_proj", compute=matmul_colmajor_compute,
                      codegen_func=codegen_o_proj, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.nk",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 # Ascend docking ops: same kernel family, wire names fixed by the ops:: side.
 registry.register_op(op_type="Matmul", compute=matmul_compute,
                      codegen_func=codegen_matmul, wire_op_name="Matmul",
                      tiling_spec_key="matmul.mn.kn",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="matmulA5", compute=matmul_compute,
                      codegen_func=codegen_matmul, wire_op_name="matmulA5",
                      tiling_spec_key="matmul.mn.kn",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="matmul_lmhead", compute=matmul_lmhead_compute,
                      codegen_func=codegen_matmul_lmhead, wire_op_name="matmul_lmhead",
                      tiling_spec_key="matmul.n.kn",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 # The per-head B operand is a derived projection weight, hence weight input 1.
 registry.register_op(op_type="matmul_transpose", compute=matmul_transpose_compute,
@@ -109,4 +109,4 @@ registry.register_op(op_type="matmul_transpose", compute=matmul_transpose_comput
                      wire_op_name="matmul_transpose",
                      tiling_spec_key="matmul_transpose.batched.mn",
                      io_policy=OpIOPolicy(
-                         external=True, weight_input_indices=frozenset({1})))
+                         external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))

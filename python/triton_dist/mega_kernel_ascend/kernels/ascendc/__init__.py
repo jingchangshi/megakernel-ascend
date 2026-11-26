@@ -3,7 +3,7 @@
 # The ``ascendc`` namespace: bindings for AscendC device functions linked
 # into the megakernel bitcode (megakernel_op.*.bc).
 #
-#   ascendc.call(symbol, args)      generic extern entry (any bitcode symbol)
+#   device.call(symbol, args)     Python implementation used by builtin bindings
 #   ascendc.add / ascendc.add_rms_norm / ...    per-op sugar
 #   ascendc_<op>_compute            @triton.jit task wrappers for codegen
 #
@@ -55,6 +55,7 @@ from .ops import (
     ascendc_add_compute,
     ascendc_add_rms_norm_compute,
     ascendc_all_gather_compute,
+    ascendc_planned_all_gather_compute, ascendc_planned_all_reduce_compute,
     ascendc_all_reduce_compute,
     ascendc_dynamic_mx_quant_compute,
     ascendc_dynamic_quant_v2_compute,
@@ -133,5 +134,7 @@ __all__ = [
     "ascendc_rms_norm_rope_scatter_compute",
     "ascendc_moe_finalize_routing_v2_compute",
     "ascendc_all_gather_compute",
+    "ascendc_planned_all_gather_compute",
+    "ascendc_planned_all_reduce_compute",
     "ascendc_all_reduce_compute",
 ]

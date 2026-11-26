@@ -6,6 +6,8 @@ from types import MappingProxyType
 from typing import Mapping, Optional
 
 import torch
+from ...memory import TensorRef, tensors_overlap
+from ...input_shapes import physical_tensor
 
 from ..types import (
     ResolvedTiling,
@@ -75,12 +77,10 @@ class DynamicQuantV2Spec(RowTilingSpec):
         # Byte ranges include view offsets and dtype sizes; disjoint views are safe.
         output_ranges = []
         for name, output in (("y", y), ("scale", scale), ("offset", offset)):
-            start = output.data_ptr()
-            end = start + output.numel() * output.element_size()
-            for other_name, other_start, other_end in output_ranges:
-                if start < other_end and other_start < end:
+            for other_name, other in output_ranges:
+                if tensors_overlap(output, other):
                     raise ValueError(f"dynamic_quant_v2 {other_name} and {name} must not overlap")
-            output_ranges.append((name, start, end))
+            output_ranges.append((name, output))
         return m, n
 
     def estimate_resources(

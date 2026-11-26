@@ -1,9 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # Run: python -m triton_dist.mega_kernel_ascend.test.models.test_glm5_2_grouped_matmul
+# CONDITION: ASCEND
 """Host checks for the fused grouped-matmul GLM provider and callback policy."""
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -12,6 +13,8 @@ from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
     RuntimeModelBuilder,
     RuntimePlan,
 )
+from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 
 
 class GroupedMatmulModelTests(unittest.TestCase):
@@ -40,28 +43,27 @@ class GroupedMatmulModelTests(unittest.TestCase):
         for fused in (False, True):
             with self.subTest(fused=fused):
                 captured = graph(fused)
-                builder = NS(_graph=object())
+                builder = NS(_graph=NS(export=lambda: captured))
                 metadata = dict(inactive_expert_groups=((1, 2, len(captured.ops) - 1),),
                                 num_experts=256)
-                with patch.object(inactive_experts, "build_opgraph_from_graph", return_value=captured):
-                    inactive_experts.validate_inactive_expert_ops(builder, metadata)
-                    for mutate, message in (
-                        (lambda: setattr(captured.ops[1], "type", "unrelated"), "unsupported"),
-                        (lambda: captured.ops[2].inputs.__setitem__(3, 99), "routing/GMM"),
-                        (lambda: captured.ops[0].outputs.__setitem__(3, 99), "sort/count"),
-                        (lambda: setattr(captured.tensors[1].desc, "dtype", DType.I64), "descriptor"),
-                        (lambda: captured.ops[-1].inputs.__setitem__(0, 99), "chain IO"),
-                    ):
-                        # Reset each malformed graph to avoid masking later failures.
-                        original = graph(fused)
-                        captured.ops, captured.tensors = original.ops, original.tensors
-                        mutate()
-                        with self.assertRaisesRegex(ValueError, message):
-                            inactive_experts.validate_inactive_expert_ops(builder, metadata)
+                inactive_experts.validate_inactive_expert_ops(builder, metadata)
+                for mutate, message in (
+                    (lambda: setattr(captured.ops[1], "type", "unrelated"), "unsupported"),
+                    (lambda: captured.ops[2].inputs.__setitem__(3, 99), "routing/GMM"),
+                    (lambda: captured.ops[0].outputs.__setitem__(3, 99), "sort/count"),
+                    (lambda: setattr(captured.tensors[1].desc, "dtype", DType.I64), "descriptor"),
+                    (lambda: captured.ops[-1].inputs.__setitem__(0, 99), "chain IO"),
+                ):
+                    # Reset each malformed graph to avoid masking later failures.
+                    original = graph(fused)
+                    captured.ops, captured.tensors = original.ops, original.tensors
+                    mutate()
+                    with self.assertRaisesRegex(ValueError, message):
+                        inactive_experts.validate_inactive_expert_ops(builder, metadata)
 
     def builder(self):
-        builder = RuntimeModelBuilder(
-            context=None, communication=None, prune=False,
+        builder = RuntimeProviderBuilder(
+            tiling_options=TilingOptions(prune=False),
             op_backends={"grouped_matmul_gateup_swiglu_quant": "td"})
         self.addCleanup(builder.finalize)
         return builder
@@ -108,18 +110,33 @@ class GroupedMatmulModelTests(unittest.TestCase):
             {(p, 6 + c) for p in range(6) for c in range(6)})
 
     def test_compile_pipeline_selects_skip_callback_for_td_fused_expert_chain(self):
+        from triton_dist.mega_kernel_ascend.models_blade.memory import TensorRef
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.moe import MoeInitRouting
 
         context = RuntimeContext({}, device="cpu")
         builder = RuntimeModelBuilder(
-            context=context, communication=None, prune=False,
+            context=context, communication=Mock(), prune=False, world_size=2,
+            runtime_plan=RuntimePlan(static_fusion=False),
             op_backends={"grouped_matmul_gateup_swiglu_quant": "td",
-                         "grouped_matmul_w4a8": "ascendc"})
+                         "grouped_matmul_w4a8": "td",
+                         "moe_sort_expertidx_and_token_count": "td",
+                         "moe_init_routing_v3": "td", "all_gather": "td"})
         self.addCleanup(builder.close)
-        with context.capture():
-            x = context.tensor((2, 128), torch.bfloat16)
-            ids = context.tensor((2, 8), torch.int32)
+        # Host capture uses TD tiling and CPU storage; device placement is
+        # checked by operator tests, while this case validates planned routing.
+        with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"), \
+             context.capture(builder):
+            # Fusion before the expert chain must change execution IDs without
+            # changing the registration IDs used by model contract validation.
+            prefix = context.tensor((8, 128), torch.float32)
+            intermediate = context.tensor((8, 128), torch.float32)
+            result = context.tensor((8, 128), torch.float32)
+            from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+            ModelBuilder.make_abs(builder, prefix, intermediate)
+            ModelBuilder.make_abs(builder, intermediate, result)
+            x = context.tensor((8, 128), torch.bfloat16)
+            ids = context.tensor((8, 8), torch.int32)
             expanded, _, ends, xs, active, depend = MoeInitRouting(builder)(x, ids)
             routing_op = len(builder._graph._nodes) - 1
             weight = context.tensor((256, 2, 16, 16, 32), torch.uint8)
@@ -134,27 +151,47 @@ class GroupedMatmulModelTests(unittest.TestCase):
                 active_experts=active, expert_depend=ready)
             down_op = len(builder._graph._nodes) - 1
             builder.register_inactive_expert_group(routing_op, up_op, down_op)
+            gathered = builder.make_all_gather(down)
+            stage, flags = builder._op_table[max(builder._op_table)].io_tensors[1][1:]
+            self.assertIsInstance(stage, TensorRef)
+            self.assertIsInstance(flags, TensorRef)
 
+        builder.fuse_ops((0, 1))
         self.assertEqual(builder._op_table[up_op].op_type, "grouped_matmul_w4a8_swiglu_quant")
-        self.assertEqual(builder._op_table[down_op].op_type, "ascendc_grouped_matmul_down")
+        self.assertEqual(builder._op_table[down_op].op_type, "grouped_matmul_w4a8")
         self.assertIs(builder._op_table[down_op].io_tensors[0][6], ready)
         self.assertEqual(builder._inactive_expert_groups, [(routing_op, up_op, down_op)])
         self.assertIsNone(builder.runtime_plan.callback)
-        # Exercise graph planning without compiling device code.
-        with patch.object(builder, "_compile_exported") as compile_kernel:
-            builder.compile_pipeline(outputs=(down,))
+        # Keep callback validation and logical planning real; device compilation
+        # and native pool materialization are outside this Host check.
+        logical_prepare = builder.prepare
+
+        def prepare(*, plan_only=False, **kwargs):
+            if plan_only:
+                return logical_prepare(plan_only=True)
+            return builder.memory_report()
+
+        with patch.object(builder, "_compile_exported") as compile_kernel, \
+             patch.object(builder, "prepare", side_effect=prepare):
+            builder.compile_pipeline(outputs=(gathered,))
         compile_kernel.assert_called_once_with()
         self.assertTrue(builder._compiled)
+        builder.communication.bind.assert_called_once_with(builder)
         self.assertEqual(builder.runtime_plan.callback, "libskip_inactive_callback.so")
         self.assertTrue(builder._inactive_experts_enabled)
+        from triton_dist.mega_kernel_ascend.models_blade.inactive_experts import callback_metadata
+        program = builder._execution_program()
+        self.assertEqual(len(program._op_table), len(builder._op_table) - 1)
+        self.assertEqual(callback_metadata(program)["inactive_expert_groups"],
+                         ((routing_op - 1, up_op - 1, down_op - 1),))
         self.assertEqual(builder._callback_metadata, dict(
             num_experts=256, skip_steps=1, moe_experts_per_tile=32,
             inactive_expert_groups=((routing_op, up_op, down_op),)))
         graph = builder._tilegraph()
         chain_edges = {(graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
                        for e in graph.edges
-                       if graph.nodes[e.src].op_id == up_op
-                       and graph.nodes[e.dst].op_id == down_op}
+                       if graph.nodes[e.src].op_id == up_op - 1
+                       and graph.nodes[e.dst].op_id == down_op - 1}
         self.assertEqual(chain_edges, {(lane, lane) for lane in range(32)})
 
     def test_callback_selection_uses_registered_moe_presence(self):

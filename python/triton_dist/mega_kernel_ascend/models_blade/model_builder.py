@@ -18,9 +18,16 @@ import tempfile
 import importlib.util
 from triton.compiler import ASTSource
 
-from .driver import MegaKernelDriver
+from .driver import MegaKernelDriver, MegaKernelUtils
 from .profile_metadata import run_profiled_session
-from .runtime_artifacts import resolve_callback, launch_plan_identity
+from .memory import (
+    LogicalGraph, PreparedMemory, TensorRef, plan_memory, signature,
+    storage_key, storage_offset, tensors_overlap, ExternalRebind, planning_graph_bytes,
+)
+from .graph_cache import GraphCache
+from .input_shapes import InputShapeView, input_view, normalize_input_shapes, resolve_input_tensors
+from .shmem import ShmemHeap, collective_flag_words
+from .runtime_artifacts import launch_plan_identity, resolve_callback
 
 from triton_dist.mega_kernel_ascend.core.code_generator import CodeGenerator, aicore_profile_enabled
 from triton_dist.mega_kernel_ascend.models_blade.op_registry import (
@@ -44,7 +51,7 @@ from triton_dist.mega_kernel_ascend.core.registry import registry
 from triton_dist.mega_kernel_ascend.core.task_base import OpTask
 from triton_dist.mega_triton_kernel.core.graph import Graph
 from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool, _tensor_key
-from .compiler import mega_target, observe_compile, compile_dispatch
+from .compiler import mega_target, compile_fusion_groups, inline_fusion_options, observe_compile, compile_dispatch
 from .tiling.plan import (
     PlanEntry, PlanError, PlanSelectionSource,
     build_plan, check_plan_hardware,
@@ -81,7 +88,8 @@ def _same_tensor_view(source, target) -> bool:
     if callable(target_stride):
         target_stride = target_stride()
     return (source_stride is not None and target_stride is not None
-            and tuple(source_stride) == tuple(target_stride))
+            and tuple(source_stride) == tuple(target_stride)
+            and storage_offset(source) == storage_offset(target))
 
 
 def _assert_same_npu(op_name: str, tensors: Sequence[torch.Tensor]) -> None:
@@ -107,13 +115,8 @@ def _assert_no_io_overlap(op_name: str, inputs, outputs) -> None:
     """Reject outputs aliasing inputs or each other. Contiguous tensors
     occupy one byte interval; data_ptr() includes storage offsets, so
     disjoint views of the same allocation stay legal."""
-    def overlaps(a, b):
-        a_start, b_start = a.data_ptr(), b.data_ptr()
-        return (a_start < b_start + b.numel() * b.element_size()
-                and b_start < a_start + a.numel() * a.element_size())
-
     for i, output in enumerate(outputs):
-        if any(overlaps(output, other) for other in (*inputs, *outputs[:i])):
+        if any(tensors_overlap(output, other) for other in (*inputs, *outputs[:i])):
             raise ValueError(
                 f"{op_name} outputs must not overlap inputs or other "
                 f"outputs")
@@ -171,7 +174,9 @@ _OP_KERNEL_TYPE = {
     # implementation determines its actual op_type and dispatch engine.
     "abs": _BLADE_KERNEL_TYPE["aiv"],
     "all_gather": _BLADE_KERNEL_TYPE["aiv"],
+    "planned_all_gather": _BLADE_KERNEL_TYPE["aiv"],
     "allreduce": _BLADE_KERNEL_TYPE["aiv"],
+    "planned_allreduce": _BLADE_KERNEL_TYPE["aiv"],
     "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
     "batchmatmul": _BLADE_KERNEL_TYPE["mix"],
     "compact_active_experts": _BLADE_KERNEL_TYPE["aiv"],
@@ -239,6 +244,8 @@ _OP_KERNEL_TYPE = {
     "ascendc_kv_quant_sparse_flash_attention": _BLADE_KERNEL_TYPE["mix"],
     "ascendc_quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
     "ascendc_all_gather": _BLADE_KERNEL_TYPE["aiv"],
+    "planned_ascendc_all_gather": _BLADE_KERNEL_TYPE["aiv"],
+    "planned_ascendc_all_reduce": _BLADE_KERNEL_TYPE["aiv"],
     "ascendc_all_reduce": _BLADE_KERNEL_TYPE["aiv"],
     # MTP op set (all vector-side).
     "ascendc_equal": _BLADE_KERNEL_TYPE["aiv"],
@@ -308,11 +315,33 @@ class ModelBuilder:
         intended_block_dim: Optional[int] = None,
         mix_mode: Optional[str] = None,
         tiling_plan: Optional[str] = None,
+        memory_policy: str = "external",
+        optimize_tile_graph: Optional[bool] = None,
+        plan_cache: Optional[GraphCache] = None,
+        enable_static_fusion: bool = False,
         tensor_allocator: Optional[Callable[..., torch.Tensor]] = None,
-        plan_cache=None,
     ):
+        if memory_policy not in ("external", "planned"):
+            raise ValueError("memory_policy must be 'external' or 'planned'")
+        if memory_policy == "planned" and not auto_declare:
+            raise ValueError("planned memory requires auto_declare=True")
+        if type(enable_static_fusion) is not bool:
+            raise TypeError("enable_static_fusion must be bool")
+        if enable_static_fusion and memory_policy != "planned":
+            raise ValueError("automatic static fusion requires memory_policy='planned'")
+        if not 0 <= rank < world_size:
+            raise ValueError("requires 0 <= rank < world_size")
+        self._memory_policy = memory_policy
+        self._optimize_tile_graph = (memory_policy == "planned" if optimize_tile_graph is None
+                                     else bool(optimize_tile_graph))
+        self._prepared_memory = None
+        self._prepared_structure = None
         self._runtime_session = None
         self._runtime_signature = None
+        self._memory_report = None
+        self._memory_closed = False
+        self._shmem_heap = None
+        self._last_collective = None
         self._runtime_frozen = False
         self._prepared_run = None
         self._runtime_tensor_ids = None
@@ -324,6 +353,9 @@ class ModelBuilder:
         # restarted; freeing it could leave the device with dangling inputs.
         self._session_quarantined = False
         self._graph_plan_cache = plan_cache
+        self._plan_entry = None
+        self._session_closed = False
+        self._session_quarantined = False
         del local_world_size
         del enable_profiling, enable_dep_opt, enable_runtime_scheduler
         # rank/world_size are kept: allreduce/all_gather codegen bake them into
@@ -370,7 +402,9 @@ class ModelBuilder:
         self._tiling_specs: Dict[int, Any] = {}
         self._tiling_spec_overrides: Dict[str, OpTilingSpec] = {}
         self._dsl_src: Optional[str] = None
-        self._graph = Graph()
+        # Check the actual native build before capture can release any storage.
+        self._graph = (LogicalGraph(tensor_dump_enabled=MegaKernelUtils().tensor_dump_enabled)
+                       if memory_policy == "planned" else Graph())
         # id(tensor) -> declaration metadata.
         self._declared: Dict[int, Tuple[str, int, int]] = {}
         self._compiled_tiling: Optional[Dict[int, tuple]] = None
@@ -382,8 +416,102 @@ class ModelBuilder:
         self._comm_workspace_ranges: List[Tuple[Any, int, int]] = []
         self._inactive_experts_enabled: bool = False
         self._inactive_expert_groups: List[Tuple[int, int, int]] = []
+        self._fusion_groups = []
+        self._enable_static_fusion = enable_static_fusion
+        self._fusion_applied = False
+        self._execution_cache = None
 
     # ------------------------------------------------------------------ helpers
+    def _execution_program(self):
+        if (getattr(self, "_is_execution_program", False) or
+                not (getattr(self, "_fusion_groups", ()) or getattr(self, "_enable_static_fusion", False))):
+            return self
+        return self._apply_static_fusions()
+
+    def _invalidate_execution_program(self):
+        # Prepared native storage still owns its execution graph. A changed
+        # source is rejected by its identity check until the builder is closed.
+        if getattr(self, "_prepared_memory", None) is None and getattr(self, "_runtime_session", None) is None:
+            self._execution_cache = None
+            self._memory_report = None
+            self._plan_entry = None
+
+    def retain_output(self, tensor):
+        """Keep a captured output's public storage, before its first consumer."""
+        if self._memory_policy != "planned" or self._memory_closed or self._prepared_memory is not None:
+            raise RuntimeError("retain_output() requires an unprepared planned builder")
+        result = self._graph.retain_output(tensor)
+        self._invalidate_execution_program()
+        return result
+
+    def capture_memory_stats(self):
+        """Bytes of eager storage actually released during planned capture."""
+        if self._memory_policy != "planned":
+            raise RuntimeError("capture_memory_stats() requires planned memory")
+        return dict(self._graph.capture.stats(), tensor_dump_enabled=self._graph.capture.tensor_dump_enabled)
+
+    def intermediate(self, name, *, shape=None, dtype=None, device=None, like=None, layout=0, strides=None,
+                     pool_hint=MemoryPool.Recyclable, init_data=None):
+        """Declare GM or SHMEM storage with the source five-pool layout.
+
+        Recyclable is the default. Init data uploads once during prepare();
+        replay preserves subsequent writes. Kernel dtype/layout limits still apply.
+        Use managed_input() for a producerless GM input filled by the caller.
+        """
+        if self._memory_policy != "planned" or self._memory_closed or self._prepared_memory is not None:
+            raise RuntimeError("intermediate() requires an unprepared planned builder")
+        if like is not None:
+            if any(value is not None for value in (shape, dtype, device)):
+                raise ValueError("use either like= or explicit shape/dtype/device")
+            shape, dtype, device = tuple(like.shape), like.dtype, like.device
+        if shape is None or dtype is None or device is None:
+            raise ValueError("intermediate requires like= or shape, dtype and device")
+        tensor = self._graph.intermediate(name, shape, dtype, torch.device(device), layout=layout, strides=strides,
+                                         pool_hint=pool_hint, init_data=init_data)
+        self._invalidate_execution_program()
+        return tensor
+
+    def managed_input(self, name, *, shape=None, dtype=None, device=None, like=None, layout=0, strides=None,
+                      pool_hint=MemoryPool.Recyclable, init_data=None):
+        """Declare a producerless GM input, allocated by prepare().
+
+        Fill it with copy_to() after prepare() and before run(), or provide
+        init_data for the initial upload. None and empty init_data are both
+        legal; neither initializes unread bytes. Recyclable inputs follow the
+        source lifetime rules and may share storage with later values: refill
+        them before replay when needed. Persistent inputs keep their own slot.
+        prepare() rejects source reuse plans that would overwrite a prefilled
+        input before its consumers; use Persistent or reuse=False in that case.
+        """
+        if int(pool_hint) not in (int(MemoryPool.Persistent), int(MemoryPool.Recyclable)):
+            raise ValueError("managed input requires Persistent or Recyclable GM")
+        tensor = self.intermediate(name, shape=shape, dtype=dtype, device=device, like=like, layout=layout,
+                                   strides=strides, pool_hint=pool_hint, init_data=init_data)
+        self._graph.declare_input(tensor)
+        self._declared[id(tensor)] = (tensor.name, int(tensor.pool_hint), 0)
+        return tensor
+
+    def bind_shmem(self, heap: ShmemHeap):
+        """Borrow an initialized heap; share this object across cached builders."""
+        if self._memory_policy != "planned" or self._memory_closed or self._prepared_memory is not None:
+            raise RuntimeError("bind_shmem() requires an unprepared planned builder")
+        if not isinstance(heap, ShmemHeap) or (heap.rank, heap.world_size) != (self._rank, self._world_size):
+            raise ValueError("ShmemHeap rank/world_size must match the builder")
+        heap._validate()
+        self._graph.capture._borrowed_stores.add(storage_key(heap.tensor))
+        self._shmem_heap = heap
+
+    def _comm_tensor(self, tensor, name, pool, *, shape, dtype, device):
+        if tensor is None:
+            # Provisional descriptor: a failed tiling/validation must not
+            # reserve an intermediate name and prevent retrying make_*().
+            tensor = TensorRef(f"{name}_{len(self._graph._nodes)}", shape, dtype, torch.device(device),
+                               self._graph.token, pool_hint=pool)
+        if not isinstance(tensor, TensorRef) or int(tensor.pool_hint) != int(pool):
+            raise ValueError(f"planned {name} requires a {MemoryPool(pool).name} TensorRef")
+        return tensor
+
+
     def _allocate_tensor(
         self, shape, dtype: torch.dtype, device=None, *, name: str = ""
     ) -> torch.Tensor:
@@ -404,12 +532,34 @@ class ModelBuilder:
         pool_hint: int = 0,
         external_addr: int = 0,
     ) -> None:
-        """Pin OpGraph wire metadata for ``tensor`` (name / pool / addr)."""
+        """Pin wire metadata; declare a planned name before the first make_* call.
+
+        A name identifies its original descriptor. Borrowed alias writes get
+        separate, automatically named SSA descriptors at the same address.
+        Repeating the same declaration is harmless; renaming is rejected.
+        """
         self._require_mutable_runtime()
+        if self._runtime_session is not None or self._memory_closed:
+            raise RuntimeError("prepared/closed graph is immutable")
+        if self._memory_policy == "planned":
+            if self._prepared_memory is not None:
+                raise RuntimeError("prepared/closed graph is immutable")
+            if not isinstance(name, str):
+                raise ValueError("tensor name must be a string")
+            expected = tensor.pool_hint if isinstance(tensor, TensorRef) else MemoryPool.External
+            address = 0 if isinstance(tensor, TensorRef) or self._graph.is_released(tensor) else int(tensor.data_ptr())
+            if int(pool_hint) != int(expected) or external_addr != address:
+                raise ValueError("planned ownership is determined by managed TensorRef vs caller Tensor")
+            previous = self._declared.get(id(tensor))
+            if previous is not None:
+                if previous[0] != name:
+                    raise ValueError(f"tensor already named {previous[0]!r}; declare its name before the first make_* call")
+                return
         self._graph.declare_tensor(
             tensor, name, pool_hint=pool_hint, external_addr=external_addr
         )
         self._declared[id(tensor)] = (name, int(pool_hint), int(external_addr))
+        self._invalidate_execution_program()
 
     def _plan_io_declarations(
         self,
@@ -419,7 +569,7 @@ class ModelBuilder:
         *,
         weight_input_indices: Optional[Set[int]] = None,
         external: Optional[bool] = None,
-    ) -> List[Tuple[torch.Tensor, str, int, int]]:
+    ) -> List[Tuple[torch.Tensor, Optional[str], int, int]]:
         """Compute the tensor declarations this op needs, mutating nothing.
 
         Kept separate from the commit so a tiling failure cannot leave stray
@@ -433,6 +583,11 @@ class ModelBuilder:
         """
         if not self._auto_declare:
             return []
+        if self._memory_policy == "planned":
+            return [(t, None,
+                     int(t.pool_hint if isinstance(t, TensorRef) else MemoryPool.External),
+                     0 if isinstance(t, TensorRef) or self._graph.is_released(t) else int(t.data_ptr()))
+                    for t in (*inputs, *outputs) if id(t) not in self._declared]
         weight_input_indices = weight_input_indices or set()
         candidates: List[Tuple[torch.Tensor, str, int, int]] = []
         for i, t in enumerate(inputs):
@@ -496,10 +651,16 @@ class ModelBuilder:
         )
 
     def _commit_io_declarations(
-        self, plan: Sequence[Tuple[torch.Tensor, str, int, int]]
+        self, plan: Sequence[Tuple[torch.Tensor, Optional[str], int, int]]
     ) -> None:
         for tensor, name, pool, addr in plan:
-            self.declare_tensor(tensor, name, pool_hint=pool, external_addr=addr)
+            if self._memory_policy == "planned":
+                self._graph.declare_tensor(tensor, name, pool_hint=pool, external_addr=addr)
+                name = self._graph._tensor_names[self._graph.ids[id(tensor)]]
+                self._declared[id(tensor)] = (name, pool, addr)
+            else:
+                self.declare_tensor(tensor, name, pool_hint=pool, external_addr=addr)
+
 
     def _register_op(
         self,
@@ -515,12 +676,36 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
         extra_params: Optional[Dict[str, Any]] = None,
         external: Optional[bool] = None,
+        input_shape_overrides=None,
     ) -> int:
         """Resolve tiling, then append the graph node and OpTask."""
         self._require_mutable_runtime()
+        if getattr(self, "_is_execution_program", False):
+            raise RuntimeError("register operators on the source builder")
+        if self._runtime_session is not None or self._memory_closed:
+            raise RuntimeError("prepared/closed graph is immutable; create a new builder")
         spec = get_op_spec(op_type)
+        io_policy = spec.io_policy
+        if io_policy.workspace_output_start is not None:
+            start = io_policy.workspace_output_start(extra_params or {})
+            if type(start) is not int or not 0 <= start <= len(io_tensors[1]):
+                raise ValueError("invalid workspace output boundary")
+            io_policy = _dataclass_replace(io_policy, workspace_output_indices=frozenset(range(start, len(io_tensors[1]))))
+        if self._memory_policy == "planned":
+            if self._prepared_memory is not None:
+                raise RuntimeError("prepared/closed graph is immutable; create a new builder")
+            self._graph.validate_op(op_type, *io_tensors, policy=io_policy)
+            if any(int((extra_params or {}).get(key, 1)) > 1 for key in ("world_size", "rank_size")):
+                if op_type not in ("planned_all_gather", "planned_ascendc_all_gather", "planned_allreduce", "planned_ascendc_all_reduce"):
+                    raise ValueError("this multi-rank communication ABI does not support the planned SHMEM layout")
         graph_op_type = wire_op_name or spec.wire_op_name or op_type
         inputs, outputs = io_tensors
+        input_shapes = normalize_input_shapes(inputs, input_shape_overrides)
+        if (not input_shapes and self._memory_policy == "planned" and any(
+                tuple(t.shape) != tuple(self._graph._descriptor_tensor(t).shape) for t in inputs)):
+            # Capture views have per-use shapes even without an explicit
+            # override; their canonical allocation descriptor stays physical.
+            input_shapes = tuple(tuple(int(dim) for dim in t.shape) for t in inputs)
         registered_tiling_spec = get_tiling_spec(spec.tiling_spec_key)
         contract = registered_tiling_spec.contract
         user_tiling = coerce_tiling(contract, tiling, **(tiling_fields or {}))
@@ -566,7 +751,7 @@ class ModelBuilder:
         ):
             self._acquire_hardware()
         selection_problem = self._tiling_problem(
-            op_type, inputs, outputs, extra_params=extra_params)
+            op_type, inputs, outputs, extra_params=extra_params, input_shapes=input_shapes)
         selection_record = (
             self._selection_source.lookup(
                 locator,
@@ -603,8 +788,18 @@ class ModelBuilder:
                 f"{fallback_decision['fallback_reason']}"
             ) from exc
 
+        collective = self._memory_policy == "planned" and bool((extra_params or {}).get("planned_collective"))
+        if collective:
+            ranks = int((extra_params or {}).get("world_size", (extra_params or {}).get("rank_size", 1)))
+            if ranks != self._world_size or int((extra_params or {}).get("rank", self._rank)) != self._rank:
+                raise ValueError("planned collective rank/world_size must match the builder")
+            if not 1 <= ranks <= 8:
+                raise ValueError("planned collective supports 1..8 ranks")
+            if resolved.tilecnt > self._intended_block_dim:
+                raise ValueError("collective waits require tilecnt <= intended_block_dim; increase tile size or launch width")
+            if not 0 < inputs[0].numel() * inputs[0].element_size() <= 2**31 - 1:
+                raise ValueError("planned collective requires a nonempty input within the signed copy capacity")
         # Commit declarations, graph node, dispatch entry, and tiling together.
-        io_policy = spec.io_policy
         if weight_input_indices is None:
             weight_input_indices = set(io_policy.weight_input_indices)
         if external is None:
@@ -623,11 +818,13 @@ class ModelBuilder:
             "opgraph_omit_deps": spec.opgraph_omit_deps,
         }
         node_extra_params.update(extra_params or {})
+        node_extra_params["opgraph_input_shapes"] = input_shapes
         self._graph.new_node(
             tasks=[],
             op_type=graph_op_type,
             io_tensors=io_tensors,
             extra_params=node_extra_params,
+            **({"policy": io_policy} if self._memory_policy == "planned" else {}),
         )
         op_id = len(self._graph._nodes) - 1
         # Assign the dense dispatch-type ID from the codegen body: ops
@@ -643,6 +840,14 @@ class ModelBuilder:
         # Flow the dispatch type into the graph node's attrs so the
         # OpGraph → driver → opCtx.addr chain carries it to the kernel.
         self._graph._nodes[op_id].extra_params["dispatch_type"] = dispatch_type
+        if collective:
+            node = self._graph._nodes[op_id]
+            previous = getattr(self, "_last_collective", None)
+            if previous is not None:
+                # Only collectives share the SHMEM stage. Their completion join
+                # is inside the kernel; unrelated compute has no control edge.
+                node.order_deps.append(previous)
+            self._last_collective = node
         self._op_table[op_id] = OpTask(
             op_id=op_id,
             op_type=op_type,
@@ -667,14 +872,16 @@ class ModelBuilder:
         if selection_record is not None and selection_record.origin == "plan":
             self._plan_consumed.add(locator)
         self._tiling_frozen = True
+        self._invalidate_execution_program()
         return op_id
 
     def _model_structure_signature(self) -> str:
         """Signature over the committed ops, in registration order."""
         ops = []
-        for op_id in self._registration_ordered_ids():
-            op_type = self._op_types[op_id]
-            tiling_spec = self._tiling_specs[op_id]
+        order, types, specs = self._registration_ordered_ids(), self._op_types, self._tiling_specs
+        for op_id in order:
+            op_type = types[op_id]
+            tiling_spec = specs[op_id]
             ops.append((
                 op_type,
                 tiling_spec.key,
@@ -718,11 +925,11 @@ class ModelBuilder:
         if not self._tiling:
             raise PlanError("nothing to export: register ops with make_*() first")
         entries, occurrence = [], {}
-        for op_id in self._registration_ordered_ids():
-            op_type = self._op_types[op_id]
-            resolved = self._tiling[op_id]
-            tiling_spec = self._tiling_specs[op_id]
-            decision = self._tiling_decisions[op_id]
+        order, types, specs, tilings, decisions, tasks = (
+            self._registration_ordered_ids(), self._op_types, self._tiling_specs,
+            self._tiling, self._tiling_decisions, self._op_table)
+        for op_id in order:
+            op_type, resolved, tiling_spec, decision = types[op_id], tilings[op_id], specs[op_id], decisions[op_id]
             if decision.origin not in EXPORTABLE_ORIGINS:
                 raise PlanError(
                     f"op_id={op_id} ({op_type}) has origin={decision.origin!r}, which "
@@ -734,7 +941,8 @@ class ModelBuilder:
             occurrence[op_type] = index + 1
             entries.append(PlanEntry(
                 op_type=op_type, occurrence_index=index, origin=decision.origin,
-                shape_key=tensor_shape_key(*self._op_table[op_id].io_tensors),
+                shape_key=tensor_shape_key(resolve_input_tensors(tasks[op_id].io_tensors[0],
+                    tasks[op_id].extra_params.get("opgraph_input_shapes", ())), tasks[op_id].io_tensors[1]),
                 tiling_spec_key=tiling_spec.key,
                 policy_version=tiling_spec.policy_version,
                 packed_fields=tiling_spec.contract.packed_layout.fields,
@@ -859,12 +1067,14 @@ class ModelBuilder:
         return registered_tiling_spec or get_tiling_spec(spec.tiling_spec_key)
 
     def _tiling_problem(
-        self, op_type, inputs, outputs, *, extra_params=None
+        self, op_type, inputs, outputs, *, extra_params=None, input_shapes=()
     ) -> TilingProblem:
         """Build the generic read-only context interpreted by an op plugin."""
+        descriptors = ([self._graph._descriptor_tensor(t) for t in inputs]
+                       if input_shapes and self._memory_policy == "planned" else None)
         return TilingProblem(
             op_type=op_type,
-            inputs=tuple(inputs),
+            inputs=resolve_input_tensors(inputs, input_shapes, descriptors),
             outputs=tuple(outputs),
             hardware=self._hardware,
             intended_block_dim=self._intended_block_dim,
@@ -955,6 +1165,9 @@ class ModelBuilder:
         are returned as text; core pair construction never returns a partial
         graph because a warning threshold was exceeded.
         """
+        program = self._execution_program()
+        if program is not self:
+            return program.tile_dependency_gap()
         if not self._tiling:
             return None
         self._tilegraph()
@@ -1255,14 +1468,14 @@ class ModelBuilder:
     def tiling_table(self) -> Dict[int, ResolvedTiling]:
         """Resolved tiling keyed by registration id (the value make_*()
         returned); stable across dispatch-id compaction."""
-        return {index: self._tiling[op_id]
-                for index, op_id in enumerate(self._registration_ordered_ids())}
+        order, tilings = self._registration_ordered_ids(), self._tiling
+        return {index: tilings[op_id] for index, op_id in enumerate(order)}
 
     def tiling_report(self) -> Dict[int, TilingDecision]:
         """Per-op decisions keyed by registration id; stable across
         compaction."""
-        return {index: self._tiling_decisions[op_id]
-                for index, op_id in enumerate(self._registration_ordered_ids())}
+        order, decisions = self._registration_ordered_ids(), self._tiling_decisions
+        return {index: decisions[op_id] for index, op_id in enumerate(order)}
 
     def _default_matmul_wire_name(self, op_name: Optional[str] = None) -> str:
         if op_name is not None:
@@ -1299,8 +1512,14 @@ class ModelBuilder:
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
+        input_shape_overrides=None,
     ) -> int:
-        """Register any catalog-backed op through the common build path."""
+        """Register any catalog-backed op through the common build path.
+
+        input_shape_overrides maps input positions to logical shapes for this
+        use. Physical tensors, allocation sizes, dtype and addresses stay intact.
+        The registered kernel's port/dtype/layout contract still applies.
+        """
         if op_type == "matmul_rope" and len(inputs) == 4:
             x, weight = inputs[0], inputs[1]
             workspace = self._allocate_tensor(
@@ -1317,6 +1536,7 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params=dict(attrs or {}),
+            input_shape_overrides=input_shape_overrides,
         )
 
     def make_add(
@@ -1391,8 +1611,8 @@ class ModelBuilder:
         self,
         local: torch.Tensor,
         output: torch.Tensor,
-        stage_shmem: torch.Tensor,
-        sync_shmem: torch.Tensor,
+        stage_shmem: Optional[torch.Tensor] = None,
+        sync_shmem: Optional[torch.Tensor] = None,
         *,
         rank: Optional[int] = None,
         world_size: Optional[int] = None,
@@ -1419,11 +1639,37 @@ class ModelBuilder:
         ``sync_shmem`` before the first launch; serialize rounds with a
         host barrier between ``run()`` calls, as allreduce does.
         world_size=1 is a local copy and does not touch the workspaces.
+
+        Planned mode manages input-sized SHMEM staging and independent
+        generation/read-completion flags through the native protocol.
         """
         rank = self._rank if rank is None else int(rank)
         world_size = self._world_size if world_size is None else int(world_size)
         if local.ndim != 2:
             raise ValueError(f"all_gather local must be 2D, got {tuple(local.shape)}")
+        if self._memory_policy == "planned":
+            stage = self._comm_tensor(
+                stage_shmem, "all_gather_stage", MemoryPool.ShmemRecyclable,
+                shape=local.shape, dtype=local.dtype, device=local.device)
+            sync = self._comm_tensor(
+                sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
+                shape=(collective_flag_words(world_size),), dtype=torch.int32,
+                device=local.device)
+            if output.numel() * output.element_size() > 2**32 - 1:
+                raise ValueError("planned gather output exceeds uint32 offsets")
+            self._claim_comm_workspace(stage, "all_gather stage_shmem")
+            self._claim_comm_workspace(sync, "all_gather sync_shmem")
+            return self._register_op(
+                "planned_all_gather", [[local], [output, stage, sync]],
+                tiling=tiling,
+                tiling_fields={
+                    "TILE_ROWS": TILE_ROWS, "BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N,
+                },
+                tiling_options=tiling_options, configs=configs,
+                extra_params={"rank": rank, "world_size": world_size, "planned_collective": True},
+            )
+        if stage_shmem is None or sync_shmem is None:
+            raise ValueError("external all_gather requires caller-allocated stage and sync workspaces")
         m, n = map(int, local.shape)
         if TILE_ROWS is not None:
             tile_rows = int(TILE_ROWS)
@@ -1494,6 +1740,12 @@ class ModelBuilder:
 
     def _claim_comm_workspace(self, buf: torch.Tensor, what: str) -> None:
         """Reject overlapping views of a collective's symmetric workspace."""
+        if isinstance(buf, TensorRef) and self._memory_policy == "planned":
+            if int(buf.pool_hint) == 3:
+                return  # Source planner deliberately aliases every stage at offset zero.
+            if any(buf is t for node in self._graph._nodes for group in node.io_tensors for t in group):
+                raise ValueError(f"{what} cannot be reused; every collective requires independent sync flags")
+            return  # Claim only on successful registration; failed make_* is retryable.
         start = int(buf.data_ptr())
         end = start + int(buf.numel()) * int(buf.element_size())
         for device, claimed_start, claimed_end in self._comm_workspace_ranges:
@@ -1773,7 +2025,7 @@ class ModelBuilder:
                 # storage, so the no-alias check stays within one space.
                 if getattr(t, "_shape_only", False):
                     return ("shape", t.data_ptr())
-                return ("real", t.untyped_storage().data_ptr())
+                return ("real", storage_key(t))
 
             inputs = {_storage_key(t) for t in tensors[:4]}
             qstore, kstore = _storage_key(query_out), _storage_key(key_out)
@@ -1977,12 +2229,7 @@ class ModelBuilder:
             raise ValueError("counts and active_experts must be contiguous")
         if counts.device.type != "npu" or counts.device != active_experts.device:
             raise ValueError("counts and active_experts must be on the same NPU device")
-        input_start = counts.data_ptr()
-        input_end = input_start + counts.numel() * counts.element_size()
-        output_start = active_experts.data_ptr()
-        output_end = output_start + active_experts.numel() * active_experts.element_size()
-        if counts.numel() and input_start < output_end and output_start < input_end:
-            raise ValueError("counts and active_experts must not overlap")
+        _assert_no_io_overlap("compact_active_experts", [counts], [active_experts])
         return self._register_op(
             "compact_active_experts",
             [[counts], [active_experts]],
@@ -2287,7 +2534,7 @@ class ModelBuilder:
         )
 
     def _ascendc_tiling(
-        self, op: str, inputs, outputs, attrs=None
+        self, op: str, inputs, outputs, attrs=None, *, input_shape_overrides=None
     ):
         """Call the op's ext tiling func once (vendor geometry + fields).
 
@@ -2303,7 +2550,8 @@ class ModelBuilder:
             load_op_tiling_ext, make_ctx)
         _assert_same_npu(op, list(inputs) + list(outputs))
         ext = load_op_tiling_ext(op)
-        ctx = make_ctx(op, list(inputs), list(outputs), attrs=attrs)
+        ctx = make_ctx(op, list(inputs), list(outputs), attrs=attrs,
+                       input_shape_overrides=input_shape_overrides)
         return getattr(ext, f"{op}_tiling")(ctx)[0]
 
     def make_ascendc_abs(
@@ -2394,7 +2642,7 @@ class ModelBuilder:
         self,
         x: torch.Tensor,
         y: torch.Tensor,
-        shmem_buf: torch.Tensor,
+        shmem_buf: Optional[torch.Tensor] = None,
         rank: Optional[int] = None,
         rank_size: Optional[int] = None,
         layer_id: int = 0,
@@ -2403,12 +2651,19 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
         rank_carrier: Optional[torch.Tensor] = None,
+        *, sync_shmem: Optional[torch.Tensor] = None,
     ) -> int:
         """AscendC-route all_gather (all_gather_kernel_impl bitcode
         entry): y = concat of every rank's x along dim 1, token-major
         (y[t, r*n + j] = rank r's x[t, j]).
 
-        shmem_buf is the caller-allocated symmetric staging workspace.
+        In planned mode, stage and flags are separate managed TensorRefs; omitted
+        workspaces are declared automatically. The stage has input byte capacity
+        and flags use 256 int32 words in ShmemPersistent, as in A5 AllReduce.
+        The v3 ready/read-done slots also hold local completion state; their
+        interpretation is incompatible with source/vendor and former v2 flags.
+
+        In external mode, shmem_buf is the caller-allocated symmetric staging workspace.
         The kernel stages x's bytes at the buffer base and keeps its sync
         flags at byte offset 99 MiB (vendor AG_MB_SIZE layout), so the
         buffer must be at least 100 MiB and x itself at most 99 MiB --
@@ -2423,10 +2678,43 @@ class ModelBuilder:
         otherwise it is allocated here for a real NPU call.
         """
         del layer_id
+        planned = self._memory_policy == "planned"
         if rank is None:
             rank = self._rank
         if rank_size is None:
             rank_size = self._world_size
+        if not 0 <= rank < rank_size or (planned and (rank, rank_size) != (self._rank, self._world_size)):
+            raise ValueError("all_gather rank/world_size must match the planned builder")
+        if planned:
+            if x.ndim != 2 or y.ndim != 2 or not all(int(d) > 0 for d in x.shape):
+                raise ValueError("planned AscendC all_gather requires nonempty rank-2 tensors")
+            if tuple(y.shape) != (x.shape[0], x.shape[1] * rank_size) or x.dtype != y.dtype:
+                raise ValueError("all_gather output must match input dtype and token-major concatenation shape")
+            if (not x.is_contiguous() or not y.is_contiguous() or
+                    x.numel() * x.element_size() > 0x7FFFFFFF or y.numel() * y.element_size() > 0xFFFFFFFF):
+                raise ValueError("all_gather requires contiguous tensors within uint32 tiling bounds")
+            stage = self._comm_tensor(shmem_buf, "ascendc_all_gather_stage", MemoryPool.ShmemRecyclable,
+                                      shape=(x.numel() * x.element_size(),), dtype=torch.uint8, device=x.device)
+            flags = self._comm_tensor(sync_shmem, "ascendc_all_gather_flags", MemoryPool.ShmemPersistent,
+                                      shape=(collective_flag_words(rank_size),), dtype=torch.int32, device=x.device)
+            if stage.numel() * stage.element_size() < x.numel() * x.element_size():
+                raise ValueError("all_gather stage is smaller than input bytes")
+            if flags.dtype != torch.int32 or flags.numel() < collective_flag_words(rank_size):
+                raise ValueError("all_gather flags require at least 256 int32 elements")
+            if not stage.is_contiguous() or not flags.is_contiguous():
+                raise ValueError("all_gather workspaces must be contiguous")
+            _assert_same_npu("ascendc_all_gather", [x, y, stage, flags])
+            self._claim_comm_workspace(stage, "all_gather stage")
+            self._claim_comm_workspace(flags, "all_gather flags")
+            carrier = TensorRef(f"all_gather_ranks_{len(self._graph._nodes)}", (rank_size,),
+                                torch.bfloat16, x.device, self._graph.token)
+            return self._register_op(
+                "planned_ascendc_all_gather", [[x, carrier], [y, stage, flags]],
+                wire_op_name="td_planned_ascendc_all_gather", tiling=tiling,
+                tiling_options=tiling_options, configs=configs,
+                extra_params={"rank": int(rank), "rank_size": int(rank_size), "planned_collective": True})
+        if shmem_buf is None or sync_shmem is not None:
+            raise ValueError("external AscendC all_gather requires its legacy combined shmem_buf")
         assert x.ndim == 2 and y.ndim == 2
         assert y.shape[0] == x.shape[0]
         assert y.shape[1] == x.shape[1] * rank_size
@@ -2474,8 +2762,8 @@ class ModelBuilder:
         self,
         x: torch.Tensor,
         y: torch.Tensor,
-        stage_shmem: torch.Tensor,
-        sync_shmem: torch.Tensor,
+        stage_shmem: Optional[torch.Tensor] = None,
+        sync_shmem: Optional[torch.Tensor] = None,
         rank: Optional[int] = None,
         rank_size: Optional[int] = None,
         layer_id: int = 0,
@@ -2484,28 +2772,33 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route all_reduce (allreduce_kernel_impl bitcode entry,
-        A5 oneshot): y = sum of every rank's x, bf16 only (the vendor
-        kernel instantiates allreduce_one<bfloat16_t>).
+        """BF16 sum through the A5 AscendC route, with one tile per rank.
 
-        stage_shmem is the caller-allocated symmetric staging buffer (one
-        full x copy; shape/dtype like x). sync_shmem is the symmetric
-        flag/epoch area ([>= 256] int32 = vendor 2 * kMaxRank *
-        kFlagStride; rank_size is capped at kMaxRank = 8). One tile per
-        chunk (tilecnt = rank_size), tile i reduces its row-split slice.
-        Neither workspace can be reused by another collective in this
-        graph.
+        Planned mode uses the native ready-driven rank-order reduction and
+        balanced element slices, including the remainder. It creates an
+        input-sized ShmemRecyclable stage and 256 int32
+        ShmemPersistent flags when omitted. Stage reuse waits for all remote
+        reads; every collective requires separate flags. External mode keeps
+        the vendor bitcode/tiling, caller stage and >=256-int32 flag ABI.
         """
         del layer_id
         if rank is None:
             rank = self._rank
         if rank_size is None:
             rank_size = self._world_size
+        planned = self._memory_policy == "planned"
+        if planned:
+            stage_shmem = self._comm_tensor(stage_shmem, "all_reduce_stage", MemoryPool.ShmemRecyclable,
+                                            shape=x.shape, dtype=x.dtype, device=x.device)
+            sync_shmem = self._comm_tensor(sync_shmem, "all_reduce_sync", MemoryPool.ShmemPersistent,
+                                           shape=(collective_flag_words(rank_size),), dtype=torch.int32, device=x.device)
+        if stage_shmem is None or sync_shmem is None:
+            raise ValueError("external all_reduce requires caller-allocated stage and sync workspaces")
         assert x.ndim == 2 and y.shape == x.shape
         assert x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16
         assert stage_shmem.shape == x.shape and \
             stage_shmem.dtype == torch.bfloat16
-        assert sync_shmem.dtype == torch.int32 and sync_shmem.numel() >= 256
+        assert sync_shmem.dtype == torch.int32 and sync_shmem.numel() >= (collective_flag_words(rank_size) if planned else 256)
         assert 1 <= rank_size <= 8, (
             "all_reduce rank_size must be in [1, 8]: the sync flag layout "
             "is sized for the vendor kMaxRank=8")
@@ -2519,13 +2812,14 @@ class ModelBuilder:
             "ascendc_all_reduce", [x, y, stage_shmem, sync_shmem])
         self._claim_comm_workspace(stage_shmem, "all_reduce stage_shmem")
         self._claim_comm_workspace(sync_shmem, "all_reduce sync_shmem")
-        attrs = {"rank": int(rank), "rank_size": int(rank_size)}
+        attrs = {"rank": int(rank), "rank_size": int(rank_size), "planned_collective": planned}
         # Make-time ext call for early validation only: the contract has no
         # TILE_ROWS member to pin (the tile axis is the chunk index).
-        self._ascendc_tiling("all_reduce", [x], [y], attrs=attrs)
+        if not planned:
+            self._ascendc_tiling("all_reduce", [x], [y], attrs=attrs)
         return self._register_op(
-            "ascendc_all_reduce", [[x], [y, stage_shmem, sync_shmem]],
-            wire_op_name=op_name, tiling=tiling,
+            "planned_ascendc_all_reduce" if planned else "ascendc_all_reduce", [[x], [y, stage_shmem, sync_shmem]],
+            wire_op_name="td_planned_ascendc_all_reduce" if planned else op_name, tiling=tiling,
             tiling_options=tiling_options, configs=configs,
             extra_params=attrs)
 
@@ -3264,7 +3558,7 @@ class ModelBuilder:
             tiling_options=tiling_options, configs=configs)
 
     def _ascendc_mm2(self, op, wire, a, b, c, **kw):
-        td = self._ascendc_tiling(wire, [a, b], [c])
+        td = self._ascendc_tiling(wire, [a, b], [c], input_shape_overrides=kw.get("input_shape_overrides"))
         assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous()
         return self._register_op(
             op, [[a, b], [c]], wire_op_name=kw.pop("op_name", wire),
@@ -3290,7 +3584,8 @@ class ModelBuilder:
                                            **kw):
         """AscendC MX-FP8 transB matmul (b [N,K] column-major, c bf16)."""
         td = self._ascendc_tiling(
-            "matmulA5_fp8_transB", [a, b, scale_a, scale_b], [c])
+            "matmulA5_fp8_transB", [a, b, scale_a, scale_b], [c],
+            input_shape_overrides=kw.get("input_shape_overrides"))
         assert all(t.is_contiguous() for t in (a, b, scale_a, scale_b, c))
         return self._register_op(
             "ascendc_matmulA5_fp8_transB", [[a, b, scale_a, scale_b], [c]],
@@ -3324,7 +3619,8 @@ class ModelBuilder:
             expert_depend, y, expert))
         attrs = {"expert_tile_count": int(expert_tile_count)}
         td = self._ascendc_tiling("tiled_grouped_matmul_down_w4a8",
-                                  ios[0], ios[1], attrs=attrs)
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
         return self._register_op(
             "ascendc_grouped_matmul_down", [list(ios[0]), list(ios[1])],
             wire_op_name="tiled_grouped_matmul_down_w4a8",
@@ -3345,7 +3641,8 @@ class ModelBuilder:
             expert_depend, gate_up, y, y_scale, y_origin, expert))
         attrs = {"expert_tile_count": int(expert_tile_count)}
         td = self._ascendc_tiling("tiled_grouped_matmul_gateup_swiglu_w4a8",
-                                  ios[0], ios[1], attrs=attrs)
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
         return self._register_op(
             "ascendc_grouped_matmul_gateup_swiglu", [list(ios[0]),
                                                      list(ios[1])],
@@ -5306,7 +5603,51 @@ class ModelBuilder:
     def make_barrier_all_intra_node(self, *args, **kwargs):
         return self._unsupported("barrier_all_intra_node")
 
-    def make_allreduce(self, input, output, stage_shmem, sync_shmem,
+    def make_allreduce(self, input, output, stage_shmem=None, sync_shmem=None,
+                       layer_id: int = 0, block_size: int | None = None) -> int:
+        """BF16 sum with the planned source protocol or external fused windows."""
+        planned = self._memory_policy == "planned"
+        if block_size is None:
+            block_size = 1024 if planned else ALLREDUCE_BLOCK_N
+        if not planned:
+            if stage_shmem is None or sync_shmem is None:
+                raise ValueError("external allreduce requires caller-allocated stage and sync workspaces")
+            return self._make_external_allreduce(input, output, stage_shmem, sync_shmem,
+                                                 layer_id=layer_id, block_size=block_size)
+        del layer_id
+        assert input.shape == output.shape, f"allreduce io shape mismatch: {input.shape} vs {output.shape}"
+        assert input.dtype == output.dtype == torch.bfloat16, (
+            f"allreduce only supports bf16, got input={input.dtype}, output={output.dtype}")
+        assert self._world_size >= 1
+        n = input.numel()
+        if n <= 0:
+            raise ValueError("allreduce requires a nonempty input")
+        if int(block_size) <= 0:
+            raise ValueError("allreduce block_size must be positive")
+        stage_shmem = self._comm_tensor(stage_shmem, "allreduce_stage", MemoryPool.ShmemRecyclable,
+                                       shape=(n,), dtype=input.dtype, device=input.device)
+        sync_shmem = self._comm_tensor(sync_shmem, "allreduce_sync", MemoryPool.ShmemPersistent,
+                                      shape=(collective_flag_words(self._world_size),), dtype=torch.int32,
+                                      device=input.device)
+        assert stage_shmem.dtype == torch.bfloat16, f"stage_shmem must be bf16, got {stage_shmem.dtype}"
+        assert stage_shmem.numel() >= n, f"stage_shmem needs >= {n} elements, got {stage_shmem.numel()}"
+        assert sync_shmem.dtype == torch.int32, f"sync_shmem must be int32, got {sync_shmem.dtype}"
+        flag_words = collective_flag_words(self._world_size)
+        assert sync_shmem.numel() >= flag_words, (
+            f"sync_shmem needs >= {flag_words} words, got {sync_shmem.numel()}")
+        assert input.is_contiguous() and output.is_contiguous() and \
+            stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), \
+            "allreduce requires contiguous input, output, stage_shmem and sync_shmem"
+        _assert_same_npu("allreduce", [input, output, stage_shmem, sync_shmem])
+        self._claim_comm_workspace(stage_shmem, "allreduce stage_shmem")
+        self._claim_comm_workspace(sync_shmem, "allreduce sync_shmem")
+        return self._register_op(
+            "planned_allreduce", [[input, stage_shmem, sync_shmem], [output]],
+            wire_op_name="td_planned_allreduce", tiling_fields={"TILE_N": int(block_size)},
+            extra_params={"rank": self._rank, "world_size": self._world_size, "planned_collective": True},
+        )
+
+    def _make_external_allreduce(self, input, output, stage_shmem, sync_shmem,
                        layer_id: int = 0, block_size: int = ALLREDUCE_BLOCK_N) -> int:
         """Fused one-shot allreduce: each tile pushes, waits, then reduces one window.
 
@@ -5391,12 +5732,50 @@ class ModelBuilder:
         )
 
     # ---------------------------------------------------------- compile / run
+    def fuse_ops(self, op_ids, *, num_cores=24):
+        """Queue source-style static fusion using registration IDs in topological order.
+
+        A planned graph provides the four Persistent scoreboard/CSR buffers.
+        All phases must use the same Cube/Vector engine. num_cores cannot
+        exceed the intended launch width; MIX and overlapping groups are invalid.
+        Graph export and plan_only preparation preserve registration; additional
+        ops/groups invalidate the derived program. Actual preparation freezes it.
+        """
+        if self._memory_policy != "planned":
+            raise ValueError("static fusion requires memory_policy='planned' for its native persistent buffers")
+        if self._prepared_memory is not None or self._runtime_session is not None or self._memory_closed:
+            raise RuntimeError("queue fusion before preparing the graph")
+        ids = tuple(op_ids)
+        if len(ids) < 2 or len(ids) != len(set(ids)) or any(type(i) is not int or not 0 <= i < len(self._op_table) for i in ids):
+            raise ValueError("fusion needs at least two distinct valid registration IDs")
+        if type(num_cores) is not int or not 0 < num_cores <= self._intended_block_dim:
+            raise ValueError("num_cores must fit the intended launch width")
+        groups = getattr(self, "_fusion_groups", [])
+        if any(set(ids) & set(group) for group, _ in groups):
+            raise ValueError("fusion groups must not overlap")
+        if self._inactive_experts_enabled:
+            from .inactive_experts import validate_fusion_groups
+            order = self._registration_ordered_ids()
+            validate_fusion_groups(self, (tuple(order[i] for i in ids),))
+        self._fusion_groups = [*groups, (ids, num_cores)]
+        self._invalidate_execution_program()
+
+    def fuseOps(self, op_ids, *, numCores=24):
+        """Source spelling of fuse_ops."""
+        return self.fuse_ops(op_ids, num_cores=numCores)
+
+    def _apply_static_fusions(self):
+        from .static_fusion import apply_fusions
+        return apply_fusions(self, _OP_KERNEL_TYPE)
+
     def build_opgraph(self) -> bytes:
         from triton_dist.mega_triton_kernel.core.op_graph import (
             build_opgraph_from_graph,
             serialize_opgraph,
         )
-        return serialize_opgraph(build_opgraph_from_graph(self._graph))
+        program = self._execution_program()
+        graph = program._graph.export() if self._memory_policy == "planned" else build_opgraph_from_graph(self._graph)
+        return serialize_opgraph(graph)
 
     def save_opgraph(self, path: str, *, svg: bool = True) -> None:
         """Write the OpGraph blob, and next to it an SVG of the same thing.
@@ -5410,7 +5789,8 @@ class ModelBuilder:
             build_opgraph_from_graph,
             save_opgraph_to_file,
         )
-        opgraph = build_opgraph_from_graph(self._graph)
+        program = self._execution_program()
+        opgraph = program._graph.export() if self._memory_policy == "planned" else build_opgraph_from_graph(self._graph)
         save_opgraph_to_file(opgraph, path)
         if svg:
             from ..dev_tools.graph_svg import (
@@ -5432,7 +5812,9 @@ class ModelBuilder:
         dependencies. Large edge counts warn without dropping dependencies.
         """
         from triton_dist.mega_triton_kernel.core.tile_graph import TileGraph, TileNode
-
+        program = self._execution_program()
+        if program is not self:
+            return program._tilegraph()
         nodes = []
         node_id: Dict[Tuple[int, int], int] = {}
         for op_id in sorted(self._tiling):
@@ -5440,30 +5822,74 @@ class ModelBuilder:
                 node_id[(op_id, tile_id)] = len(nodes)
                 nodes.append(TileNode(id=len(nodes), op_id=op_id, tile_id=tile_id,
                                       output_index=0))
-        graph = TileGraph(nodes=nodes, edges=self._tile_edges(node_id))
+        if self._memory_policy == "planned":
+            from .tile_optimizer import PlannedTileGraph
+            bindings = []
+            edges = self._tile_edges(node_id, coarse_bindings=bindings)
+            graph = PlannedTileGraph(nodes=nodes, edges=edges, coarse_bindings=tuple(bindings))
+        else:
+            graph = TileGraph(nodes=nodes, edges=self._tile_edges(node_id))
         if self._inactive_experts_enabled:
             from .inactive_experts import build_inactive_tilegraph
             graph = build_inactive_tilegraph(self, graph)
+        if getattr(self, "_optimize_tile_graph", self._memory_policy == "planned"):
+            from .tile_optimizer import PlannedTileGraph, optimize_tile_graph, ordered_coarse_bindings
+            from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
+            logical = (self._graph.export() if isinstance(self._graph, LogicalGraph)
+                       else build_opgraph_from_graph(self._graph))
+            if not isinstance(graph, PlannedTileGraph):
+                # External builders can opt in to tile optimization as well.
+                from collections import Counter
+                counts = Counter((nodes[e.src].op_id, nodes[e.dst].op_id)
+                                 for e in {(e.src, e.dst): e for e in graph.edges}.values())
+                full = {pair for pair, count in counts.items()
+                        if count == self._tiling[pair[0]].tilecnt * self._tiling[pair[1]].tilecnt}
+                graph = PlannedTileGraph(graph.nodes, graph.edges, ordered_coarse_bindings(logical, full))
+            # The compact-active callback consumes init fanout and advances
+            # matching lanes itself. Preserve that interface during reduction.
+            if self._inactive_experts_enabled:
+                from .inactive_experts import execution_groups
+                protected = {op for producer, up, down in execution_groups(self)
+                             for op in (producer, *range(up, down + 1))}
+            else:
+                protected = set()
+            graph = optimize_tile_graph(logical, graph, protected_ops=protected)
         return graph
 
     def register_inactive_expert_group(self, producer, up, down):
-        """Declare init-routing -> native expert-lane chain for skip callback."""
+        """Declare init-routing -> expert chain using stable registration IDs."""
         self._require_mutable_runtime()
+        if (getattr(self, "_compiled_intended_block_dim", None) is not None or
+                self._prepared_memory is not None or self._runtime_session is not None or self._memory_closed):
+            raise RuntimeError("register inactive expert groups before compile()/prepare()")
         self._inactive_expert_groups.append((int(producer), int(up), int(down)))
+        self._invalidate_execution_program()
 
     def configure_inactive_expert_dispatch(self, enabled=True):
-        """Select the callback graph before compilation and storage planning."""
+        """Select the final callback graph; returned groups keep registration IDs."""
         self._require_mutable_runtime()
-        if getattr(self, "_compiled_intended_block_dim", None) is not None:
+        if (getattr(self, "_compiled_intended_block_dim", None) is not None or
+                self._prepared_memory is not None or self._runtime_session is not None or self._memory_closed):
             raise RuntimeError("configure inactive expert dispatch before compile()")
-        self._inactive_experts_enabled = bool(enabled)
-        if enabled:
+        previous = (self._inactive_experts_enabled, self._execution_cache, self._memory_report, self._plan_entry)
+        try:
+            self._inactive_experts_enabled = bool(enabled)
+            self._invalidate_execution_program()
+            if not enabled:
+                return {}
             from .inactive_experts import callback_metadata
-            return callback_metadata(self)
-        return {}
+            metadata = callback_metadata(self._execution_program())
+            return dict(metadata, inactive_expert_groups=tuple(self._inactive_expert_groups))
+        except BaseException:
+            (self._inactive_experts_enabled, self._execution_cache,
+             self._memory_report, self._plan_entry) = previous
+            raise
 
     # Warn once per op pair when actual edges exceed this count; keep all edges.
     TILE_EDGE_WARNING_THRESHOLD = 40_000_000
+    # Source TileGraphBuildOptions::max_full_edges: precise construction falls
+    # back to connectFull after this many edges for one shared tensor.
+    TILE_PRECISE_EDGE_LIMIT = 1_000_000
 
     def _tile_footprint(self, op_id, tile_id, tensor, *, role, index):
         """Which slice of ``tensor`` this op's tile touches, or None if unknown.
@@ -5479,6 +5905,11 @@ class ModelBuilder:
         fn = getattr(tiling_spec, "tile_footprint", None)
         if fn is None or resolved is None:
             return None
+        if role == "input":
+            task = getattr(self, "_op_table", {}).get(op_id)
+            shapes = getattr(task, "extra_params", {}).get("opgraph_input_shapes", ())
+            descriptor = self._graph._descriptor_tensor(tensor) if shapes and self._memory_policy == "planned" else None
+            tensor = input_view(tensor, index, shapes, descriptor)
         try:
             return fn(resolved, tile_id, tensor, role=role, index=index)
         except TypeError:
@@ -5486,8 +5917,72 @@ class ModelBuilder:
             # every tensor, so they take no role/index.
             return fn(resolved, tile_id, tensor)
 
-    def _tile_edges(self, node_id):
+    def _tile_edges(self, node_id, *, coarse_bindings=None):
         from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge
+
+        if self._memory_policy == "planned":
+            self._tile_edge_skipped = []
+            node_ids = {id(n): i for i, n in enumerate(self._graph._nodes)}
+            edges = {}
+            # Source buildOpEdges emits one pair per (producer, consumer) that
+            # shares any tensor. buildTileGraphEdges binds such a pair only
+            # when the unioned tile edges cover the full srcCount*dstCount
+            # product (precise) or after connectFull made them full
+            # (conservative fallback).
+            data_pairs = {}
+            fallback_pairs = set()
+            for dst in self._registration_ordered_ids():
+                node = self._graph._nodes[dst]
+                workspace_inputs, _ = self._graph._roles(*node.io_tensors, node.io_policy)
+                full_deps = {node_ids[id(n)] for n in node.order_deps}
+                for index, (producer_node, output_index) in node.input_producers.items():
+                    src = node_ids[id(producer_node)]
+                    if output_index < 0:
+                        full_deps.add(src)
+                        continue
+                    _, workspace_outputs = self._graph._roles(*producer_node.io_tensors, producer_node.io_policy)
+                    semantic = index not in workspace_inputs and output_index not in workspace_outputs
+                    if (src, dst) in fallback_pairs:
+                        continue
+                    pair_edges = self._pair_edges(
+                            node_id, src, output_index, dst, index, node.io_tensors[0][index],
+                            EdgeOrigin, TileEdge, source_tensor=producer_node.io_tensors[1][output_index])
+                    if semantic and any(edge.origin == EdgeOrigin.Conservative for edge in pair_edges):
+                        fallback_pairs.add((src, dst))
+                    for edge in pair_edges:
+                        key = (edge.src, edge.dst)
+                        if semantic:
+                            data_pairs.setdefault((src, dst), set()).add(key)
+                        edges[key] = edge
+                # Write-after-read and scratch writes require the complete
+                # earlier access to finish, regardless of output footprints.
+                for src in full_deps:
+                    if self._tiling[src].tilecnt * self._tiling[dst].tilecnt > self.TILE_EDGE_WARNING_THRESHOLD:
+                        _LOGGER.warning("tile dependency edge count exceeds %s: op %s -> op %s; "
+                                        "continuing without dropping dependencies",
+                                        self.TILE_EDGE_WARNING_THRESHOLD, src, dst)
+                    for source_tile in range(self._tiling[src].tilecnt):
+                        for target_tile in range(self._tiling[dst].tilecnt):
+                            edge = TileEdge(src=node_id[(src, source_tile)], dst=node_id[(dst, target_tile)],
+                                            origin=EdgeOrigin.Conservative)
+                            edges[(edge.src, edge.dst)] = edge
+            if coarse_bindings is not None:
+                from .tile_optimizer import ordered_coarse_bindings
+                # Same full-product test as source buildTileGraphEdges, after
+                # unioning shared output/input ports and before tile rewrites.
+                # A precise-but-partial intersection keeps its partial edges
+                # and is NOT bound: the planner would otherwise treat the whole
+                # op pair as ordered while the schedule only orders some tiles,
+                # letting a reused address be overwritten early.
+                full = {pair for pair, es in data_pairs.items()
+                        if len(es) == self._tiling[pair[0]].tilecnt * self._tiling[pair[1]].tilecnt}
+                logical = self._graph.export()
+                if getattr(self, "_is_execution_program", False):
+                    # Dispatch IDs only rename the already-constructed graph.
+                    # Preserve source coarse-pair priority before that rename.
+                    logical.ops = [logical.ops[i] for i in self._registration_ordered_ids()]
+                coarse_bindings.extend(ordered_coarse_bindings(logical, full))
+            return list(edges.values())
 
         producer: Dict[int, Tuple[int, int]] = {}     # tensor key -> (op_id, out index)
         edges = []
@@ -5502,7 +5997,8 @@ class ModelBuilder:
             # consumer tile pair once, even when they share multiple tensors.
             dependencies = {}
             for in_idx, tensor in enumerate(inputs):
-                src = producer.get(_tensor_key(tensor))
+                key = _tensor_key(tensor)
+                src = producer.get(key)
                 if src is None:
                     continue
                 src_op, out_idx = src
@@ -5513,7 +6009,8 @@ class ModelBuilder:
                     dependencies.setdefault((edge.src, edge.dst), edge)
             edges.extend(dependencies.values())
             for out_idx, tensor in enumerate(outputs):
-                producer[_tensor_key(tensor)] = (op_id, out_idx)
+                key = _tensor_key(tensor)
+                producer[key] = (op_id, out_idx)
         return edges
 
     def _pair_edges(self, node_id, src_op, out_idx, dst_op, in_idx, tensor,
@@ -5523,16 +6020,61 @@ class ModelBuilder:
         dst_tiles = self._tiling[dst_op].tilecnt if dst_op in self._tiling else 0
         if not src_tiles or not dst_tiles:
             return []
+        task = getattr(self, "_op_table", {}).get(dst_op)
+        shapes = getattr(task, "extra_params", {}).get("opgraph_input_shapes", ())
+        descriptor = (self._graph._descriptor_tensor(tensor) if shapes and self._memory_policy == "planned" else None)
+        tensor = input_view(tensor, in_idx, shapes, descriptor)
         shape = tuple(int(s) for s in tensor.shape)
-        # A reshape can share the full buffer while changing its coordinates.
-        # Do not decode the consumer's view as the producer's registered layout.
-        # Until footprints can be compared in byte coordinates, order all source
-        # tiles for such aliases rather than silently dropping required edges.
         same_view = source_tensor is None or _same_tensor_view(source_tensor, tensor)
-        writes = ([self._tile_footprint(src_op, t, tensor, role="output", index=out_idx)
-                   for t in range(src_tiles)] if same_view else [None] * src_tiles)
+        planned = self._memory_policy == "planned"
+        # Source compares reshaped RowMajor tensors in physical coordinates.
+        # Other storage/dtype/layout aliases retain the conservative fallback.
+        logical_reshape = (isinstance(tensor, InputShapeView) and source_tensor is not None and
+                           source_tensor.dtype == tensor.dtype and
+                           storage_offset(source_tensor) == storage_offset(tensor) and
+                           tuple(source_tensor.shape) != tuple(tensor.shape))
+        reshape = (logical_reshape or (planned and not same_view and source_tensor is not None and
+                   source_tensor.dtype == tensor.dtype and source_tensor.numel() == tensor.numel() and
+                   storage_offset(source_tensor) == storage_offset(tensor) and
+                   source_tensor.is_contiguous() and tensor.is_contiguous()))
+        source_view = source_tensor if reshape else tensor
+        writes = ([self._tile_footprint(src_op, t, source_view, role="output", index=out_idx)
+                   for t in range(src_tiles)] if same_view or reshape else [None] * src_tiles)
         reads = [self._tile_footprint(dst_op, t, tensor, role="input", index=in_idx)
                  for t in range(dst_tiles)]
+
+        def connect_full():
+            # Source connectFull: an unknown footprint orders the entire op
+            # pair. Retain upstream's warning-only policy for large edge sets.
+            if src_tiles * dst_tiles > self.TILE_EDGE_WARNING_THRESHOLD:
+                _LOGGER.warning(
+                    "tile dependency edge count exceeds %s: op %s -> op %s; "
+                    "continuing without dropping dependencies",
+                    self.TILE_EDGE_WARNING_THRESHOLD, src_op, dst_op)
+            return [TileEdge(src=node_id[(src_op, src)], dst=node_id[(dst_op, dst)],
+                             origin=EdgeOrigin.Conservative)
+                    for src in range(src_tiles) for dst in range(dst_tiles)]
+
+        limit = getattr(self, "TILE_PRECISE_EDGE_LIMIT", 1_000_000) if planned or logical_reshape else None
+        if (planned or logical_reshape) and any(x is None for x in writes + reads):
+            return connect_full()
+        if reshape:
+            from .tile_optimizer import row_major_runs, runs_overlap
+            producer_runs = [row_major_runs(tuple(source_tensor.shape), fp) for fp in writes]
+            consumer_runs = [row_major_runs(shape, fp) for fp in reads]
+            if any(runs is None for runs in producer_runs + consumer_runs):
+                return connect_full()
+            edges = []
+            for dst, read in enumerate(consumer_runs):
+                for src, write in enumerate(producer_runs):
+                    if runs_overlap(write, read):
+                        edges.append(TileEdge(node_id[src_op, src], node_id[dst_op, dst], EdgeOrigin.Exact))
+                        if len(edges) > limit:
+                            return connect_full()
+            return edges
+        if planned and any(len(fp.start_indices) != len(shape) or len(fp.sizes) != len(shape)
+                           for fp in writes + reads):
+            return connect_full()
 
         # Always scan compatible row windows, regardless of candidate-pair count.
         # Other layouts retain nested-loop footprint checks below. Both paths count
@@ -5574,6 +6116,8 @@ class ModelBuilder:
                             src=node_id[(src_op, src_tile)],
                             dst=node_id[(dst_op, dst_tile)],
                             origin=EdgeOrigin.Exact))
+                        if planned and len(edges) > limit:
+                            return connect_full()
                     source_index += 1
             return edges
 
@@ -5594,6 +6138,8 @@ class ModelBuilder:
                                           dst=node_id[(dst_op, dst_tile)],
                                           origin=(EdgeOrigin.Conservative if unknown
                                                   else EdgeOrigin.Exact)))
+                    if planned and len(edges) > limit:
+                        return connect_full()
         return edges
 
     def _op_labels(self) -> Dict[int, str]:
@@ -5603,6 +6149,9 @@ class ModelBuilder:
         come from the builder; without them a band of squares says how many
         tiles there are but not why.
         """
+        program = self._execution_program()
+        if program is not self:
+            return program._op_labels()
         labels: Dict[int, str] = {}
         for op_id, task in self._op_table.items():
             resolved = self._tiling.get(op_id)
@@ -5637,18 +6186,42 @@ class ModelBuilder:
             write_svg(svg_path_for(path),
                       render_tilegraph_svg(tilegraph, op_labels=self._op_labels(),
                                            title=f"TileGraph  {path}",
-                                           unmodelled=self._tile_edge_skipped))
+                                           unmodelled=self._execution_program()._tile_edge_skipped))
 
     def _registration_ordered_ids(self) -> List[int]:
         """Op ids in registration order (compaction removed: ids never relabel)."""
         return sorted(self._tiling)
 
+    def _needs_cube_event_isolation(self) -> bool:
+        """Keep Triton and AscendC CUBE pipelines off shared event counters."""
+        triton_cube = ascendc_cube = False
+        aliases = {"Matmul", "matmulA5", "mlp_fc1", "mlp_fc2", "qkv_proj", "o_proj"}
+        pending = list(self._op_table.values())
+        while pending:
+            task = pending.pop()
+            fusion = getattr(task, "fusion", None)
+            if fusion is not None:
+                pending.extend(fusion.tasks)
+                continue
+            kind = task.op_type
+            if kind in aliases:
+                triton_cube = True
+            elif _OP_KERNEL_TYPE.get(kind, _BLADE_KERNEL_TYPE["aiv"]) in (
+                    _BLADE_KERNEL_TYPE["aic"], _BLADE_KERNEL_TYPE["mix"]):
+                if kind.startswith("ascendc_"):
+                    ascendc_cube = True
+                else:
+                    triton_cube = True
+        return triton_cube and ascendc_cube
+
     def export_ops(self, manifest, *, options=None):
         """
         Resolve op_tables, and write a CMake export manifest for them"""
         from .exports import write_manifest
+        program = self._execution_program()
         self._finalize_plan()
-        return write_manifest(self._op_table, manifest, options=options)
+        return write_manifest({i: task for i, task in program._op_table.items()
+                               if getattr(task, "fusion", None) is None}, manifest, options=options)
 
     def compile(self, *, export_dir=None) -> str:
         """Generate + compile ONE megakernel; returns the generated source.
@@ -5657,17 +6230,33 @@ class ModelBuilder:
         do ``src = builder.compile()`` and assert on the dispatch table.
         """
         self._require_mutable_runtime()
+        if self._memory_closed or self._prepared_memory is not None:
+            raise RuntimeError("compile before preparing the graph")
+        program = self._execution_program()
         self._finalize_plan()
         export_dir = export_dir or os.environ.get("TRITON_ASCEND_EXPORT_DIR")
         exported_calls = {}
         if export_dir:
             from .exports import load_exported_calls
-            exported_calls = load_exported_calls(self._op_table, export_dir)
+            exported_calls = load_exported_calls({i: task for i, task in program._op_table.items()
+                                                  if getattr(task, "fusion", None) is None}, export_dir)
 
-        self._dsl_src = self._code_generator.generate_code(self._op_table, exported_calls=exported_calls)
         self._compiled_aicore_profile = aicore_profile_enabled()
-        compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
+        isolate_cube_events = program._needs_cube_event_isolation()
+        compile_options = {'disable_auto_inject_block_sync': True,
+                           'sync_solver': not isolate_cube_events,
+                           'inject_barrier_all': isolate_cube_events, 'debug': True}
         target = mega_target()
+        fusion_entries, bitcodes, fusion_report = compile_fusion_groups(
+            program._op_table, registry, target, compile_options)
+        compile_options = inline_fusion_options(program._op_table, registry, fusion_entries, compile_options)
+        if bitcodes:
+            compile_options["mega_fusion_bitcodes"] = bitcodes
+        if getattr(program, "_is_execution_program", False):
+            program.refresh_dispatch_types(fusion_entries, exported_calls)
+        self._dsl_src = self._code_generator.generate_code(
+            program._op_table, fusion_entries,
+            exported_calls=exported_calls)
         if exported_calls:
             from triton_dist.tools.ascend_exports import link_options
             compile_options = link_options(
@@ -5708,9 +6297,10 @@ class ModelBuilder:
             op_id: _BLADE_KERNEL_TYPE[call.function.mode]
             for op_id, call in exported_calls.items()
         }
-        self._compiled_tiling = self._tiling_signature()
+        self._compiled_tiling = program._tiling_signature()
+        self._compiled_dispatch = program._dispatch_signature()
         self._compiled_intended_block_dim = self._intended_block_dim
-        self._compilation_report = dict(whole_graph=dict(
+        self._compilation_report = dict(fusion=fusion_report, whole_graph=dict(
             cache_hit=dispatch_cache_hit or not observation["compiled"],
             dispatch_cache_hit=dispatch_cache_hit, object_file=o_path))
         return self._dsl_src
@@ -5736,9 +6326,10 @@ class ModelBuilder:
             # Computes already arrive via ``kernels import *``; bind them again
             # from the registry so a compute registered outside that package
             # still resolves.
-            for task in self._op_table.values():
-                compute = registry.get_compute(task.op_type)
-                setattr(module, compute.__name__, compute)
+            for task in self._execution_program()._op_table.values():
+                for child in (task.fusion.tasks if getattr(task, "fusion", None) else (task,)):
+                    compute = registry.get_compute(child.op_type)
+                    setattr(module, compute.__name__, compute)
 
             yield module
         finally:
@@ -5756,24 +6347,34 @@ class ModelBuilder:
                     pass
 
     def compilation_report(self):
-        """Report whether prefill/decode reused the compiled dispatch artifact."""
-        if not hasattr(self, "_compilation_report"):
-            raise RuntimeError("compile the builder before requesting a compilation report")
-        return self._compilation_report
+        """Report whole-graph and independent native fusion cache results."""
+        import copy
+        if getattr(self, "_compilation_report", None) is None:
+            raise RuntimeError("call compile() before compilation_report()")
+        return copy.deepcopy(self._compilation_report)
 
     def _tiling_signature(self) -> Dict[int, tuple]:
-        """Compile signature: only values embedded in generated source."""
+        """Compile signature: embedded values and the per-input shape contract."""
+        program = self._execution_program()
+        if program is not self:
+            return program._tiling_signature()
         signature = {}
         for op_id, r in self._tiling.items():
             spec = self._tiling_specs[op_id]
             signature[op_id] = (
                 spec.key,
                 tuple(sorted(r.inner_block.items())),
+                self._op_table[op_id].fusion.codegen() if getattr(self._op_table[op_id], "fusion", None) else None,
+                self._op_table[op_id].extra_params.get("opgraph_input_shapes", ()),
             )
         return signature
 
+
     def _dispatch_signature(self) -> Dict[int, tuple]:
         """Runtime dispatch identity, intentionally separate from compilation."""
+        program = self._execution_program()
+        if program is not self:
+            return program._dispatch_signature()
         return {
             op_id: (
                 tuple(sorted(r.tile_geometry.items())),
@@ -5785,10 +6386,11 @@ class ModelBuilder:
         }
 
     def _check_compiled_tiling_is_current(self) -> None:
-        """Reject a binary whose InnerBlock or cache maintenance policy changed."""
+        """Reject a binary whose InnerBlock changed."""
+        program = self._execution_program()
         if self._compiled_tiling is None:
             raise RuntimeError("call compile() before run()")
-        current = self._tiling_signature()
+        current = program._tiling_signature()
         if self._compiled_tiling != current:
             stale = sorted(
                 op_id
@@ -5809,6 +6411,9 @@ class ModelBuilder:
         """
         if not self._tiling:
             raise RuntimeError("cannot launch without resolved tiling")
+        program = self._execution_program()
+        if program is not self:
+            return program._pack_tiling_data()
         op_ids = sorted(self._tiling)
         expected_ids = sorted(self._op_table)
         if expected_ids != list(range(len(expected_ids))) or op_ids != expected_ids:
@@ -5819,6 +6424,9 @@ class ModelBuilder:
 
     def _session_structure(self):
         """Check frozen graph/dispatch metadata without rebuilding tile edges."""
+        program = self._execution_program()
+        if program is not self:
+            return program._session_structure()
         nodes = tuple((id(node), node.op_type,
                        tuple(tuple(id(t) for t in group) for group in node.io_tensors),
                        tuple(sorted((index, id(src), output) for index, (src, output)
@@ -5832,8 +6440,9 @@ class ModelBuilder:
                 tuple(sorted(self._dispatch_signature().items())),
                 tuple((i, id(spec)) for i, spec in sorted(self._tiling_specs.items())),
                 tuple(self._pack_tiling_data()), self._inactive_experts_enabled,
-                tuple(self._inactive_expert_groups))
-
+                tuple(self._inactive_expert_groups),
+                getattr(self, "_enable_static_fusion", False),
+                getattr(self, "_optimize_tile_graph", self._memory_policy == "planned"))
     def _session_owners(self):
         """Return objects whose storage must outlive the native Session."""
         return tuple(
@@ -5842,7 +6451,8 @@ class ModelBuilder:
     def _prepare_runtime(self, callback_path, block_dim, aicpu_block_dim, device_id,
                          num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
         """Validate the graph and prepare its address-bound native Session."""
-        self._check_compiled_tiling_is_current()
+        program = self._execution_program()
+        program._check_compiled_tiling_is_current()
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
         callback = resolve_callback(callback_path)
@@ -5854,7 +6464,7 @@ class ModelBuilder:
             if callback.context != 2:
                 raise ValueError("compiled skip graph requires the skip-inactive callback context")
             from .inactive_experts import callback_metadata
-            metadata = callback_metadata(self)
+            metadata = callback_metadata(program)
             if (num_experts, skip_steps, moe_experts_per_tile) != tuple(
                     metadata[key] for key in ("num_experts", "skip_steps", "moe_experts_per_tile")):
                 raise ValueError("launch expert metadata differs from the compiled callback graph")
@@ -5868,27 +6478,32 @@ class ModelBuilder:
             block_dim = intended
         elif int(block_dim) != intended:
             raise ValueError(f"block_dim={block_dim} differs from compiled intended_block_dim={intended}")
-        tensor_metadata = self._runtime_tensor_metadata(device_id)
+        if self._memory_policy == "planned":
+            if self._prepared_memory is None:
+                self.prepare(device_id=device_id)
+            if getattr(self, "_shmem_heap", None) is not None:
+                self._shmem_heap._validate()
+            program._graph.validate_unchanged()
+            if program._session_structure() != self._prepared_structure or device_id != self._prepared_memory.device_id:
+                raise RuntimeError("prepared graph/tiling/device changed; rebuild the builder")
+        tensor_metadata = program._runtime_tensor_metadata(device_id)
         object_path = self._megakernel_o_path
         # The native session owns the loaded device copy. Keep its validated
         # artifact identity and wire context stable across replay and templates.
         files = (os.path.realpath(object_path), callback.identity, callback.context)
-        op_kernel_types = [self._compiled_op_kernel_types.get(i, _OP_KERNEL_TYPE.get(task.op_type, self._blade_kernel_type))
-                           for i, task in sorted(self._op_table.items())]
-        # Dense dispatch IDs are assigned at compile time; treat them as part
-        # of the launch plan instead of optional graph attrs.
-        dispatch_types = [task.dispatch_type
-                          for _, task in sorted(self._op_table.items())]
-        runtime_signature = (self._session_structure(), device_id, block_dim, aicpu_block_dim,
-                             self._blade_kernel_type, tuple(op_kernel_types), tuple(dispatch_types),
-                             files, tuple(tensor_metadata),
+        op_kernel_types = [self._compiled_op_kernel_types.get(i, (task.fusion.schedule.kernel_type if getattr(task, "fusion", None)
+                            else _OP_KERNEL_TYPE.get(task.op_type, self._blade_kernel_type)))
+                           for i, task in sorted(program._op_table.items())]
+        dispatch_types = [task.dispatch_type for _, task in sorted(program._op_table.items())]
+        runtime_signature = (program._session_structure(), device_id, block_dim, aicpu_block_dim,
+                             self._blade_kernel_type, tuple(op_kernel_types), tuple(dispatch_types), files, tuple(tensor_metadata),
                              num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
         if self._runtime_session is not None and runtime_signature != self._runtime_signature:
             raise RuntimeError("prepared session graph/device/kernel/callback changed; rebuild the builder")
         if self._runtime_session is None:
-            dep_gap = self.tile_dependency_gap()
+            dep_gap = program.tile_dependency_gap()
             if dep_gap:
-                if os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
+                if self._memory_policy == "planned" or os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
                     raise RuntimeError(dep_gap)
                 _LOGGER.warning("%s", dep_gap)
             if self._dump_dir is None:
@@ -5904,7 +6519,8 @@ class ModelBuilder:
                 from ..dev_tools.graph_svg import svg_path_for
                 print(f"[DEBUG] opgraph .svg: {svg_path_for(graph_path)}")
                 print(f"[DEBUG] tilegraph .svg: {svg_path_for(tile_path)}")
-            owners = self._session_owners()
+            memory = self._prepared_memory
+            owners = memory.owners if memory is not None else self._session_owners()
             skip_ops = ()
             if inactive_expert_groups:
                 from .inactive_experts import skip_pre_dispatch_ops
@@ -5916,8 +6532,10 @@ class ModelBuilder:
             plan_cache_key = None
             if self._graph_plan_cache is not None:
                 from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
+                graph = (program._graph.export() if isinstance(program._graph, LogicalGraph)
+                         else build_opgraph_from_graph(program._graph))
                 plan_cache_key = (launch_plan_identity(
-                    build_opgraph_from_graph(self._graph), self._tilegraph(), self._pack_tiling_data()), launch_key)
+                    graph, self._tilegraph(), self._pack_tiling_data()), launch_key)
                 cached_plan = self._graph_plan_cache.get(plan_cache_key)
             try:
                 self._runtime_session = MegaKernelDriver().launcher_cls().build(
@@ -5925,7 +6543,7 @@ class ModelBuilder:
                     object_path=object_path, graph_path=graph_path, tilegraph_path=tile_path,
                     callback_path=callback, tiling_data=self._pack_tiling_data(),
                     kernel_type=self._blade_kernel_type, op_kernel_types=op_kernel_types,
-                    dispatch_types=dispatch_types, owners=owners,
+                    dispatch_types=dispatch_types, owners=owners, memory_manager=None if memory is None else memory.native,
                     num_experts=num_experts, skip_steps=skip_steps,
                     moe_experts_per_tile=moe_experts_per_tile,
                     inactive_expert_groups=inactive_expert_groups, skip_pre_dispatch_ops=skip_ops,
@@ -5953,6 +6571,29 @@ class ModelBuilder:
         Only externally bound tensors need this map for Session rebinding.
         """
         from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
+
+        if self._memory_policy == "planned":
+            graph = self._execution_program()._graph
+            opgraph = graph.export()
+            external = {t.id: int(t.desc.external_addr) for t in opgraph.tensors
+                        if t.desc.pool_hint == MemoryPool.External}
+            result = {"objects": {}, "storage": {}, "addresses": external, "layouts": {},
+                      "used_storage": set()}
+            # Keep capture-time identities across A -> B -> A pool switches;
+            # rebind_external updates every SSA/dtype/offset alias atomically.
+            for tensor in (*graph._views.values(), *graph.tensors):
+                if isinstance(tensor, TensorRef) or graph.is_released(tensor):
+                    continue
+                storage = (int(tensor.data_ptr()), int(tensor.nbytes))
+                result["used_storage"].add(storage)
+                tensor_id = graph.tensor_id(tensor)
+                if tensor_id not in external:
+                    continue
+                result["objects"][id(tensor)] = tensor_id
+                result["storage"][storage] = tensor_id
+                result["layouts"][id(tensor)] = (
+                    tuple(tensor.shape), tensor.dtype, tensor.device, tuple(tensor.stride()))
+            return result
 
         opgraph = build_opgraph_from_graph(self._graph)
         external = {int(t.id): int(t.desc.external_addr)
@@ -6030,12 +6671,20 @@ class ModelBuilder:
             changed = {tid: address for tid, address in updates.items() if bound.get(tid) != address}
             if changed:
                 try:
-                    self._runtime_session.update_external_addrs(
-                        changed, {tid: owners[tid] for tid in changed})
+                    if self._memory_policy == "planned":
+                        self.rebind_external({tid: owners[tid] for tid in changed})
+                    else:
+                        self._runtime_session.update_external_addrs(
+                            changed, {tid: owners[tid] for tid in changed})
                 except Exception:
                     self._session_quarantined = bool(self._runtime_session.quarantined)
                     raise
-                bound.update(changed)
+                if self._memory_policy == "planned":
+                    bound = {t.id: int(t.desc.external_addr)
+                             for t in self._execution_program()._graph.export().tensors
+                             if t.desc.pool_hint == MemoryPool.External}
+                else:
+                    bound.update(changed)
                 self._runtime_bound_addrs = bound
 
     def _check_prepared_launch(self, callback_path, block_dim, aicpu_block_dim, device_id,
@@ -6063,7 +6712,7 @@ class ModelBuilder:
         Input work must precede this call on that stream (or be joined by an
         event). Native Session::run retains input-ready/completion events.
         """
-        if self._session_closed:
+        if self._session_closed or self._memory_closed:
             raise RuntimeError("builder is closed")
         if self._session_quarantined:
             raise RuntimeError("session completion unknown; storage retained, restart this process")
@@ -6088,7 +6737,7 @@ class ModelBuilder:
         and the native stream handoff; calling the generic ``run`` method here
         needlessly re-enters its preparation dispatch.
         """
-        if self._session_closed:
+        if self._session_closed or self._memory_closed:
             raise RuntimeError("builder is closed")
         if self._session_quarantined:
             raise RuntimeError("session completion unknown; storage retained, restart this process")
@@ -6104,10 +6753,15 @@ class ModelBuilder:
         run_profiled_session(self._runtime_session, int(stream.npu_stream))
 
     def _runtime_tensor_metadata(self, device_id):
+        program = self._execution_program()
+        if program is not self:
+            return program._runtime_tensor_metadata(device_id)
         result = []
         for node in self._graph._nodes:
             for group in node.io_tensors:
                 for tensor in group:
+                    if isinstance(tensor, TensorRef) or (self._memory_policy == "planned" and self._graph.is_released(tensor)):
+                        continue
                     address = int(tensor.data_ptr())
                     declared = self._declared.get(id(tensor))
                     if declared is not None and declared[2] and declared[2] != address:
@@ -6116,6 +6770,74 @@ class ModelBuilder:
                         raise ValueError("run tensors must belong to device_id")
                     result.append((id(tensor), address, str(tensor.dtype), tuple(tensor.shape), tuple(tensor.stride())))
         return result
+
+    def rebind_external(self, bindings):
+        """Replace same-spec External tensors by tensor object, descriptor ID or name.
+
+        All views/SSA values of a replaced storage follow the new storage at
+        their original byte offsets. Waits for prior work, then updates native
+        IO and address-bearing callback data. Shape/config changes need another
+        graph. Stable-address replay needs no call to this method.
+        """
+        if self._memory_closed or self._prepared_memory is None:
+            raise RuntimeError("prepare the planned builder before rebinding External tensors")
+        self._check_compiled_tiling_is_current()
+        if self._session_structure() != self._prepared_structure:
+            raise RuntimeError("prepared graph/tiling changed; rebuild the builder")
+        if getattr(self, "_shmem_heap", None) is not None:
+            self._shmem_heap._validate()
+        program = self._execution_program()
+        replacements = {}
+        exported = program._graph.export()
+        for key, tensor in bindings.items():
+            tid = self._memory_tensor_key(key)
+            if isinstance(tid, str):
+                tid = next((t.id for t in exported.tensors if t.name == tid), -1)
+            if type(tid) is not int or not 0 <= tid < len(exported.tensors):
+                raise ValueError("unknown External tensor ID/name")
+            if tid in replacements:
+                raise ValueError("duplicate External replacement")
+            replacements[tid] = tensor
+        if not replacements:
+            return
+        staged = ExternalRebind(program._graph, replacements, self._prepared_memory.device_id)
+        source = staged if program is self else ExternalRebind(self._graph, replacements, self._prepared_memory.device_id)
+        declared = {id(source.mapping[key]): (name, pool,
+                    int(source.mapping[key].data_ptr()) if address and
+                    source.mapping[key] is not self._graph._views[key] else address)
+                    for key, (name, pool, address) in self._declared.items()}
+        target = self._runtime_session or self._prepared_memory.native
+        try:
+            target.rebind_external(staged.addresses, staged.owners)
+        except RuntimeError:
+            # Native rebinding invalidates/quarantines a partially updated graph.
+            self._memory_closed = True
+            raise
+        try:
+            staged.commit(program._graph)
+            for op_id, io in enumerate(staged.node_io):
+                program._op_table[op_id].io_tensors = io
+            if program is not self:
+                source.commit(self._graph)
+                for op_id, io in enumerate(source.node_io):
+                    self._op_table[op_id].io_tensors = io
+                for task in program._op_table.values():
+                    if getattr(task, "fusion", None):
+                        for child in task.fusion.tasks:
+                            child.io_tensors = [[staged.mapping.get(id(t), t) for t in group] for group in child.io_tensors]
+                from .static_fusion import source_identity
+                program._source_identity = source_identity(self, _OP_KERNEL_TYPE)
+            self._declared = declared
+            self._prepared_memory.owners = staged.owners
+            self._prepared_structure = self._session_structure()
+            if self._runtime_signature is not None:
+                previous = list(self._runtime_signature)
+                previous[0] = self._prepared_structure
+                previous[7] = tuple(self._runtime_tensor_metadata(self._prepared_memory.device_id))
+                self._runtime_signature = tuple(previous)
+        except BaseException:
+            self._memory_closed = True
+            raise
 
     def runtime_report(self):
         """Report the native device/graph resources after the first run."""
@@ -6144,8 +6866,132 @@ class ModelBuilder:
         if self._runtime_session is not None:
             self._runtime_session.synchronize()
 
+    def _memory_snapshot(self):
+        from triton_dist.mega_triton_kernel.core.tile_graph import serialize_tilegraph
+        program = self._execution_program()
+        graph, tiles = program._graph.export(), self._tilegraph()
+        gap = self.tile_dependency_gap()
+        if gap:
+            raise RuntimeError(gap)
+        fingerprint = signature(planning_graph_bytes(graph), serialize_tilegraph(tiles), self._pack_tiling_data(),
+                                coarse_bindings=getattr(tiles, "coarse_bindings", None))
+        return graph, tiles, fingerprint
+
+    def prepare(self, *, reuse=True, plan_only=False, device_id=0):
+        """Plan without device allocation; capture already checked the native build.
+
+        plan_only=True does not freeze the builder. Reuse defaults on, as in
+        Blade; MK_DISABLE_MEMORY_REUSE=1 disables it at preparation time.
+        The source coarse-tree policy uses existing whole-op tile barriers.
+        """
+        if self._memory_policy != "planned" or self._memory_closed:
+            raise RuntimeError("prepare() requires an open planned builder")
+        import time
+        started = time.perf_counter()
+        graph, tiles, fingerprint = self._memory_snapshot()
+        program = self._execution_program()
+        if self._prepared_memory is not None:
+            if getattr(self, "_shmem_heap", None) is not None:
+                self._shmem_heap._validate()
+            if (fingerprint != self._prepared_memory.fingerprint or
+                    device_id != self._prepared_memory.device_id or
+                    bool(reuse) != self._memory_report["reuse_requested"]):
+                raise RuntimeError("prepared graph/device/reuse policy changed; rebuild the builder")
+            return self.memory_report()
+        if not plan_only:
+            self._check_compiled_tiling_is_current()
+        import copy
+        dump_enabled = self._graph.capture.tensor_dump_enabled
+        cache = getattr(self, "_graph_plan_cache", None)
+        key = f"{fingerprint}/{bool(reuse)}/{os.environ.get('MK_DISABLE_MEMORY_REUSE') == '1'}/{dump_enabled}"
+        entry = None if cache is None else cache.get(key)
+        cache_hit = entry is not None
+        if entry is None:
+            entry = {"memory": plan_memory(graph, tiles, reuse=reuse, tensor_dump_enabled=dump_enabled), "launch": {}}
+            if cache is not None:
+                cache.put(key, entry)
+        report = copy.deepcopy(entry["memory"])
+        report["plan_cache_hit"] = cache_hit
+        report["reuse_requested"] = bool(reuse)
+        report["graph_signature"] = fingerprint
+        report["capture"] = self.capture_memory_stats()
+        if not plan_only:
+            if getattr(program._graph, "_managed_inputs", ()):
+                program._graph.validate_input_plan(graph, report)
+            heap = getattr(self, "_shmem_heap", None)
+            shmem_bytes = report["pools"]["ShmemPersistent"] + report["pools"]["ShmemRecyclable"]
+            if shmem_bytes:
+                if heap is None:
+                    raise ValueError("planned SHMEM requires bind_shmem() before prepare()")
+                protocols = []
+                tasks = [child for task in program._op_table.values()
+                         for child in (task.fusion.tasks if getattr(task, "fusion", None) else (task,))]
+                for task in tasks:
+                    kind = task.op_type
+                    if kind == "planned_allreduce":
+                        tid = program._graph.tensor_id(task.io_tensors[0][2])
+                        protocol = ("td_collective_v3", self._world_size)
+                    elif kind in ("planned_all_gather", "planned_ascendc_all_reduce", "planned_ascendc_all_gather"):
+                        tid = program._graph.tensor_id(task.io_tensors[1][2])
+                        protocol = ("td_collective_v3", self._world_size)
+                    else:
+                        continue
+                    address = report["tensors"][tid]
+                    protocols.append((address["offset"], address["bytes"], protocol))
+                heap.verify(protocols)
+            self._prepared_memory = PreparedMemory(program._graph, report, fingerprint, device_id, shmem_heap=heap)
+            self._prepared_structure = self._session_structure()
+            self._plan_entry = entry if cache is not None else None
+        self._memory_report = report
+        report["prepare_host_seconds"] = time.perf_counter() - started
+        return self.memory_report()
+
+    def memory_report(self):
+        """Return pool capacity, baseline, saved bytes, offsets and block members."""
+        import copy
+        if self._memory_report is None:
+            raise RuntimeError("call prepare() before memory_report()")
+        report = copy.deepcopy(self._memory_report)
+        if getattr(self, "_compilation_report", None) is not None:
+            report["compilation"] = self.compilation_report()
+        if self._prepared_memory is not None and not self._memory_closed:
+            report["native"] = self._prepared_memory.native.memory_report()
+        return report
+
+    def _memory_tensor_key(self, tensor):
+        if self._memory_closed or self._prepared_memory is None:
+            raise RuntimeError("call prepare() before accessing planned memory")
+        graph = self._execution_program()._graph
+        graph.validate_unchanged()
+        if isinstance(tensor, (int, str)):
+            return tensor
+        if id(tensor) not in graph.ids:
+            raise ValueError("tensor does not belong to this prepared graph")
+        try:
+            return graph.tensor_id(tensor)
+        except KeyError:
+            raise ValueError("tensor does not belong to this prepared graph") from None
+
+    def device_ptr(self, tensor):
+        """Query a prepared tensor by object, name or ID; the address is borrowed."""
+        key = self._memory_tensor_key(tensor)
+        return self._prepared_memory.native.device_ptr(key)
+
+    def copy_to(self, tensor, data):
+        """Upload exactly the planned GM byte count, waiting for this session's work."""
+        key = self._memory_tensor_key(tensor)
+        target = self._runtime_session or self._prepared_memory.native
+        target.copy_to(key, data)
+
+    def copy_from(self, tensor):
+        """Download the planned bytes, waiting for this session's work."""
+        key = self._memory_tensor_key(tensor)
+        target = self._runtime_session or self._prepared_memory.native
+        return target.copy_from(key)
+
     def finalize(self) -> None:
-        """Drain the persistent session, then release graph dumps."""
+        """Drain the persistent session, then release the pool and graph dumps."""
+        self._memory_closed = True
         self._session_closed = True
         if self._session_quarantined:
             raise RuntimeError("session completion unknown; storage retained, restart this process")
@@ -6156,6 +7002,12 @@ class ModelBuilder:
                 self._session_quarantined = True
                 raise
             self._runtime_session = None
+        if self._prepared_memory is not None:
+            self._prepared_memory.close()
+            self._prepared_memory = None
+        self._shmem_heap = None
+        self._plan_entry = None
+        self._execution_cache = None
         if self._dump_dir is None:
             return None
         if os.environ.get("BLADE_KEEP_GRAPH_DUMPS") == "1":

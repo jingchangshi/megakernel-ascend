@@ -176,7 +176,6 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             raise ValueError(f"invalid providers: {sorted(invalid)}")
         self.op_backends = self.provider_policy
         self._ROUTABLE_OPS = frozenset(self.provider_policy)
-        self._shared = {}
 
     def provider(self, op):
         value = self.provider_policy[op]
@@ -651,12 +650,6 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         ModelBuilder.make_scatter_update_scalar(self, buffer, token, buffer, index=step)
         return buffer
 
-    def _symmetric(self, symbol):
-        ctx = current_context()
-        if ctx is None or not hasattr(ctx, "symmetric_allocator"):
-            raise RuntimeError("TD collective requires a runtime symmetric allocator")
-        self._shared[symbol._allocation.data_ptr()] = ctx.symmetric_allocator
-
     @routed("allreduce")
     def make_allreduce(self, x):
         if self._world_size == 1:
@@ -664,47 +657,31 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         self._validate_collective(x)
         if x.dtype != torch.bfloat16:
             raise NotImplementedError("TD allreduce currently supports BF16 only")
-        # One co-resident tile per window. Target the resident block budget
-        # (never more) but keep at least ~1 rank's worth of parallelism and a
-        # >= 4 KiB window so small decode tensors do not become tiny DMAs.
-        n = x.numel()
-        budget = max(1, int(getattr(self, "_intended_block_dim", 24)))
-        min_chunk = 2048
-        target = min(budget, max(self._world_size, (n + min_chunk - 1) // min_chunk))
-        block_size = max(8192, ((n + target - 1) // target + 8191) // 8192 * 8192)
-        tilecnt = (n + block_size - 1) // block_size
         output = tensor(x.shape, x.dtype)
-        stage = tensor((self._world_size * x.numel(),), x.dtype)
-        sync = tensor(((self._world_size + 1) * tilecnt * 16,), torch.int32, value=0)
-        self._symmetric(stage)
-        self._symmetric(sync)
-        # make_allreduce registers one fused push/wait/reduce op whose tiles
-        # must stay co-resident; stage/sync are its symmetric workspaces.
-        ModelBuilder.make_allreduce(self, x, output, stage, sync, block_size=block_size)
+        if self._memory_policy != "planned":
+            raise ValueError("executable GLM5.2 TD collectives require planned memory")
+        # Planned collective tiles wait together; fit the complete tile grid
+        # into the configured launch width instead of the legacy publisher cap.
+        minimum = (x.numel() + self._intended_block_dim - 1) // self._intended_block_dim
+        block_size = max(1024, ((minimum + 255) // 256) * 256)
+        ModelBuilder.make_allreduce(self, x, output, block_size=block_size)
         return output
 
-    @routed("all_gather", compatible=lambda x: isinstance(x, ShapeTensor))
+    @routed("all_gather")
     def make_all_gather(self, x):
         if self._world_size == 1:
             return x
         self._validate_collective(x)
         m, n = x.shape
-        if not isinstance(x, ShapeTensor):
-            raise NotImplementedError(
-                "direct TD all_gather requires a graph-owned input allocated in symmetric memory")
+        if self._memory_policy != "planned":
+            raise ValueError("executable GLM5.2 TD collectives require planned memory")
         output = tensor((m, self._world_size*n), x.dtype)
-        # TILE_ROWS=M is one tile, so sync is one epoch slot plus one
-        # per-rank ADD counter. Zero the flags before the first launch.
-        stage = tensor((self._world_size * m * n,), x.dtype)
-        sync = tensor(((self._world_size + 1) * 16,), torch.int32, value=0)
-        self._symmetric(x)
-        self._symmetric(stage)
-        self._symmetric(sync)
+        # Planned gather stages ordinary GM and joins remote read completion.
         # Keep the same 8192-element copy-block capacity, but avoid masked
         # rows and reduce column-loop trips for the small prefill shape.
         copy_block = {"BLOCK_M": 8, "BLOCK_N": 1024} if int(m) == 8 else {}
         ModelBuilder.make_all_gather(
-            self, x, output, stage, sync, TILE_ROWS=int(m), **copy_block
+            self, x, output, TILE_ROWS=int(m), **copy_block
         )
         return output
 

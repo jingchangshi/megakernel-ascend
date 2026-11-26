@@ -110,6 +110,36 @@ def observe_compile():
 
 
 
+def inline_fusion_options(op_table, registry, entries, options):
+    """Inline phases share the caller's options instead of separate export builds."""
+    result = dict(options)
+    for op_id, task in op_table.items():
+        if task.fusion is None or op_id in entries:
+            continue
+        for child in task.fusion.tasks:
+            for key, value in registry.get_op_mapping(child.op_type).compiler_options.items():
+                if key in result and result[key] != value:
+                    raise ValueError(f"inline fusion requires incompatible compiler options for {key!r}")
+                result[key] = value
+    return result
+
+
+def compile_fusion_groups(op_table, registry, target, options):
+    from .fusion_cache import compile_fusions
+    if not any(task.fusion is not None for task in op_table.values()):
+        return {}, (), dict(groups=0, hits=0, compiles=0, inline_groups=0, artifacts=[])
+    backend = MegaKernelBackend(target)
+    parsed = backend.parse_options(dict(options))
+    # This also invalidates generated wrappers when the Python side of the
+    # native ABI or its code generator changes. Child bitcode is in hash().
+    files = (Path(__file__), Path(__file__).with_name("fusion_cache.py"),
+             Path(__file__).with_name("static_fusion.py"),
+             Path(__file__).parents[1] / "kernels/ascendc/device.py")
+    context = (str(target), backend.hash(), parsed.hash(),
+               tuple(hashlib.sha256(p.read_bytes()).hexdigest() for p in files))
+    return compile_fusions(op_table, registry, context)
+
+
 def get_tritondist(arch: str) -> str:
     """Path to the megakernel device bitcode.
 
@@ -154,6 +184,8 @@ class MegaKernelBackend(AscendBackend):
         return str(self.mega_target) + str(super().hash()) + device_bitcode_identity()
 
     def parse_options(self, opts) -> Any:
+        opts = dict(opts)
+        bitcodes = tuple(opts.pop("mega_fusion_bitcodes", ()))
         options = super().parse_options(opts)
         lib_dir = get_tritondist(options.arch)
 
@@ -163,10 +195,17 @@ class MegaKernelBackend(AscendBackend):
             "megakernel_op.aiv.c310.bc",
             "megakernel_op.aic.c310.bc",
         ]
-        object.__setattr__(options, "bisheng_options",
-                           options.bisheng_options
-                           + " ".join([f" -cce-link-aicore-ll-module {lib_dir}/{bc}" for bc in megakernel_bitcodes])
-                           )
+        # Fusion wrappers introduce references to child entries and fences.
+        # Link them before the device bundle so its needed-symbol selection
+        # sees those references when resolving the helper implementations.
+        paths = list(bitcodes)
+        paths.extend(str(Path(lib_dir) / bc) for bc in megakernel_bitcodes)
+        # Paths alone do not protect an existing whole-graph cache from a
+        # corrupted/replaced independently cached module.
+        identity = tuple((str(path), hashlib.sha256(Path(path).read_bytes()).hexdigest()) for path in bitcodes)
+        object.__setattr__(options, "td_fusion_bitcodes", identity)
+        extra = shlex.join([part for path in paths for part in ("-cce-link-aicore-ll-module", str(path))])
+        object.__setattr__(options, "bisheng_options", options.bisheng_options + " " + extra)
         return options
 
     def add_stages(self, stages, options, language):

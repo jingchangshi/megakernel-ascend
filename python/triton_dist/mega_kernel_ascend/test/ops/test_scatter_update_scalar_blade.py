@@ -31,7 +31,7 @@ BASE_DTYPE_CASES = (
 def dtype_cases():
     cases = list(BASE_DTYPE_CASES)
     fp8_families = (
-        ("fp8_e4m3", ("float8_e4m3fn", "float8_e4m3fnuz"), 5),
+        ("fp8_e4m3", ("float8_e4m3fn",), 5),
         ("fp8_e8m0", ("float8_e8m0fnu",), -2),
     )
     for label, dtype_names, index in fp8_families:

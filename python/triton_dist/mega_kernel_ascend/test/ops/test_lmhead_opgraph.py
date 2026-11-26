@@ -9,7 +9,7 @@
 # Ascend tiling derives dimExtents from op.outputs -> Tensor.desc.shape; the bin
 # must carry non-empty shapes on every add_rms_norm output (ports y/x/rstd).
 #
-# Weight layout follows Ascend: lm_head.weight is ``[H, V]`` (not ``[V, H]``).
+# Weight layout follows Ascend: lm_head.weight is ``[V, H]``.
 # Default shapes are Qwen3-30B-A3B decode (B*S=1, H=2048, V=151936).
 #
 # Run (``-p`` required; ``--write-golden`` regenerates checked-in bins):
@@ -116,10 +116,11 @@ def build_lmhead_subgraph(device: str, m: int, hidden: int, vocab: int) -> Model
     runtime_addrs = _uses_runtime_addresses(device)
     rstd_dtype = torch.float32 if runtime_addrs else dtype
     rstd = torch.empty((m, 1), dtype=rstd_dtype, device=device)
-    lm_w = (0.05 * torch.randn((hidden, vocab), dtype=dtype, device=device))
+    lm_w = (0.05 * torch.randn((vocab, hidden), dtype=dtype, device=device))
     logits = torch.empty((m, vocab), dtype=dtype, device=device)
 
-    builder = ModelBuilder(auto_declare=False)
+    # The full vocabulary has more tiles than one native dependency list holds.
+    builder = ModelBuilder(auto_declare=False, optimize_tile_graph=True)
     # Golden files use stable metadata; a real launch must pass valid device
     # pointers for every tensor placed in OpHandle.io[].
     def declare(tensor, name: str, pool: MemoryPool, sentinel: int = 0) -> None:
@@ -183,7 +184,7 @@ def check_opgraph(builder, m: int, hidden: int, vocab: int) -> None:
     assert by_name["x"].desc.shape == [m, hidden]
     assert by_name["rstd"].desc.shape == [m, 1]
     assert by_name["norm.weight"].desc.shape == [hidden]
-    assert by_name["lm_head.weight"].desc.shape == [hidden, vocab]
+    assert by_name["lm_head.weight"].desc.shape == [vocab, hidden]
     assert by_name["lm_head.out"].desc.shape == [m, vocab]
     for op in og.ops:
         for tid in op.outputs:
@@ -263,7 +264,7 @@ def check_precision(builder: ModelBuilder) -> None:
         (x_fp32 * x_fp32).mean(dim=-1, keepdim=True) + _RMS_EPS
     )
     y_ref = (x_fp32 * rstd_ref * norm_w.float().unsqueeze(0)).to(torch.bfloat16)
-    logits_ref = torch.matmul(y_ref, lm_w)
+    logits_ref = torch.matmul(y_ref, lm_w.T)
 
     torch.testing.assert_close(x, x_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(y, y_ref, atol=_ATOL_Y, rtol=_RTOL)

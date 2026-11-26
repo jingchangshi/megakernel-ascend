@@ -33,7 +33,7 @@ arg_max_v2_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_
 registry.register_op(op_type="arg_max_v2", compute=arg_max_v2_compute,
                      codegen_func=codegen_arg_max_v2, wire_op_name="ArgMaxV2",
                      tiling_spec_key="arg_max_v2.rows",
-                     io_policy=OpIOPolicy(external=True))
+                     io_policy=OpIOPolicy(external=True, workspace_input_indices=frozenset({1})))
 
 registry.register_op(op_type="cumsum", compute=cumsum_compute,
                      codegen_func=codegen_cumsum, wire_op_name="Cumsum",

@@ -1,16 +1,16 @@
-r"""Golden/TD acceptance using one prebuilt device runtime.
+r"""Golden/TD acceptance using separately prepared reference and TD runtimes.
 
 python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tokens 8 --tp-size 1
 python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tp-size 8 --decode-steps 2
 python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py --layers 4 --tp-size 2 --mtp-steps 3
 
-Run in the prepared NPU environment with ``MEGA_RUNTIME_HOME`` pointing to the
-already built sibling megakernel runtime (defaults to ``../megakernel``).
+``MEGA_RUNTIME_HOME`` selects the prebuilt reference runtime (defaults to
+``../megakernel``). TD uses its own prepared ``MEGA_KERNEL_HOME`` and native
+planned-memory driver; the reference runtime is used only by Golden workers.
 Golden caches live in ../Golden-mega/cases/<conditions hash>; TD outputs and
 logs live in ../Golden-mega/runs/<conditions hash>/<unique run>. Existing
 reference sources, runtime artifacts and checkpoint shards are read only.
-Golden and TD use the same runtime; no installer or runtime replacement is
-performed by this pipeline.
+No installer or runtime replacement is performed by this pipeline.
 Omitting --model-path creates one seeded random checkpoint for both loaders.
 Decode replays Golden token inputs. When MTP is enabled, each target forward
 is followed by a hidden-only MTP phase and one-row recurrence, using saved
@@ -155,7 +155,7 @@ def _parser():
         "--launch-timeout",
         type=float,
         default=20,
-        help="TD only: seconds from regs.size() to device completion (default: 20); 0 disables this watchdog",
+        help="TD only: seconds from TD_REPLAY_BEGIN to TD_REPLAY_END (default: 20); 0 disables this watchdog",
     )
     parser.add_argument("--force-golden", action="store_true")
     parser.add_argument(
@@ -485,13 +485,10 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, 
                     rank = re.search(r"\[rank(\d+)\]", line)
                     key = rank[1] if rank else "worker"
                     with launch_lock:
-                        # Native stdout from torchrun may have no rank prefix,
-                        # or several messages may share a line. Each completed
-                        # launch retires only one pending launch in that stream.
-                        for event in re.finditer(
-                            r"regs\.size\(\)\s*=\s*\d+|launch OK|\[TD_LAUNCH_COMPLETE\]", line
-                        ):
-                            if event[0].startswith("regs"):
+                        # Python markers bracket the synchronous TD facade.
+                        # Native C stdio can be buffered past the next capture.
+                        for event in re.finditer(r"TD_REPLAY_BEGIN|TD_REPLAY_END", line):
+                            if event[0] == "TD_REPLAY_BEGIN":
                                 pending_launches.setdefault(key, deque()).append(time.monotonic())
                             elif key in pending_launches:
                                 pending_launches[key].popleft()
@@ -540,7 +537,7 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, 
                         }
                     if overdue:
                         raise TimeoutError(
-                            f"TD launch exceeded {launch_timeout}s after regs.size(); pending={overdue}; see {log}"
+                            f"TD replay exceeded {launch_timeout}s; pending={overdue}; see {log}"
                         )
                     if elapsed >= timeout:
                         raise TimeoutError(f"deadline exceeded; see {log}")
@@ -624,11 +621,16 @@ def _worker_environment(args, kind, result):
     env = os.environ.copy()
     # Directory selection is explicit; compiler/library paths and the prepared
     # Conda environment are inherited without filtering or runtime switching.
-    env.update(
-        MEGA_RUNTIME_HOME=str(runtime_home),
-        MEGA_KERNEL_HOME=str(artifact_home),
-        MEGA_KERNEL_DIR=str(runtime_home),
-    )
+    if kind == "blockrt":
+        env.update(
+            MEGA_RUNTIME_HOME=str(runtime_home),
+            MEGA_KERNEL_HOME=str(artifact_home),
+            MEGA_KERNEL_DIR=str(runtime_home),
+        )
+    elif not env.get("MEGA_KERNEL_HOME"):
+        raise RuntimeError("TD worker requires MEGA_KERNEL_HOME from its prepared TD environment")
+    if kind == "td":
+        env["GLM52_TRACE_REPLAY"] = "1"
     inherited = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(PYTHON_ROOT) + (os.pathsep + inherited if inherited else "")
     return env

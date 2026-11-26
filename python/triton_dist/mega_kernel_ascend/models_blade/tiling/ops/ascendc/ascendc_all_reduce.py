@@ -1,9 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tiling plugin for the AscendC-route all_reduce (bitcode entry).
 
-Transparent-forward design (see ascendc_add_rms_norm): the vendor
-tiling logic lives ONLY in the C++ tiling func; resolve() calls
-the prebuilt ext and forwards its field values verbatim.
+External mode forwards the vendor extension's tiling fields. Planned mode
+packs the native len/rowSize/rank/rankSize ABI without that extension.
 """
 from __future__ import annotations
 
@@ -25,8 +24,11 @@ ASCENDC_ALL_REDUCE_V1 = ascendc_all_reduce_contract()
 
 @dataclass(frozen=True)
 class AscendCAllReduceRowsSpec(RowTilingSpec):
-    """Chunk-per-tile scheduling whose packed args are
-    AllReduceTilingData (vendor-tiling passthrough)."""
+    """One chunk per rank; native planned and vendor external share packed args.
+
+    Planned chunks balance all len elements; the vendor kernel truncates
+    len/rankSize. Both keep source A5 BF16 accumulation in rank order.
+    """
 
     key = "ascendc_all_reduce.rows"
     policy_version = "v1"
@@ -42,14 +44,18 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
     ) -> RuntimeTiling:
-        """Forward the ext's tiling fields verbatim; geometry is
-        vendor-owned (see the add_rms_norm spec for the pattern)."""
+        """Pack native planned fields or forward the external vendor fields."""
         del selection
         attrs = {
             "rank": int((problem.semantic_attrs or {}).get("rank", 0)),
             "rank_size": int((problem.semantic_attrs or {}).get(
                 "rank_size", 1)),
         }
+        if (problem.semantic_attrs or {}).get("planned_collective"):
+            x = problem.inputs[0]
+            return RuntimeTiling(args={"len": int(x.numel()), "rowSize": int(x.shape[-1]),
+                                       "rank": attrs["rank"], "rankSize": attrs["rank_size"]},
+                                 tilecnt=attrs["rank_size"])
         ctx = make_ctx("all_reduce", list(problem.inputs),
                        list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("all_reduce")
@@ -65,8 +71,14 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        """Conservative UB bound; vendor modes vary."""
-        del inner_block, problem
+        """Native A5 reduction/staging can use the entire available UB."""
+        del inner_block
+        if (problem.semantic_attrs or {}).get("planned_collective"):
+            return ResourceEstimate(
+                engine=self.engine,
+                ub_bytes=getattr(problem.hardware, "ub_bytes", None) or 512 * 1024,
+                aiv_parallelism_limit=getattr(problem.hardware, "aiv_count", None),
+            )
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=192 * 1024,
@@ -76,9 +88,11 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Whole-tensor footprints: the chunk boundaries come from the
-        device-side GetOneShotChunkInfo split, which the host cannot
-        reproduce faithfully -- conservative whole per the audit rule."""
+        """Conservative whole-tensor footprints for both routes.
+
+        Tile 0 stages the full input before publishing ready. Declaring only
+        its output chunk as input would let it publish incomplete input.
+        """
         del role, index, resolved, tile_id
         return TileFootprint.whole(tensor)
 

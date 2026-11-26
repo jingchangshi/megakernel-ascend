@@ -288,48 +288,79 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(builder.tiling_report()[op_id].origin, "provisional")
 
 
+class PlannedAllGatherTilingTests(unittest.TestCase):
+    def make_builder(self):
+        builder = ModelBuilder(
+            rank=0, world_size=WORLD_SIZE, memory_policy="planned",
+            tiling_options=TilingOptions(prune=False),
+            hardware=HardwareProfile.pinned("950"),
+        )
+        self.addCleanup(builder.finalize)
+        return builder
+
+    def test_native_workspaces_and_split_rows(self):
+        from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
+
+        builder = self.make_builder()
+        local, out, _, _ = make_tensors()
+        short_flags = builder.intermediate(
+            "short_flags", shape=((WORLD_SIZE + 1) * SYNC_STRIDE,),
+            dtype=torch.int32, device="cpu", pool_hint=MemoryPool.ShmemPersistent,
+        )
+        with self.assertRaisesRegex(ValueError, "flags are too small"):
+            builder.make_all_gather(local, out, sync_shmem=short_flags)
+        op_id = builder.make_all_gather(local, out, TILE_ROWS=8)
+        self.assertEqual(op_id, 0)
+        task = builder._op_table[op_id]
+        inputs, outputs = task.io_tensors
+        self.assertEqual(task.op_type, "planned_all_gather")
+        self.assertEqual(inputs, [local])
+        self.assertIs(outputs[0], out)
+        stage, flags = outputs[1:]
+        self.assertEqual(stage.numel(), local.numel())
+        self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
+        self.assertEqual(flags.numel(), 256)
+        self.assertEqual(flags.pool_hint, MemoryPool.ShmemPersistent)
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 16)
+        self.assertEqual(
+            builder._tile_footprint(op_id, 0, local, role="input", index=0),
+            TileFootprint.whole(local),
+        )
+
+
 class AllGatherAdapterTests(unittest.TestCase):
-    def test_td_adapter_allocates_zeroed_symmetric_workspaces(self):
+    def test_td_adapter_uses_planned_workspaces(self):
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import (
-            ShapeOnlyContext,
+            RuntimeContext,
         )
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import (
-            ShapeTensor,
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
+            RuntimeModelBuilder,
         )
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import (
-            RuntimeProviderBuilder,
-        )
+        from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
 
-        ctx = ShapeOnlyContext()
-        ctx.symmetric_allocator = object()
+        ctx = RuntimeContext({}, device="cpu")
         m, n, world_size = 8, 19360, 8
-        with ctx.activate():
-            builder = RuntimeProviderBuilder(
-                rank=0,
-                world_size=world_size,
-                hardware=HardwareProfile.pinned("950"),
-                op_backends={"all_gather": "td"},
-            )
-            self.addCleanup(builder.finalize)
-            local = ShapeTensor((m, n), torch.bfloat16)
+        builder = RuntimeModelBuilder(
+            context=ctx, communication=None, world_size=world_size,
+            op_backends={"all_gather": "td"},
+        )
+        self.addCleanup(builder.finalize)
+        local = torch.empty((m, n), dtype=torch.bfloat16)
+        with ctx.capture(builder):
             output = builder.make_all_gather(local)
-
+            ctx.record("logits", output)
         op_id = next(iter(builder._op_table))
-        inputs, outputs = builder._op_table[op_id].io_tensors
-        self.assertEqual(len(inputs), 3)
-        self.assertEqual(len(outputs), 1)
-        registered_local, stage, sync = inputs
-        self.assertIs(registered_local, local)
+        task = builder._op_table[op_id]
+        inputs, outputs = task.io_tensors
+        self.assertEqual(task.op_type, "planned_all_gather")
+        self.assertEqual(inputs, [local])
+        self.assertIs(outputs[0], output)
+        stage, sync = outputs[1:]
         self.assertEqual(tuple(output.shape), (m, world_size * n))
-        self.assertEqual(stage.numel(), world_size * m * n)
-        self.assertEqual(stage.dtype, local.dtype)
-        self.assertEqual(sync.dtype, torch.int32)
-        self.assertEqual(sync.numel(), (world_size + 1) * SYNC_STRIDE)
-        self.assertEqual(sync._value, 0)
-        marked = {ptr for ptr in builder._shared}
-        self.assertIn(local.data_ptr(), marked)
-        self.assertIn(stage.data_ptr(), marked)
-        self.assertIn(sync.data_ptr(), marked)
+        self.assertEqual(stage.numel(), local.numel())
+        self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
+        self.assertEqual(sync.numel(), 256)
+        self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
         self.assertEqual(
             builder.tiling_table()[op_id].inner_block,
