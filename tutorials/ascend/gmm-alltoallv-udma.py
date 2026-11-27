@@ -536,14 +536,6 @@ class OutputTailGuard:
             output[valid_rows:].zero_()
         self.valid_rows = valid_rows
 
-@triton.jit
-def _transfer_sub_vec_id():
-    # A scalar lane query that leaves automatic GEMM sub-block partitioning enabled.
-    return tl.inline_asm_elementwise(
-        "MOV $0, SUBBLOCKID", constraints="=l", args=[],
-        dtype=tl.int64, is_pure=True, pack=1,
-    )
-
 @triton.jit(do_not_specialize=["total_m_tiles", "round_index"])
 def _gmm_alltoallv_oneshot_kernel(
     receive_buffer,
@@ -629,76 +621,86 @@ def _gmm_alltoallv_oneshot_kernel(
         # as its tiles are finished.
         peer_rows = 0
         pending = 0
-        if _transfer_sub_vec_id() == 0:
-            for expert in range(experts_per_rank):
-                global_expert = expert_start + expert
-                rows = tl.load(token_counts + destination_rank * total_experts + global_expert)
-                peer_rows += rows
-                if rows > 0:
-                    slot_base = tl.load(seg_slot_base + expert * world_size + destination_rank)
-                    tile_target = tl.load(seg_tile_count + expert * world_size + destination_rank)
-                    chain = tl.full((), 0, tl.int32)
-                    # Wait for every m-tile of this segment. Each tile publishes its own slot once
-                    # its rows are stored and drained, so the wait is exact.
-                    # TODO: Try out of order submission, with some sort of lookahead to check
-                    # which experts are ready
-                    for tile in range(tile_target):
-                        tile_token = dl.wait(
-                            ready_signals + (slot_base + tile) * SIGNAL_STRIDE,
-                            1, "sys", "acquire", waitValue=round_index,
-                        )
-                        chain = dl.consume_token(chain, tile_token)
-                    ws_ready = dl.consume_token(workspace, chain)
-                    source_offset = tl.load(ws_offsets + expert * world_size + destination_rank)
-                    destination_offset = tl.load(
-                        dst_offsets + destination_rank * total_experts + global_expert
+        for expert in range(experts_per_rank):
+            global_expert = expert_start + expert
+            rows = tl.load(
+                token_counts + destination_rank * total_experts + global_expert
+            )
+            peer_rows += rows
+            if rows > 0:
+                slot_base = tl.load(
+                    seg_slot_base + expert * world_size + destination_rank
+                )
+                tile_target = tl.load(
+                    seg_tile_count + expert * world_size + destination_rank
+                )
+                chain = tl.full((), 0, tl.int32)
+                # Wait for every m-tile of this segment. Each tile publishes its own slot once
+                # its rows are stored and drained, so the wait is exact.
+                # TODO: Try out of order submission, with some sort of lookahead to check
+                # which experts are ready
+                for tile in range(tile_target):
+                    tile_token = dl.wait(
+                        ready_signals + (slot_base + tile) * SIGNAL_STRIDE,
+                        1,
+                        "sys",
+                        "acquire",
+                        waitValue=round_index,
                     )
-                    # One request when the segment fits, otherwise one request per row-aligned
-                    # chunk.
-                    if rows <= rows_per_chunk:
+                    chain = dl.consume_token(chain, tile_token)
+                ws_ready = dl.consume_token(workspace, chain)
+                source_offset = tl.load(
+                    ws_offsets + expert * world_size + destination_rank
+                )
+                destination_offset = tl.load(
+                    dst_offsets + destination_rank * total_experts + global_expert
+                )
+                # One request when the segment fits, otherwise one request per row-aligned
+                # chunk.
+                if rows <= rows_per_chunk:
+                    libaclshmem_device.putmem_nbi(
+                        output + destination_offset * n,
+                        ws_ready + source_offset * n,
+                        rows.to(tl.int64) * n * element_bytes,
+                        destination_rank.to(tl.int32),
+                    )
+                    pending += 1
+                else:
+                    for chunk in range(tl.cdiv(rows, rows_per_chunk)):
+                        row_start = chunk * rows_per_chunk
+                        chunk_rows = tl.minimum(rows_per_chunk, rows - row_start)
+                        # TODO: add multi-qp optimization
                         libaclshmem_device.putmem_nbi(
-                            output + destination_offset * n,
-                            ws_ready + source_offset * n,
-                            rows.to(tl.int64) * n * element_bytes,
+                            output + (destination_offset + row_start) * n,
+                            ws_ready + (source_offset + row_start) * n,
+                            chunk_rows * n * element_bytes,
                             destination_rank.to(tl.int32),
                         )
                         pending += 1
-                    else:
-                        for chunk in range(tl.cdiv(rows, rows_per_chunk)):
-                            row_start = chunk * rows_per_chunk
-                            chunk_rows = tl.minimum(rows_per_chunk, rows - row_start)
-                            # TODO: add multi-qp optimization
-                            libaclshmem_device.putmem_nbi(
-                                output + (destination_offset + row_start) * n,
-                                ws_ready + (source_offset + row_start) * n,
-                                chunk_rows * n * element_bytes,
+                        # A long segment can issue many chunks in a row, so the
+                        # drain must run inside this loop, not once per segment.
+                        if pending >= puts_per_drain:
+                            libaclshmem_device.quiet_lowlevel(
                                 destination_rank.to(tl.int32),
+                                transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
                             )
-                            pending += 1
-                            # A long segment can issue many chunks in a row, so the
-                            # drain must run inside this loop, not once per segment.
-                            if pending >= puts_per_drain:
-                                libaclshmem_device.quiet_lowlevel(
-                                    destination_rank.to(tl.int32),
-                                    transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
-                                )
-                                pending = 0
-                    # Same pacing for the single-request path, where one segment
-                    # adds at most one request; the drain waits for this
-                    # destination's UDMA queue.
-                    if pending >= puts_per_drain:
-                        libaclshmem_device.quiet_lowlevel(
-                            destination_rank.to(tl.int32),
-                            transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
-                        )
-                        pending = 0
-            # Drain this program's UDMA writes before exiting, otherwise the next reader
-            # can observe a half-written row.
-            if peer_rows > 0:
-                libaclshmem_device.quiet_lowlevel(
-                    destination_rank.to(tl.int32),
-                    transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
-                )
+                            pending = 0
+                # Same pacing for the single-request path, where one segment
+                # adds at most one request; the drain waits for this
+                # destination's UDMA queue.
+                if pending >= puts_per_drain:
+                    libaclshmem_device.quiet_lowlevel(
+                        destination_rank.to(tl.int32),
+                        transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
+                    )
+                    pending = 0
+        # Drain this program's UDMA writes before exiting, otherwise the next reader
+        # can observe a half-written row.
+        if peer_rows > 0:
+            libaclshmem_device.quiet_lowlevel(
+                destination_rank.to(tl.int32),
+                transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
+            )
     else:
         # Compute role: each program owns whole m-tiles, every n-tile of them, and
         # strides over the m-tile space.
@@ -768,13 +770,14 @@ def _gmm_alltoallv_oneshot_kernel(
                         # A tile can straddle a source boundary, so every segment its rows touch gets a
                         # slot. The value is the launch sequence: set-only writes cannot be lost, and a
                         # stale value from an older round is always smaller.
-                        if _transfer_sub_vec_id() == 0:
-                            dl.notify(
-                                ready_signals
-                                + (seg_base + local_tile_m - seg_first) * SIGNAL_STRIDE,
-                                rank_id,
-                                round_index, sig_op="set", comm_scope="intra_node",
-                            )
+                        dl.notify(
+                            ready_signals
+                            + (seg_base + local_tile_m - seg_first) * SIGNAL_STRIDE,
+                            rank_id,
+                            round_index,
+                            sig_op="set",
+                            comm_scope="intra_node",
+                        )
 
 
 # Build the route tables on the host once per route and move them to the
