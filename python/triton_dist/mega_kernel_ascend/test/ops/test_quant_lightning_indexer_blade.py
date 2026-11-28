@@ -57,6 +57,22 @@ def _reference(query, logical_key, weights, query_scale, logical_key_scale,
             eligible = torch.where(~score.isnan())[0]
             order = torch.argsort(score[eligible], descending=True, stable=True)
             indices = eligible[order[:sparse_count]]
+            if visible > 256:
+                # Native chunk merging retains the previous candidate order.
+                # In each merge, GT precedes EQ and each group is stable.
+                chunk = 6144 if is_int8 else 16384
+                indices = torch.empty(0, dtype=torch.int64)
+                for start in range(0, visible, chunk):
+                    merged = torch.cat((indices, torch.arange(start, min(start + chunk, visible))))
+                    merged = merged[~score[merged].isnan()]
+                    take = min(sparse_count, merged.numel())
+                    if take:
+                        cutoff = score[merged].topk(take).values[-1]
+                        greater = merged[score[merged] > cutoff]
+                        equal = merged[score[merged] == cutoff]
+                        indices = torch.cat((greater, equal[:take - greater.numel()]))
+                    else:
+                        indices = merged
             out.fill_(torch.iinfo(torch.int32).max)
             out[:indices.numel()] = indices.to(torch.int32)
     return result
@@ -73,7 +89,7 @@ def _check_index_sets(actual, expected):
 
 def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
              key_length=None, *, sparse_count=SPARSE_COUNT, ranked_fixture=False,
-             nan_last_query=False, expect_auto=False):
+             nan_last_query=False, expect_auto=False, score_pattern=None):
     torch.manual_seed(20260924)
     if ranked_fixture:
         # Constant QK makes the CPU score order depend only on key_scale.
@@ -91,6 +107,17 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
         logical_key_scale_cpu = (torch.arange(s2) % 3 + 1).to(scale_dtype).reshape(B, s2, 1)
         logical_key_scale_cpu[:, -2] = 4
         logical_key_scale_cpu[:, -1] = 5
+        if score_pattern is not None:
+            patterns = {
+                "signed": [-3, -2, -1, 1, 2, 3],
+                "wide": [-1e20, -1e-20, 1e-20, 1e20],
+                "zero_mixed": [0, -3, -2, -1, 1, 2, 3],
+                "zero": [0],
+                "nonfinite": [-float("inf"), -1, 1, float("inf"), float("nan")],
+                "few_eligible": [float("nan"), float("nan"), float("nan"), 1],
+            }
+            pattern = torch.tensor(patterns[score_pattern], dtype=scale_dtype)
+            logical_key_scale_cpu = pattern[torch.arange(s2) % pattern.numel()].reshape(B, s2, 1)
     elif qk_kind == "int8":
         query_cpu = torch.randint(-4, 5, (B, S1, G, D), dtype=torch.int8)
         logical_key_cpu = torch.randint(
@@ -189,6 +216,32 @@ CASES = {
     # Adjacent causal rows exercise the last 16-bit index and the first wider one.
     "fp8_index_boundary": dict(key_layout="BSND", sparse_mode=3, qk_kind="fp8",
                                s2=65537, key_length=65537, ranked_fixture=True),
+    "fp8_signed_partial": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                      s2=641, key_length=641, sparse_count=300,
+                                      ranked_fixture=True, score_pattern="signed"),
+    "fp8_wide_score_range": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                    s2=2303, key_length=2303, sparse_count=2048,
+                                    ranked_fixture=True, score_pattern="wide"),
+    "fp8_zero_mixed": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                    s2=641, key_length=641, sparse_count=300,
+                                    ranked_fixture=True, score_pattern="zero_mixed"),
+    "fp8_zero_ties": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                 s2=641, key_length=641, sparse_count=300,
+                                 ranked_fixture=True, score_pattern="zero"),
+    "fp8_nonfinite_threshold": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                    s2=641, key_length=641, sparse_count=300,
+                                    ranked_fixture=True, score_pattern="nonfinite"),
+    "fp8_fewer_eligible_than_k": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                      s2=641, key_length=641, sparse_count=300,
+                                      ranked_fixture=True, score_pattern="few_eligible"),
+    "fp8_histogram_k1": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                             s2=641, key_length=641, sparse_count=1, ranked_fixture=True),
+    "fp8_histogram_8192": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                              s2=8192, key_length=8192, sparse_count=2048,
+                              ranked_fixture=True),
+    "fp8_histogram_limit": dict(key_layout="BSND", sparse_mode=3, qk_kind="fp8",
+                               s2=16385, key_length=16385, sparse_count=300,
+                               ranked_fixture=True),
 }
 
 
