@@ -182,6 +182,6 @@ The table lists the current operator entry points. `prof.py` is a shared helper 
 | `reverse-all2all.py` | MTE Reverse All-to-All | Built-in sequence-length/head-count sweep |
 | `sp_ulysses_o_all2all_gemm.py` | Ulysses output All2All fused with GEMM | BF16/FP16 via `--dtype`; `ULYSSES_BENCH_S` / `ULYSSES_BENCH_H` |
 | `sp_ulysses_qkv_gemm_all2all.py` | Ulysses QKV GEMM fused with All2All | BF16/FP16 via `--dtype`; independent `--hidden-dim K`, `--out-features N`, global `--seq-len S_total`, `--head-dim D`, `--gqa G` (batch size 1) |
-| `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`; retains `SKIP (OOM)` |
+| `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`; BF16, head dimension 128 |
 | `transpose-all2all.py` | MTE Transpose All-to-All | Built-in sequence-length/head-count sweep |
 | `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36 random cases; full-recipe max-rank Event timing; BF16/FP16 via `--dtype`, tolerance 5e-3 / 1e-3 |

@@ -181,6 +181,6 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=297
 | `reverse-all2all.py` | MTE Reverse All-to-All | 内置序列长度和头数扫描 |
 | `sp_ulysses_o_all2all_gemm.py` | Ulysses 输出 All2All 与 GEMM 融合算子 | BF16/FP16（`--dtype`）；`ULYSSES_BENCH_S` / `ULYSSES_BENCH_H` |
 | `sp_ulysses_qkv_gemm_all2all.py` | Ulysses QKV GEMM 与 All2All 融合算子 | BF16/FP16（`--dtype`）；独立 `--hidden-dim K`、`--out-features N`、全局 `--seq-len S_total`、`--head-dim D`、`--gqa G`（batch size 为 1） |
-| `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`；保留 `SKIP (OOM)` |
+| `transpose-all2all-udma.py` | UDMA Transpose All-to-All | `A2A_BENCH_S` / `A2A_BENCH_H`；BF16，每个 head 的维度为 128 |
 | `transpose-all2all.py` | MTE Transpose All-to-All | 内置序列长度和头数扫描 |
 | `dispatch-gmm-udma.py` | UDMA Dispatch GMM | 36组 random case；完整流程 max-rank Event；BF16/FP16（`--dtype`），容差 5e-3/1e-3 |
