@@ -141,6 +141,7 @@ _MEMORY_IO_POLICIES = {
 for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS + _MTP_OPS:
     _register_op(
         op_type=_op_type,
+        device_core="aiv",
         compute=_compute,
         codegen_func=_codegen(_compute),
         wire_op_name=_wire,
@@ -150,6 +151,7 @@ for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS + _MTP_OPS:
 
 _register_op(op_type="ascendc_add", compute=ascendc_add_compute,
                      codegen_func=_codegen(ascendc_add_compute),
+                     device_core="aiv",
                      wire_op_name="Add",
                      tiling_spec_key="ascendc_add.rows",
                      io_policy=OpIOPolicy(external=True),
@@ -158,6 +160,7 @@ _register_op(op_type="ascendc_add", compute=ascendc_add_compute,
 _register_op(op_type="ascendc_add_rms_norm",
                      compute=ascendc_add_rms_norm_compute,
                      codegen_func=_codegen(ascendc_add_rms_norm_compute),
+                     device_core="aiv",
                      wire_op_name="add_rms_norm",
                      tiling_spec_key="ascendc_add_rms_norm.rows",
                      io_policy=OpIOPolicy(external=True),
@@ -181,6 +184,7 @@ _register_op(
     op_type="ascendc_matmul_mxfp8",
     compute=ascendc_matmul_mxfp8_compute,
     codegen_func=_codegen(ascendc_matmul_mxfp8_compute),
+    device_core="aic",
     wire_op_name="matmul_mxfp8",
     tiling_spec_key="ascendc_matmul_mxfp8.rows",
     io_policy=OpIOPolicy(external=True))
@@ -188,6 +192,7 @@ _register_op(
     op_type="ascendc_matmulA5",
     compute=ascendc_matmulA5_compute,
     codegen_func=_codegen(ascendc_matmulA5_compute),
+    device_core="aic",
     wire_op_name="matmulA5",
     tiling_spec_key="ascendc_matmulA5.rows",
     io_policy=OpIOPolicy(external=True))
@@ -195,6 +200,7 @@ _register_op(
     op_type="ascendc_matmul_lmheadA5",
     compute=ascendc_matmul_lmheadA5_compute,
     codegen_func=_codegen(ascendc_matmul_lmheadA5_compute),
+    device_core="aic",
     wire_op_name="matmul_lmheadA5",
     tiling_spec_key="ascendc_matmul_lmheadA5.rows",
     io_policy=OpIOPolicy(external=True))
@@ -202,6 +208,7 @@ _register_op(
     op_type="ascendc_matmulA5_f32_bf16",
     compute=ascendc_matmulA5_f32_bf16_compute,
     codegen_func=_codegen(ascendc_matmulA5_f32_bf16_compute),
+    device_core="aic",
     wire_op_name="matmulA5_f32_bf16",
     tiling_spec_key="ascendc_matmulA5_f32_bf16.rows",
     io_policy=OpIOPolicy(external=True))
@@ -209,6 +216,7 @@ _register_op(
     op_type="ascendc_matmulA5_fp8_transB",
     compute=ascendc_matmulA5_fp8_transB_compute,
     codegen_func=_codegen(ascendc_matmulA5_fp8_transB_compute),
+    device_core="aic",
     wire_op_name="matmulA5_fp8_transB",
     tiling_spec_key="ascendc_matmulA5_fp8_transB.rows",
     io_policy=OpIOPolicy(external=True))
@@ -216,6 +224,7 @@ _register_op(
     op_type="ascendc_matmul_transpose",
     compute=ascendc_matmul_transpose_compute,
     codegen_func=_codegen(ascendc_matmul_transpose_compute),
+    device_core="aic",
     wire_op_name="matmul_transpose",
     tiling_spec_key="ascendc_matmul_transpose.rows",
     io_policy=OpIOPolicy(external=True))
@@ -223,6 +232,7 @@ _register_op(
     op_type="ascendc_grouped_matmul_down",
     compute=ascendc_grouped_matmul_w4a8_compute,
     codegen_func=_codegen(ascendc_grouped_matmul_w4a8_compute),
+    device_core="mix",
     wire_op_name="tiled_grouped_matmul_down_w4a8",
     tiling_spec_key="tiled_grouped_matmul_down_w4a8.rows",
     io_policy=OpIOPolicy(external=True))
@@ -230,6 +240,7 @@ _register_op(
     op_type="ascendc_grouped_matmul_gateup_swiglu",
     compute=ascendc_grouped_matmul_w4a8_swiglu_compute,
     codegen_func=_codegen(ascendc_grouped_matmul_w4a8_swiglu_compute),
+    device_core="mix",
     wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8",
     tiling_spec_key="tiled_grouped_matmul_gateup_swiglu_w4a8.rows",
     io_policy=OpIOPolicy(external=True))
@@ -237,6 +248,7 @@ _register_op(
     op_type="ascendc_matmul_rope",
     compute=ascendc_matmul_rope_compute,
     codegen_func=_codegen(ascendc_matmul_rope_compute),
+    device_core="mix",
     wire_op_name="matmul_rope",
     tiling_spec_key="ascendc_matmul_rope.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
@@ -244,6 +256,7 @@ _register_op(
     op_type="ascendc_kv_quant_sparse_flash_attention",
     compute=ascendc_kv_quant_sparse_flash_attention_compute,
     codegen_func=_codegen(ascendc_kv_quant_sparse_flash_attention_compute),
+    device_core="mix",
     wire_op_name="kv_quant_sparse_flash_attention",
     tiling_spec_key="ascendc_kv_quant_sparse_flash_attention.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
@@ -251,6 +264,7 @@ _register_op(
     op_type="ascendc_quant_lightning_indexer",
     compute=ascendc_quant_lightning_indexer_compute,
     codegen_func=_codegen(ascendc_quant_lightning_indexer_compute),
+    device_core="mix",
     wire_op_name="quant_lightning_indexer",
     tiling_spec_key="ascendc_quant_lightning_indexer.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
@@ -262,7 +276,7 @@ def _planned_all_gather_codegen(task):
 
 
 _register_op(
-    op_type="planned_ascendc_all_gather", compute=ascendc_planned_all_gather_compute,
+    op_type="planned_ascendc_all_gather", device_core="aiv", compute=ascendc_planned_all_gather_compute,
     codegen_func=_planned_all_gather_codegen, wire_op_name="td_planned_ascendc_all_gather",
     tiling_spec_key="ascendc_all_gather.rows",
     io_policy=OpIOPolicy(external=True, workspace_input_indices={1},
@@ -275,7 +289,7 @@ def _planned_all_reduce_codegen(task):
 
 
 _register_op(
-    op_type="planned_ascendc_all_reduce", compute=ascendc_planned_all_reduce_compute,
+    op_type="planned_ascendc_all_reduce", device_core="aiv", compute=ascendc_planned_all_reduce_compute,
     codegen_func=_planned_all_reduce_codegen, wire_op_name="td_planned_ascendc_all_reduce",
     tiling_spec_key="ascendc_all_reduce.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices={1, 2}, borrowed_workspace_outputs={1, 2}),

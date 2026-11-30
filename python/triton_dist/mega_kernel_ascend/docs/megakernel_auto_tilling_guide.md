@@ -863,6 +863,7 @@ registry.register_op(
     op_type="my_op",
     compute=my_compute,
     codegen_func=codegen_my_op,
+    device_core="aiv",
     tiling_spec_key="my_op.rows",
     wire_op_name="MyOp",
     io_policy=OpIOPolicy(external=True),
@@ -875,6 +876,7 @@ registry.register_op(
 |---|---|
 | `compute` | 生成 megakernel branch 时引用的 Triton compute |
 | `codegen_func` | 从 `OpTask` 生成调用源码 |
+| `device_core` | 指定算子运行的核类型（`aic`、`aiv` 或 `mix`） |
 | `tiling_spec_key` | 绑定 tiling catalog 中的插件 |
 | `wire_op_name` | OpGraph 使用的名称；省略则使用 `op_type` |
 | `io_policy` | tensor 是否 external，以及哪些输入是 weight |

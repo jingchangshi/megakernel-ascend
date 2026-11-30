@@ -38,6 +38,7 @@ registry.register_op(
     compute=moe_gating_topk_compute,
     codegen_func=codegen_moe_gating_topk,
     wire_op_name="moe_gating_topk",
+    device_core="aiv",
     tiling_spec_key="moe_gating_topk.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_start=lambda attrs: 2 + bool(attrs["out_mode"])),
     opgraph_omit_attrs=False,

@@ -29,6 +29,7 @@ registry.register_op(
     wire_op_name="dynamic_mx_quant",
     # Dedicated row spec: quantization is row independent and the UB model
     # (bf16 in / fp8 out + per-32-block scale scratch) differs from affine ops.
+    device_core="aiv",
     tiling_spec_key="dynamic_mx_quant.rows",
     io_policy=OpIOPolicy(external=True),
     static_fusion=True,
@@ -39,6 +40,7 @@ registry.register_op(
     compute=dynamic_mx_quant_rows_compute,
     codegen_func=codegen_dynamic_mx_quant_3d,
     wire_op_name="dynamic_mx_quant_3d",
+    device_core="aiv",
     tiling_spec_key="dynamic_mx_quant_3d.experts",
     io_policy=OpIOPolicy(external=True),
 )

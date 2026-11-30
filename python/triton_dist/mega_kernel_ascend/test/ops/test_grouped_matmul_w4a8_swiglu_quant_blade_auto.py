@@ -14,7 +14,7 @@ import torch
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import (
     ModelBuilder,
-    _OP_KERNEL_TYPE,
+    _op_kernel_type,
 )
 from triton_dist.mega_kernel_ascend.models_blade.tasks.grouped_matmul_w4a8_swiglu_quant import (
     codegen_grouped_matmul_w4a8_swiglu_quant,
@@ -80,7 +80,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         resolved = builder.tiling_table()[op]
         self.assertEqual(struct.unpack("<4Q", resolved.packed_args), (21, 160, 96, 6))
         self.assertEqual(resolved.tilecnt, 6)
-        self.assertEqual(_OP_KERNEL_TYPE["grouped_matmul_w4a8_swiglu_quant"], 2)
+        self.assertEqual(_op_kernel_type("grouped_matmul_w4a8_swiglu_quant"), 2)
         self.assertEqual(dict(resolved.tile_geometry), {})
         self.assertEqual(dict(resolved.inner_block), {
             "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128,

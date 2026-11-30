@@ -21,6 +21,7 @@ registry.register_op(
     compute=batchmatmul_compute,
     codegen_func=codegen_batchmatmul,
     wire_op_name="batchmatmul",
+    device_core="mix",
     tiling_spec_key="batchmatmul.a8w4_mx",
     io_policy=OpIOPolicy(external=True),
 )

@@ -296,25 +296,19 @@ Blade finds an implementation by operation type. Registration connects an `op_ty
 def codegen_kv_quant_sparse_prepare(task):
     return f"kv_quant_sparse_prepare_compute(ios, args, tileid, tilecnt);"
 
-Registry.register_op(
-    "kv_quant_sparse_prepare",
-    codegen_kv_quant_sparse_prepare,
-    KV_QUANT_SPARSE_PREPARE_SPEC,
+registry.register_op(
+    op_type="kv_quant_sparse_prepare",
+    compute=kv_quant_sparse_prepare_compute,
+    codegen_func=codegen_kv_quant_sparse_prepare,
+    device_core="aiv",
+    tiling_spec_key="kv_quant_sparse_flash_attention.prepare",
+    io_policy=OpIOPolicy(external=True),
 )
 ```
 
 Equivalent registrations exist for QK, softmax, and PV at [lines 72-106](../models_blade/tasks/kv_quant_sparse_flash_attention.py#L72).
 
-The operation registry contract is defined by [OpSpec](../core/registry.py#L29):
-
-```python
-@dataclass(frozen=True)
-class OpSpec:
-    op_type: str
-    codegen: Callable
-    tiling_spec: TilingSpec
-    io_policy: OpIOPolicy
-```
+Each stage declares its dispatch core in its registration. [OpSpec](../core/registry.py#L29)
 
 ### Generated dispatch loop
 

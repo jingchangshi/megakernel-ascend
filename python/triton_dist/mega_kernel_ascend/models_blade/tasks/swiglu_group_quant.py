@@ -47,6 +47,7 @@ registry.register_op(
     compute=swiglu_group_quant_compute,
     codegen_func=codegen_swiglu_group_quant,
     wire_op_name="swiglu_group_quant",
+    device_core="aiv",
     tiling_spec_key="swiglu_group_quant.rows",
     # external=True binds every io to its real caller address, so
     # weight_input_indices is never consulted (no Persistent pool here).
@@ -61,5 +62,6 @@ registry.register_op(
     compute=swiglu_group_quant_compute,
     codegen_func=codegen_swiglu_group_quant_grouped,
     wire_op_name="swiglu_group_quant",
+    device_core="aiv",
     tiling_spec_key="swiglu_group_quant.grouped",
     io_policy=OpIOPolicy(external=True))

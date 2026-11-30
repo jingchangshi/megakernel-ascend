@@ -26,6 +26,7 @@ def codegen_add_rms_norm(task: OpTask) -> str:
 registry.register_op(op_type="add_rms_norm", compute=add_rms_norm_compute,
                      codegen_func=codegen_add_rms_norm,
                      wire_op_name="add_rms_norm",
+                     device_core="aiv",
                      tiling_spec_key="add_rms_norm.rows",
                      compiler_options={"enable_fp_fusion": False},
                      static_fusion=True,
@@ -49,6 +50,7 @@ registry.register_op(op_type="rms_norm_rope_scatter",
                      compute=rms_norm_rope_scatter_compute,
                      codegen_func=codegen_rms_norm_rope_scatter,
                      wire_op_name="rms_norm_rope_scatter",
+                     device_core="aiv",
                      tiling_spec_key="rms_norm_rope_scatter.rows",
                      io_policy=OpIOPolicy(
                          external=True, weight_input_indices=frozenset({1}), alias_input_indices=frozenset({4})))
@@ -65,6 +67,7 @@ def codegen_indexer_rope(task: OpTask) -> str:
 registry.register_op(
     op_type="indexer_rope", compute=indexer_rope_compute,
     codegen_func=codegen_indexer_rope, wire_op_name="indexer_rope",
+    device_core="aiv",
     tiling_spec_key="indexer_rope.rows", io_policy=OpIOPolicy(external=True),
 )
 
@@ -86,6 +89,7 @@ registry.register_op(
     compute=rms_norm_compute,
     codegen_func=codegen_rms_norm,
     wire_op_name="rms_norm",
+    device_core="aiv",
     tiling_spec_key="rms_norm.rows",
     io_policy=OpIOPolicy(external=True, weight_input_indices=frozenset({1})),
     opgraph_omit_attrs=False,

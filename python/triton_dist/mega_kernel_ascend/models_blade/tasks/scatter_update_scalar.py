@@ -46,6 +46,7 @@ registry.register_op(
     compute=scatter_update_scalar_compute,
     codegen_func=codegen_scatter_update_scalar,
     wire_op_name="scatter_update_scalar",
+    device_core="aiv",
     tiling_spec_key="scatter_update_scalar.rows",
     io_policy=OpIOPolicy(external=True, alias_input_indices=frozenset({0})),
 )

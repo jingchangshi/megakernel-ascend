@@ -7,7 +7,6 @@ See issue 36
 import argparse
 import os
 from pathlib import Path
-import runpy
 
 import torch
 import triton
@@ -17,7 +16,6 @@ import triton.language.extra.cann.extension as al
 from triton_dist.mega_kernel_ascend.core.registry import OpIOPolicy, registry
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingRequest
-from triton_dist.tools.ascend_exports import build
 
 TILES = 257
 WIDTH = 8192
@@ -67,14 +65,14 @@ def _mix_call(task):
             f"SIDE={task.extra_params['side']})")
 
 
-for _name, _compute, _codegen in (
-    ("ub_vector_probe", ub_vector_compute, _vector_call),
-    ("ub_mix_probe", ub_mix_compute, _mix_call),
+for _name, _compute, _codegen, _core in (
+    ("ub_vector_probe", ub_vector_compute, _vector_call, "aiv"),
+    ("ub_mix_probe", ub_mix_compute, _mix_call, "mix"),
 ):
     registry.register_op(
         op_type=_name, compute=_compute, codegen_func=_codegen,
         tiling_spec_key="add.rows", io_policy=OpIOPolicy(external=True),
-        compiler_options={"num_stages": 1},
+        compiler_options={"num_stages": 1}, device_core=_core,
     )
 
 
@@ -126,15 +124,13 @@ def main():
             attrs={"side": SIDE},
         )
 
-        # Export the two ops, then compile the dispatch that calls them.
+        # Compile the two ops, then compile the dispatch that calls them.
         directory = Path("build/ub_overlap") / (
             f"d{options.device}_g{options.block_dim}_t{TILES}_r{options.rounds}")
         directory.mkdir(parents=True, exist_ok=True)
-        manifest = builder.export_ops(directory / "exports.py")
-        artifacts = directory / "artifacts"
-        for name, spec in runpy.run_path(str(manifest))["EXPORTS"].items():
-            build(name, spec, artifacts)
-        (directory / "caller.py").write_text(builder.compile(export_dir=artifacts))
+        # The MIX probe relies on the compiler to synchronize tl.dot with its vector consumer.
+        builder.compile_ops(directory / "ops", options={"ub_mix_probe": {"disable_auto_inject_block_sync": False}})
+        (directory / "caller.py").write_text(builder.compile())
 
         for repeat in range(options.repeats):
             vector_out.fill_(float("nan"))

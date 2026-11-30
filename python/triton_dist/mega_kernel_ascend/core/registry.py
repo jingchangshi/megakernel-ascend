@@ -63,6 +63,7 @@ class OpSpec:
             compute=add_compute,                 # the @triton.jit the branch calls
             codegen_func=codegen_add,
             wire_op_name="Add",                  # name written into OpGraph
+            device_core="aiv",
             tiling_spec_key="add.rows",
             io_policy=OpIOPolicy(external=True))
 
@@ -72,6 +73,7 @@ class OpSpec:
 
     compute: Callable  # named @triton.jit compute the generated branch calls
     codegen_func: Callable  # codegen_<op>(OpTask) -> call source
+    device_core: str  # MK dispatch core: "aic", "aiv" or "mix".
     tiling_spec_key: str = ""
     io_policy: OpIOPolicy = OpIOPolicy()
     # Wire op type/name written into OpGraph; None keeps the registry key.
@@ -100,7 +102,8 @@ class Registry:
                     opgraph_omit_deps: bool = True, tiling_spec_key: str = "",
                     io_policy: Optional[OpIOPolicy] = None,
                     static_fusion: bool = False, native_fusion_symbol: str = "",
-                    compiler_options: Optional[Dict[str, Any]] = None) -> OpSpec:
+                    compiler_options: Optional[Dict[str, Any]] = None, *,
+                    device_core: str) -> OpSpec:
         if op_type in self._op_mapping:
             raise ValueError(f"duplicate blade op registration for op_type={op_type!r}")
         if not isinstance(tiling_spec_key, str) or not tiling_spec_key:
@@ -110,6 +113,8 @@ class Registry:
             raise TypeError("static_fusion must be bool")
         if not isinstance(native_fusion_symbol, str) or (native_fusion_symbol and not native_fusion_symbol.isidentifier()):
             raise ValueError("native_fusion_symbol must be an empty string or a C identifier")
+        if device_core not in ("aic", "aiv", "mix"):
+            raise ValueError(f"op_type={op_type!r} must declare device_core as 'aic', 'aiv' or 'mix'")
         spec = OpSpec(compute=compute, codegen_func=codegen_func,
                       wire_op_name=wire_op_name, opgraph_omit_attrs=opgraph_omit_attrs,
                       opgraph_omit_deps=opgraph_omit_deps,
@@ -117,7 +122,8 @@ class Registry:
                       static_fusion=static_fusion,
                       native_fusion_symbol=native_fusion_symbol,
                       io_policy=io_policy or OpIOPolicy(),
-                      compiler_options=dict(compiler_options or {}))
+                      compiler_options=dict(compiler_options or {}),
+                      device_core=device_core)
 
         self._computes[op_type] = compute
         self._codegens[op_type] = codegen_func

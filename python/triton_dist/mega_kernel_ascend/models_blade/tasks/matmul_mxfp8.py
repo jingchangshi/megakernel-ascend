@@ -47,6 +47,7 @@ registry.register_op(
     compute=matmul_mxfp8_compute,
     codegen_func=codegen_matmul_mxfp8,
     wire_op_name="matmul_mxfp8",
+    device_core="aic",
     tiling_spec_key="matmul_mxfp8.mn.nz",
     io_policy=OpIOPolicy(
         external=True, weight_input_indices=frozenset({1, 3})),
@@ -57,6 +58,7 @@ registry.register_op(
     compute=matmul_mxfp8_colmajor_compute,
     codegen_func=codegen_matmul_mxfp8_colmajor,
     wire_op_name="matmul_mxfp8_colmajor",
+    device_core="aic",
     tiling_spec_key="matmul_mxfp8.mn.nk.colmajor",
     io_policy=OpIOPolicy(
         external=True, weight_input_indices=frozenset({1, 3})),

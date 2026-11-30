@@ -45,7 +45,7 @@ _DISPATCH_ARTIFACT_CACHE = {}
 _DISPATCH_ARTIFACT_LOCK = threading.RLock()
 
 
-def dispatch_artifact_key(source: str, target, options) -> str:
+def dispatch_artifact_key(source: str, target, options, libraries=()) -> str:
     """Return the identity of a compiled megakernel dispatch artifact."""
     options = dict(options)
     if "bisheng_options" in options:
@@ -57,7 +57,8 @@ def dispatch_artifact_key(source: str, target, options) -> str:
                 flags[i + 1] = hashlib.sha256(Path(flags[i + 1]).read_bytes()).hexdigest()
         options["bisheng_options"] = flags
     options_repr = repr(sorted(options.items(), key=lambda item: str(item[0])))
-    payload = "\0".join((str(target), options_repr, device_bitcode_identity(), source))
+    library_keys = sorted({(lib.symbol, lib.mode, lib.content_hash) for lib in libraries})
+    payload = "\0".join((str(target), options_repr, device_bitcode_identity(), source, repr(library_keys)))
     digest = hashlib.sha256(payload.encode("utf-8"))
     return digest.hexdigest()
 
@@ -66,7 +67,7 @@ class DispatchNotPreparedError(RuntimeError):
     """Inference requested a dispatch binary that startup did not prepare."""
 
 
-def compile_dispatch(source: str, target, options, compile_fn, *, require_cached=False):
+def compile_dispatch(source: str, target, options, compile_fn, *, libraries=(), require_cached=False):
     """Compile once per dispatch identity and report whether it was reused.
 
     ``compile_fn`` is called while holding the process-local lock.  This keeps
@@ -76,7 +77,7 @@ def compile_dispatch(source: str, target, options, compile_fn, *, require_cached
     a miss raises before calling ``compile_fn``, even if Triton's disk cache
     might have contained the artifact.
     """
-    key = dispatch_artifact_key(source, target, options)
+    key = dispatch_artifact_key(source, target, options, libraries)
     with _DISPATCH_ARTIFACT_LOCK:
         compiled = _DISPATCH_ARTIFACT_CACHE.get(key)
         if compiled is not None:

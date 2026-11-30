@@ -5,15 +5,10 @@ from dataclasses import asdict, dataclass, fields, replace
 import json
 import os
 from pathlib import Path
-import tempfile
-import threading
 
 import torch
 
 from ...compile_utils import compile_exported
-
-from ...compiler import DispatchNotPreparedError
-from ...runtime_artifacts import device_bitcode_identity
 
 from .context import RuntimeContext
 from .runtime_adapters import RuntimeProviderBuilder, ASCENDC_DEBUG_BACKENDS
@@ -32,10 +27,6 @@ from ...tiling import HardwareProfile, TilingOptions
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
 DEFAULT_MODEL_PATH = os.environ.get("GLM52_MODEL_PATH")
 
-_EXPORT_ARTIFACT_CACHE = {}
-_EXPORT_CACHE_MISS = object()
-_EMPTY_TA_ARTIFACTS = object()
-_EXPORT_ARTIFACT_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -213,34 +204,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             self.fuse_ops(group, num_cores=self._intended_block_dim)
 
     def _compile_exported(self):
-        from ... import model_builder
-
-        root = self.export_root
-        if root is not None:
-            root.mkdir(parents=True, exist_ok=True)
-        directory = Path(tempfile.mkdtemp(prefix="graph-", dir=root)).resolve()
-        manifest = self.export_ops(directory / "exports.py", options=self.export_options)
-        declarations = manifest.read_text()
-        key = (str(model_builder.mega_target().arch), device_bitcode_identity(), declarations)
-        # Cache only the model path; standalone tests retain PR418's build behavior.
-        with _EXPORT_ARTIFACT_LOCK:
-            artifacts = _EXPORT_ARTIFACT_CACHE.get(key, _EXPORT_CACHE_MISS)
-            if artifacts is _EXPORT_CACHE_MISS:
-                if getattr(self, "_require_cached_dispatch", False):
-                    raise DispatchNotPreparedError(
-                        "TA operator exports were not prepared; prepare this layout "
-                        "before freeze_dispatch()")
-                result = compile_exported(self, options=self.export_options, directory=directory)
-                candidate = directory / "artifacts"
-                # A graph containing only AscendC routes has no TA export
-                # targets, so CMake legitimately leaves this directory absent.
-                _EXPORT_ARTIFACT_CACHE[key] = (
-                    candidate if candidate.is_dir() else _EMPTY_TA_ARTIFACTS)
-                return result
-        export_dir = None if artifacts is _EMPTY_TA_ARTIFACTS or not artifacts.is_dir() else artifacts
-        source = self.compile(export_dir=export_dir)
-        (directory / "caller.py").write_text(source)
-        return source, declarations + "\n" + source
+        return compile_exported(self, options=self.export_options, directory=self.export_root)
 
     def compile_pipeline(self, dump_dir=None, *, outputs=()):
         if self._compiled:
@@ -868,11 +832,11 @@ class Glm52Runtime:
         return builder
 
     def freeze_dispatch(self):
-        """End worker startup: subsequent graphs must use prepared binaries.
+        """End worker startup: subsequent graphs must use prepared dispatch binaries.
 
         Call after prepare_forward/prepare_mtp_sequence, before accepting
         requests. New graph/Session layouts remain allowed, but a dispatch
-        cache miss raises before invoking Triton or the backend compiler.
+        cache miss raises before compiling the dispatch kernel.
         This policy survives graph-cache eviction and clear_graph_cache().
         """
         # Finish the driver's lazy host-extension build/load during startup,

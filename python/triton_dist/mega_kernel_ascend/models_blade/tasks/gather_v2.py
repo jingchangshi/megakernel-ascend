@@ -23,6 +23,7 @@ registry.register_op(
     compute=gather_v2_compute,
     codegen_func=codegen_gather_v2,
     wire_op_name="gather_v2",
+    device_core="aiv",
     tiling_spec_key="gather_v2.rows",
     io_policy=OpIOPolicy(external=True, weight_input_indices=frozenset({0})),
 )

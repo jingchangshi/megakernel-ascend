@@ -22,6 +22,7 @@ registry.register_op(
     compute=select_v2_compute,
     codegen_func=codegen_select_v2,
     wire_op_name="select_v2",
+    device_core="aiv",
     tiling_spec_key="select_v2.rows",
     io_policy=OpIOPolicy(external=True),
 )

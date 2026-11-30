@@ -24,6 +24,7 @@ registry.register_op(
     compute=index_3d_compute,
     codegen_func=codegen_index_3d,
     wire_op_name="index_3d",
+    device_core="aiv",
     tiling_spec_key="index_3d.rows",
     io_policy=OpIOPolicy(external=True, weight_input_indices=frozenset({0})),
 )

@@ -19,6 +19,7 @@ registry.register_op(
     compute=shared_for_add_compute,
     codegen_func=codegen_shared_for_add,
     wire_op_name="shared_for_add",
+    device_core="aiv",
     tiling_spec_key="shared_for_add.rows",
     io_policy=OpIOPolicy(external=True, weight_input_indices=frozenset({1})),
 )

@@ -26,6 +26,7 @@ registry.register_op(
     compute=rms_norm_dynamic_mxfp8_compute,
     codegen_func=codegen_rms_norm_dynamic_mxfp8,
     wire_op_name="rms_norm_dynamic_mxfp8",
+    device_core="aiv",
     tiling_spec_key="rms_norm_dynamic_mxfp8.rows",
     io_policy=OpIOPolicy(
         external=True,

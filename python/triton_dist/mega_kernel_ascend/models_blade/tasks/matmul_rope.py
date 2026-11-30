@@ -24,6 +24,7 @@ registry.register_op(
     compute=matmul_rope_compute,
     codegen_func=codegen_matmul_rope,
     wire_op_name="matmul_rope",
+    device_core="mix",
     tiling_spec_key="matmul_rope.token_heads",
     io_policy=OpIOPolicy(
         external=True,

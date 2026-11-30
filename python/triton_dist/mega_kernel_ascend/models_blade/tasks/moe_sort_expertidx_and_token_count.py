@@ -39,6 +39,7 @@ registry.register_op(
     compute=moe_sort_expertidx_and_token_count_compute,
     codegen_func=codegen_moe_sort_expertidx_and_token_count,
     wire_op_name="moe_sort_expertidx_and_token_count",
+    device_core="aiv",
     tiling_spec_key="moe_sort_expertidx.1d",
     io_policy=OpIOPolicy(external=True),
 )

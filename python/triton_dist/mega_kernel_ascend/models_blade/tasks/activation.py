@@ -20,5 +20,6 @@ silu_mul_up_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK
 registry.register_op(op_type="silu_mul_up", compute=silu_mul_up_compute,
                      codegen_func=codegen_silu_mul_up_fc1,
                      wire_op_name="SiluMulUp",
+                     device_core="aiv",
                      tiling_spec_key="silu_mul_up.rows",
                      io_policy=OpIOPolicy(external=True))
