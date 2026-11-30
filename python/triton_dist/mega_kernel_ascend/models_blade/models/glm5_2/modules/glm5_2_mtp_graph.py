@@ -95,21 +95,22 @@ class Glm52MTPGraphRunner:
     def prepare(self, first_batch_info, input_ids, positions,
                 target_hidden_states, token_indices_to_sample, num_spec_steps,
                 *, next_batch_infos=None, return_step_logits=False, position_zero=None):
-        """Compile the same proposer with no draft storage or execution context."""
-        infos = self._step_infos(first_batch_info, next_batch_infos, num_spec_steps)
-        with self.runtime._dispatch_preparation() as builder:
-            self._capture(
-                builder, infos, input_ids, positions, target_hidden_states,
-                token_indices_to_sample, num_spec_steps,
-                return_step_logits=return_step_logits, position_zero=position_zero,
-                symbolic_buffers=True)
-            return builder.compile_dispatch()
+        """Capture and compile the MTP Session without submitting it."""
+        self.forward(
+            first_batch_info, input_ids, positions, target_hidden_states,
+            token_indices_to_sample, num_spec_steps,
+            next_batch_infos=next_batch_infos,
+            return_step_logits=return_step_logits,
+            position_zero=position_zero,
+            _prepare_only=True,
+        )
+        return {"prepared": True}
 
     def forward(self, first_batch_info, input_ids, positions,
                  target_hidden_states, token_indices_to_sample,
                  num_spec_steps, *, next_batch_infos=None,
                  return_step_logits=False, dump_dir=None, callback_path=None,
-                 position_zero=None):
+                 position_zero=None, _prepare_only=False):
         from ..runtime import (GraphEntry, external_signature, graph_cache_key,
                                _cache_binding_pairs, _tensor_signature, _ReplayPlan)
         infos = self._step_infos(first_batch_info, next_batch_infos, num_spec_steps)
@@ -229,21 +230,22 @@ class Glm52MTPGraphRunner:
             self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
                                      if collective != key}
             self._collective_keys[local_key] = key
-        try:
-            entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
-        except Exception:
-            self.graph_cache.discard(key)
-            self._collective_keys = {
-                local: collective for local, collective in self._collective_keys.items()
-                if collective != key
-            }
-            if self.runtime.args.tp_size > 1:
-                self.runtime.communication.invalidate_graph_cache_keys()
-            self._replay_inputs.pop(key, None)
-            self._replay_binding_signatures.pop(key, None)
-            self.runtime.last_outputs, self.runtime.last_builder = {}, None
-            self.runtime.mtp_model = None
-            raise
+        if not _prepare_only:
+            try:
+                entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
+            except Exception:
+                self.graph_cache.discard(key)
+                self._collective_keys = {
+                    local: collective for local, collective in self._collective_keys.items()
+                    if collective != key
+                }
+                if self.runtime.args.tp_size > 1:
+                    self.runtime.communication.invalidate_graph_cache_keys()
+                self._replay_inputs.pop(key, None)
+                self._replay_binding_signatures.pop(key, None)
+                self.runtime.last_outputs, self.runtime.last_builder = {}, None
+                self.runtime.mtp_model = None
+                raise
         self.runtime.last_builder = entry.builder
         self.runtime.mtp_model = entry.model
         self.runtime.last_outputs = {k: v for k, v in entry.outputs.items()

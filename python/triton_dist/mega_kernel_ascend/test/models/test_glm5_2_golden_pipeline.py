@@ -26,9 +26,14 @@ by performance metrics by default. Use --no-performance to disable metric
 collection, the extra prefill preparation launch and timing events. Execution
 completion is still synchronized. Full worker logs remain on disk; --verbose streams
 them to the console. Timings use NPU events around prepared model calls; the
-first cold prefill launch is used for preparation and excluded from TTFT.
+first cold prefill launch is used for preparation and excluded from the Prefill metric.
 They describe device execution rather than serving latency or MTP token
 acceptance throughput.
+The parent samples both worker groups' driver-reported process memory with
+``npu-smi info`` every second, including native allocations reported by the
+driver. These sampled peaks are lower bounds, separate from PyTorch allocator
+peaks. ``--memory-sample-seconds 0`` disables management queries for timing-only
+runs. Old Golden caches need ``--force-golden`` to collect the same samples.
 """
 
 import argparse
@@ -167,6 +172,10 @@ def _parser():
         help="collect and print performance metrics (default: enabled; use --no-performance to disable)",
     )
     parser.add_argument("--verbose", action="store_true", help="stream full worker and comparison logs")
+    parser.add_argument(
+        "--memory-sample-seconds", type=float, default=1.0,
+        help="parent-side npu-smi process memory sampling interval; 0 disables sampling (default: 1)",
+    )
     parser.add_argument("--worker", choices=("blockrt", "td"), help=argparse.SUPPRESS)
     parser.add_argument("--case-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--result-dir", type=Path, help=argparse.SUPPRESS)
@@ -200,6 +209,8 @@ def _validate(args, checkpoint):
         raise ValueError("timeout and heartbeat interval must be finite and positive")
     if not math.isfinite(args.launch_timeout) or args.launch_timeout < 0:
         raise ValueError("--launch-timeout must be finite and nonnegative")
+    if not math.isfinite(args.memory_sample_seconds) or args.memory_sample_seconds < 0:
+        raise ValueError("--memory-sample-seconds must be finite and nonnegative")
     ids = json.loads(args.input_ids) if args.input_ids else [args.token_id] * args.tokens
     if (
         not isinstance(ids, list)
@@ -460,12 +471,125 @@ def _signal_descendants(processes, sig):
                 pass
 
 
-def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, verbose=False):
+def _npu_process_memory(text, pids):
+    """Parse npu-smi's process table, using host or container PIDs as printed."""
+    columns, device, devices = None, None, {}
+    for line in text.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [re.sub(r"\s+", " ", cell.strip()) for cell in line.split("|")[1:-1]]
+        lower = [cell.lower() for cell in cells]
+        if "process id" in lower and "process memory(mb)" in lower:
+            di = next((i for i, cell in enumerate(lower) if cell.startswith("npu")), None)
+            if di is None:
+                raise ValueError("npu-smi process table has no device column")
+            # Prefer namespace-local PIDs where the tool supplies them. Zero
+            # denotes no container; then the ordinary process ID is used.
+            pi = ([lower.index("process id in container")]
+                  if "process id in container" in lower else []) + [lower.index("process id")]
+            columns = di, pi, lower.index("process memory(mb)")
+            device = None
+            continue
+        if columns is None or len(cells) <= max(columns[0], columns[2], *columns[1]):
+            continue
+        di, pi, mi = columns
+        if re.fullmatch(r"\d+(?: \d+)*", cells[di]):
+            device = cells[di].replace(" ", ":")
+        process = next((int(cells[i]) for i in pi if cells[i].isdigit() and int(cells[i]) > 0), None)
+        if process not in pids:
+            continue
+        if device is None or not re.fullmatch(r"\d+(?:\.\d+)?", cells[mi]):
+            raise ValueError("npu-smi returned an invalid worker memory row")
+        used = int(float(cells[mi]) * 2**20)
+        processes = devices.setdefault(device, {})
+        pid = str(process)
+        processes[pid] = max(processes.get(pid, 0), used)
+    if columns is None:
+        raise ValueError("npu-smi process memory table is unavailable or unsupported")
+    return devices
+
+
+class _ExternalMemory:
+    """Sample management counters outside workers; never initialize an NPU context."""
+
+    def __init__(self, path, interval, expected_devices):
+        self.path, self.interval, self.expected_devices = path, interval, expected_devices
+        self.stop = threading.Event()
+        self.thread = None
+        self.report = dict(version=1, source="npu-smi info process memory(MB)",
+                           interval_s=interval, expected_devices=expected_devices,
+                           available=False, errors=[], samples=[], peak_bytes_by_device={})
+
+    def __enter__(self):
+        return self
+
+    def start(self, pid):
+        if self.path is None:
+            return
+        executable = shutil.which("npu-smi")
+        if not self.interval or not sys.platform.startswith("linux") or not executable:
+            self.report["reason"] = "sampling disabled, /proc unavailable, or npu-smi not found"
+            return
+        started = time.monotonic()
+
+        def sample():
+            while not self.stop.is_set():
+                before = time.monotonic()
+                try:
+                    pids = set(_process_descendants(pid)) | {pid}
+                    result = subprocess.run([executable, "info"], capture_output=True,
+                                            text=True, errors="replace", timeout=5, check=True,
+                                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                    self.report.setdefault("first_output", result.stdout)
+                    pids.update(_process_descendants(pid))
+                    devices = _npu_process_memory(result.stdout, pids)
+                    self.report["samples"].append(dict(
+                        elapsed_s=before - started, query_s=time.monotonic() - before,
+                        processes_by_device=devices))
+                    for device, processes in devices.items():
+                        peaks = self.report["peak_bytes_by_device"]
+                        peaks[device] = max(peaks.get(device, 0), sum(processes.values()))
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    # Stop on unsupported output/permissions rather than repeatedly
+                    # spawning a failing management command throughout inference.
+                    self.report["errors"].append(str(error))
+                    break
+                self.stop.wait(max(0, self.interval - (time.monotonic() - before)))
+
+        self.thread = threading.Thread(target=sample, daemon=True)
+        self.thread.start()
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join()
+        if self.path is None:
+            return
+        peaks = self.report["peak_bytes_by_device"]
+        samples = self.report["samples"]
+        self.report["sample_count"] = len(samples)
+        self.report["max_query_s"] = max((row["query_s"] for row in samples), default=None)
+        self.report["max_sample_gap_s"] = max(
+            (b["elapsed_s"] - a["elapsed_s"] for a, b in zip(samples, samples[1:])), default=None)
+        self.report["available"] = not self.report["errors"] and len(peaks) == self.expected_devices
+        self.report["peak_bytes_per_device_max"] = max(peaks.values()) if self.report["available"] else None
+        if not self.report["available"]:
+            self.report.setdefault("reason", "did not observe all worker devices, or management query failed")
+        try:
+            _json(self.path, self.report)
+        except OSError as error:
+            print(f"[MEMORY_SAMPLE_SAVE_FAILED] {error}", file=sys.stderr, flush=True)
+
+
+def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, verbose=False,
+                memory_output=None, memory_interval=1.0, memory_devices=1):
     log.parent.mkdir(parents=True, exist_ok=True)
     if verbose:
         print(f"[COMMAND] {json.dumps(command)}", flush=True)
     print(f"[LOG] {log}", flush=True)
-    with log.open("w", encoding="utf-8") as output:
+    with log.open("w", encoding="utf-8") as output, _ExternalMemory(
+        memory_output, memory_interval, memory_devices
+    ) as memory:
         child = subprocess.Popen(
             command,
             cwd=cwd,
@@ -506,6 +630,7 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, 
         finished = False
         descendants = {}
         try:
+            memory.start(child.pid)
             while True:
                 descendants.update(_process_descendants(child.pid))
                 try:
@@ -565,6 +690,9 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, 
                     except ProcessLookupError:
                         pass
                     reader.join(timeout=10)
+
+            if not reader.is_alive():
+                child.stdout.close()
 
 
 def _port():
@@ -663,6 +791,9 @@ def _execute_workers(args, kind, case, result, reference=None):
         args.heartbeat_seconds,
         launch_timeout=getattr(args, "launch_timeout", 0) if kind == "td" else 0,
         verbose=args.verbose,
+        memory_output=result / "external_memory.json" if args.performance else None,
+        memory_interval=args.memory_sample_seconds,
+        memory_devices=args.tp_size,
     )
     if status:
         first = next(iter(_failure_details(result / f"{kind}.log")), "no error detail")
@@ -1363,7 +1494,7 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
             ids, positions = (request[name].to(device) for name in ("input_ids", "positions"))
             info = _step_info(info, rope, positions, device)
         prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info)),
-                lambda: model.prepare_forward(ids, positions, info=info))
+                lambda: model.prepare_forward_graph(ids, positions, info=info))
         if not conditions["mtp_steps"]:
             continue
         _, _, name = _mtp_names(step)
@@ -1572,7 +1703,7 @@ def _worker(args):
             if step == 0 and args.performance:
                 # Golden needs one unmeasured launch to finish graph/session
                 # capture before the first measured replay. Besides keeping
-                # TTFT free of cold preparation, this keeps all TP ranks on
+                # the Prefill metric free of cold preparation, this keeps all TP ranks on
                 # the same prepared-graph boundary before MTP can switch it.
                 with torch.no_grad():
                     target_forward()
@@ -1703,6 +1834,15 @@ def _latency_stats(seconds):
 
 
 def _aggregate_performance(directory, size):
+    memory_path = directory / "external_memory.json"
+    try:
+        external = json.loads(memory_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        external = dict(available=False, reason=f"external memory samples unavailable: {error}")
+    # Keep the time series in its own artifact, rather than duplicating it in
+    # every summary (a long full-model run can have thousands of samples).
+    external.pop("samples", None)
+    external.pop("first_output", None)
     ranks, missing = [], []
     for rank in range(size):
         path = directory / f"rank_{rank}" / "performance.json"
@@ -1711,7 +1851,7 @@ def _aggregate_performance(directory, size):
         else:
             missing.append(rank)
     if missing:
-        return dict(available=False, missing_ranks=missing, ranks=ranks)
+        return dict(available=False, missing_ranks=missing, ranks=ranks, external_memory=external)
     # Use the slowest rank of each corresponding call, never an average of
     # rank-local averages. Partial runs retain only calls completed by all.
     by_rank = [{(call["step"], call["phase"]): call for call in row["calls"]} for row in ranks]
@@ -1730,8 +1870,8 @@ def _aggregate_performance(directory, size):
         return max(values) if len(values) == size else None
 
     return dict(
-        available=True, ranks=ranks, calls=calls,
-        ttft_ms=prefill[0]["elapsed_s"] * 1000 if prefill else None,
+        available=True, ranks=ranks, calls=calls, external_memory=external,
+        prefill_ms=prefill[0]["elapsed_s"] * 1000 if prefill else None,
         decode_first_ms=decode[0]["elapsed_s"] * 1000 if decode else None,
         decode_all=_latency_stats(call["elapsed_s"] for call in decode),
         decode_cached=_latency_stats(call["elapsed_s"] for call in decode if call["cache_reused"]),
@@ -1753,22 +1893,32 @@ def _performance_summary(run, golden, size, cached, started, status):
         version=1, status=status, tp_size=size, golden_cached=cached,
         pipeline_total_s=time.perf_counter() - started,
         measurement=dict(
-            ttft=(
+            prefill=(
                 "NPU event elapsed time for the first target prefill replay after "
                 "one unmeasured preparation forward"
             ),
             tpot=(
-                "mean NPU event elapsed time for target decode forwards on cache hits; "
-                "excludes work outside the timed forward call, including host diagnostics"
+                "mean NPU event elapsed time for target decode forwards on cache hits. "
+                "TD/Golden compares these means even when cache-hit counts differ."
             ),
             decode_all="all target decode forwards, including cache misses",
             mtp="phase and sequence call times; no speculative token acceptance throughput is inferred",
-            npu_memory="PyTorch allocator peak since worker device initialization; excludes native ACL/SHMEM allocations",
+            input_staging=(
+                "Golden and TD both update caller-owned stable request buffers before "
+                "the timed target/MTP call; runtime binding checks remain inside the call"
+            ),
+            npu_memory=(
+                "external npu-smi process memory samples for launcher descendants; "
+                "sum matching processes per device in each sample, then take maximum over samples/devices; "
+                "includes native memory reported by the driver, excludes unrelated processes; "
+                "sampled lower bound, not an exact peak; management queries can perturb timings"
+            ),
+            npu_allocator_memory="PyTorch allocator peak since worker device initialization; excludes native ACL/SHMEM allocations",
             host_memory="process peak RSS, including loading; maximum per rank, not node-wide memory",
             total="parent wall time including setup, compilation, workers, teardown and comparison",
             timing_source="torch.npu.Event on the current stream; host wall fallback is used only if the backend has no Event",
             caveat=(
-                "TTFT starts after the unmeasured cold prefill preparation; "
+                "Prefill starts after the unmeasured cold prefill preparation; "
                 "timings also exclude host-side work outside the NPU event interval; "
                 "not serving latency"
             ),
@@ -1793,21 +1943,37 @@ def _performance_summary(run, golden, size, cached, started, status):
         return f"{value:+.1f}%" if percent else f"{value:.2f}×"
 
     golden_row, td_row = report["golden"], report["td"]
+    external_golden, external_td = golden_row["external_memory"], td_row["external_memory"]
+    memory_comparable = (
+        external_golden["available"] and external_td["available"]
+        and all(external_golden.get(field) == external_td.get(field)
+                for field in ("version", "source", "interval_s", "expected_devices"))
+    )
+    report["measurement"]["external_memory_comparable"] = memory_comparable
+    _json(run / "performance.json", report)
+    if not memory_comparable:
+        print("[PERF] external memory is not comparable; inspect external_memory.json; "
+              "if Golden samples are missing, rerun with --force-golden and sampling enabled", flush=True)
     if golden_row["available"] and td_row["available"]:
         metrics = (
-            ("TTFT", golden_row["ttft_ms"], td_row["ttft_ms"], False, False),
+            ("Prefill", golden_row["prefill_ms"], td_row["prefill_ms"], False, False),
             ("缓存命中 TPOT", golden_row["decode_cached"]["mean_ms"], td_row["decode_cached"]["mean_ms"], False, False),
             ("Decode 平均耗时", golden_row["decode_all"]["mean_ms"], td_row["decode_all"]["mean_ms"], False, False),
             ("MTP phase", golden_row["mtp_phase"]["mean_ms"], td_row["mtp_phase"]["mean_ms"], False, False),
             ("MTP sequence", golden_row["mtp_sequence"]["mean_ms"], td_row["mtp_sequence"]["mean_ms"], False, False),
-            ("NPU allocated 峰值", golden_row["npu_peak_allocated_bytes_per_rank"], td_row["npu_peak_allocated_bytes_per_rank"], True, True),
-            ("RSS 峰值", golden_row["host_peak_rss_bytes_per_rank"], td_row["host_peak_rss_bytes_per_rank"], True, True),
+            ("NPU 进程显存采样峰值", external_golden.get("peak_bytes_per_device_max"), external_td.get("peak_bytes_per_device_max"), True, True),
+            ("PyTorch allocated 峰值", golden_row["npu_peak_allocated_bytes_per_rank"], td_row["npu_peak_allocated_bytes_per_rank"], True, True),
+            ("CPU RSS 峰值", golden_row["host_peak_rss_bytes_per_rank"], td_row["host_peak_rss_bytes_per_rank"], True, True),
         )
         table_rows = [("指标", "Golden", "TD", "TD/Golden")]
         for label, golden_value, td_value, is_memory, is_percent in metrics:
             left = memory(golden_value) if is_memory else duration(golden_value)
             right = memory(td_value) if is_memory else duration(td_value)
-            delta = ratio(td_value, golden_value, percent=is_percent)
+            delta = (
+                "n/a"
+                if label == "NPU 进程显存采样峰值" and not memory_comparable
+                else ratio(td_value, golden_value, percent=is_percent)
+            )
             table_rows.append((label, left, right, delta))
 
         def display_width(value):
@@ -1839,7 +2005,10 @@ def _performance_summary(run, golden, size, cached, started, status):
         for row in table_rows[1:]:
             print(render(row), flush=True)
         print(f"[PERF] cache: Golden={'cached' if cached else 'generated'}; "
-              f"TD cached_steps={td_row['decode_cached']['count']} misses={td_row['decode_cache_misses']}", flush=True)
+              f"Golden cached_steps={golden_row['decode_cached']['count']} "
+              f"misses={golden_row['decode_cache_misses']}; "
+              f"TD cached_steps={td_row['decode_cached']['count']} "
+              f"misses={td_row['decode_cache_misses']}", flush=True)
     else:
         for name in ("golden", "td"):
             row = report[name]

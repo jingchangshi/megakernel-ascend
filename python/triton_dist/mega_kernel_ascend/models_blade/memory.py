@@ -175,6 +175,7 @@ class CaptureState:
     def __init__(self, *, tensor_dump_enabled=False):
         self.tensor_dump_enabled = bool(tensor_dump_enabled)
         self._releasable_outputs = {}
+        self._releasable_stores = {}
         self._retained_outputs = {}
         self._released_tensor_ids = set()
         self._released_stores = set()
@@ -192,7 +193,9 @@ class CaptureState:
         if storage_key(base) in self._released_stores:
             raise RuntimeError("captured output storage was already released; "
                                "retain_output() must be called before its first consumer")
-        self._releasable_outputs.pop(key, None)
+        produced = self._releasable_outputs.pop(key, None)
+        if produced is not None:
+            self._releasable_stores.pop(storage_key(produced), None)
         self._retained_outputs[key] = base
         self._borrowed_stores.add(storage_key(base))
         return tensor
@@ -205,7 +208,7 @@ class CaptureState:
             # Dump never releases it; ordinary graph/alias validation still runs.
             return
         writes = {storage_key(t) for t in (*outputs, *workspaces)}
-        pending = {storage_key(t): key for key, t in self._releasable_outputs.items()}
+        pending = self._releasable_stores
         if writes & pending.keys():
             raise ValueError("owned intermediate alias/in-place write requires retain_output() "
                              "before its first consumer (source capture defect D09)")
@@ -248,13 +251,18 @@ class CaptureState:
             self._released_stores.add(storage_key(base))
             self._released_tensor_count += 1
             self._released_storage_bytes += size
+            return storage_key(base)
 
     def record(self, inputs, outputs):
         self.validate(inputs, outputs)
+        released = []
         for tensor in inputs:
             produced = self._releasable_outputs.pop(id(canonical_tensor(tensor)), None)
             if produced is not None:
-                self.release(produced)
+                self._releasable_stores.pop(storage_key(produced), None)
+                store = self.release(produced)
+                if store is not None:
+                    released.append(store)
             elif id(canonical_tensor(tensor)) not in self._released_tensor_ids:
                 self._borrowed_stores.add(storage_key(tensor))
         input_stores = {storage_key(t) for t in inputs}
@@ -266,8 +274,10 @@ class CaptureState:
                 self.retain_output(tensor)
             elif id(base) not in self._retained_outputs:
                 self._releasable_outputs[id(base)] = base
+                self._releasable_stores[storage_key(base)] = id(base)
                 if storage_offset(tensor) != storage_offset(base) or tensor.dtype != base.dtype:
                     self._view_output_stores.add(storage_key(tensor))
+        return released
 
     def stats(self):
         return dict(released_tensor_count=self._released_tensor_count,
@@ -291,7 +301,10 @@ class LogicalGraph:
         self.token = object()
         self.capture = CaptureState(tensor_dump_enabled=tensor_dump_enabled)
         self._views = {}
+        # Immutable ID tuples let cloned graphs share index values safely.
+        self._views_by_storage = {}
         self._storage_snapshots = {}
+        self._device = None
         self._writers = {}
         self._readers = {}
         self._workspace_ids = set()
@@ -452,38 +465,23 @@ class LogicalGraph:
         wi, wo = self._roles(inputs, outputs, policy)
         if not outputs or len({id(t) for t in outputs}) != len(outputs):
             raise ValueError("planned ops require distinct outputs")
-        self.validate_unchanged()
-        tensors = {id(t): t for t in (*self._views.values(), *inputs, *outputs)}
-        metas = {key: self._metadata(t) for key, t in tensors.items()}
-        if len({m[3] for m in metas.values()}) != 1:
-            raise ValueError("planned tensors must share one device")
-        intervals = []
-        ref_names = {}
-        for key, tensor in tensors.items():
-            if isinstance(tensor, TensorRef):
-                if tensor.owner is not self.token:
-                    raise ValueError("intermediate belongs to another builder")
-                name = tensor.name
-                if not isinstance(name, str):
-                    raise ValueError("tensor name must be a string")
-                if ((name in ref_names and ref_names[name] is not tensor) or
-                        (name in self.names and self.names[name] is not tensor) or
-                        (name in self._name_ids and self._name_ids[name] != self.ids.get(key))):
-                    raise ValueError(f"duplicate tensor name: {name!r}")
-                ref_names[name] = tensor
-            elif metas[key][-1] is not None:
-                address = metas[key][-1]
-                shape, strides = metas[key][:2]
-                span = (1 + sum((n - 1) * s for n, s in zip(shape, strides))) if math.prod(shape) else 0
-                if span:
-                    intervals.append((address, address + span * tensor.element_size(), storage_key(tensor)))
-        intervals.sort(key=lambda x: x[:2])
-        for i, (start, end, store) in enumerate(intervals):
-            for other_start, other_end, other_store in intervals[i + 1:]:
-                if other_start >= end:
-                    break
-                if store != other_store:
-                    raise ValueError("planned memory rejects overlapping external storage objects")
+        if self.capture._failed:
+            raise RuntimeError("capture storage release failed; rebuild the builder")
+        tensors = {id(t): t for t in (*inputs, *outputs)}
+        # Capture only touches this op and previously registered aliases of its
+        # storage. Complete graph validation belongs to export/preparation.
+        related = {}
+        stores = set()
+        for tensor in tensors.values():
+            for view in (canonical_tensor(tensor), tensor):
+                stores.add(storage_key(view))
+                saved = self._storage_snapshots.get(id(view))
+                if saved is not None:
+                    stores.add(saved[0])
+        for store in stores:
+            related.update((key, self._views[key]) for key in self._views_by_storage.get(store, ()))
+        self._validate_views(related)
+        self._validate_tensors(tensors)
         logical_inputs = [t for i, t in enumerate(inputs) if i not in wi]
         workspaces = [t for i, t in enumerate(inputs) if i in wi] + [t for i, t in enumerate(outputs) if i in wo]
         logical_outputs = [t for i, t in enumerate(outputs) if i not in wo]
@@ -528,6 +526,42 @@ class LogicalGraph:
                 raise ValueError(f"intermediate {tensor.name!r} is read before its producer")
         self.capture.validate(logical_inputs, logical_outputs, workspaces)
 
+    def _validate_tensors(self, tensors):
+        """Validate one IO set during capture, or all views at preparation."""
+        metas = {key: self._metadata(t) for key, t in tensors.items()}
+        devices = {m[3] for m in metas.values()}
+        if self._device is not None:
+            devices.add(self._device)
+        if len(devices) > 1:
+            raise ValueError("planned tensors must share one device")
+        intervals = []
+        ref_names = {}
+        for key, tensor in tensors.items():
+            if isinstance(tensor, TensorRef):
+                if tensor.owner is not self.token:
+                    raise ValueError("intermediate belongs to another builder")
+                name = tensor.name
+                if not isinstance(name, str):
+                    raise ValueError("tensor name must be a string")
+                if ((name in ref_names and ref_names[name] is not tensor) or
+                        (name in self.names and self.names[name] is not tensor) or
+                        (name in self._name_ids and self._name_ids[name] != self.ids.get(key))):
+                    raise ValueError(f"duplicate tensor name: {name!r}")
+                ref_names[name] = tensor
+            elif metas[key][-1] is not None:
+                address = metas[key][-1]
+                shape, strides = metas[key][:2]
+                span = (1 + sum((n - 1) * s for n, s in zip(shape, strides))) if math.prod(shape) else 0
+                if span:
+                    intervals.append((address, address + span * tensor.element_size(), storage_key(tensor)))
+        intervals.sort(key=lambda x: x[:2])
+        end, store = 0, None
+        for begin, stop, current in intervals:
+            if begin < end and current != store:
+                raise ValueError("planned memory rejects overlapping external storage objects")
+            if stop > end:
+                end, store = stop, current
+
     def _record_name(self, tensor, tid, name=None):
         previous = self._tensor_names.get(tid)
         if isinstance(tensor, TensorRef):
@@ -567,7 +601,11 @@ class LogicalGraph:
         for key, view in views.items():
             self._views[key] = view
             self.snapshots[key] = snapshots[key]
-            self._storage_snapshots[key] = (storage_key(view), storage_offset(view))
+            store = storage_key(view)
+            self._storage_snapshots[key] = (store, storage_offset(view))
+            self._views_by_storage[store] = (*self._views_by_storage.get(store, ()), key)
+            if self._device is None:
+                self._device = snapshots[key][3]
 
     def new_node(self, tasks, op_type, io_tensors, extra_params, *, policy=None):
         inputs, outputs = (list(x) for x in io_tensors)
@@ -632,18 +670,23 @@ class LogicalGraph:
                 self.producers[id(self._descriptor_tensor(tensor))] = node, index
         work_ids = {input_ids[i] for i in wi} | {output_ids[i] for i in wo}
         self._workspace_ids.update(work_ids)
-        self._borrowed_ids.update(input_ids[i] for i in getattr(policy, "borrowed_workspace_inputs", ()))
-        self._borrowed_ids.update(output_ids[i] for i in getattr(policy, "borrowed_workspace_outputs", ()))
-        self.capture._borrowed_stores.update(storage_key(self.tensors[tid]) for tid in self._borrowed_ids)
+        borrowed = {input_ids[i] for i in getattr(policy, "borrowed_workspace_inputs", ())}
+        borrowed.update(output_ids[i] for i in getattr(policy, "borrowed_workspace_outputs", ()))
+        self._borrowed_ids.update(borrowed)
+        self.capture._borrowed_stores.update(storage_key(self.tensors[tid]) for tid in borrowed)
         self._output_ids.update(output_ids[i] for i in range(len(outputs)) if i not in wo)
         logical_inputs = [t for i, t in enumerate(inputs) if i not in wi]
         logical_outputs = [t for i, t in enumerate(outputs) if i not in wo]
-        self.capture.record(logical_inputs, logical_outputs)
+        released = self.capture.record(logical_inputs, logical_outputs)
         for tid in work_ids - self._borrowed_ids:
-            self.capture.release(self.tensors[tid])
-        for key, tensor in self._views.items():
-            if self.is_released(tensor):
-                self.snapshots[key] = self._metadata(tensor)
+            store = self.capture.release(self.tensors[tid])
+            if store is not None:
+                released.append(store)
+        for store in released:
+            for key in self._views_by_storage.get(store, ()):
+                # Releasing storage changes only the address. Do not bless
+                # unrelated shape/stride mutations by taking a new snapshot.
+                self.snapshots[key] = (*self.snapshots[key][:-1], None)
         self._nodes.append(node)
         return node
 
@@ -656,7 +699,11 @@ class LogicalGraph:
     def validate_unchanged(self):
         if self.capture._failed:
             raise RuntimeError("capture storage release failed; rebuild the builder")
-        for key, tensor in self._views.items():
+        self._validate_views(self._views)
+        self._validate_tensors(self._views)
+
+    def _validate_views(self, views):
+        for key, tensor in views.items():
             if ((storage_key(tensor), storage_offset(tensor)) != self._storage_snapshots[key] or
                     self._metadata(tensor) != self.snapshots[key]):
                 raise RuntimeError("tensor metadata/storage changed; rebuild the planned graph")
@@ -999,7 +1046,8 @@ def _greedy_match(node, predecessors, blocks):
         predecessor.produce.discard(producer)
 
 
-def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_enabled=False):
+def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_enabled=False,
+                reuse_shmem=True):
     """Plan five pools using the source coarse-tree/refcount/greedyMatch policy.
 
     ``pools`` and ``tensors`` are the full source-equivalent plan. The legacy
@@ -1007,6 +1055,8 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
     ``offsets`` retains -1 for External for existing prepared-session callers.
     Offsets in ``tensors`` are pool-relative (External uses the source's 0).
     SHMEM stages start after SHMEM_PREFIX_BYTES in the borrowed heap.
+    Source collectives require reuse_shmem=False: local tile completion does
+    not establish that every remote rank has stopped reading a stage.
     """
     from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
     sizes, managed, producers, op_tiles = _validate_graph(graph, tiles)
@@ -1052,10 +1102,13 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
                 pools[pool.name] += capacity
             offset = block.offset
         elif pool == MemoryPool.ShmemRecyclable:
-            # All SHMEM stages share one borrowed buffer: the pool is the
-            # largest stage, not their sum. The communication kernels
-            # serialize stage use through the sync flags.
-            pools[pool.name] = max(pools[pool.name], align(sizes[tid]))
+            # Native collectives serialize stage reuse through sync flags.
+            # Source kernels instead need disjoint regions for remote reads.
+            if reuse_shmem:
+                pools[pool.name] = max(pools[pool.name], align(sizes[tid]))
+            else:
+                offset = pools[pool.name]
+                pools[pool.name] += align(sizes[tid])
         elif pool != MemoryPool.External:
             offset = pools[pool.name]
             pools[pool.name] += align(sizes[tid])
@@ -1070,7 +1123,7 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
     if any(size > MAX_BYTES for size in pools.values()):
         raise ValueError("planned pool byte size overflows int64")
     total = pools["Recyclable"]
-    return dict(version=3, algorithm="blade_coarse_tree", reuse=enabled,
+    return dict(version=3, algorithm="blade_coarse_tree", reuse=enabled, shmem_stage_reuse=bool(reuse_shmem),
                 tensor_dump_enabled=bool(tensor_dump_enabled),
                 baseline_bytes=baseline, pool_bytes=total, saved_bytes=baseline - total,
                 pools=pools, tensors=addresses,
@@ -1178,10 +1231,16 @@ class ExternalRebind:
             _storage_snapshots={id(t): (storage_key(t), storage_offset(t)) for t in self.mapping.values()},
             _writers={store_map.get(k, k): v for k, v in graph._writers.items()},
             _readers={store_map.get(k, k): v for k, v in graph._readers.items()}, _rebound=True)
+        storage_views = {}
+        for tensor in self.attributes["_views"].values():
+            store = storage_key(tensor)
+            storage_views[store] = (*storage_views.get(store, ()), id(tensor))
+        self.attributes["_views_by_storage"] = storage_views
         import copy
         capture = copy.copy(graph.capture)
         for field in ("_retained_outputs", "_releasable_outputs"):
             setattr(capture, field, {id(mapped(t)): mapped(t) for t in getattr(capture, field).values()})
+        capture._releasable_stores = {storage_key(t): key for key, t in capture._releasable_outputs.items()}
         for field in ("_borrowed_stores", "_view_output_stores"):
             setattr(capture, field, {store_map.get(k, k) for k in getattr(capture, field)})
         self.attributes["capture"] = capture

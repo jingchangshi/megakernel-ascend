@@ -88,6 +88,39 @@ acceptance. Explicit TD selection must be checked with
 test_glm5_2_golden_pipeline.py before
 being used as an accepted replacement; defaults remain the reference providers.
 
+## AscendC collective implementation comparison
+
+`MK_ASCENDC_COLLECTIVE_IMPL=planned` retains the native
+`td_mk_all_reduce_v4` / `td_mk_all_gather_v4` routes and shared stage protocol.
+Set `MK_ASCENDC_COLLECTIVE_IMPL=source` before starting **every rank** to use
+the existing AscendC `all_reduce` / `all_gather` bitcode and host tiling instead:
+
+```bash
+MK_ASCENDC_COLLECTIVE_IMPL=source python python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py <same arguments>
+```
+
+The choice is fixed when a builder is created; restart workers to change it.
+It affects only the AscendC communication routes, independently of `--td`;
+explicit TD communication providers keep their own kernels. This is a
+communication implementation/workspace comparison, not a kernel-only toggle:
+source mode gives each collective a separate stage, retains AllGather's
+100 MiB combined workspace (flags at 99 MiB), and isolates the heaps of cached
+graphs. Ordinary GM reuse is unchanged. Source AllReduce requires element
+counts divisible by TP size; source AllGather inputs must fit below 99 MiB.
+
+Source mode requires **collective cache misses in the same order** on all ranks
+because graph-local symmetric heaps are allocated and initialized at capture.
+Cache hits still replay the existing Session without an added host rendezvous.
+Source workspaces are retained until collective runtime shutdown, including
+after cache eviction: local Session completion alone does not prove remote
+readers have finished. Shutdown drains local work and joins ranks before
+freeing these heaps; failed Sessions use the existing quarantine path. Use
+bounded capture layouts for this diagnostic mode. All captured graph workspaces
+must fit `GLM52_SHMEM_BYTES` (SHMEM allocator capacity,
+default 2 GiB). The native driver header change supports nonzero stage offsets;
+its header fingerprint automatically rebuilds the driver when workers restart.
+The original AscendC bitcode/tiling extensions must be available.
+
 ## Capture and ownership
 
 Target capture includes embedding, every requested decoder, final norm and

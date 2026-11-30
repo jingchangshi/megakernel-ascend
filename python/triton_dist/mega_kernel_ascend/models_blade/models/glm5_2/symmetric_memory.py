@@ -20,6 +20,7 @@ class SymmetricMemory:
         self._quarantined = False
         self._barrier_sequence = 0
         self.heap = None
+        self._source_heaps = []
         self.heap_bytes = int(os.environ.get("GLM52_PLANNED_SHMEM_BYTES",
                               heap_bytes if heap_bytes is not None else 256 * 1024 * 1024))
         if self.heap_bytes <= 0 or self.heap_bytes % 128:
@@ -134,8 +135,28 @@ class SymmetricMemory:
             print(f"[TD_SHMEM] rank={self.rank} heap_bytes={self._heap_bytes}", flush=True)
 
     def bind(self, builder):
-        """Share one initialized TD heap across target and MTP sessions."""
+        """Bind a shared planned heap or an isolated source-comparison heap."""
         self.initialize()
+        if builder._ascendc_collective_impl == "source":
+            # Source flags/epochs are graph-local, and source kernels do not
+            # join all remote readers before returning. Keep cached graphs'
+            # stages AND flags separate. Misses in this diagnostic mode must
+            # be collective; hits still submit the existing Session directly.
+            report = builder.memory_report()
+            size = report["pools"]["ShmemPersistent"] + report["pools"]["ShmemRecyclable"]
+            value = self.ash.aclshmem_create_tensor([size], dtype=torch.uint8,
+                                                   device_id=self.device.index or 0)
+            try:
+                heap = ShmemHeap(value, rank=self.rank, world_size=self.world_size)
+                heap.initialize(barrier=self.barrier)
+                builder.bind_shmem(heap)
+            except BaseException:
+                self.ash.aclshmem_free_tensor(value)
+                raise
+            # A locally closed source Session does not prove remote readers
+            # have finished. Retain diagnostic heaps until collective shutdown.
+            self._source_heaps.append(heap)
+            return
         if self.heap is None:
             value = self.ash.aclshmem_create_tensor([self.heap_bytes], dtype=torch.uint8,
                                                    device_id=self.device.index or 0)
@@ -156,6 +177,12 @@ class SymmetricMemory:
         if self._quarantined:
             raise RuntimeError("SHMEM completion unknown; heap retained, restart this process")
         if self.ash is not None:
+            if self._source_heaps:
+                torch.npu.synchronize(self.device)
+                self.barrier()
+            for heap in self._source_heaps:
+                self.ash.aclshmem_free_tensor(heap.tensor)
+            self._source_heaps.clear()
             if self.heap is not None:
                 self.ash.aclshmem_free_tensor(self.heap.tensor)
                 self.heap = None
