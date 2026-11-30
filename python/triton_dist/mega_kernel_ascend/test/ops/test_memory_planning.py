@@ -13,7 +13,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from triton_dist.mega_kernel_ascend.models_blade.memory import plan_memory
+from triton_dist.mega_kernel_ascend.models_blade.memory import LogicalGraph, plan_memory, storage_key
 from triton_dist.mega_triton_kernel.core.op_graph import (
     DType, MemoryPool, OpGraph, OpNode, Tensor, TensorDesc,
     deserialize_opgraph, resolve_op_input_descs, serialize_opgraph,
@@ -133,6 +133,103 @@ class MemoryPlanningTests(unittest.TestCase):
         self.assertEqual(len(serialize_opgraph(OpGraph([], []))), 24)
         with self.assertRaisesRegex(ValueError, "bad OpGraph magic"):
             deserialize_opgraph(b"NOTGRAPH" + wire[8:])
+
+
+class CaptureValidationTests(unittest.TestCase):
+    @staticmethod
+    def append(graph, source, output, policy=None):
+        graph.validate_op("test", [source], [output], policy=policy)
+        for tensor in (source, output):
+            graph.declare_tensor(tensor)
+        return graph.new_node([], "test", [[source], [output]], {}, policy=policy)
+
+    def test_capture_work_does_not_grow_with_unrelated_history(self):
+        import torch
+
+        for count in (0, 128):
+            graph = LogicalGraph()
+            # Historical weights must not be inspected again for each new op.
+            for _ in range(count):
+                graph.declare_tensor(torch.empty(8))
+            source, output = torch.empty(8), torch.empty(8)
+            with patch.object(graph, "_metadata", wraps=graph._metadata) as metadata:
+                self.append(graph, source, output)
+            self.assertLessEqual(metadata.call_count, 4)
+            graph.validate_unchanged()
+
+    def test_unrelated_mutation_is_rejected_at_export(self):
+        import torch
+
+        graph = LogicalGraph()
+        historical = torch.empty(8)
+        graph.declare_tensor(historical)
+        historical.resize_(4)
+        self.append(graph, torch.empty(8), torch.empty(8))
+        with self.assertRaisesRegex(RuntimeError, "metadata/storage changed"):
+            graph.export()
+
+    def test_current_storage_alias_mutation_is_rejected_during_capture(self):
+        import torch
+
+        graph = LogicalGraph()
+        source = torch.empty(8)
+        alias = source.detach()
+        graph.declare_tensor(source)
+        graph.declare_tensor(alias)
+        alias.resize_(4)
+        with self.assertRaisesRegex(RuntimeError, "metadata/storage changed"):
+            self.append(graph, source, torch.empty(8))
+
+    def test_release_updates_only_related_alias_addresses(self):
+        import torch
+
+        graph = LogicalGraph()
+        source, intermediate = torch.empty(8), torch.empty(8)
+        self.append(graph, source, intermediate)
+        alias = intermediate.detach()
+        graph.declare_tensor(alias)
+        unrelated = torch.empty(8)
+        graph.declare_tensor(unrelated)
+        unrelated_snapshot = graph.snapshots[id(unrelated)]
+        # Consuming an owned intermediate releases every view of its storage.
+        self.append(graph, intermediate, torch.empty(8))
+        self.assertEqual(intermediate.untyped_storage().nbytes(), 0)
+        self.assertIsNone(graph.snapshots[id(intermediate)][-1])
+        self.assertIsNone(graph.snapshots[id(alias)][-1])
+        self.assertIs(graph.snapshots[id(unrelated)], unrelated_snapshot)
+        graph.validate_unchanged()
+        intermediate.untyped_storage().resize_(32)
+        with self.assertRaisesRegex(RuntimeError, "released tensor storage changed"):
+            graph.validate_unchanged()
+
+    def test_global_external_overlap_is_rejected_at_export(self):
+        import torch
+
+        buffer = bytearray(64)
+        first = torch.frombuffer(buffer, dtype=torch.uint8, count=32)
+        second = torch.frombuffer(buffer, dtype=torch.uint8, count=32, offset=16)
+        self.assertNotEqual(storage_key(first), storage_key(second))
+        graph = LogicalGraph()
+        self.append(graph, first, torch.empty(8))
+        self.append(graph, second, torch.empty(8))
+        with self.assertRaisesRegex(ValueError, "overlapping external storage"):
+            graph.export()
+
+    def test_clone_keeps_independent_storage_index_and_pending_outputs(self):
+        import torch
+
+        graph = LogicalGraph()
+        source, intermediate = torch.empty(8), torch.empty(8)
+        self.append(graph, source, intermediate)
+        clone = graph.clone()
+        alias = source.detach()
+        clone.declare_tensor(alias)
+        self.assertNotIn(id(alias), graph._views_by_storage[storage_key(source)])
+        self.assertIn(id(alias), clone._views_by_storage[storage_key(source)])
+        self.append(clone, intermediate, torch.empty(8))
+        self.assertIn(storage_key(intermediate), graph.capture._releasable_stores)
+        self.assertNotIn(storage_key(intermediate), clone.capture._releasable_stores)
+        clone.validate_unchanged()
 
 
 if __name__ == "__main__":
