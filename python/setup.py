@@ -1011,6 +1011,9 @@ class CMakeBuild(build_ext):
         subprocess.check_call(["cmake", "--build", "."] + build_args, cwd=cmake_dir)
         subprocess.check_call(["cmake", "--build", ".", "--target", "mlir-doc"], cwd=cmake_dir)
 
+        if check_env_flag("TRITON_USE_ASCEND", "OFF"):
+            _link_megakernel_libraries(next(b for b in backends if b.name == "ascend"))
+
         # Copy the opt tools into extdir (triton/_C) for runtime use. The
         # ascend backend resolves them from there via
         # backend/utils.py:_get_tool_path, which raises if they are missing.
@@ -1134,6 +1137,23 @@ backends = [
     *BackendInstaller.copy(["ascend", "nvidia", "amd"]),
     *BackendInstaller.copy_externals(),
 ]
+
+
+def _link_megakernel_libraries(backend):
+    # The initial backend symlink pass runs before CMake creates these files.
+    # Publish them in the Python package for both editable installs and wheels.
+    source = Path(backend.backend_dir) / "lib"
+    target = Path(backend.install_dir) / "lib"
+    target.mkdir(parents=True, exist_ok=True)
+    for pattern in ("megakernel_op.*.c310.bc", "dtile_ascendc_*.c310.o"):
+        for path in source.glob(pattern):
+            link = target / path.name
+            if link.resolve() != path.resolve():
+                link.unlink(missing_ok=True)
+                link.symlink_to(os.path.relpath(path, target))
+        for link in target.glob(pattern):
+            if link.is_symlink() and not link.exists():
+                link.unlink()
 
 
 def add_link_to_backends(external_only, materialization=False):

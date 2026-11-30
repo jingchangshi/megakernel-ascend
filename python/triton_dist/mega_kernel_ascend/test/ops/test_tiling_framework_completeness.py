@@ -301,7 +301,7 @@ def test_catalog_contracts_are_complete_and_versioned():
         assert spec.engine in ("aic", "aiv")
         assert isinstance(spec.default_configs, tuple)
         assert spec.contract.fields
-        # AscendC entries use precompiled bitcode and runtime tiling, so
+        # AscendC entries use native device objects and runtime tiling, so
         # their contracts legitimately declare no compiled InnerBlock fields.
         assert isinstance(spec.contract.inner_block_fields, frozenset), key
         # Fixed worker schedules need no caller-selectable outer geometry.
