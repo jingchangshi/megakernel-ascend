@@ -45,6 +45,7 @@ registry.register_op(
     compute=quant_lightning_indexer_compute,
     codegen_func=codegen_quant_lightning_indexer,
     wire_op_name="quant_lightning_indexer",
+    device_core="mix",
     tiling_spec_key="quant_lightning_indexer.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1, 2, 3})),
 )

@@ -126,7 +126,7 @@ def test_builder_reuses_session_and_rejects_changed_bindings():
     builder._compiled_intended_block_dim = builder._intended_block_dim
     builder._megakernel_o_path = "kernel.o"
     builder._blade_kernel_type = 1
-    builder._compiled_op_kernel_types = {}
+    builder._compiled_op_kernel_types = (1,)
     events = []
     session = SimpleNamespace(
         run=lambda stream: events.append(("run", stream)),
@@ -151,6 +151,8 @@ def test_builder_reuses_session_and_rejects_changed_bindings():
                 assert build.call_count == 1
                 assert events == [("run", 123), ("run", 123), "sync"]
                 assert build.call_args.kwargs["owners"] == (x, y)
+                assert build.call_args.kwargs["op_kernel_types"] == (1,)
+                assert build.call_args.kwargs["dispatch_types"] == (0,)
                 metadata[0] = (id(x), x.data_ptr() + 128)
                 _assert_raises(RuntimeError, "changed", lambda: builder.run(callback, stream=stream))
                 metadata[0] = (id(x), x.data_ptr())
@@ -230,7 +232,7 @@ def test_builder_preserves_quarantine_when_build_returns_no_session():
         builder._compiled_intended_block_dim = builder._intended_block_dim
         builder._megakernel_o_path = "kernel.o"
         builder._blade_kernel_type = 1
-        builder._compiled_op_kernel_types = {}
+        builder._compiled_op_kernel_types = (1,)
         stream = SimpleNamespace(device="npu:0", npu_stream=123)
         with tempfile.TemporaryDirectory() as directory:
             builder._dump_dir = directory
@@ -288,92 +290,105 @@ def test_dispatch_key_tracks_linked_content_instead_of_build_directory():
         assert key(first) != key(second)
 
 
-def test_separate_exports_are_reused_and_frozen_misses_do_not_build():
+def _export_object(path, symbol, signature, mode):
+    from triton.backends.ascend.device_object import describe_object
+
+    # ELF64 little-endian ET_REL for EM_ASCEND, as checked by TA's importer.
+    path.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x01\x00\x29\x10" + symbol.encode())
+    return describe_object(symbol, signature, path, mode)
+
+
+def test_device_function_pins_one_object_for_both_cores(tmp_path, monkeypatch):
+    from triton.language.extra.cann.extension import custom_op
+    from triton.language.extra.cann import extension as al
+    from triton_dist.language.extra.ascend.device_export import DeviceFunction, register_mk_op
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(custom_op, "_custom_op_registry", {})
+    library = _export_object(tmp_path / "helper.o", "helper", (), "mix")
+    data = library.object_file.read_bytes()
+    fn = DeviceFunction(library, "mix", "Ascend950")
+    library.object_file.write_bytes(data + b"replacement")
+    replacement = DeviceFunction(library, "mix", "Ascend950")
+    assert fn.content_hash == hashlib.sha256(data).hexdigest()
+    assert replacement.content_hash != fn.content_hash
+    ops = [custom_op._custom_op_registry[name] for name in register_mk_op(fn)]
+    assert [(op.core, op.symbol) for op in ops] == [
+        (al.CORE.CUBE, "helper_mix_aic"), (al.CORE.VECTOR, "helper_mix_aiv")]
+    assert ops[0].object_file == ops[1].object_file
+    assert ops[0].object_file.read_bytes() == data
+    assert not any(hasattr(op, "bitcode") for op in ops)
+
+    cube = _export_object(tmp_path / "cube.o", "cube", (), "aic")
+    _assert_raises(ValueError, "expected ('aiv',)", lambda: DeviceFunction(cube, "aiv", "Ascend950"))
+
+
+def test_runtime_uses_shared_operator_directory():
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
-    from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
-    package = "triton_dist.mega_kernel_ascend.models_blade"
-    runtime._EXPORT_ARTIFACT_CACHE.clear()
     builders = [runtime.RuntimeModelBuilder(context=RuntimeContext({}, device="cpu"),
                                             communication=Mock()) for _ in range(2)]
     try:
-        for builder in builders:
-            builder.make_op("abs", [torch.empty((1, 64))], [torch.empty((1, 64))])
-            builder.compile = Mock(return_value="# dispatch")
-        with tempfile.TemporaryDirectory() as directory, \
-             patch(package + ".model_builder.mega_target", return_value=SimpleNamespace(arch="Ascend950")), \
-             patch.object(runtime, "device_bitcode_identity", return_value="device-bc"), \
-             patch("triton_dist.mega_kernel_ascend.models_blade.compile_utils.subprocess.run") as build:
-            def build_exports(command, **kwargs):
-                Path(command[command.index("--output-dir") + 1]).mkdir(parents=True, exist_ok=True)
-            build.side_effect = build_exports
+        with tempfile.TemporaryDirectory() as directory:
             for builder in builders:
-                builder.export_root = Path(directory).resolve()
-            builders[0]._compile_exported()
-            assert build.call_count == 1  # The export CLI builds all selected operators.
-            assert build.call_args.kwargs["env"]["TRITON_COMPILE_ONLY"] == "1"
+                builder.make_op("abs", [torch.empty((1, 64))], [torch.empty((1, 64))])
+                builder.export_root = Path(directory)
+                builder.compile_ops = Mock()
+                builder.compile = Mock(return_value="# dispatch")
             builders[1]._require_cached_dispatch = True
-            builders[1]._compile_exported()
-            assert build.call_count == 1
-            assert builders[0].compile.call_args == builders[1].compile.call_args
-            builders[1].export_options = {"abs": {"num_warps": 16}}
-            _assert_raises(mega_compiler.DispatchNotPreparedError, "exports were not prepared",
-                           builders[1]._compile_exported)
-            assert build.call_count == 1
-            # Standalone calls still configure/build on every invocation.
-            for name in ("standalone_first", "standalone_second"):
-                compile_exported(builders[0], directory=Path(directory, name))
-            assert build.call_count == 3
+            for builder in builders:
+                builder._compile_exported()
+                builder.compile_ops.assert_called_once_with(Path(directory, "ops"), options={})
+                builder.compile.assert_called_once_with()
 
-            runtime._EXPORT_ARTIFACT_CACHE.clear()
             builders[0].export_root = None
-            install = Path(directory, "installation")
-            runtime_file = install / "python/triton_dist/mega_kernel_ascend/models_blade/models/glm5_2/runtime.py"
             temp_root = Path(directory, "temp")
             temp_root.mkdir()
             temp_link = Path(directory, "temp-link")
             temp_link.symlink_to(temp_root, target_is_directory=True)
-            with patch.object(runtime, "__file__", str(runtime_file)), \
-                 patch.object(tempfile, "tempdir", str(temp_link)):
+            with patch.object(tempfile, "tempdir", str(temp_link)):
                 builders[0]._compile_exported()
-            assert not install.exists()
-            artifacts = builders[0].compile.call_args.kwargs["export_dir"]
-            assert artifacts.resolve().is_relative_to(temp_root.resolve())
-            assert build.call_count == 4
+            ops = builders[0].compile_ops.call_args.args[0]
+            assert ops.is_relative_to(temp_root.resolve())
+            assert (ops.parent / "caller.py").is_file()
     finally:
         for builder in builders:
             builder.finalize()
-        runtime._EXPORT_ARTIFACT_CACHE.clear()
 
 
-def test_graph_compilation_links_exports_through_pr360_options():
+def test_graph_compilation_binds_custom_calls():
     from triton.backends.compiler import GPUTarget
-    from triton_dist.tools.ascend_exports import DeviceFunction
-    from triton_dist.mega_kernel_ascend.models_blade.exports import PrebuiltCall
     package = "triton_dist.mega_kernel_ascend.models_blade"
     builder = ModelBuilder()
     mega_compiler.clear_dispatch_artifact_cache()
     try:
         builder.make_op("abs", [torch.empty((1, 64))], [torch.empty((1, 64))])
+        matrix = torch.empty((64, 64), dtype=torch.bfloat16)
+        builder.make_matmul(matrix, torch.empty_like(matrix), torch.empty_like(matrix))
         with tempfile.TemporaryDirectory() as directory:
-            bitcode = Path(directory, "abs.bc")
-            bitcode.write_bytes(b"exported abs")
-            function = DeviceFunction("exported_abs", "aiv", ("u64", "u64", "i32", "i32"),
-                                      (("aiv", str(bitcode)),), "Ascend950")
+            def export(source, *, target, options):
+                assert options["emit"] == "obj"
+                assert options["output_file"] == directory
+                core = "aiv" if source.name.startswith("abs_") else "aic"
+                return _export_object(Path(directory, source.name + ".o"), options["export_symbol"],
+                                      tuple(source.signature.values()), core)
+
             compiled = SimpleNamespace(metadata_group={"kernel.npubin": "kernel.npubin"},
-                                       metadata=SimpleNamespace(mix_mode="aiv"))
-            options = {"bisheng_options": f"-cce-link-aicore-ll-module {bitcode}"}
+                                       metadata=SimpleNamespace(mix_mode="mix"))
             with patch(package + ".model_builder.mega_target",
                        return_value=GPUTarget("npu-mega", "Ascend950", 0)), \
-                 patch(package + ".exports.load_exported_calls", return_value={0: PrebuiltCall(function)}), \
-                 patch("triton_dist.tools.ascend_exports.link_options", return_value=options) as link, \
-                 patch.object(mega_compiler, "device_bitcode_identity", return_value="device-bc"), \
-                 patch("triton.compile", return_value=compiled) as compile_fn:
-                builder.compile(export_dir=directory)
-            assert link.call_args.kwargs["target"].backend == "npu"
-            assert compile_fn.call_args.kwargs["options"] == options
+                 patch.object(mega_compiler, "device_bitcode_identity", return_value="device-bc"):
+                with patch("triton.compile", side_effect=export) as export_fn:
+                    builder.compile_ops(directory)
+                    assert export_fn.called
+                with patch("triton.compile", return_value=compiled) as compile_fn:
+                    source = builder.compile()
+            assert "mk_dispatch_arm_call" in source
+            assert compile_fn.call_args.kwargs["options"] == {
+                "disable_auto_inject_block_sync": True, "debug": True, "sync_solver": True, "inject_barrier_all": False,
+            }
             assert "mk_export_dir" not in compile_fn.call_args.kwargs["options"]
-            assert builder._compiled_op_kernel_types == {0: 1}
+            assert builder._compiled_op_kernel_types == (1, 0)
     finally:
         builder.finalize()
         mega_compiler.clear_dispatch_artifact_cache()
@@ -550,7 +565,7 @@ def test_model_pipeline_replays_without_preparing_or_resolving_again():
     builder._compiled_intended_block_dim = builder._intended_block_dim
     builder._megakernel_o_path = "kernel.o"
     builder._blade_kernel_type = 1
-    builder._compiled_op_kernel_types = {}
+    builder._compiled_op_kernel_types = (1,)
     builder._callback_metadata = {}
     memory = SimpleNamespace(native=Mock(), owners=(x, y), device_id=0, close=Mock())
     builder._prepared_memory = memory
@@ -789,8 +804,8 @@ def main():
         test_builder_preserves_quarantine_when_build_returns_no_session,
         test_launch_plan_identity_ignores_addresses_but_tracks_graph_and_tiling,
         test_dispatch_key_tracks_linked_content_instead_of_build_directory,
-        test_separate_exports_are_reused_and_frozen_misses_do_not_build,
-        test_graph_compilation_links_exports_through_pr360_options,
+        test_runtime_uses_shared_operator_directory,
+        test_graph_compilation_binds_custom_calls,
         test_runtime_preparation_and_materialization_use_same_export_compiler,
         test_glm_skip_callback_with_planned_capture,
         test_tile_optimization_supports_external_and_planned,

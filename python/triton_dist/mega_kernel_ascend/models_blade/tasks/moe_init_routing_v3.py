@@ -22,6 +22,7 @@ registry.register_op(
     compute=moe_init_routing_v3_compute,
     codegen_func=codegen_moe_init_routing_v3,
     wire_op_name="moe_init_routing_v3",
+    device_core="aiv",
     tiling_spec_key="moe_init_routing_v3.rows",
     io_policy=OpIOPolicy(external=True),
     opgraph_omit_attrs=False,

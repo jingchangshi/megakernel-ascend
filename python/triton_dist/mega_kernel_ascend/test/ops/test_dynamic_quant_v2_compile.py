@@ -164,21 +164,7 @@ def compile_blade(arch):
                         is_symmetrical=mode,
                         **({} if automatic else {"TILE_ROWS": 3}),
                     )
-                export_ops = builder.export_ops
-
-                def offline_manifest(*args, **kwargs):
-                    manifest = export_ops(*args, **kwargs)
-                    # Export subprocesses need the parent's no-device compiler shim too.
-                    with manifest.open("a") as output:
-                        output.write(
-                            "\nfrom unittest.mock import patch\n"
-                            "patch('triton.backends.ascend.driver.NPUUtils.has_device_limit', "
-                            "return_value=False).start()\n"
-                        )
-                    return manifest
-
-                with patch.object(builder, "export_ops", side_effect=offline_manifest):
-                    compile_exported(builder)
+                compile_exported(builder)
                 print(
                     f"[PASS] Blade {arch} "
                     f"tiling={'automatic' if automatic else 'manual'} "

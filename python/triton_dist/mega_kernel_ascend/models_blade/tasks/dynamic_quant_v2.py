@@ -26,6 +26,7 @@ registry.register_op(
     compute=dynamic_quant_v2_compute,
     codegen_func=codegen_dynamic_quant_v2,
     wire_op_name="dynamic_quant_v2",
+    device_core="aiv",
     tiling_spec_key="dynamic_quant_v2.rows",
     io_policy=OpIOPolicy(external=True),
 )

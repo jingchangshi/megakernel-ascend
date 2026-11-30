@@ -19,11 +19,12 @@ allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N={task.inner_block["BLOCK_N
 
 registry.register_op(op_type="allreduce", compute=allreduce_compute,
                      codegen_func=codegen_allreduce,
+                     device_core="aiv",
                      tiling_spec_key="allreduce.1d",
                      io_policy=OpIOPolicy(external=True))
 
 
-registry.register_op(op_type="planned_allreduce", compute=planned_allreduce_compute,
+registry.register_op(op_type="planned_allreduce", device_core="aiv", compute=planned_allreduce_compute,
                      codegen_func=codegen_allreduce, wire_op_name="td_planned_allreduce",
                      tiling_spec_key="planned_allreduce.1d",
                      static_fusion=True,

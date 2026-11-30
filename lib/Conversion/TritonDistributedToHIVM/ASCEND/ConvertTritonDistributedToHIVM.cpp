@@ -96,6 +96,13 @@ struct ConvertTritonDistributedToHIVM
                                           : hivm::TCoreType::VECTOR));
     });
     RewritePatternSet patterns(context);
+    // TA custom calls can hide Cube compute just like distributed extern calls.
+    mod.walk([&](hivm::CustomOp op) {
+      auto core = op.getCoreType();
+      if (core == hivm::TCoreType::CUBE ||
+          core == hivm::TCoreType::CUBE_AND_VECTOR)
+        existDot = true;
+    });
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
 
     // Transfer TD's distributed.core_ratio into hivm.core_ratio.

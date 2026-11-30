@@ -2,18 +2,16 @@
 """One exported MK graph: add -> routing -> matmul -> matmul/RoPE -> add.
 
 Run after sourcing the MK environment. DEVICE_ID selects the physical NPU.
-The test writes build/mk-export-graph/exports.py and caller.py for inspection.
+The test writes relocatable operator objects and caller.py under build/mk-export-graph.
 """
 
+import json
 import os
 from pathlib import Path
-import subprocess
-import sys
 
 import torch
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-from triton_dist.mega_kernel_ascend.models_blade.exports import load_exported_calls
 from triton_dist.mega_kernel_ascend.test.ops.test_matmul_rope_blade import reference as rope_reference
 
 
@@ -77,34 +75,20 @@ def main():
 
         repo = Path(__file__).resolve().parents[5]
         directory = repo / "build" / "mk-export-graph"
-        manifest = directory / "exports.py"
-        cmake = directory / "cmake"
-        artifacts = cmake / "artifacts"
-
-        # 1. Write the graph's export declarations.
-        builder.export_ops(manifest, options=COMPILER_OPTIONS)
-        print(f"Manifest: {manifest}", flush=True)
-
-        # 2. Compile every declared operator into bitcode.
-        subprocess.run([
-            "cmake", "-S", str(repo / "tools" / "ascend_exports"), "-B", str(cmake),
-            f"-DTA_EXPORT_MANIFEST={manifest}", f"-DPython3_EXECUTABLE={sys.executable}",
-        ], check=True)
-        subprocess.run(["cmake", "--build", str(cmake), "--parallel", "2"], check=True)
-        functions = {
-            call.function
-            for call in load_exported_calls(builder._op_table, artifacts).values()
-        }
+        builder.compile_ops(directory / "ops", options=COMPILER_OPTIONS)
+        functions = {call.function for call in builder._compiled_ops.values()}
         assert len(functions) == 4, "Five graph nodes should share four exports"
         assert {fn.mode for fn in functions} == {"aiv", "aic", "mix"}
 
-        # 3. Generate the MK dispatch and link the already compiled bitcode.
-        source = builder.compile(export_dir=artifacts)
+        source = builder.compile()
+        binary = Path(builder.compilation_report()["whole_graph"]["object_file"])
+        metadata = json.loads(binary.with_suffix(".json").read_text())
+        assert {fn.content_hash for fn in functions} <= set(metadata["device_objects"])
         caller = directory / "caller.py"
         caller.write_text(source)
         print(f"MK dispatch: {caller}", flush=True)
 
-        # 4. Launch the same graph three times, checking every intermediate.
+        # Launch the graph three times, checking every intermediate.
         added_ref = x_cpu + y_cpu
         order = expert_idx_cpu.flatten().argsort(stable=True)
         source_rows = row_idx_cpu.flatten()[order].long()

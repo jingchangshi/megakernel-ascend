@@ -21,6 +21,7 @@ registry.register_op(
     compute=swiglu_compute,
     codegen_func=codegen_swiglu,
     wire_op_name="swiglu",
+    device_core="aiv",
     tiling_spec_key="swiglu.rows",
     io_policy=OpIOPolicy(external=True),
     opgraph_omit_attrs=False,

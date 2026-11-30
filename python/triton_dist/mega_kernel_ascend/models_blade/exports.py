@@ -1,9 +1,12 @@
-"""Build manifests and dispatch calls for independently compiled MK operators."""
+"""Prepare TA device functions and bind them to the operators in an MK graph."""
 
 import ast
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
+import shlex
+import tempfile
 import textwrap
 from typing import Literal
 
@@ -11,7 +14,7 @@ from triton.runtime.jit import JITFunction
 
 from triton_dist.mega_kernel_ascend.core.code_generator import _generate_for_each_task
 from triton_dist.mega_kernel_ascend.core.registry import registry
-from triton_dist.tools.ascend_exports import DeviceFunction
+from triton_dist.language.extra.ascend.device_export import DeviceFunction
 
 
 SIGNATURE = {"ios": "u64", "args": "u64", "tileid": "i32", "tilecnt": "i32"}
@@ -26,6 +29,8 @@ class ExportDefinition:
 
 
 def _make_export_definition(op) -> ExportDefinition | None:
+    if getattr(op, "fusion", None) is not None:
+        return None
     compute = registry.get_compute(op.op_type)
     # The op can also be an extern call to AscendC implementation
     # which we already have a different route for handling them
@@ -44,56 +49,6 @@ def _make_export_definition(op) -> ExportDefinition | None:
         source=code,
     )
 
-def write_manifest(op_table, path, *, options: dict[str, dict[str, object]] | None = None):
-    """Write a Python manifest of the graph's unique TA operator specializations.
-
-    CMake reads the file's EXPORTS mapping to build each specialization separately.
-
-    options maps op types to compiler option dictionaries.
-    The "*" entry overrides registered operator defaults; per-op entries override
-    both.
-    """
-    options = options or {}
-    definitions: dict[str, ExportDefinition] = {}
-    for op in op_table.values():
-        definition = _make_export_definition(op)
-        if definition is None:
-            continue
-        definitions[definition.symbol] = definition
-
-    # constructing the manifests file for cmake
-    lines = ["import triton", "import triton.language as tl",
-             "from triton_dist.tools.ascend_exports import ExportSpec", "", "EXPORTS = {}", ""]
-    imported_computes: dict[str, JITFunction] = {}
-    for name, definition in sorted(definitions.items()):
-        op_type = definition.op_type
-        compute = definition.compute
-        previous = imported_computes.get(compute.__name__)
-        if previous is not None and previous is not compute:
-            raise ValueError(
-                f"Compute import name collision for {compute.__name__!r}: "
-                f"{previous.__module__} and {compute.__module__}")
-        imported_computes[compute.__name__] = compute
-        source = definition.source
-        spec = registry.get_op_mapping(op_type)
-        flags = {
-            "disable_auto_inject_block_sync": True,
-            **spec.compiler_options,  # Operator defaults, lowest priority.
-            **options.get("*", {}),  # Application defaults for all exported ops.
-            **options.get(op_type, {}),  # Per-op overrides, highest priority.
-        }
-        lines.extend([
-            f"from {compute.__module__} import {compute.__name__}", "",
-            "@triton.jit", f"def {name}(ios, args, tileid, tilecnt):",
-            textwrap.indent(source, "    "), "",
-            f"EXPORTS[{name!r}] = ExportSpec(",
-            f"    {name}, {SIGNATURE!r}, options={flags!r}, group={op_type!r})", "",
-        ])
-    path = Path(path).resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines))
-    return path
-
 
 @dataclass(frozen=True)
 class PrebuiltCall:
@@ -101,24 +56,78 @@ class PrebuiltCall:
     bind_sub_block: Literal[-1, 0, 1] = -1
 
 
-def load_exported_calls(op_table, directory) -> dict[int, PrebuiltCall]:
-    """Load the prebuilt function used by each graph operation."""
-    from triton_dist.tools.ascend_exports import load
+def graph_signature(op_table):
+    signature = []
+    for op_id, op in sorted(op_table.items()):
+        definition = _make_export_definition(op)
+        signature.append((op_id, definition.symbol if definition else None))
+    return tuple(signature)
 
-    handles: dict[str, DeviceFunction] = {}
-    exported_calls: dict[int, PrebuiltCall] = {}
 
+@contextmanager
+def _source(definition):
+    import triton
+    import triton.language as tl
+    from triton.compiler import ASTSource
+
+    # JITFunction reads its Python source while compiling; keep it until then.
+    with tempfile.TemporaryDirectory(prefix="mk-device-op-") as temporary:
+        path = Path(temporary) / "op.py"
+        code = (f"@triton.jit\ndef {definition.symbol}(ios, args, tileid, tilecnt):\n"
+                + textwrap.indent(definition.source, "    ") + "\n")
+        path.write_text(code)
+        namespace = {"__name__": "_mk_device_op", "triton": triton, "tl": tl,
+                     definition.compute.__name__: definition.compute}
+        exec(compile(code, str(path), "exec"), namespace)
+        yield ASTSource(namespace[definition.symbol], SIGNATURE)
+
+
+def _compile_op(definition, directory, *, target, core, flags):
+    import triton
+    from triton.backends.ascend.compiler import NPUOptions
+    from .compiler import get_tritondist
+
+    if definition.op_type in ("planned_allreduce", "planned_all_gather"):
+        # These wrappers call vector runtime helpers. Resolve the calls while
+        # compiling the wrapper, where the bitcode linker can see them.
+        runtime = Path(get_tritondist(target.arch)) / "megakernel_op.aiv.c310.bc"
+        extra = shlex.join(["-cce-link-aicore-ll-module", str(runtime)])
+        base = flags.get("bisheng_options", NPUOptions.bisheng_options)
+        flags = dict(flags, bisheng_options=f"{base or ''} {extra}".strip())
+
+    with _source(definition) as source:
+        library = triton.compile(source, target=target,
+                                 options=dict(flags, emit="obj", output_file=str(directory),
+                                              export_symbol=definition.symbol))
+
+    return DeviceFunction(library, core, target.arch)
+
+
+def compile_ops(op_table, directory, *, target, options=None):
+    """Collect graph specializations, compile cache misses and bind each graph op.
+
+    TA owns the disk cache. MK binds the returned symbols to their registered cores.
+    """
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    options = options or {}
+    calls = {}
+    functions = {}
     for op_id, task in op_table.items():
         definition = _make_export_definition(task)
         if definition is None:
             continue
-
-        symbol = definition.symbol
-        if symbol not in handles:
-            function = load(symbol, directory)
-            if function.signature != tuple(SIGNATURE.values()):
-                raise ValueError(f"{symbol}: export ABI does not match the MK task ABI")
-            handles[symbol] = function
-
-        exported_calls[op_id] = PrebuiltCall(function=handles[symbol])
-    return exported_calls
+        # Options and core are shared per op type within this graph. Identical
+        # wrappers can therefore share one compilation and one call binding.
+        if definition.symbol not in functions:
+            spec = registry.get_op_mapping(task.op_type)
+            flags = {
+                "disable_auto_inject_block_sync": True,
+                **spec.compiler_options,
+                **options.get("*", {}),
+                **options.get(task.op_type, {}),
+            }
+            functions[definition.symbol] = _compile_op(
+                definition, directory, target=target, core=spec.device_core, flags=flags)
+        calls[op_id] = PrebuiltCall(functions[definition.symbol])
+    return calls
