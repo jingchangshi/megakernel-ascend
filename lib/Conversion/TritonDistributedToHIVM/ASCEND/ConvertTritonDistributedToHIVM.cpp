@@ -86,6 +86,11 @@ struct ConvertTritonDistributedToHIVM
     RewritePatternSet patterns(context);
     // TA custom calls can hide Cube compute just like distributed extern calls.
     mod.walk([&](hivm::CustomOp op) {
+      // Native AscendC bindings emit hivm.custom directly.
+      // But we still need is_distributed for the name mangling behavior in NPU
+      if (op->hasAttr("device_object") &&
+          StringRef(op.getSymbol()).starts_with("dtile_ascendc_"))
+        op->setAttr("hivm.is_distributed", UnitAttr::get(context));
       auto core = op.getCoreType();
       if (core == hivm::TCoreType::CUBE ||
           core == hivm::TCoreType::CUBE_AND_VECTOR)

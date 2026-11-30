@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Tiling plugin for the AscendC-route all_gather (bitcode entry).
+"""Tiling plugin for the AscendC-route all_gather.
 
 External mode forwards the vendor C++ tiling fields. Planned mode packs
 the same len/rank/rankSize/numTokens ABI for the native corrected protocol,
@@ -33,7 +33,7 @@ class AscendCAllGatherRowsSpec(RowTilingSpec):
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    # No compiled inner block: the AscendC entry is vendor bitcode and the
+    # No compiled inner block: the AscendC helper is compiled separately and the
     # codegen ignores inner_block entirely (contract declares none).
     fixed_inner_block = MappingProxyType({})
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)

@@ -51,7 +51,7 @@ from triton_dist.mega_kernel_ascend.core.registry import registry
 from triton_dist.mega_kernel_ascend.core.task_base import OpTask
 from triton_dist.mega_triton_kernel.core.graph import Graph
 from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool, _tensor_key
-from .compiler import mega_target, compile_fusion_groups, inline_fusion_options, observe_compile, compile_dispatch
+from .compiler import mega_target, compile_fusion_groups, fusion_device_objects, inline_fusion_options, observe_compile, compile_dispatch
 from .tiling.plan import (
     PlanEntry, PlanError, PlanSelectionSource,
     build_plan, check_plan_hardware,
@@ -2369,8 +2369,8 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Register the AscendC-route add: dispatches to the add_impl entry
-        assembled in the megakernel bitcode (megakernel_op.*.bc).
+        """Register the AscendC-route add: calls the AscendC add helper
+        from dtile_ascendc_add.c310.o.
         """
         del layer_id
         assert lhs.shape == output.shape
@@ -2465,7 +2465,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route abs: y = |x| (abs_impl bitcode entry)."""
+        """AscendC-route abs: y = |x| (abs_impl device entry)."""
         del layer_id
         assert x.shape == output.shape and x.ndim == 2
         tiling_data = self._ascendc_tiling("abs", [x], [output])
@@ -2493,7 +2493,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route RMSNorm: y = rms_norm(x) * gamma (rms_norm_forward
-        bitcode entry; per-head mode via head_dim/num_heads)."""
+        device entry; per-head mode via head_dim/num_heads)."""
         del layer_id
         assert x.ndim == 2 and gamma.ndim == 1 and gamma.shape[0] == x.shape[1]
         assert y.shape == x.shape
@@ -2526,7 +2526,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route gather (embedding lookup): y = x[indices]
-        (gather_v2_impl bitcode entry)."""
+        (gather_v2_impl device entry)."""
         del layer_id
         assert x.ndim == 2 and indices.ndim <= 2 and y.ndim == 2
         assert y.shape[1] == x.shape[1]
@@ -2554,7 +2554,7 @@ class ModelBuilder:
         rank_carrier: Optional[torch.Tensor] = None,
         *, sync_shmem: Optional[torch.Tensor] = None,
     ) -> int:
-        """AscendC-route all_gather (all_gather_kernel_impl bitcode
+        """AscendC-route all_gather (all_gather_kernel_impl device
         entry): y = concat of every rank's x along dim 1, token-major
         (y[t, r*n + j] = rank r's x[t, j]).
 
@@ -2740,7 +2740,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route LayerNorm (tiled_layer_norm_v4_a5_impl bitcode
+        """AscendC-route LayerNorm (tiled_layer_norm_v4_a5_impl device
         entry, the A5 two-pass kernel).
 
         mean/rstd are [M, 1] F32; gamma/beta may be empty (nullptr path).
@@ -2774,7 +2774,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route per-token dynamic quant to FP8 (tiled_
-        dynamic_quant_v2_impl bitcode entry): y [M,N] FP8, scale/offset
+        dynamic_quant_v2_impl device entry): y [M,N] FP8, scale/offset
         [M] F32."""
         del layer_id
         assert x.ndim == 2 and y.shape == x.shape
@@ -2832,7 +2832,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route SwiGLU on [M, 2N] -> [M, N]
-        (swiglu_forward_impl bitcode entry, struct ABI)."""
+        (swiglu_forward_impl device entry, struct ABI)."""
         del layer_id
         assert x.ndim == 2 and output.ndim == 2
         assert output.shape == (x.shape[0], x.shape[1] // 2)
@@ -2920,7 +2920,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route grouped SwiGLU + MX quant (swiglu_group_quant_impl
-        bitcode entry): y FP8, y_scale E8M0, y_origin BF16, per expert lane."""
+        device entry): y FP8, y_scale E8M0, y_origin BF16, per expert lane."""
         del layer_id
         assert x.ndim == 2 and y.ndim == 2
         assert y.shape == (x.shape[0], x.shape[1] // 2)
@@ -2956,7 +2956,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route MoE gating topk (moe_gating_topk_impl bitcode
+        """AscendC-route MoE gating topk (moe_gating_topk_impl device
         entry): x [M,E] F32 logits -> y/expert_idx [M,k], out [M,E]."""
         del layer_id
         assert x.ndim == 2 and out.shape == x.shape
@@ -3024,7 +3024,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route MoE gather-out + MX quant (moe_init_routing_v3_impl
-        bitcode entry): expanded_x [n*k, cols] FP8, expanded_scale E8M0."""
+        device entry): expanded_x [n*k, cols] FP8, expanded_scale E8M0."""
         del layer_id
         assert x.ndim == 2 and expert_idx.ndim == 2
         assert expanded_x.shape == (expert_idx.numel(), x.shape[1])
@@ -3057,7 +3057,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route fused RMSNorm + MX FP8 quant (rms_norm_
-        dynamic_mxfp8_impl bitcode entry): x F32, y FP8_E4M3,
+        dynamic_mxfp8_impl device entry): x F32, y FP8_E4M3,
         y_scale FP8_E8M0."""
         del layer_id
         assert x.ndim == 2 and y.shape == x.shape
@@ -3134,7 +3134,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route MoE finalize routing (moe_finalize_routing_v2_impl
-        bitcode entry). The tiling ext queries the ACL core count through
+        device entry). The tiling ext queries the ACL core count through
         weak fallback stubs (20 cores) unless real symbols are linked."""
         del layer_id
         assert y.ndim == 2 and expanded_row_idx.ndim == 1
@@ -3170,7 +3170,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route equal: y = (x == scalar), blockrt calling
-        convention (equal_impl bitcode entry). The scalar rides as the
+        convention (equal_impl device entry). The scalar rides as the
         ``scalar_value`` attr, not a tensor ios slot.
 
         x is INT32 [N]; y is BOOL/U8 [N] (the position-zero mask in MTP).
@@ -3200,7 +3200,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route zeros_like (zeros_like_impl bitcode entry).
+        """AscendC-route zeros_like (zeros_like_impl device entry).
 
         INT32 only: the vendor kernel is compiled for int32 elements
         (sizeof(int32_t) byte math, no dtype field in the tiling), so a
@@ -3232,7 +3232,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route select: y = cond ? true_val : false_val
-        (select_v2_impl bitcode entry, row-broadcast).
+        (select_v2_impl device entry, row-broadcast).
 
         cond is 1-D BOOL/U8 [M]; true/false are [M, inner] INT32 or BF16
         (the output dtype follows true_val).
@@ -3268,7 +3268,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route feature-dim concat (concat_D_impl bitcode
+        """AscendC-route feature-dim concat (concat_D_impl device
         entry, 2-D schema): y = cat([x1, x2], dim=-1).
 
         The bundle also registers a 3-D schema; the MTP wiring is 2-D
@@ -3301,7 +3301,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route leading-dim index_select (index_impl bitcode
+        """AscendC-route leading-dim index_select (index_impl device
         entry): yBefore[m] = x[indices[m]]; INT32 x additionally gets
         y = yBefore + 1 (the position+1 convention), BF16 x gets a pure
         copy with y_before left unwritten by the kernel.
@@ -3337,7 +3337,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route 3-D index_select (index_impl bitcode entry,
+        """AscendC-route 3-D index_select (index_impl device entry,
         index_3d schema): y[m] = x[indices[m]] over [D, H, W] with the
         [H, W] tail flattened to inner = H * W. Same INT32 dual-output
         convention as the 2-D schema."""
@@ -3374,7 +3374,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route arg-max over the last dimension
-        (tiled_arg_max_v2_impl bitcode entry): logits [batch, vocab] ->
+        (tiled_arg_max_v2_impl device entry): logits [batch, vocab] ->
         token_ids [batch] INT32. Only dim=-1 is supported (the kernel is
         hard-wired to the innermost dimension); dim/keepdim ride as
         attrs for op-contract completeness."""
@@ -3408,7 +3408,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route scalar-row scatter (scatter_update_scalar_impl
-        bitcode entry): data[index, :] = updates[0, :], strictly in-place
+        device entry): data[index, :] = updates[0, :], strictly in-place
         blockrt calling convention -- the kernel copies every data row to
         y and replaces row ``index``, so the output is an alias
         manufactured from data and data stays the tensor's re-producer in
@@ -6163,6 +6163,9 @@ class ModelBuilder:
         compile_options = inline_fusion_options(program._op_table, registry, fusion_entries, compile_options)
         if bitcodes:
             compile_options["mega_fusion_bitcodes"] = bitcodes
+            objects = fusion_device_objects(program._op_table, registry, fusion_entries)
+            if objects:
+                compile_options["extern_device_objects"] = objects
         if getattr(program, "_is_execution_program", False):
             program.refresh_dispatch_types(fusion_entries, exported_calls)
         self._dsl_src = self._code_generator.generate_code(
