@@ -151,7 +151,7 @@ class AicoreProfileTest(unittest.TestCase):
                     worker = next(node for node in parsed.body
                                   if isinstance(node, ast.FunctionDef) and node.name == 'kernel')
                     source = ast.get_source_segment(source, worker)
-                    compute = source.index('dl.ascend.extern_call_prebuilt_ta(')
+                    compute = source.index('dl.ascend.mk_dispatch_arm_call(')
                     completion = source.index('tl.debug_barrier()', compute)
                     notify = source.index('al.set_cond(last_cond + 1)')
                     self.assertLess(compute, completion)

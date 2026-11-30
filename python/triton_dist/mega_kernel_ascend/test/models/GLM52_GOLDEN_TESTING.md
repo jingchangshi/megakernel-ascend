@@ -46,7 +46,7 @@ TD worker 在首次 forward 前按已保存的 Golden 请求布局预编译主�
 MTP phase 和 sequence；不创建 GraphStorage/Session，不执行模型或改写 KV。
 调用方的输入、batch/KV 缓冲需存在；权重可在建图时完成首次转换。
 编译按 PR360/PR418 分为 TA 算子导出、CMake 独立构建和 MK 调度链接。
-相同 manifest 的算子构建可在进程内复用；dispatch 缓存按实际链接的 bitcode
+相同 manifest 的算子构建可在进程内复用；dispatch 缓存按实际链接的算子目标文件和运行时 bitcode
 内容判断，临时目录不同不会单独触发重编译。环境需要支持 `export_device`
 的 triton-ascend，旧版编译器无法运行这条导出路径。
 
@@ -56,8 +56,8 @@ dispatch。实际编译状态看报告中的 `whole_graph.cache_hit`，进程内
 复用看 `whole_graph.dispatch_cache_hit`。
 
 `TD_PRECOMPILE_READY ... frozen=true` 表示已加载 driver 并调用
-`freeze_dispatch()`：后续缺失算子导出或调度二进制时，在进入 CMake 或
-`triton.compile` 前报错。
+`freeze_dispatch()`。缺少算子目标文件时，`compile_ops()` 仍会编译该算子；
+缺少最终调度二进制时，运行时会在编译调度内核前报错。
 首次执行仍需创建图、存储和 Session。SGLang 的 worker 启动接入方式见
 [模型侧接口](../../models_blade/models/glm5_2/README.md#preparing-dispatch-binaries-before-inference)。
 

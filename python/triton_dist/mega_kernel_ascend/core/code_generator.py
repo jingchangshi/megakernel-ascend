@@ -186,7 +186,7 @@ def _generate_for_each_task(task: OpTask, fusion_entry=None) -> str:
 def _generate_dispatch_body(task: OpTask, fusion_entry=None, exported_call=None) -> str:
     if exported_call is not None:
         body = (
-            f"dl.ascend.extern_call_prebuilt_ta(_export_{exported_call.function.symbol}, "
+            f"dl.ascend.mk_dispatch_arm_call(_export_{exported_call.function.symbol}, "
             f"[ios, args, tileid, tilecnt], bind_sub_block={exported_call.bind_sub_block})"
         )
         if exported_call.function.mode == "mix":

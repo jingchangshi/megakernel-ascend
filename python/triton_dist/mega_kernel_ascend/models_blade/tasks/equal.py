@@ -19,5 +19,6 @@ equal_scalar_1d_compute(ios, args, tileid, tilecnt, BLOCK_N={task.inner_block["B
 
 registry.register_op(op_type="equal_scalar_1d", compute=equal_scalar_1d_compute,
                      codegen_func=codegen_equal_scalar_1d, wire_op_name="EqualScalar",
+                     device_core="aiv",
                      tiling_spec_key="equal.1d",
                      io_policy=OpIOPolicy(external=True))

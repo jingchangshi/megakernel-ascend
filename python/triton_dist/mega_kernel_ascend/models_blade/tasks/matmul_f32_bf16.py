@@ -21,6 +21,7 @@ registry.register_op(
     compute=matmul_f32_bf16_compute,
     codegen_func=codegen_matmul_f32_bf16,
     wire_op_name="matmul_f32_bf16",
+    device_core="aic",
     tiling_spec_key="matmul.f32_bf16.kn",
     io_policy=OpIOPolicy(
         external=True,

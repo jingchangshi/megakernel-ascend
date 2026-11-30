@@ -52,6 +52,7 @@ zeros_like_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_
 
 registry.register_op(op_type="add", compute=add_compute,
                      codegen_func=codegen_add, wire_op_name="Add",
+                     device_core="aiv",
                      tiling_spec_key="add.rows",
                      io_policy=OpIOPolicy(external=True, requires_bf16_io=True),
                      static_fusion=True,
@@ -59,20 +60,24 @@ registry.register_op(op_type="add", compute=add_compute,
 
 registry.register_op(op_type="add_1d", compute=add_1d_compute,
                      codegen_func=codegen_add_1d, wire_op_name="Add",
+                     device_core="aiv",
                      tiling_spec_key="add.1d",
                      io_policy=OpIOPolicy(external=True, requires_bf16_io=True))
 
 registry.register_op(op_type="abs", compute=abs_compute,
                      codegen_func=codegen_abs, wire_op_name="Abs",
+                     device_core="aiv",
                      tiling_spec_key="add.rows",
                      io_policy=OpIOPolicy(external=True))
 
 registry.register_op(op_type="concat_d", compute=concat_d_compute,
                      codegen_func=codegen_concat_d, wire_op_name="ConcatD",
+                     device_core="aiv",
                      tiling_spec_key="concat_d.rows",
                      io_policy=OpIOPolicy(external=True, requires_bf16_io=True))
 
 registry.register_op(op_type="zeros_like", compute=zeros_like_compute,
                      codegen_func=codegen_zeros_like, wire_op_name="zeros_like",
+                     device_core="aiv",
                      tiling_spec_key="zeros_like.rows",
                      io_policy=OpIOPolicy(external=True))

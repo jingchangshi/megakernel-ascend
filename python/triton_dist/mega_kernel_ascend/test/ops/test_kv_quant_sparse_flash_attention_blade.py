@@ -388,7 +388,7 @@ def test_fused_host_contracts():
     from unittest.mock import patch
     from triton.backends.compiler import GPUTarget
     from triton_dist.mega_kernel_ascend.models_blade import model_builder
-    from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder, _OP_KERNEL_TYPE
+    from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder, _op_kernel_type
     from triton_dist.mega_kernel_ascend.models_blade.tasks.kv_quant_sparse_flash_attention import (
         codegen_kv_quant_sparse_flash_attention,
     )
@@ -443,7 +443,7 @@ def test_fused_host_contracts():
         assert f"KV_DTYPE={kv_type}" in source
         assert f"KV_IS_HIFLOAT8={key_dtype == 'hifloat8'}" in source
         assert "KV_IS_PA=False" in source
-        assert _OP_KERNEL_TYPE["kv_quant_sparse_flash_attention"] == 2
+        assert _op_kernel_type("kv_quant_sparse_flash_attention") == 2
         dispatch = model._code_generator.generate_code(model._op_table)
         assert "kv_quant_sparse_flash_attention_compute(" in dispatch
         for index, output in enumerate(op_tensors[4:]):

@@ -37,6 +37,7 @@ registry.register_op(
     compute=moe_finalize_routing_v2_compute,
     codegen_func=codegen_moe_finalize_routing_v2,
     wire_op_name="moe_finalize_routing_v2",
+    device_core="aiv",
     tiling_spec_key="moe_finalize_routing_v2.rows",
     io_policy=OpIOPolicy(
         external=True,

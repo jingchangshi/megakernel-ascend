@@ -156,15 +156,17 @@ runtime.prepare_mtp_sequence(
 runtime.freeze_dispatch()
 ```
 
-Preparation exports the captured TA operators, builds their bitcode with
-CMake (PR360/PR418), then links the MK dispatch with `link_options`.
+Preparation calls `compile_ops` for the captured TA operators, then
+`compile()` links the MK dispatch through custom calls.
 Target and MTP use the same compiler entry, including normal first execution
 when preparation is disabled. The runtime does not import test helpers.
 `export_root` optionally selects the graph artifact root; `export_options`
-accepts `"*"` defaults and per-operator compiler overrides, as in PR418.
-Successful export builds are reused within the process for identical manifests,
-architecture and device bitcode. Dispatch identity checks the selected linked
-bitcode contents, so temporary artifact paths do not force recompilation.
+accepts `"*"` defaults and per-operator compiler overrides.
+Captures share the `ops` directory under `export_root`; matching operator
+specializations are reused across processes. Their cache keys include source,
+compiler options, target and toolchain. Dispatch identity also checks the
+selected operator objects and runtime bitcode by content, so artifact paths
+do not force recompilation.
 Keep artifact directories available while using the runtime.
 
 Preparation captures disposable symbolic graphs and caches binaries without
@@ -175,8 +177,8 @@ Different layouts may share a binary, but the three dispatch programs remain
 separate. The first execution still builds its graph/storage/Session.
 
 `freeze_dispatch()` loads the host driver and prohibits further preparation or
-dispatch compilation. A missing artifact raises `DispatchNotPreparedError`
-before CMake or `triton.compile`; route unsupported layouts to a prepared variant or
+dispatch compilation. A missing dispatch binary raises `DispatchNotPreparedError`
+before compiling the dispatch kernel. Route unsupported layouts to a prepared variant or
 prepare them on the next startup. Graph eviction and `clear_graph_cache()` do
 not clear the binary cache or lift this restriction. Keep compilation settings
 fixed while serving.
