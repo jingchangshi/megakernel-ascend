@@ -9,7 +9,7 @@ from ...kernels.allreduce import allreduce_compute, planned_allreduce_compute
 
 def codegen_allreduce(task: OpTask) -> str:
     world_size = task.extra_params.get("world_size", 1)
-    if task.extra_params.get("planned_collective"):
+    if task.op_type == "planned_allreduce":
         return ("planned_allreduce_compute(ios, args, tileid, tilecnt, "
                 f"RANK={task.extra_params['rank']}, RANKS={world_size})")
     return f"""
