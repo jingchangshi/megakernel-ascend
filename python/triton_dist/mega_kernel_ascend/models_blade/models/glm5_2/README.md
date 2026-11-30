@@ -18,7 +18,11 @@ builder during capture; callers do not construct a builder-less model and do
 not rely on runtime reflection to replace its builder.
 Provider replacement uses native TD builders and the existing tensor storage;
 it does not insert casts, weight transposes, layout conversions or publication
-copies. Defaults remain AscendC. Explicit `td` selection raises for incompatible
+copies. Defaults remain AscendC except for ordinary `rms_norm`, which uses TD.
+Explicit AscendC selection for `rms_norm` raises with a diagnostic because of
+known MTP precision issues; use the default, `td`, or `auto` instead. This policy
+applies to both target and MTP captures and does not change fused norm providers.
+Explicit `td` selection raises for incompatible
 calls; `auto` selects TD only when the native contract matches that call.
 
 TD integration includes dense W4A8 through batchmatmul, paged Quant Lightning
@@ -86,7 +90,8 @@ selection and stays on AscendC under `auto`.
 Provider availability describes an implemented ABI path, not device precision
 acceptance. Explicit TD selection must be checked with
 test_glm5_2_golden_pipeline.py before
-being used as an accepted replacement; defaults remain the reference providers.
+being used as an accepted replacement; defaults remain the reference providers
+except for the required TD `rms_norm` described above.
 
 ## Capture and ownership
 
