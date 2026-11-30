@@ -951,8 +951,20 @@ class Glm52Runtime:
     def _graph_cache_key(self, ids, info):
         return graph_cache_key(ids, info)
 
+    def prepare_forward_graph(self, input_ids, positions, *, info,
+                              intermediate_tensors=None, inputs_embeds=None):
+        """Prepare a target graph without submitting it and return its compile report."""
+        return self.forward(
+            input_ids,
+            positions,
+            info=info,
+            intermediate_tensors=intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+            _prepare_only=True,
+        )
+
     def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None,
-                intermediate_tensors=None, inputs_embeds=None):
+                intermediate_tensors=None, inputs_embeds=None, _prepare_only=False):
         if not hasattr(self, "_replay_binding_signatures"):
             self._replay_binding_signatures = {}
         self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
@@ -1025,28 +1037,31 @@ class Glm52Runtime:
             self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
                                      if collective != key}
             self._collective_keys[local_key] = key
-        try:
-            entry.builder.run_pipeline(
-                device_id=self.context.device.index or 0,
-                callback_path=callback_path,
-            )
-        except Exception:
-            self.cache.discard(key)
-            self._collective_keys = {
-                local: collective for local, collective in self._collective_keys.items()
-                if collective != key
-            }
-            if self.args.tp_size > 1:
-                self.communication.invalidate_graph_cache_keys()
-            self._replay_inputs.pop(key, None)
-            self._replay_binding_signatures.pop(key, None)
-            self.last_outputs, self.last_builder = {}, None
-            self.model = None
-            raise
-        if automatic:
+        if not _prepare_only:
+            try:
+                entry.builder.run_pipeline(
+                    device_id=self.context.device.index or 0,
+                    callback_path=callback_path,
+                )
+            except Exception:
+                self.cache.discard(key)
+                self._collective_keys = {
+                    local: collective for local, collective in self._collective_keys.items()
+                    if collective != key
+                }
+                if self.args.tp_size > 1:
+                    self.communication.invalidate_graph_cache_keys()
+                self._replay_inputs.pop(key, None)
+                self._replay_binding_signatures.pop(key, None)
+                self.last_outputs, self.last_builder = {}, None
+                self.model = None
+                raise
+        if automatic and not _prepare_only:
             self.state.length += input_ids.numel()
         self.last_outputs, self.last_builder = entry.outputs, entry.builder
         self.model = entry.model
+        if _prepare_only:
+            return entry.builder.compilation_report()
         return entry.outputs["logits"]
 
     def dump_outputs(self, directory):

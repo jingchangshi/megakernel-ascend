@@ -332,6 +332,10 @@ class ModelBuilder:
         if not 0 <= rank < world_size:
             raise ValueError("requires 0 <= rank < world_size")
         self._memory_policy = memory_policy
+        # Capture this once: an existing graph must never change its kernel ABI.
+        self._ascendc_collective_impl = os.environ.get("MK_ASCENDC_COLLECTIVE_IMPL", "source")
+        if self._ascendc_collective_impl not in ("planned", "source"):
+            raise ValueError("MK_ASCENDC_COLLECTIVE_IMPL must be 'planned' or 'source'")
         self._optimize_tile_graph = (memory_policy == "planned" if optimize_tile_graph is None
                                      else bool(optimize_tile_graph))
         self._prepared_memory = None
@@ -420,6 +424,13 @@ class ModelBuilder:
         self._enable_static_fusion = enable_static_fusion
         self._fusion_applied = False
         self._execution_cache = None
+        # TileGraph construction is immutable after capture. Keep the first
+        # result for the planning, validation, serialization and launch-key
+        # consumers that inspect the same Builder graph.
+        self._tilegraph_cache = None
+        self._tilegraph_serialized = None
+        self._tilegraph_fingerprint = None
+        self._launch_plan_identity = None
 
     # ------------------------------------------------------------------ helpers
     def _execution_program(self):
@@ -435,6 +446,10 @@ class ModelBuilder:
             self._execution_cache = None
             self._memory_report = None
             self._plan_entry = None
+            self._tilegraph_cache = None
+            self._tilegraph_serialized = None
+            self._tilegraph_fingerprint = None
+            self._launch_plan_identity = None
 
     def retain_output(self, tensor):
         """Keep a captured output's public storage, before its first consumer."""
@@ -696,7 +711,9 @@ class ModelBuilder:
                 raise RuntimeError("prepared/closed graph is immutable; create a new builder")
             self._graph.validate_op(op_type, *io_tensors, policy=io_policy)
             if any(int((extra_params or {}).get(key, 1)) > 1 for key in ("world_size", "rank_size")):
-                if op_type not in ("planned_all_gather", "planned_ascendc_all_gather", "planned_allreduce", "planned_ascendc_all_reduce"):
+                if (op_type not in ("planned_all_gather", "planned_ascendc_all_gather", "planned_allreduce", "planned_ascendc_all_reduce")
+                        and not (self._ascendc_collective_impl == "source" and
+                                 op_type in ("ascendc_all_reduce", "ascendc_all_gather"))):
                     raise ValueError("this multi-rank communication ABI does not support the planned SHMEM layout")
         graph_op_type = wire_op_name or spec.wire_op_name or op_type
         inputs, outputs = io_tensors
@@ -789,7 +806,9 @@ class ModelBuilder:
             ) from exc
 
         collective = self._memory_policy == "planned" and bool((extra_params or {}).get("planned_collective"))
-        if collective:
+        source_collective = (self._memory_policy == "planned" and self._ascendc_collective_impl == "source"
+                             and op_type in ("ascendc_all_reduce", "ascendc_all_gather"))
+        if collective or source_collective:
             ranks = int((extra_params or {}).get("world_size", (extra_params or {}).get("rank_size", 1)))
             if ranks != self._world_size or int((extra_params or {}).get("rank", self._rank)) != self._rank:
                 raise ValueError("planned collective rank/world_size must match the builder")
@@ -2679,11 +2698,21 @@ class ModelBuilder:
         """
         del layer_id
         planned = self._memory_policy == "planned"
+        managed_source = planned and self._ascendc_collective_impl == "source"
+        if managed_source:
+            if sync_shmem is not None:
+                raise ValueError("source all_gather uses flags inside shmem_buf, not sync_shmem")
+            shmem_buf = self._comm_tensor(
+                shmem_buf, "source_all_gather_workspace", MemoryPool.ShmemRecyclable,
+                shape=(100 * 1024 * 1024,), dtype=torch.uint8, device=x.device)
+            # The source kernel uses one combined workspace, including its
+            # flags at 99 MiB. Continue through the existing source ABI below.
+            planned = False
         if rank is None:
             rank = self._rank
         if rank_size is None:
             rank_size = self._world_size
-        if not 0 <= rank < rank_size or (planned and (rank, rank_size) != (self._rank, self._world_size)):
+        if not 0 <= rank < rank_size or (self._memory_policy == "planned" and (rank, rank_size) != (self._rank, self._world_size)):
             raise ValueError("all_gather rank/world_size must match the planned builder")
         if planned:
             if x.ndim != 2 or y.ndim != 2 or not all(int(d) > 0 for d in x.shape):
@@ -2736,9 +2765,13 @@ class ModelBuilder:
             "shmem_buf base, so a larger x overruns the sync flags at the "
             "99 MiB offset and the flag waits can hang")
         if rank_carrier is None:
-            rank_carrier = self._allocate_tensor(
-                (rank_size,), torch.bfloat16, x.device,
-                name="all_gather.rank_carrier")
+            if managed_source:
+                rank_carrier = TensorRef(f"all_gather_rank_carrier_{len(self._graph._nodes)}",
+                                        (rank_size,), torch.bfloat16, x.device, self._graph.token)
+            else:
+                rank_carrier = self._allocate_tensor(
+                    (rank_size,), torch.bfloat16, x.device,
+                    name="all_gather.rank_carrier")
         elif rank_carrier.shape != (rank_size,) or rank_carrier.dtype != torch.bfloat16:
             raise ValueError(
                 "all_gather rank_carrier must be BF16 with shape "
@@ -2787,11 +2820,18 @@ class ModelBuilder:
         if rank_size is None:
             rank_size = self._world_size
         planned = self._memory_policy == "planned"
+        source = planned and self._ascendc_collective_impl == "source"
+        if planned and (rank, rank_size) != (self._rank, self._world_size):
+            raise ValueError("all_reduce rank/world_size must match the planned builder")
         if planned:
             stage_shmem = self._comm_tensor(stage_shmem, "all_reduce_stage", MemoryPool.ShmemRecyclable,
                                             shape=x.shape, dtype=x.dtype, device=x.device)
             sync_shmem = self._comm_tensor(sync_shmem, "all_reduce_sync", MemoryPool.ShmemPersistent,
                                            shape=(collective_flag_words(rank_size),), dtype=torch.int32, device=x.device)
+        if source:
+            if x.numel() % rank_size:
+                raise ValueError("source all_reduce requires equal-sized rank chunks")
+            planned = False
         if stage_shmem is None or sync_shmem is None:
             raise ValueError("external all_reduce requires caller-allocated stage and sync workspaces")
         assert x.ndim == 2 and y.shape == x.shape
@@ -5815,6 +5855,8 @@ class ModelBuilder:
         program = self._execution_program()
         if program is not self:
             return program._tilegraph()
+        if self._tilegraph_cache is not None:
+            return self._tilegraph_cache
         nodes = []
         node_id: Dict[Tuple[int, int], int] = {}
         for op_id in sorted(self._tiling):
@@ -5854,6 +5896,7 @@ class ModelBuilder:
             else:
                 protected = set()
             graph = optimize_tile_graph(logical, graph, protected_ops=protected)
+        self._tilegraph_cache = graph
         return graph
 
     def register_inactive_expert_group(self, producer, up, down):
@@ -6164,9 +6207,16 @@ class ModelBuilder:
 
     def build_tilegraph(self) -> bytes:
         """Serialised tile graph, in the same TileGraph.h wire format."""
-        from triton_dist.mega_triton_kernel.core.tile_graph import serialize_tilegraph
+        return self._serialized_tilegraph()
 
-        return serialize_tilegraph(self._tilegraph())
+    def _serialized_tilegraph(self):
+        program = self._execution_program()
+        if program is not self:
+            return program._serialized_tilegraph()
+        if self._tilegraph_serialized is None:
+            from triton_dist.mega_triton_kernel.core.tile_graph import serialize_tilegraph
+            self._tilegraph_serialized = serialize_tilegraph(self._tilegraph())
+        return self._tilegraph_serialized
 
     def save_tilegraph(self, path: str, *, svg: bool = True) -> None:
         """Write the tile graph blob, and next to it an SVG of the same thing.
@@ -6175,11 +6225,9 @@ class ModelBuilder:
         selection fields, so it answers "was this split the way the tiling report
         says" at a glance -- which is the reason to dump a tile graph at all.
         """
-        from triton_dist.mega_triton_kernel.core.tile_graph import serialize_tilegraph
-
         tilegraph = self._tilegraph()
         with open(path, "wb") as handle:
-            handle.write(serialize_tilegraph(tilegraph))
+            handle.write(self._serialized_tilegraph())
         if svg:
             from ..dev_tools.graph_svg import (
                 render_tilegraph_svg, svg_path_for, write_svg)
@@ -6534,8 +6582,10 @@ class ModelBuilder:
                 from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
                 graph = (program._graph.export() if isinstance(program._graph, LogicalGraph)
                          else build_opgraph_from_graph(program._graph))
-                plan_cache_key = (launch_plan_identity(
-                    graph, self._tilegraph(), self._pack_tiling_data()), launch_key)
+                if program._launch_plan_identity is None:
+                    program._launch_plan_identity = launch_plan_identity(
+                        graph, program._tilegraph(), program._pack_tiling_data())
+                plan_cache_key = (program._launch_plan_identity, launch_key)
                 cached_plan = self._graph_plan_cache.get(plan_cache_key)
             try:
                 self._runtime_session = MegaKernelDriver().launcher_cls().build(
@@ -6867,14 +6917,17 @@ class ModelBuilder:
             self._runtime_session.synchronize()
 
     def _memory_snapshot(self):
-        from triton_dist.mega_triton_kernel.core.tile_graph import serialize_tilegraph
         program = self._execution_program()
         graph, tiles = program._graph.export(), self._tilegraph()
         gap = self.tile_dependency_gap()
         if gap:
             raise RuntimeError(gap)
-        fingerprint = signature(planning_graph_bytes(graph), serialize_tilegraph(tiles), self._pack_tiling_data(),
-                                coarse_bindings=getattr(tiles, "coarse_bindings", None))
+        if program._tilegraph_fingerprint is None:
+            program._tilegraph_fingerprint = signature(
+                planning_graph_bytes(graph), program._serialized_tilegraph(),
+                program._pack_tiling_data(),
+                coarse_bindings=getattr(tiles, "coarse_bindings", None))
+        fingerprint = program._tilegraph_fingerprint
         return graph, tiles, fingerprint
 
     def prepare(self, *, reuse=True, plan_only=False, device_id=0):
@@ -6903,11 +6956,13 @@ class ModelBuilder:
         import copy
         dump_enabled = self._graph.capture.tensor_dump_enabled
         cache = getattr(self, "_graph_plan_cache", None)
-        key = f"{fingerprint}/{bool(reuse)}/{os.environ.get('MK_DISABLE_MEMORY_REUSE') == '1'}/{dump_enabled}"
+        reuse_shmem = self._ascendc_collective_impl != "source"
+        key = f"{fingerprint}/{bool(reuse)}/{os.environ.get('MK_DISABLE_MEMORY_REUSE') == '1'}/{dump_enabled}/{reuse_shmem}"
         entry = None if cache is None else cache.get(key)
         cache_hit = entry is not None
         if entry is None:
-            entry = {"memory": plan_memory(graph, tiles, reuse=reuse, tensor_dump_enabled=dump_enabled), "launch": {}}
+            entry = {"memory": plan_memory(graph, tiles, reuse=reuse, tensor_dump_enabled=dump_enabled,
+                                          reuse_shmem=reuse_shmem), "launch": {}}
             if cache is not None:
                 cache.put(key, entry)
         report = copy.deepcopy(entry["memory"])
@@ -7008,6 +7063,10 @@ class ModelBuilder:
         self._shmem_heap = None
         self._plan_entry = None
         self._execution_cache = None
+        self._tilegraph_cache = None
+        self._tilegraph_serialized = None
+        self._tilegraph_fingerprint = None
+        self._launch_plan_identity = None
         if self._dump_dir is None:
             return None
         if os.environ.get("BLADE_KEEP_GRAPH_DUMPS") == "1":

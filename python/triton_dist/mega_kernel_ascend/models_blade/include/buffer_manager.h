@@ -173,8 +173,8 @@ public:
             if (address.pool != 2 && (address.offset % 128 || address.offset > capacity[address.pool] ||
                 address.bytes > capacity[address.pool] - address.offset))
                 throw std::invalid_argument("memory plan address exceeds pool capacity");
-            if ((address.pool == 2 || address.pool == 3) && address.offset)
-                throw std::invalid_argument("External/SHMEM stage offset must be zero");
+            if (address.pool == 2 && address.offset)
+                throw std::invalid_argument("External tensor offset must be zero");
             state->names.emplace(tensor.name, int(id)); // source name lookup keeps the first ID
             state->addresses.push_back(address);
         }
