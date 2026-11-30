@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Tiling plugin for the AscendC-route zeros_like (bitcode entry).
+"""Tiling plugin for the AscendC-route zeros_like.
 
 Transparent-forward design (see ascendc_add_rms_norm): the vendor
 tiling logic lives ONLY in the C++ tiling func; resolve() calls
@@ -37,7 +37,7 @@ class AscendCZerosLikeRowsSpec(RowTilingSpec):
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    # No compiled inner block: the AscendC entry is vendor bitcode and the
+    # No compiled inner block: the AscendC helper is compiled separately and the
     # codegen ignores inner_block entirely (contract declares none).
     fixed_inner_block = MappingProxyType({})
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)

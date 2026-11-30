@@ -60,7 +60,7 @@ from .device import (
 
 @triton.jit
 def ascendc_add_compute(ios, args, tileid, tilecnt):
-    """Dispatch one row window to the AscendC add_impl entry (bitcode)."""
+    """Dispatch one row window to the AscendC add_impl device helper."""
     with al.scope(core_mode="vector"):
         add(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
 

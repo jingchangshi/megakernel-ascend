@@ -1,0 +1,9 @@
+#include <stdint.h>
+#include "@source@"
+
+extern "C" __aicore__ void @entry@(uint64_t ios, uint64_t args, int32_t tileId,
+                                    int32_t tileCount) {
+    @implementation@(reinterpret_cast<__gm__ uint8_t *>(ios),
+                     reinterpret_cast<__gm__ uint8_t *>(args),
+                     static_cast<uint16_t>(tileId), static_cast<uint16_t>(tileCount));
+}

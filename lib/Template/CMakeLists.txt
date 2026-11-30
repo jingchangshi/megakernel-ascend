@@ -53,9 +53,9 @@ endif()
 # register/ dir (so that add.h's "../op_host/add_tiling.h" resolves).
 set(EXTRA_INCLUDE_PATH "" CACHE PATH "Extra -I for Template bitcode compiles")
 
-# Lower-level: compile one .cpp to one .bc (ported verbatim from bishengir).
-function(compile_single_cpp_to_bc cpp_with_path core_type platform_type)
-    string(REGEX MATCHALL "[0-9A-Za-z_]*.cpp" cpp_name ${cpp_with_path})
+# Give a fourth argument to emit a native device object at that path.
+function(compile_device_source cpp_with_path core_type platform_type)
+    get_filename_component(cpp_name "${cpp_with_path}" NAME)
 
     set(bisheng_args "-O2")
     # kernel_utils_macros.h (pulled in via kernel_operator.h) DEFINES
@@ -68,11 +68,18 @@ function(compile_single_cpp_to_bc cpp_with_path core_type platform_type)
     list(APPEND bisheng_args "-Dg_tilingKey=g_tilingKey_${cpp_stem}")
     list(APPEND bisheng_args -x cce)
     list(APPEND bisheng_args ${cpp_with_path})
-    list(APPEND bisheng_args -emit-llvm -c)
+    if(ARGC GREATER 3)
+        # CANN exposes SDK headers through symlinks containing relative includes.
+        # Treat them as system headers; -MMD tracks the operator and project headers.
+        set(sdk_include -isystem)
+        list(APPEND bisheng_args -dc -ffunction-sections -fdata-sections)
+    else()
+        set(sdk_include -I)
+        list(APPEND bisheng_args -emit-llvm -c -mllvm -disable-llvm-optzns)
+    endif()
     list(APPEND bisheng_args --cce-auto-sync=off)
     list(APPEND bisheng_args --cce-aicore-only)
     list(APPEND bisheng_args --cce-generic-addrspace=off)
-    list(APPEND bisheng_args -mllvm -disable-llvm-optzns)
     # Neutralize __global__ (= __attribute__((cce_kernel)), the kernel-ENTRY
     # marker) for every TU
     list(APPEND bisheng_args -include ${_TEMPLATE_SOURCE_DIR}/ascendc_entry_neutralize.h)
@@ -153,32 +160,32 @@ function(compile_single_cpp_to_bc cpp_with_path core_type platform_type)
     if (EXTRA_INCLUDE_PATH)
         list(APPEND bisheng_args -I ${EXTRA_INCLUDE_PATH})
     endif()
-    list(APPEND bisheng_args -I $ENV{ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/)
-    list(APPEND bisheng_args -I $ENV{ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/impl)
-    list(APPEND bisheng_args -I $ENV{ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/interface)
+    list(APPEND bisheng_args ${sdk_include} $ENV{ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/)
+    list(APPEND bisheng_args ${sdk_include} $ENV{ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/impl)
+    list(APPEND bisheng_args ${sdk_include} $ENV{ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/interface)
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-        list(APPEND bisheng_args -I $ENV{ASCEND_HOME_PATH}/aarch64-linux/include/)
+        list(APPEND bisheng_args ${sdk_include} $ENV{ASCEND_HOME_PATH}/aarch64-linux/include/)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "x86")
-        list(APPEND bisheng_args -I $ENV{ASCEND_HOME_PATH}/x86_64-linux/include/)
+        list(APPEND bisheng_args ${sdk_include} $ENV{ASCEND_HOME_PATH}/x86_64-linux/include/)
     endif ()
-    list(APPEND bisheng_args -o ${bc_name})
 
     if(CMAKE_SYSROOT)
         list(APPEND bisheng_args --sysroot=${CMAKE_SYSROOT})
     endif()
 
-    string(REGEX REPLACE ";" " " compile_command "${BISHENG_TOOL} ${bisheng_args}")
-    message("-- command of compile cpp to bc is ${compile_command}")
-
-    execute_process(
-            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-            COMMAND ${BISHENG_TOOL} ${bisheng_args}
-    )
-
-    if (NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/${bc_name}")
-        message(FATAL_ERROR "Compile ${cpp_with_path} failed, please check "
-                "${CMAKE_CURRENT_BINARY_DIR}/${bc_name} exist or not!")
-    endif ()
+    if(ARGC GREATER 3)
+        set(object "${ARGV3}")
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${BISHENG_TOOL}" ${bisheng_args} -MMD -MF "${object}.d" -o "${object}"
+            DEPENDS "${cpp_with_path}" "${BISHENG_TOOL}"
+            DEPFILE "${object}.d" VERBATIM)
+    else()
+        execute_process(COMMAND "${BISHENG_TOOL}" ${bisheng_args} -o "${bc_name}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" RESULT_VARIABLE result)
+        if(NOT result EQUAL 0)
+            message(FATAL_ERROR "Failed to compile ${cpp_name} for ${core_type}: ${result}")
+        endif()
+    endif()
 endfunction()
 
 # Higher-level wrapper: auto-glob *.cpp in this dir and compile each (ported
@@ -214,7 +221,7 @@ function(compile_cpp_to_bc)
             (NOT ${core_type} STREQUAL "mix_aiv"))
             message(FATAL_ERROR "compile_single_cpp_to_bc_debug not available in triton_dist copy.")
         else ()
-            compile_single_cpp_to_bc(${cpp_with_path} ${core_type} ${platform_type})
+            compile_device_source(${cpp_with_path} ${core_type} ${platform_type})
         endif ()
     endforeach ()
 endfunction()

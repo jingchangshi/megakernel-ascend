@@ -19,10 +19,10 @@ include(CTest)
 option(TRITON_USE_ASCEND "Build the Triton Ascend" OFF)
 
 option(TRITON_ENABLE_ASCENDC_OPS
-    "Compile the AscendC op bundles (host tiling ext + device bitcode)" OFF)
+    "Compile the AscendC op bundles (host tiling ext + device objects)" OFF)
 if(DEFINED ENV{TRITON_ENABLE_ASCENDC_OPS})
     set(TRITON_ENABLE_ASCENDC_OPS "$ENV{TRITON_ENABLE_ASCENDC_OPS}" CACHE BOOL
-        "Compile the AscendC op bundles (host tiling ext + device bitcode)" FORCE)
+        "Compile the AscendC op bundles (host tiling ext + device objects)" FORCE)
 endif()
 option(TRITON_BUILD_PYTHON_MODULE "Build Python Triton bindings" OFF)
 option(TRITON_BUILD_PROTON "Build the Triton Proton profiler" OFF)

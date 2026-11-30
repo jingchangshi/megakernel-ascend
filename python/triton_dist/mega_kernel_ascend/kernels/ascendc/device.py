@@ -1,17 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#
-# AscendC device-function bindings -- the ``ascendc`` namespace.
-#
-# Thin @builtin sugar over distributed::ExternCallOp: symbols resolve to
-# _mlir_ciface_<symbol> in the megakernel bitcode (megakernel_op.*.bc),
-# assembled from 3rdparty/ascendc-ops sources plus the wrappers in
-# lib/Template/Megakernel/MegakernelExtra.cpp (the shmem pattern: this file
-# pairs with MegakernelExtra.cpp the same way libaclshmem_device.py pairs
-# with bishengir's Shmem.cpp).
-#
-# JIT kernels call Python builtin bindings, e.g. the task wrappers in ops.py:
-#     from .device import add
-#     add(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+"""Bindings for separately compiled AscendC device helpers and TD profiling calls."""
+from pathlib import Path
+
+import triton.language.extra.cann.extension as al
+from triton.backends.ascend.compiler import get_libdevice
 from triton.language import core as tlc
 from triton.language.core import builtin
 
@@ -71,42 +63,49 @@ CORE_TYPE = {
 }
 
 
+def _register_device_helpers():
+    directory = Path(get_libdevice()).parent
+    for symbol, placement in CORE_TYPE.items():
+        if symbol.startswith("dtile_ascendc_"):
+            # A single declaration also covers MIX. BiSheng adds .cube or
+            # .vector to the reference in each half of the compiled caller.
+            al.register_custom_op(type(symbol, (), {
+                "core": al.CORE[placement.upper()], "pipe": al.PIPE.PIPE_S, "mode": al.MODE.SIMD,
+                "symbol": symbol, "object_file": directory / f"{symbol}.c310.o",
+            }))
+
+
+_register_device_helpers()
+
+
 @builtin
 def call(symbol, args, ret_dtype=None, is_pure=False, core_type=None, _semantic=None):
-    """Extern entry for AscendC device functions in megakernel_op.*.bc.
-
-    Goes through distributed::ExternCallOp -> hivm.custom with `symbol`, so
-    no per-op C++ (td / ir.cc / lowering) is needed: porting only requires
-    the device cpp plus an extern "C" wrapper named _mlir_ciface_<symbol>
-    (scalar ABI) in MegakernelExtra.cpp.
-
-    Python builtin bindings supply the symbol and placement as Python metadata;
-    JIT kernels pass only runtime scalar arguments through those bindings.
-
-    All args must be scalars (ExternCallOp restriction). is_pure must stay
-    False for anything reading/writing GM.
-
-    Core-type placement is table-driven: every symbol must be registered in
-    CORE_TYPE above, with the placement matching its wrapper's segment in
-    MegakernelExtra.cpp. Unregistered symbols fail loudly instead of
-    silently defaulting onto the wrong core.
-    """
+    """Call a registered scalar helper. AscendC tile helpers take four arguments."""
+    # Literal metadata passed directly from a JIT kernel arrives wrapped in
+    # constexpr. The pybind builder and the placement table require Python values.
+    symbol = tlc._unwrap_if_constexpr(symbol)
+    ret_dtype = tlc._unwrap_if_constexpr(ret_dtype)
+    is_pure = tlc._unwrap_if_constexpr(is_pure)
     dispatch_args = [_semantic.to_tensor(a) for a in args]
     for a in dispatch_args:
         assert not a.type.is_block(), "only support scalar args"
+    core_type = tlc._unwrap_if_constexpr(core_type)
+    if core_type is None:
+        core_type = CORE_TYPE.get(symbol)
+    elif not symbol.startswith("td_mk_fused_") or core_type not in ("cube", "vector"):
+        raise ValueError("explicit core placement requires a native fusion entry")
+    assert core_type is not None, f"Unknown TD device symbol {symbol!r}"
+    if symbol.startswith("dtile_ascendc_"):
+        if ret_dtype is not None or is_pure or len(dispatch_args) != 4:
+            raise ValueError(f"{symbol} requires four scalar arguments and has side effects and no return value")
+        return al.custom_semantic(symbol, *dispatch_args, _semantic=_semantic)
+
     ret_types = [] if ret_dtype is None else [ret_dtype]
     call_op = _semantic.builder.create_extern_call(
         "megakernel_op", "", symbol,
         [a.handle for a in dispatch_args],
         [t.to_ir(_semantic.builder) for t in ret_types],
         is_pure)
-    registered = CORE_TYPE.get(symbol)
-    assert core_type is None or (symbol.startswith("td_mk_fused_") and core_type in ("cube", "vector")), (
-        "explicit placement is reserved for independently compiled pure-core fusion entries")
-    core_type = registered if core_type is None else core_type
-    assert core_type is not None, (
-        f"{symbol!r} is not registered in CORE_TYPE (device.py); add it with "
-        "the placement matching its MegakernelExtra.cpp wrapper segment")
     call_op.set_attr("distributed.core_type",
                      _semantic.builder.get_string_attr(core_type))
     if ret_dtype is None:
@@ -138,7 +137,6 @@ def add(ios, args, tile_id, tile_cnt, _semantic=None):
     """AscendC add, assembled in the Template from add_impl.
 
     ios/args are GM buffer addresses (uint64); tile ids are int32.
-    Thin sugar over call (route B: ExternCallOp -> hivm.custom).
     """
     return call("dtile_ascendc_add",
                 [ios, args, tile_id, tile_cnt],
@@ -151,7 +149,6 @@ def add_rms_norm(ios, args, tile_id, tile_cnt, _semantic=None):
 
     ios holds GM addresses [x, residual, gamma, y]; args holds the tiling
     struct (AddRmsNormOpTilingData). ios/args are uint64, tile ids int32.
-    Thin sugar over call (route B: ExternCallOp -> hivm.custom).
     """
     return call("dtile_ascendc_add_rms_norm",
                 [ios, args, tile_id, tile_cnt],

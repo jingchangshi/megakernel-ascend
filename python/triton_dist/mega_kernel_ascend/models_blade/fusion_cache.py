@@ -1,9 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Content-addressed native fusion bitcode, independently reusable across graphs.
 
-TD links LLVM modules before final code generation; relocatable reference .o
-files cannot enter that pipeline. Compile a scalar CCE wrapper to pure/MIX .bc
-instead, and resolve its child entries from the paired TD device bundle.
+Compile scalar CCE wrappers to pure/MIX bitcode. TD links runtime primitives
+from the device bitcode bundle and imported AscendC children at the final device link.
 """
 from __future__ import annotations
 

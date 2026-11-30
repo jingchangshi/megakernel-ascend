@@ -51,8 +51,11 @@ def test_python_extern_bindings():
     builder.set_insertion_point_to_start(function.add_entry_block())
     semantic = TritonSemantic(builder)
     tile_args = (1 << 32, 1 << 32, 0, 1)
+    with patch.object(device.al, "custom_semantic") as native:
+        device.add(*tile_args, _semantic=semantic)
+    assert native.call_args.args[0] == "dtile_ascendc_add"
+    assert len(native.call_args.args[1:]) == 4
     cases = [
-        (device.add, "dtile_ascendc_add", "vector", tile_args),
         (device.bind_fusion("td_mk_fused_cube_probe", "cube"), "td_mk_fused_cube_probe", "cube", tile_args),
         (device.bind_fusion("td_mk_fused_vector_probe", "vector"), "td_mk_fused_vector_probe", "vector", tile_args),
         (device.fusion_wait, "td_mk_fusion_wait_v1", "cube_and_vector", (1 << 32, 0)),
