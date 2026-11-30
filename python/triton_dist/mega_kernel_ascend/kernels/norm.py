@@ -431,12 +431,16 @@ def rms_norm_compute(
                 )
                 mean_square = tl.sum((cached * cached) * avg_factor, axis=0)
             else:
+                # Reduce once after accumulating the column lanes. Adding
+                # rounded chunk sums can shift long rows across BF16 midpoints.
+                partial_sum = tl.full((BLOCK_N,), 0.0, tl.float32)
                 for start in tl.range(0, N, BLOCK_N):
                     cols = start + features
                     value = tl.load(x + source_row + cols, cols < N, other=0.0).to(
                         tl.float32
                     )
-                    mean_square += tl.sum((value * value) * avg_factor, axis=0)
+                    partial_sum += (value * value) * avg_factor
+                mean_square = tl.sum(partial_sum, axis=0)
             rstd = 1.0 / tl.sqrt(mean_square + EPSILON)
             if WRITE_RSTD:
                 tl.store(rstd_out + row, rstd)
