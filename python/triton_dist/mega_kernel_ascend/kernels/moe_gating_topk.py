@@ -70,40 +70,62 @@ def _log2(width):
 
 
 @triton.jit
-def _prefer(score, idx, other_score, other_idx):
-    return (score > other_score) | ((score == other_score) & (idx < other_idx))
-
-
-@triton.jit
-def _compare(scores, ids, lanes, stride: tl.constexpr, ascending):
-    peer = lanes ^ stride
-    other_scores = tl.gather(scores, peer, 0)
-    other_ids = tl.gather(ids, peer, 0)
-    keep = _prefer(scores, ids, other_scores, other_ids) == (((lanes & stride) == 0) ^ ascending)
-    return tl.where(keep, scores, other_scores), tl.where(keep, ids, other_ids)
-
-
-@triton.jit
-def _topk_ids(keys, ids, WIDTH: tl.constexpr, KEEP: tl.constexpr):
-    # Sort independent KEEP-lane runs, then merge pairs while retaining only
-    # the winning half. Carry IDs through comparisons to break ties stably.
+def _window_topk_ids(keys, eligible, experts, WIDTH: tl.constexpr, KEEP: tl.constexpr):
     lanes = tl.arange(0, WIDTH)
-    for stage in tl.static_range(1, _log2(KEEP) + 1):
-        for step in tl.static_range(stage - 1, -1, -1):
-            ascending = (lanes & (1 << stage)) != 0 if stage < _log2(KEEP) else False
-            keys, ids = _compare(keys, ids, lanes, 1 << step, ascending)
-    for merge in tl.static_range(_log2(WIDTH) - _log2(KEEP)):
-        dest = tl.arange(0, WIDTH >> (merge + 1))
-        left = (dest // KEEP) * (2 * KEEP) + dest % KEEP
-        right = (dest // KEEP) * (2 * KEEP) + 2 * KEEP - 1 - dest % KEEP
-        a, ai = tl.gather(keys, left, 0), tl.gather(ids, left, 0)
-        b, bi = tl.gather(keys, right, 0), tl.gather(ids, right, 0)
-        take_left = _prefer(a, ai, b, bi)
-        keys = tl.where(take_left, a, b)
-        ids = tl.where(take_left, ai, bi)
-        for step in tl.static_range(_log2(KEEP) - 1, -1, -1):
-            keys, ids = _compare(keys, ids, dest, 1 << step, False)
+    slots = tl.arange(0, KEEP)
+    # Float flip gives non-NaN FP32 keys an increasing unsigned rank.
+    # Both signed zeros tie. Rank zero is reserved for excluded lanes.
+    bits = keys.to(tl.uint32, bitcast=True)
+    bits = tl.where(keys == 0.0, 0, bits).to(tl.uint32)
+    flip = tl.where((bits >> 31) != 0, 0xffffffff, 0x80000000).to(tl.uint32)
+    rank = tl.where(eligible, bits ^ flip, 0).to(tl.uint32)
+
+    # Use only positive normal FP32 bit patterns for the value-only sort.
+    # The high bits contain the exact rank relative to the window base;
+    # the low bits break ties in favour of the smaller expert ID.
+    ID_BITS: tl.constexpr = _log2(WIDTH)
+    MIN_NORMAL_BITS: tl.constexpr = 0x00800000
+    WINDOW: tl.constexpr = ((0x7f800000 - MIN_NORMAL_BITS) >> ID_BITS) - 1
+    base = tl.maximum(tl.max(rank, 0), WINDOW).to(tl.uint32) - WINDOW
+    in_window = (rank > 0) & (rank >= base)
+    payload = ((rank - base) << ID_BITS) | (WIDTH - 1 - lanes).to(tl.uint32)
+    packed = tl.where(in_window, (MIN_NORMAL_BITS + payload).to(tl.float32, bitcast=True), 0.0)
+    top = al.extract_slice(al.sort(packed, dim=-1, descending=True), (0,), (KEEP,), (1,))
+    used = top != 0.0
+    ids = tl.where(used, WIDTH - 1 - (top.to(tl.int32, bitcast=True) & (WIDTH - 1)), experts)
+
+    # If fewer than KEEP valid keys fit, fill only the remaining slots
+    # from the original ranks. A row can run out of eligible experts.
+    covered = tl.sum(used.to(tl.int32), 0)
+    remaining = tl.where(rank < base, rank, 0).to(tl.uint32)
+    for slot in tl.range(covered, KEEP):
+        best = tl.max(remaining, 0)
+        winner = tl.min(tl.where((remaining == best) & (best != 0), lanes, experts), 0)
+        ids = tl.where(slots == slot, winner, ids)
+        remaining = tl.where(lanes == winner, 0, remaining).to(tl.uint32)
     return ids
+
+
+@triton.jit
+def _select_topk(keys, scores, eligible, experts, WIDTH: tl.constexpr, KEEP: tl.constexpr, GROUPS: tl.constexpr):
+    lanes = tl.arange(0, WIDTH)
+    slots = tl.arange(0, KEEP)
+    if GROUPS == 1 and WIDTH >= 128 and 1 < KEEP and KEEP <= 8 and WIDTH * KEEP <= 4096:
+        ids = _window_topk_ids(keys, eligible, experts, WIDTH, KEEP)
+        # Each valid ID matches one lane. This also avoids an indirect
+        # short-vector read from UB for the selected, unbiased scores.
+        chosen = tl.sum(tl.where(ids[:, None] == lanes[None, :], scores[None, :], 0.0), 1)
+    else:
+        ids = tl.full((KEEP,), 0, tl.int32) + experts
+        chosen = tl.full((KEEP,), 0.0, tl.float32)
+        for slot in tl.range(0, KEEP):
+            best = tl.max(tl.where(eligible, keys, -float("inf")), 0)
+            winner = tl.min(tl.where(eligible & (keys == best), lanes, experts), 0)
+            value = tl.sum(tl.where(eligible & (lanes == winner), scores, 0.0), 0)
+            ids = tl.where(slots == slot, winner, ids)
+            chosen = tl.where(slots == slot, value, chosen)
+            eligible = eligible & (lanes != winner)
+    return ids, chosen
 
 
 @triton.jit
@@ -131,6 +153,8 @@ def moe_gating_topk_compute(
             prepared_bias = _gating_ptr(ios, WORKSPACE + 1, tl.float32)
 
         WIDTH: tl.constexpr = triton.next_power_of_2(EXPERTS or min(2048, GROUP_COUNT * GROUP_STRIDE))
+        # Aligned row stores can reuse the scores already resident in this tile.
+        ALIGNED_ROWS: tl.constexpr = EXPERTS > 0 and (EXPERTS * INPUT_DTYPE.primitive_bitwidth) % 256 == 0
         group_width = experts // GROUP_COUNT
         lanes = tl.arange(0, WIDTH)
         slots = tl.arange(0, BLOCK_K)
@@ -161,6 +185,8 @@ def moe_gating_topk_compute(
                         tl.store(prepared_bias + address, padded_bias, in_bounds)
 
             scores = _gating_activation(logits, NORM_TYPE)
+            if OUT_MODE == 1 and ALIGNED_ROWS:
+                tl.store(norm_out + row * experts + lanes, scores.to(INPUT_DTYPE), lanes < experts)
             keys = scores
             if HAS_BIAS:
                 keys += correction
@@ -188,8 +214,7 @@ def moe_gating_topk_compute(
                 eligible &= tl.gather(included, tl.minimum(group_ids, GROUP_COUNT - 1), 0) != 0
 
             keys = tl.where(eligible, keys, -float("inf"))
-            ids = _topk_ids(keys, tl.where(eligible, lanes, experts), WIDTH, BLOCK_K)
-            chosen = tl.gather(scores, tl.minimum(ids, experts - 1), 0)
+            ids, chosen = _select_topk(keys, scores, eligible, experts, WIDTH, BLOCK_K, GROUP_COUNT)
             chosen = tl.where((slots < TOP_K) & (ids < experts), chosen, 0.0)
             address = row * TOP_K + slots
             if OUT_MODE == 2:
@@ -202,6 +227,6 @@ def moe_gating_topk_compute(
             tl.store(weights_ptr + address, weights.to(OUTPUT_DTYPE), slots < TOP_K)
             # A missing winner has zero weight and the integer sentinel -1.
             tl.store(ids_ptr + address, tl.where(ids < experts, ids, -1), slots < TOP_K)
-        if OUT_MODE == 1:
+        if OUT_MODE == 1 and not ALIGNED_ROWS:
             _gating_write_all_scores(logits_ptr, norm_out, tokens.to(tl.int64) * experts,
                                      tileid, tilecnt, NORM_TYPE, INPUT_DTYPE, BLOCK_E, ROUND_BF16_IO)
