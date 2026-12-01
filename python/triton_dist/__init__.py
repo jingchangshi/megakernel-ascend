@@ -23,7 +23,7 @@
 #
 ################################################################################
 # yapf: disable
-# forward import torch to load libtorch_cpu.so and libtorch_cuda.so
+# Import torch first to load its shared libraries.
 import torch  # noqa: F401
 import triton  # noqa: F401
 from packaging.version import Version
