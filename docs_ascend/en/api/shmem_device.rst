@@ -577,6 +577,16 @@ Signaling Operations
    :param sig_op: Signal operation (see :ref:`Constants <shmem-device-constants>`)
    :param pe: Target PE number
 
+   .. warning::
+
+      An int32 signal ADD runs on Vector. In a mixed Cube/Vector kernel, the peer
+      can observe the ADD while Cube is still reading the tile, even if the ADD
+      appears after the dot in source order. If the peer uses the signal to reuse
+      the tile buffer, synchronize Cube with Vector before issuing the ADD.
+      For example, when the Cube output store marks tile completion, use
+      ``sync_block_set`` after the store on Cube and a matching ``sync_block_wait``
+      before the ADD on Vector (Cube ``PIPE_FIX`` to Vector ``PIPE_S``).
+
 .. py:function:: signal_wait_until(sig_addr, cmp_: int32, cmp_val: int32) -> int32
 
    Wait until the value at a signal location satisfies a comparison condition.

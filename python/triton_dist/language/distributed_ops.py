@@ -25,7 +25,6 @@
 from triton._C.libtriton.distributed import ir
 from triton.language import core as tlc
 from triton.language.core import builtin
-from triton_dist.utils import is_ascend
 
 
 def _str_to_dist_signal_op(sig_op):
@@ -120,7 +119,10 @@ def symm_at(ptr, rank, _semantic=None):
 def notify(ptr, rank, signal=1, sig_op="set", comm_scope="inter_node", _semantic=None):
     assert not ptr.type.is_block() and ptr.type.is_ptr(), "only support scalar pointer"
     elem_ty = ptr.dtype.element_ty
-    if is_ascend():
+    target_is_ascend = (
+        getattr(_semantic.builder.options, "backend_name", None) == "cann"
+    )
+    if target_is_ascend:
         if elem_ty != tlc.int32 and elem_ty != tlc.uint64 and elem_ty != tlc.int64:
             raise AssertionError(
                 f"the dtype of signal ptr should be int32/int64/uint64 on Ascend, got {elem_ty}"
@@ -141,7 +143,9 @@ def notify(ptr, rank, signal=1, sig_op="set", comm_scope="inter_node", _semantic
     signal = _semantic._convert_elem_to_ir_value(signal, require_i64=True)
     sig_op = _str_to_dist_signal_op(sig_op)
     comm_scope = _str_to_dist_comm_scopre(comm_scope)
-    return tlc.tensor(
-        _semantic.builder.create_notify(ptr.handle, signal, rank, sig_op, comm_scope),
-        tlc.void,
-    )
+    args = (ptr.handle, signal, rank, sig_op, comm_scope)
+    if target_is_ascend:
+        op = _semantic.builder.create_notify(*args, is_signed=elem_ty.is_int_signed())
+    else:
+        op = _semantic.builder.create_notify(*args)
+    return tlc.tensor(op, tlc.void)
