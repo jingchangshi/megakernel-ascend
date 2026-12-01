@@ -34,6 +34,7 @@ def rms_norm_dynamic_mxfp8_compute(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EPSILON: tl.constexpr,
+    CACHE_N: tl.constexpr = 0,
 ):
     """RMS-normalize FP32 rows and quantize them to OCP MXFP8.
 
@@ -47,6 +48,11 @@ def rms_norm_dynamic_mxfp8_compute(
     Y is FP8 E4M3, and YScale is physically stored as uint8 with shape
     ``[M, ceil(N / 32)]``. ``args`` is int32 ``[M, N, TILE_ROWS]``.
     """
+    if CACHE_N > 0:
+        tl.static_assert(CACHE_N == 2048 and BLOCK_M == 1
+                         and (BLOCK_N == 256 or BLOCK_N == 512
+                              or BLOCK_N == 1024 or BLOCK_N == 2048),
+                         "cached X currently supports the GLM5.2 single-row block")
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
@@ -70,27 +76,47 @@ def rms_norm_dynamic_mxfp8_compute(
             rows = row_base + tl.arange(0, BLOCK_M)
             row_mask = (tileid < tilecnt) & (rows < row_end)
             row_offsets = rows[:, None] * N
+            if CACHE_N > 0:
+                # One GM read and one BF16 input-boundary conversion. Keep
+                # the row resident as a tensor reused by both passes; slicing
+                # below selects local values rather than reloading x_ptr.
+                cache_cols = tl.arange(0, CACHE_N)
+                cache_x = tl.load(
+                    x_ptr + row_offsets + cache_cols[None, :],
+                    mask=row_mask[:, None] & (cache_cols < N)[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
             # Match AscendC RmsNormVFImpl: sequentially accumulate 64 FP32
             # lanes across the row, then reduce the lane accumulators once.
             # Reducing each BLOCK_N chunk first changes FP32 rounding and can
             # move normalized values across BF16/FP8 thresholds.
             # Seed from the first load, avoiding a hoisted zero UB tensor.
             reduce_cols = tl.arange(0, REDUCE_LANES)
-            reduce_mask = row_mask[:, None] & (reduce_cols < N)[None, :]
-            reduce_x = tl.load(x_ptr + row_offsets + reduce_cols[None, :],
-                               mask=reduce_mask, other=0.0)
-            reduce_boundary = reduce_x.to(tl.bfloat16).to(tl.float32)
+            if CACHE_N > 0:
+                reduce_boundary = al.extract_slice(
+                    cache_x, [0, 0], [BLOCK_M, REDUCE_LANES], [1, 1],
+                ).to(tl.float32)
+            else:
+                reduce_mask = row_mask[:, None] & (reduce_cols < N)[None, :]
+                reduce_x = tl.load(x_ptr + row_offsets + reduce_cols[None, :],
+                                   mask=reduce_mask, other=0.0)
+                reduce_boundary = reduce_x.to(tl.bfloat16).to(tl.float32)
             lane_sum = reduce_boundary * reduce_boundary
 
             for reduce_col in tl.range(REDUCE_LANES, N, REDUCE_LANES):
                 reduce_cols = reduce_col + tl.arange(0, REDUCE_LANES)
-                reduce_mask = row_mask[:, None] & (reduce_cols < N)[None, :]
-                reduce_x = tl.load(
-                    x_ptr + row_offsets + reduce_cols[None, :],
-                    mask=reduce_mask,
-                    other=0.0,
-                )
-                reduce_boundary = reduce_x.to(tl.bfloat16).to(tl.float32)
+                if CACHE_N > 0:
+                    reduce_boundary = al.extract_slice(
+                        cache_x, [0, reduce_col], [BLOCK_M, REDUCE_LANES], [1, 1],
+                    ).to(tl.float32)
+                else:
+                    reduce_mask = row_mask[:, None] & (reduce_cols < N)[None, :]
+                    reduce_x = tl.load(
+                        x_ptr + row_offsets + reduce_cols[None, :],
+                        mask=reduce_mask,
+                        other=0.0,
+                    )
+                    reduce_boundary = reduce_x.to(tl.bfloat16).to(tl.float32)
                 lane_sum += reduce_boundary * reduce_boundary
 
             sum_sq = tl.sum(lane_sum, axis=1)
@@ -102,12 +128,17 @@ def rms_norm_dynamic_mxfp8_compute(
                 cols = col + tl.arange(0, BLOCK_N)
                 col_mask = cols < N
                 mask = row_mask[:, None] & col_mask[None, :]
-                x = tl.load(
-                    x_ptr + row_offsets + cols[None, :],
-                    mask=mask,
-                    other=0.0,
-                )
-                x_boundary = x.to(tl.bfloat16).to(tl.float32)
+                if CACHE_N > 0:
+                    x_boundary = al.extract_slice(
+                        cache_x, [0, col], [BLOCK_M, BLOCK_N], [1, 1],
+                    ).to(tl.float32)
+                else:
+                    x = tl.load(
+                        x_ptr + row_offsets + cols[None, :],
+                        mask=mask,
+                        other=0.0,
+                    )
+                    x_boundary = x.to(tl.bfloat16).to(tl.float32)
                 gamma = tl.load(
                     gamma_ptr + cols,
                     mask=col_mask,
