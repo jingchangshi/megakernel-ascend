@@ -104,6 +104,16 @@ Distributed Operations
    - ``"set"`` — Set the value at the target location
    - ``"add"`` — Add to the value at the target location
 
+   .. warning::
+
+      An int32 signal ADD runs on Vector. In a mixed Cube/Vector kernel, the peer
+      can observe the ADD while Cube is still reading the tile, even if the ADD
+      appears after the dot in source order. If the peer uses the signal to reuse
+      the tile buffer, synchronize Cube with Vector before issuing the ADD.
+      For example, when the Cube output store marks tile completion, use
+      ``sync_block_set`` after the store on Cube and a matching ``sync_block_wait``
+      before the ADD on Vector (Cube ``PIPE_FIX`` to Vector ``PIPE_S``).
+
    **Communication scopes:**
 
    - ``"intra_node"`` — Within a single node

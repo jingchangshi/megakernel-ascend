@@ -446,6 +446,10 @@ Relay 前端测试位于 ``test_rma_relay.py``，同时带有 ``ci`` 和 ``dist`
    :param sig_op: 信号操作（参见 :ref:`常量 <shmem-device-constants>`）
    :param pe: 目标 PE 编号
 
+   .. warning::
+
+      int32 信号的 ADD 操作在 Vector 上执行。在 Cube/Vector 混合内核中，即使源码中 ADD 位于 dot 之后，对端也可能在 Cube 仍在读取当前分块时观察到计数更新。如果对端根据信号复用分块缓冲区，请在执行 ADD 前显式同步 Cube 和 Vector。例如，若以 Cube 写回输出作为分块完成的标志，请在 Cube 写回后执行 ``sync_block_set``，在 Vector 执行 ADD 前执行配对的 ``sync_block_wait``（从 Cube 的 ``PIPE_FIX`` 到 Vector 的 ``PIPE_S``）。
+
 .. py:function:: signal_wait_until(sig_addr, cmp_: int32, cmp_val: int32) -> int32
 
    等待直到信号位置的值满足比较条件。

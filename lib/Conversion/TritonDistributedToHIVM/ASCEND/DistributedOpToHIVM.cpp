@@ -29,6 +29,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
@@ -94,7 +95,8 @@ public:
             " expected one of: cube, vector, cube_and_vector, cube_or_vector");
       }
     }
-    // TODO: Remove existDotFlag, Pass TCoreType::CUBE_OR_VECTOR and rewrite it in npu-ir.
+    // TODO: Remove existDotFlag, Pass TCoreType::CUBE_OR_VECTOR and rewrite it
+    // in npu-ir.
     auto coreType = existDotFlag ? hivm::TCoreType::CUBE_AND_VECTOR
                                  : hivm::TCoreType::VECTOR;
     op->setAttr(hivm::TCoreTypeAttr::name,
@@ -203,14 +205,14 @@ public:
           auto sigPtrTy =
               llvm::cast<triton::PointerType>(notifyOp.getSigAddr().getType());
           auto sigElemTy = llvm::cast<IntegerType>(sigPtrTy.getPointeeType());
+          bool isUnsigned = sigElemTy.isUnsigned();
           if (sigElemTy.getWidth() == 32) {
             symbolName = "aclshmemx_signal_op";
           } else if (notifyOp.getSigOp() == distributed::SignalOp::ADD) {
-            symbolName = sigElemTy.isUnsigned() ? "aclshmem_atomic_add_uint64"
-                                                : "aclshmem_atomic_add_int64";
+            symbolName = isUnsigned ? "aclshmem_atomic_add_uint64"
+                                    : "aclshmem_atomic_add_int64";
           } else {
-            symbolName = sigElemTy.isUnsigned() ? "aclshmem_uint64_p"
-                                                : "aclshmem_int64_p";
+            symbolName = isUnsigned ? "aclshmem_uint64_p" : "aclshmem_int64_p";
           }
         })
         .Case([&](distributed::ConsumeTokenOp consumeTokenOp) {
@@ -257,6 +259,7 @@ public:
     std::string customName = customPrefix + "." + symbolName;
     ValueRange operands = op->getOperands();
     SmallVector<Value> operandStorage;
+    bool requiresVectorCore = false;
     if (symbolName == "aclshmem_my_pe" || symbolName == "aclshmem_n_pes") {
       // TODO: Support device mesh
       operands = ValueRange();
@@ -266,9 +269,18 @@ public:
           llvm::cast<triton::PointerType>(notifyOp.getSigAddr().getType());
       auto sigElemTy = llvm::cast<IntegerType>(sigPtrTy.getPointeeType());
       if (sigElemTy.getWidth() == 64) {
-        operandStorage = {notifyOp.getSigAddr(), notifyOp.getSignalVal(),
-                          notifyOp.getRank()};
+        Value addr = notifyOp.getSigAddr();
+        // Drop the signedness-only cast after selecting the ABI so a kernel
+        // argument remains visible to gm_addr_args_indices below.
+        if (auto cast = addr.getDefiningOp<triton::BitcastOp>()) {
+          auto srcTy = llvm::cast<triton::PointerType>(cast.getSrc().getType());
+          if (sigElemTy.isUnsigned() &&
+              srcTy.getPointeeType().isSignlessInteger(64))
+            addr = cast.getSrc();
+        }
+        operandStorage = {addr, notifyOp.getSignalVal(), notifyOp.getRank()};
       } else {
+        requiresVectorCore = notifyOp.getSigOp() == distributed::SignalOp::ADD;
         auto i32Ty = rewriter.getI32Type();
         Value signal = rewriter.create<arith::TruncIOp>(
             loc, i32Ty, notifyOp.getSignalVal());
@@ -281,6 +293,14 @@ public:
                           notifyOp.getRank()};
       }
       operands = ValueRange(operandStorage);
+    } else if constexpr (std::is_same_v<DistOp, distributed::ExternCallOp>) {
+      if (symbolName == "aclshmemx_signal_op" && operands.size() == 4) {
+        // A runtime selector can choose ADD, which requires a Vector core.
+        APInt selector;
+        requiresVectorCore =
+            !matchPattern(operands[2], m_ConstantInt(&selector)) ||
+            !selector.isZero();
+      }
     }
     llvm::SmallVector<Value> customResults;
     for (auto res : op->getResults()) {
@@ -294,6 +314,8 @@ public:
         rewriter.create<hivm::CustomOp>(loc, op->getResultTypes(), customName,
                                         operands, customResults, ValueRange{});
     customOp->setAttrs(op->getAttrs());
+    if (requiresVectorCore)
+      customOp.setCoreType(hivm::TCoreType::VECTOR);
     customOp->removeAttr("distributed.core_type");
     customOp->setAttr("hivm.is_distributed", rewriter.getUnitAttr());
     if (isSubBlockBindingException(symbolName)) {

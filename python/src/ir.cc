@@ -285,13 +285,28 @@ void init_triton_distributed_ir(py::module &&m) {
              return self.create<mlir::triton::distributed::SymmAtOp>(
                  ptr.getType(), ptr, rank);
            })
-      .def("create_notify",
-           [](TritonOpBuilder &self, Value ptr, Value signal, Value rank,
-              distributed::SignalOp sigOp,
-              distributed::CommScope commScope) -> void {
-             self.create<mlir::triton::distributed::NotifyOp>(ptr, signal, rank,
-                                                              sigOp, commScope);
-           })
+      .def(
+          "create_notify",
+          [](TritonOpBuilder &self, Value ptr, Value signal, Value rank,
+             distributed::SignalOp sigOp, distributed::CommScope commScope,
+             bool isSigned) -> OpState {
+#ifdef TRITON_USE_ASCEND
+            // TTIR uses signless integers for both frontend signal dtypes.
+            if (!isSigned) {
+              auto ptrTy = cast<PointerType>(ptr.getType());
+              auto elemTy = cast<IntegerType>(ptrTy.getPointeeType());
+              auto unsignedTy = IntegerType::get(
+                  ptr.getContext(), elemTy.getWidth(), IntegerType::Unsigned);
+              auto signalPtrTy =
+                  PointerType::get(unsignedTy, ptrTy.getAddressSpace());
+              ptr = self.create<BitcastOp>(signalPtrTy, ptr);
+            }
+#endif
+            return self.create<mlir::triton::distributed::NotifyOp>(
+                ptr, signal, rank, sigOp, commScope);
+          },
+          py::arg("ptr"), py::arg("signal"), py::arg("rank"), py::arg("sig_op"),
+          py::arg("comm_scope"), py::arg("is_signed") = true)
       .def("create_extern_call",
            [](TritonOpBuilder &self, const std::string &libName,
               const std::string &libPath, const std::string &symbol,

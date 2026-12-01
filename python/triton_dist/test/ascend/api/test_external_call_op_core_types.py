@@ -19,7 +19,10 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource, make_backend
 import triton.language as tl
+import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
+
+from test_gm_addr_args_indices import _extract_gm_addr_indices, _parse
 
 
 def _make_context():
@@ -300,6 +303,90 @@ def test_vector_infer_override():
         [("aclshmemx_barrier_all_vec", "vector")],
         {"aclshmemx_barrier_all_vec": "VECTOR"},
     )
+
+
+@triton.jit
+def _signal_add_after_dot(dest, source, signal, NATIVE: tl.constexpr):
+    indices = tl.arange(0, 16)
+    offsets = indices[:, None] * 16 + indices[None, :]
+    a = tl.load(source + offsets)
+    tl.store(dest + offsets, tl.dot(a, a))
+    if NATIVE:
+        dl.notify(signal, 0, signal=1, sig_op="add", comm_scope="intra_node")
+    else:
+        libshmem_device.signal_op(signal, 1, libshmem_device.ACLSHMEM_SIGNAL_ADD, 0)
+
+
+@triton.jit
+def _signal_add_extern(dest, source, signal):
+    _signal_add_after_dot(dest, source, signal, False)
+
+
+@triton.jit
+def _signal_add_native(dest, source, signal):
+    _signal_add_after_dot(dest, source, signal, True)
+
+
+@pytest.mark.ci
+@pytest.mark.dist
+@pytest.mark.parametrize("kernel", [_signal_add_extern, _signal_add_native])
+def test_int32_signal_add_after_dot(kernel):
+    symbol = "aclshmemx_signal_op"
+    _assert_two_stages(
+        kernel,
+        {"dest": "*fp32", "source": "*fp16", "signal": "*i32"},
+        [(symbol, "cube_or_vector")] if kernel is _signal_add_extern else [],
+        {symbol: "VECTOR"},
+    )
+
+
+@triton.jit
+def _signal_set_native(signal):
+    dl.notify(signal, 0, signal=1, sig_op="set", comm_scope="intra_node")
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("dtype,suffix", [("i64", "int64"), ("u64", "uint64")])
+def test_native_64bit_notify_signedness(dtype, suffix, monkeypatch):
+    from triton.backends.ascend import utils
+
+    monkeypatch.setattr(utils, "is_compile_on_910_95", lambda: True)
+    _assert_two_stages(
+        _signal_add_native,
+        {"dest": "*fp32", "source": "*fp16", "signal": f"*{dtype}"},
+        [], {f"aclshmem_atomic_add_{suffix}": "CUBE_AND_VECTOR"},
+    )
+    module = _make_ir(_signal_set_native, {"signal": f"*{dtype}"})
+    notify = next(
+        line for line in module.str().splitlines() if '"distributed.notify"' in line
+    )
+    pointee = "ui64" if dtype == "u64" else "i64"
+    assert f"!tt.ptr<{pointee}>" in notify
+    assert "distributed.unsigned_signal" not in notify
+
+    _run_pass(module)
+    symbol = f"aclshmem_{suffix}_p"
+    lowered = module.str()
+    _assert_coretypes_in_ir({symbol: "VECTOR"}, lowered)
+    assert _extract_gm_addr_indices(lowered) == [(symbol, [0])]
+
+
+@pytest.mark.ci
+def test_signal_with_runtime_selector():
+    module = _parse(g_ctx, """
+        module {
+          tt.func public @kernel(%addr: !tt.ptr<i32>, %op: i32, %rank: i32) {
+            %one = arith.constant 1 : i32
+            "distributed.extern_call"(%addr, %one, %op, %rank)
+              {libname = "libshmem_device", libpath = "", pure = false,
+               symbol = "aclshmemx_signal_op", distributed.core_type = "cube_or_vector"}
+              : (!tt.ptr<i32>, i32, i32, i32) -> ()
+            tt.return
+          }
+        }
+    """)
+    _run_pass(module)
+    _assert_coretypes_in_ir({"aclshmemx_signal_op": "VECTOR"}, module.str())
 
 
 @triton.jit
