@@ -5,9 +5,9 @@ tensor storage. An incompatible layout, dtype or completion contract raises;
 provider selection must not insert conversion or publication-copy nodes.
 """
 from functools import wraps
+import os
 import torch
-from .graph_builder import ReferenceModelBuilder, ShapeTensor, tensor
-from .context import current_context
+from .graph_builder import ReferenceModelBuilder, tensor
 from .tiling import Glm52TDGroupedMatmulW4A8Spec
 from ...model_builder import ModelBuilder
 
@@ -675,14 +675,28 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         m, n = x.shape
         if self._memory_policy != "planned":
             raise ValueError("executable GLM5.2 TD collectives require planned memory")
+        # Read during graph construction; all ranks must use the same setting.
+        tile_rows_override = os.environ.get("TD_ALL_GATHER_TILE_ROWS")
+        tile_rows = int(m)
+        if tile_rows_override is not None:
+            try:
+                tile_rows = int(tile_rows_override)
+            except ValueError as exc:
+                raise ValueError(
+                    "TD_ALL_GATHER_TILE_ROWS must be a positive integer, "
+                    f"got {tile_rows_override!r}"
+                ) from exc
+            if tile_rows <= 0:
+                raise ValueError(
+                    "TD_ALL_GATHER_TILE_ROWS must be a positive integer, "
+                    f"got {tile_rows_override!r}"
+                )
         output = tensor((m, self._world_size*n), x.dtype)
         # Planned gather stages ordinary GM and joins remote read completion.
         # Keep the same 8192-element copy-block capacity, but avoid masked
         # rows and reduce column-loop trips for the small prefill shape.
         copy_block = {"BLOCK_M": 8, "BLOCK_N": 1024} if int(m) == 8 else {}
-        ModelBuilder.make_all_gather(
-            self, x, output, TILE_ROWS=int(m), **copy_block
-        )
+        ModelBuilder.make_all_gather(self, x, output, TILE_ROWS=tile_rows, **copy_block)
         return output
 
 def _unavailable(op):
