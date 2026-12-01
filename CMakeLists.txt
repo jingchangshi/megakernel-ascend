@@ -27,7 +27,8 @@ set(TRITON_CODEGEN_BACKENDS "" CACHE STRING "Enable different codegen backends")
 option(TRITON_USE_MACA "Build the Triton Distributed with MACA backend" OFF)
 
 if(TRITON_USE_ASCEND)
-add_compile_definitions(TRITON_USE_ASCEND=1)
+  add_compile_definitions(TRITON_USE_ASCEND=1)
+  list(APPEND LLVM_TABLEGEN_FLAGS "-DBSPUB_DAVINCI_BISHENGIR")
 endif()
 
 if(TRITON_USE_ASCEND)
