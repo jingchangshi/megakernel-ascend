@@ -129,7 +129,7 @@ def check_codegen(builder: ModelBuilder, src: str, cases=CASES, *, op_src=None) 
         assert (
             "rms_norm_dynamic_mxfp8_compute(ios, args, tileid, tilecnt, "
             f"BLOCK_M={BLOCK_M}, BLOCK_N={BLOCK_N}, "
-            f"EPSILON={case.epsilon!r})"
+            f"EPSILON={case.epsilon!r}, CACHE_N=0)"
         ) in op_src
 
         resolved = builder.tiling_table()[op_id]
