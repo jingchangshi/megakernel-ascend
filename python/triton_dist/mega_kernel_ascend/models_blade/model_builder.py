@@ -4266,6 +4266,10 @@ class ModelBuilder:
         ``x`` is ``[M, N]`` FP32 and ``gamma`` is ``[N]`` BF16. ``y`` is
         ``[M, N]`` FP8 E4M3, while ``y_scale`` stores flat E8M0 bytes as
         uint8 with shape ``[M, ceil(N / 32)]``.
+        The tiling policy defaults compatible 2048-wide inputs to BLOCK_M=1,
+        BLOCK_N=2048. Caller configs and explicit constraints take precedence.
+        Codegen enables row caching only when the selected block supports it;
+        no separate caching option or row-scheduling override is required.
         """
         del layer_id
         assert x.ndim == 2

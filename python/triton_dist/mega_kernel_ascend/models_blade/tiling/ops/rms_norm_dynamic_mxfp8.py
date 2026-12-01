@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ..types import ResourceEstimate, TileFootprint, WorkEstimate, cdiv
+from ..types import ResourceEstimate, TileFootprint, WorkEstimate, cdiv, normalize_request
 from ._base import RowTilingSpec
 from ._contracts import row_contract
+from ._selection import fixed_inner_candidates, fixed_selection
 
 
 MX_BLOCK_SIZE = 32
@@ -18,7 +19,7 @@ class RmsNormDynamicMxfp8Spec(RowTilingSpec):
     """Whole-row reduction scheduling with streamed column blocks."""
 
     key = "rms_norm_dynamic_mxfp8.rows"
-    policy_version = "v1"
+    policy_version = "v5"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
@@ -26,6 +27,34 @@ class RmsNormDynamicMxfp8Spec(RowTilingSpec):
     fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 256})
     _row_tiles = (1, 2, 4, 8, 16)
     _include_default_candidate = True
+
+    def _requested_inner(self, problem, request):
+        # Defaults belong in selection, after configs and explicit constraints
+        # have been combined. They must not become builder-level assertions.
+        request = normalize_request(request, self.contract)
+        inner = dict(self.fixed_inner_block)
+        if self._shape(problem)[1] == 2048:
+            inner["BLOCK_M"] = 1
+        block_m = int((request.inner_block or {}).get("BLOCK_M", inner["BLOCK_M"]))
+        if block_m not in (1, 8):
+            raise ValueError("rms_norm_dynamic_mxfp8 supports BLOCK_M=1 or 8")
+        inner["BLOCK_M"] = block_m
+        if self._shape(problem)[1] == 2048 and block_m == 1:
+            inner["BLOCK_N"] = 2048
+        block_n = int((request.inner_block or {}).get("BLOCK_N", inner["BLOCK_N"]))
+        if block_n not in (256, 512, 1024, 2048):
+            raise ValueError("rms_norm_dynamic_mxfp8 supports BLOCK_N=256, 512, 1024 or 2048")
+        if block_n != 256 and block_m != 1:
+            raise ValueError("larger RMSNorm column blocks require BLOCK_M=1")
+        inner["BLOCK_N"] = block_n
+        return inner
+
+    def baseline(self, problem, request):
+        return fixed_selection(request, self.contract, self._requested_inner(problem, request),
+                               self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(request, self.contract, self._requested_inner(problem, request))
 
     def estimate_resources(self, problem, inner_block):
         """Estimate the largest live pass-2 block and reduction state."""
@@ -48,16 +77,20 @@ class RmsNormDynamicMxfp8Spec(RowTilingSpec):
         groups = rows * cdiv(cols, MX_BLOCK_SIZE)
         per_group = 4 + 4 + 1 + 4
         per_row = 4 * 3
+        # Whole-row staging retains BF16 X across both passes. Include
+        # the initial FP32 load as well for a conservative peak live bound.
+        cache_bytes = (6 * rows * self._shape(problem)[1]
+                       if self._shape(problem)[1] == 2048 and rows == 1 else 0)
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=cells * per_cell + groups * per_group + rows * per_row,
+            ub_bytes=cells * per_cell + groups * per_group + rows * per_row + cache_bytes,
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None
             ),
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Charge two X reads, one Gamma read, Y write, and scale writes."""
+        """Element-stream proxy for X/Gamma reads, Y and scale writes."""
         del runtime
         m, n = self._shape(problem)
         tile_rows = int(selection.tile_geometry["TILE_ROWS"])
@@ -69,15 +102,16 @@ class RmsNormDynamicMxfp8Spec(RowTilingSpec):
             tail_rows, block_m
         )
         padded_cols = cdiv(n, block_n) * block_n
-        logical = 4 * m * n + m * cdiv(n, MX_BLOCK_SIZE)
+        streams = 3 if n == 2048 and block_m == 1 else 4
+        logical = streams * m * n + m * cdiv(n, MX_BLOCK_SIZE)
         executed_rows = row_blocks * block_m
         executed = (
-            4 * executed_rows * padded_cols
+            streams * executed_rows * padded_cols
             + executed_rows * cdiv(padded_cols, MX_BLOCK_SIZE)
         )
         largest_rows = cdiv(min(m, tile_rows), block_m) * block_m
         tile_volume = (
-            4 * largest_rows * padded_cols
+            streams * largest_rows * padded_cols
             + largest_rows * cdiv(padded_cols, MX_BLOCK_SIZE)
         )
         return WorkEstimate(
