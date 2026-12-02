@@ -161,6 +161,18 @@ def get_tritondist(arch: str) -> str:
     return str(Path(get_libdevice()).parent)
 
 
+def ensure_mega_backend_registered() -> None:
+    """Register ``MEGA_BACKEND`` with Triton's backend table (idempotent).
+
+    Shared by both the AICPU-scheduled (Blade) and decentralized (Scoreboard)
+    Ascend megakernel builders so both compile through ``MegaKernelBackend``.
+    """
+    from triton.backends import Backend, backends
+    from .driver import MegaKernelDriver
+
+    backends.setdefault(MEGA_BACKEND, Backend(MegaKernelBackend, MegaKernelDriver))
+
+
 def mega_target() -> GPUTarget:
     """The current Ascend target, renamed to select :class:`MegaKernelBackend`.
 
@@ -169,6 +181,7 @@ def mega_target() -> GPUTarget:
     only the backend string differs.
     """
     from triton.runtime.driver import driver
+    ensure_mega_backend_registered()
     npu = driver.active.get_current_target()
     return GPUTarget(MEGA_BACKEND, npu.arch, npu.warp_size)
 

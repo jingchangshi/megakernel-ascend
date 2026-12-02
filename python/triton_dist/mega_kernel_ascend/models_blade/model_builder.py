@@ -6238,7 +6238,7 @@ class ModelBuilder:
                 require_cached=getattr(self, "_require_cached_dispatch", False))
 
         o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
-        print(f"[DEBUG] megakernel .o: {o_path}")
+        _LOGGER.debug("megakernel .o: %s", o_path)
         self._megakernel_o_path = o_path
         # The frozen ``_mix_mode`` is the *hint* the caller gave before the first
         # make_*(), which intended_block_dim was derived from; this is what the
@@ -6472,8 +6472,8 @@ class ModelBuilder:
             dump_svg = os.environ.get("BLADE_DUMP_GRAPH_SVG") == "1"
             self.save_opgraph(graph_path, svg=dump_svg)
             self.save_tilegraph(tile_path, svg=dump_svg)
-            print(f"[DEBUG] opgraph .bin: {graph_path}")
-            print(f"[DEBUG] tilegraph .bin: {tile_path}")
+            _LOGGER.debug("opgraph .bin: %s", graph_path)
+            _LOGGER.debug("tilegraph .bin: %s", tile_path)
             if dump_svg:
                 from ..dev_tools.graph_svg import svg_path_for
                 print(f"[DEBUG] opgraph .svg: {svg_path_for(graph_path)}")
