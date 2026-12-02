@@ -22,10 +22,19 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
-from .model_builder import ModelBuilder
-from .dense import DenseModel
-
 __all__ = [
     "ModelBuilder",
     "DenseModel",
 ]
+
+
+def __getattr__(name):
+    # Keep DenseModel lazy so importing ModelBuilder on Ascend does not pull
+    # CUDA-only triton_dist.models dependencies.
+    if name == "ModelBuilder":
+        from .model_builder import ModelBuilder
+        return ModelBuilder
+    if name == "DenseModel":
+        from .dense import DenseModel
+        return DenseModel
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

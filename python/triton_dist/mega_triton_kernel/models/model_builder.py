@@ -22,30 +22,26 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
-import torch
-import importlib
-import tempfile
+import copy
+import logging
 import os
-import nvshmem
-import nvshmem.core
+from typing import List, Dict, Any
 
+import torch
+
+from ..backends import get_backend
 from ..core.code_generator import CodeGenerator, CodeGenOptions
 from ..core.registry import registry
-from ..core.task_base import TaskBase, DeviceProp, TaskDependency, TaskIDManager, MAX_NUM_TENSOR_DIMS
+from ..core.task_base import TaskBase, TaskDependency, TaskIDManager, MAX_NUM_TENSOR_DIMS
 from ..core.builder import TaskBuilderBase
 from ..core.graph import Graph
-from typing import List, Dict, Any
-from triton_dist.utils import nvshmem_create_tensor, nvshmem_free_tensor_sync
-from ..core.scheduler import enque_tasks
-from triton_dist.logger import logger
-from triton_dist.tools.profiler import alloc_profiler_buffer, export_to_perfetto_trace, reset_profiler_buffer, parse_to_tracks
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def is_multicast_ptr(tensor):
-    """
-    On unsupported platforms, `mc_ptr` return nullptr
-    """
-    return nvshmem.bindings.mc_ptr(nvshmem.core.Teams.TEAM_NODE, tensor.data_ptr()) != 0
+    """Return True if ``tensor`` is backed by an NVSHMEM multicast buffer."""
+    return get_backend("cuda").is_multicast_ptr(tensor)
 
 
 def check_tensor_shape(tensor, shape):
@@ -86,15 +82,24 @@ def check_alignment(tensors):
 class ModelBuilder:
 
     def __init__(self, rank=0, world_size=1, local_world_size=1, num_warps=4, enable_profiling=False,
-                 enable_dep_opt=True, enable_runtime_scheduler=False, enable_graph_passes=False):
+                 enable_dep_opt=True, enable_runtime_scheduler=False, enable_graph_passes=False,
+                 device="auto"):
+        self._backend = get_backend(device)
+        self._backend.validate_options(
+            enable_profiling=enable_profiling,
+            enable_runtime_scheduler=enable_runtime_scheduler,
+            world_size=world_size,
+        )
+        self._backend.register_task_overrides()
+
         self.reset()
         self._registry = registry
         self._code_generator = CodeGenerator()
         self._max_tensor_dim = MAX_NUM_TENSOR_DIMS
-        NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
-        self.device_prop = DeviceProp(NUM_SMS=NUM_SMS)
+        self.device_prop = self._backend.get_device_prop()
         self.megakernel_tasks = []
         self.scoreboard = None
+        self.scoreboard_slot_stride = 1
         self.wq_tensor = None  # work queue
         self.num_task_tensor = None  # num task in each work queue
         self.MAX_NUM_TILES_PER_OP = 1
@@ -110,15 +115,8 @@ class ModelBuilder:
         assert self.world_size % self.local_world_size == 0
         assert self.world_size > 0 and self.local_world_size > 0
         self.all_symm_tensors = []
-        if self.world_size > 1:
-            self.barrier_all_intra_node_buf = self.create_symm_tensor([
-                world_size,
-            ], torch.int32)
-            self.barrier_all_intra_node_buf.zero_()
-            torch.distributed.barrier()
-        else:
-            self.barrier_all_intra_node_buf = None
-        self.logger = logger
+        self.barrier_all_intra_node_buf = None
+        self._backend.init_distributed(self)
         self._enable_profiling = enable_profiling
         self._enable_dep_opt = enable_dep_opt
         self._enable_runtime_scheduler = enable_runtime_scheduler
@@ -127,11 +125,23 @@ class ModelBuilder:
         self.task_types_to_str = None
         self._graph = Graph()
         self._enable_graph_passes = enable_graph_passes
+        self._dsl_src = None
+        self._compiled_kernel = None
+        self._megakernel_o_path = None
+        self._compiled_mix_mode = None
+        self._compilation_report = None
+        self._require_cached_dispatch = False
+
+    @property
+    def backend_name(self) -> str:
+        return self._backend.name
+
+    def compilation_report(self):
+        """Return a copy of the latest compilation cache/artifact report."""
+        return copy.deepcopy(self._compilation_report)
 
     def create_symm_tensor(self, shape, dtype) -> torch.Tensor:
-        tensor = nvshmem_create_tensor(shape, dtype)
-        self.all_symm_tensors.append(tensor)
-        return tensor
+        return self._backend.create_symm_tensor(self, shape, dtype)
 
     def _update_metrics(self, op_type: str, io_tensors: List[List[torch.Tensor]], extra_params: Dict[str, Any] = {}):
         # avoid kv cache tensor being counted
@@ -163,6 +173,8 @@ class ModelBuilder:
             self.max_task_id = max(task.task_id, self.max_task_id)
 
     def get_sm_activity(self):
+        from triton_dist.tools.profiler import parse_to_tracks
+
         assert self._enable_profiling
         block_idx_to_tracks = parse_to_tracks(self.profile_buf)
         sb_wait_deps_task_type = None
@@ -185,9 +197,12 @@ class ModelBuilder:
                     act_time += track.duration
                 block_time += track.duration
             e2e_time = max(e2e_time, block_time)
-        self.logger.log(
-            f"e2e_time = {e2e_time * 1.0 / 1e6} ms, avg_time = {act_time * 1.0 / NUM_SMS  / 1e6} ms, avg_wait_deps_per_block_time = {wait_deps_time * 1.0 / NUM_SMS  / 1e6} ms",
-            level="debug")
+        _LOGGER.debug(
+            "e2e_time = %.6f ms, avg_time = %.6f ms, avg_wait_deps_per_block_time = %.6f ms",
+            e2e_time * 1.0 / 1e6,
+            act_time * 1.0 / NUM_SMS / 1e6,
+            wait_deps_time * 1.0 / NUM_SMS / 1e6,
+        )
         return act_time * 1.0 / (e2e_time * NUM_SMS)
 
     def get_task_builder(self, op_type: str) -> 'TaskBuilderBase':
@@ -513,90 +528,20 @@ class ModelBuilder:
         TaskIDManager.reset_all_ids()
 
     def compile(self):
-        self.logger.log(f"num_total_tasks = {len(self.megakernel_tasks)}", level="debug")
+        _LOGGER.debug("num_total_tasks = %d", len(self.megakernel_tasks))
         if self._enable_graph_passes:
             self._graph.run_passes()
         if self._enable_dep_opt:
             megakernel_tasks = self._graph.to_tasks()
         else:
             megakernel_tasks = self.megakernel_tasks
-        if self._enable_runtime_scheduler:
-            num_sms = 1
-        else:
-            num_sms = self.device_prop.NUM_SMS
-        self.wq_tensor, self.num_tasks_tensor, self.scoreboard, self.task_deps_tensor = enque_tasks(
-            num_sms, megakernel_tasks, "round_robin", enable_dependency_opt=not self._enable_runtime_scheduler)
-        self.scoreboard = torch.zeros((self.max_layer_id + 1, self.max_task_id + 1, self.MAX_NUM_TILES_PER_OP),
-                                      dtype=torch.int32, device=torch.cuda.current_device())
-
-        src, task_types_to_str = self._code_generator.generate_code(self.megakernel_tasks, self._codegen_options)
-        self.logger.log(src, level="debug")
-        with tempfile.NamedTemporaryFile(suffix='.py', delete=False) as tmp:
-            tmp.write(src.encode('utf-8'))
-            tmp_path = tmp.name
-
-        module_name = os.path.basename(tmp_path)[:-3]
-        spec = importlib.util.spec_from_file_location(module_name, tmp_path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        self._gen_kernel = module.MEGA_TRITON_KERNEL
-        self.task_types_to_str = task_types_to_str
-        max_num_profile_slots = (self.wq_tensor.shape[0] + 4) * self.device_prop.NUM_SMS * 4
-        self.logger.log(f"max_num_profile_slots = {max_num_profile_slots}", level="debug")
-        if self._enable_profiling:
-            self.profile_buf = alloc_profiler_buffer(max_num_profile_slots)
-        else:
-            self.profile_buf = None
+        return self._backend.compile(self, megakernel_tasks)
 
     def dump_trace(self, trace_file_prefix="MEGA_KERNEL_TRACE"):
-        if self._enable_profiling:
-            profiler_dir = os.environ.get("MEGA_KERNEL_PRODILER_DIR", "./prof")
-            os.makedirs(profiler_dir, exist_ok=True)
-            trace_file = os.path.join(profiler_dir, f"{trace_file_prefix}_RANK_{self.rank}")
-            export_to_perfetto_trace(self.profile_buf, self.task_types_to_str, trace_file)
-        else:
-            self.logger.log("profiler not enabled, please set enable_profiling=True", level="warning")
+        self._backend.dump_trace(self, trace_file_prefix=trace_file_prefix)
 
     def run(self):
-        grid = lambda META: (self.device_prop.NUM_SMS, )
-        work_queue_start = torch.empty((1, ), dtype=torch.int32, device=torch.cuda.current_device())
-        if self._enable_runtime_scheduler:
-            work_queue_start.fill_(0)
-        if self._enable_profiling:
-            assert self.profile_buf is not None
-            reset_profiler_buffer(self.profile_buf)
-            self._gen_kernel[grid](
-                self.profile_buf,
-                work_queue_start,
-                self.wq_tensor,
-                self.num_tasks_tensor,
-                self.scoreboard,
-                self.task_deps_tensor,
-                INT_PER_DEPS=self.task_deps_tensor.shape[1],
-                INT_PER_TASK=self.wq_tensor.shape[2],
-                MAX_TASK_ID=self.scoreboard.shape[1],
-                MAX_NUM_TILES_PER_OP=self.scoreboard.shape[2],
-                MAX_NUM_TENSOR_DIMS=self._max_tensor_dim,
-                NUM_SMS=self.device_prop.NUM_SMS,
-                num_warps=self.num_warps,
-            )
-        else:
-            self._gen_kernel[grid](
-                work_queue_start,
-                self.wq_tensor,
-                self.num_tasks_tensor,
-                self.scoreboard,
-                self.task_deps_tensor,
-                INT_PER_DEPS=self.task_deps_tensor.shape[1],
-                INT_PER_TASK=self.wq_tensor.shape[2],
-                MAX_TASK_ID=self.scoreboard.shape[1],
-                MAX_NUM_TILES_PER_OP=self.scoreboard.shape[2],
-                MAX_NUM_TENSOR_DIMS=self._max_tensor_dim,
-                NUM_SMS=self.device_prop.NUM_SMS,
-                num_warps=self.num_warps,
-            )
-        self.scoreboard.zero_()
+        self._backend.run(self)
 
     def finalize(self):
-        for ten in self.all_symm_tensors:
-            nvshmem_free_tensor_sync(ten)
+        self._backend.finalize(self)
