@@ -21,7 +21,11 @@
  */
 #include "TritonDistributed/Conversion/TritonDistributedToHIVM/Passes.h"
 #include "TritonDistributed/Dialect/Distributed/IR/Dialect.h"
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/STLExtras.h"
@@ -50,6 +54,14 @@ struct ConvertTritonDistributedToHIVM
     : public triton::impl::ConvertTritonDistributedToHIVMBase<
           ConvertTritonDistributedToHIVM> {
   using ConvertTritonDistributedToHIVMBase::ConvertTritonDistributedToHIVMBase;
+
+  void getDependentDialects(mlir::DialectRegistry &registry) const override {
+    // Ops/attrs created by the DistributedOpToHIVM patterns: declare them up
+    // front so the pass manager loads all target dialects before execution.
+    registry.insert<mlir::annotation::AnnotationDialect,
+                    mlir::hivm::HIVMDialect, mlir::arith::ArithDialect,
+                    mlir::tensor::TensorDialect>();
+  }
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();

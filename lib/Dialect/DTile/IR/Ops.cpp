@@ -10,10 +10,24 @@ using namespace mlir;
 using namespace mlir::triton::dtile;
 
 // -- WaitDepsOp --
+// Blocking poll on the tile scoreboard until the producer signals
+// TILE_READY_SIGNAL.  The effect set is deliberately both Read and Write:
+//   * Read  -- the op observes the scoreboard slot value, so any analysis that
+//              buckets ops by memory access (load hoisting, load forwarding,
+//              Read-only regions) must treat it as a consumer of the signal;
+//   * Write -- kept as a conservative sync marker: a bare Read could in
+//              principle be hoisted/sunk as a pure load, while a bare Write
+//              could look like an eliminable dead store.  Together they pin
+//              the poll between its producers and consumers, and
+//              isMemoryEffectFree() == false guarantees the conversion to
+//              hivm.custom never sets `no_side_effect` (so the backend
+//              scheduler cannot DCE the wait away).
 void WaitDepsOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   effects.emplace_back(MemoryEffects::Read::get(),
+                       SideEffects::DefaultResource::get());
+  effects.emplace_back(MemoryEffects::Write::get(),
                        SideEffects::DefaultResource::get());
 }
 
