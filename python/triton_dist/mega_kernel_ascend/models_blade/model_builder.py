@@ -4236,9 +4236,9 @@ class ModelBuilder:
         ``[G,K/32,N/16,16,16]`` or ``[G,K/64,N/16,16,32]``, with even K
         in the low nibble. ``weight_layout="k32"`` (default) reads physical
         16-byte NZ rows, including AscendC's K/64-shaped descriptor over
-        K/32 bytes. Genuine physical 32-byte NZ rows require
-        ``weight_layout="k64"`` and the K/64 shape. Shape alone cannot
-        distinguish the byte orders; reshape never converts them. K and
+        K/32 bytes. ``weight_layout="k64"`` selects the original decoder for
+        genuine physical K64 fractals. A reshape does not convert
+        physical byte order. K and
         the complete matmul width N must be divisible by 32. Input E8M0 scales
         are ``[M,ceil(K/64),2]`` and ``[G,N,ceil(K/64),2]``; flattened
         pairs are also accepted. FP8 and E8M0 tensors may use raw byte views.
@@ -4253,6 +4253,13 @@ class ModelBuilder:
         the group's maximum BF16 exponent minus 8; zero groups use byte 0
         and nonfinite groups use byte 255. Unused groups in the last pair
         have scale byte 0.
+
+        One general K32 decoder handles all supported dimensions. Tile width
+        and scale loading are selected from shape. K32 GLM N512/K6144/G256 uses the
+        validated M16/N256/K128 path; other K32 shapes use M16/N64/K128.
+        K32 scales load on Cube when K is divisible by64; otherwise Vector
+        stages neutral-padded pairs. Physical K64 retains M16/N128/K128 tiles
+        with Vector-staged weights and scales. No compiler extension is required.
 
         INT64 ``group_list[G]`` contains nondecreasing cumulative row ends
         in ``[0,M]``. INT32 ``active_experts[G+1]`` stores the active count
