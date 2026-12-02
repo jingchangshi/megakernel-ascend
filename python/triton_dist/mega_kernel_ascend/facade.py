@@ -1,28 +1,27 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# Package-level ModelBuilder entry: default blade backend so existing make_* /
-# compile / run scripts can target Ascend megakernel with minimal changes.
-# Scoreboard / TaskBase path remains available via backend="scoreboard".
+# Package-level ModelBuilder entry for the AICPU (Blade) scheduling route in
+# ``mega_kernel_ascend``. Decentralized (Scoreboard / TaskBase) scheduling
+# lives in ``triton_dist.mega_triton_kernel``; ``backend="scoreboard"`` and
+# ``ScoreboardModelBuilder`` delegate to ``ModelBuilder(device="npu")`` there.
 from __future__ import annotations
 
 from typing import Any
 
 
 def _ensure_scoreboard_patches() -> None:
-    """Install scoreboard NPU import stubs + task_context patches (idempotent)."""
-    from triton_dist.mega_kernel_ascend.models import model_builder as _mb  # noqa: F401
-    from triton_dist.mega_kernel_ascend.kernels import task_context as _ascend_overrides
-    import triton_dist.mega_triton_kernel.kernels.task_context as _orig_tc
-    _ascend_overrides._apply_patches(_orig_tc)
+    """Compatibility no-op: ``mega_triton_kernel`` now handles Ascend natively."""
+    from triton_dist.mega_triton_kernel.backends.ascend import register_ascend_task_overrides
+    register_ascend_task_overrides()
 
 
 def ModelBuilder(*args: Any, backend: str = "blade", **kwargs: Any):
     """Construct a ModelBuilder.
 
     Args:
-        backend: ``"blade"`` (default) or ``"scoreboard"``.
-        *args / **kwargs: forwarded to the selected implementation. Blade
-            accepts the scoreboard constructor kwargs and ignores unused ones.
+        backend: ``"blade"`` (default, AICPU scheduling in ``mega_kernel_ascend``)
+            or ``"scoreboard"`` (delegates to decentralized ``mega_triton_kernel``).
+        *args / **kwargs: forwarded to the selected implementation.
     """
     if backend == "blade":
         from triton_dist.mega_kernel_ascend.models_blade.model_builder import (
@@ -37,9 +36,9 @@ def ModelBuilder(*args: Any, backend: str = "blade", **kwargs: Any):
 
 
 def ScoreboardModelBuilder(*args: Any, **kwargs: Any):
-    """Explicit scoreboard / TaskBase NPU ModelBuilder."""
-    _ensure_scoreboard_patches()
-    from triton_dist.mega_kernel_ascend.models.model_builder import (
-        ModelBuilder as _Scoreboard,
+    """Compatibility alias delegating to ``mega_triton_kernel.ModelBuilder(device='npu')``."""
+    from triton_dist.mega_triton_kernel.models.model_builder import (
+        ModelBuilder as DecentralizedModelBuilder,
     )
-    return _Scoreboard(*args, **kwargs)
+    kwargs.setdefault("device", "npu")
+    return DecentralizedModelBuilder(*args, **kwargs)
