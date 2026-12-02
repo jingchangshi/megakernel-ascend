@@ -22,7 +22,7 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
-from typing import Dict, Type, Callable
+from typing import Dict, Optional, Tuple, Type, Callable
 from .task_base import TaskBase
 from .builder import TaskBuilderBase
 
@@ -34,6 +34,8 @@ class Registry:
         self._builders: Dict[Type['TaskBase'], Type['TaskBuilderBase']] = {}  # build task
         self._config_factories: Dict[Type['TaskBase'], Callable] = {}  # kernel config
         self._codegens: Dict[Type['TaskBase'], Callable] = {}  # code generator corresponding to each task
+        self._backend_config_factories: Dict[Tuple[str, Type['TaskBase']], Callable] = {}
+        self._backend_codegens: Dict[Tuple[str, Type['TaskBase']], Callable] = {}
         self._op_mapping: Dict[str, Type['TaskBase']] = {}  # map op to task
 
     def register_task(self, op_type: str, task_cls: Type['TaskBase'], config_factory: Callable, codegen_func: Callable):
@@ -52,6 +54,20 @@ class Registry:
 
         return decorator
 
+    def register_backend_override(
+        self,
+        backend: str,
+        task_cls: Type['TaskBase'],
+        *,
+        config_factory: Optional[Callable] = None,
+        codegen_func: Optional[Callable] = None,
+    ) -> None:
+        """Register backend-specific config or codegen without mutating defaults."""
+        if config_factory is not None:
+            self._backend_config_factories[(backend, task_cls)] = config_factory
+        if codegen_func is not None:
+            self._backend_codegens[(backend, task_cls)] = codegen_func
+
     def get_op_mapping(self, op_type: str) -> Type['TaskBase']:
         if op_type not in self._op_mapping:
             raise ValueError(f"Unsupport Op {op_type}")
@@ -67,12 +83,16 @@ class Registry:
             raise ValueError(f"No task_cls registered for builder class {builder_cls.__name__}")
         return self._builder_to_task_cls[builder_cls]
 
-    def get_config_factory(self, task_cls: Type['TaskBase']) -> Callable:
+    def get_config_factory(self, task_cls: Type['TaskBase'], backend: Optional[str] = None) -> Callable:
+        if backend is not None and (backend, task_cls) in self._backend_config_factories:
+            return self._backend_config_factories[(backend, task_cls)]
         if task_cls not in self._config_factories:
             raise ValueError(f"No config factor registered for task class {task_cls.__name__}")
         return self._config_factories[task_cls]
 
-    def get_codegen(self, task_cls: Type['TaskBase']) -> Callable:
+    def get_codegen(self, task_cls: Type['TaskBase'], backend: Optional[str] = None) -> Callable:
+        if backend is not None and (backend, task_cls) in self._backend_codegens:
+            return self._backend_codegens[(backend, task_cls)]
         if task_cls not in self._codegens:
             raise ValueError(f"No codegen registered for task class {task_cls.__name__}")
         return self._codegens[task_cls]

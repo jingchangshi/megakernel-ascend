@@ -70,7 +70,11 @@ class TaskBuilderBase(ABC):
         raise NotImplementedError
 
     @classmethod
-    def create_config(cls, **kwargs) -> ConfigBase:
+    def create_config(cls, backend: str = None, **kwargs) -> ConfigBase:
+        if backend is not None and cls.TASK_CLS is not None:
+            from .registry import registry
+            factory = registry.get_config_factory(cls.TASK_CLS, backend=backend)
+            return factory(**kwargs)
         if cls._create_config is None:
             raise RuntimeError("Config factory not initialized. Ensure the task is registered.")
         return cls._create_config(**kwargs)

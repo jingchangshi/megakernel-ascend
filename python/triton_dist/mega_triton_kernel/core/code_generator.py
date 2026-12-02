@@ -34,6 +34,7 @@ class CodeGenOptions:
     enable_profiling: bool = False
     enable_runtime_scheduler: bool = False
     enalbe_task_prefetch: bool = False
+    num_sub_vectors: int = 2
 
 
 def make_mega_kernel_src(tasks_dispatch_code: str, task_types_and_str: Dict[int, str],
@@ -240,7 +241,11 @@ class CodeGenerator:
 {textwrap.indent(all_codes.strip(), '    ')}
 """
 
-    def generate_code(self, tasks: List['TaskBase'], codegen_options: CodeGenOptions) -> str:
+    def generate_code(self, tasks: List['TaskBase'], codegen_options: CodeGenOptions,
+                      backend: str = "cuda"):
+        if backend == "npu":
+            return self._generate_code_ascend(tasks, codegen_options)
+
         self._condition_and_codes.clear()
         self._task_types_and_str.clear()
 
@@ -248,7 +253,7 @@ class CodeGenerator:
             key = task.get_codegen_key(task.layer_id, task.task_id)
             assert isinstance(key, CodeGenKey)
             task_type = type(task)
-            code = registry.get_codegen(task_type)(task)
+            code = registry.get_codegen(task_type, backend=backend)(task)
             if key.task_type not in self._condition_and_codes:
                 self._condition_and_codes[key.task_type] = []
             self._condition_and_codes[key.task_type].append((key, code))
@@ -265,3 +270,179 @@ class CodeGenerator:
         mege_kernel_src, self._task_types_and_str = make_mega_kernel_src(tasks_dispatch_code, self._task_types_and_str,
                                                                          codegen_options)
         return mege_kernel_src, self._task_types_and_str
+
+    def _generate_code_ascend(self, tasks: List['TaskBase'], codegen_options: CodeGenOptions):
+        """Ascend counterpart of the CUDA dispatch builder: splits AIC/AIV branches."""
+        from .scheduler import resolve_core_type
+
+        num_sub_vectors = int(getattr(codegen_options, "num_sub_vectors", 2))
+        if num_sub_vectors <= 0:
+            raise ValueError(f"num_sub_vectors must be positive, got {num_sub_vectors}")
+
+        task_codes: Dict[int, str] = {}
+        task_names: Dict[int, str] = {}
+        task_cores: Dict[int, str] = {}
+        for task in tasks:
+            task_type = type(task)
+            tid = task_type.get_task_type_id()
+            task_codes[tid] = registry.get_codegen(task_type, backend="npu")(task).strip()
+            task_names[tid] = task_type.__name__
+            task_cores[tid] = resolve_core_type(task)
+
+        def build_dispatch(core: str) -> str:
+            blocks = []
+            owner_codes = []
+            for tid, code in task_codes.items():
+                if task_cores[tid] != core:
+                    continue
+                owner_codes.append(code)
+                branch = "if" if not blocks else "elif"
+                blocks.append(f"{branch} task_type == {tid}:  # {task_names[tid]}\n"
+                              f"{textwrap.indent(code, '    ')}")
+            if owner_codes and all(code == owner_codes[0] for code in owner_codes):
+                return owner_codes[0]
+            return "\n".join(blocks) if blocks else "pass"
+
+        src = make_mega_kernel_src_ascend(
+            build_dispatch("aic"),
+            build_dispatch("aiv"),
+            codegen_options,
+        )
+        self._task_types_and_str = task_names
+        return src, task_names
+
+
+def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
+                                codegen_options: CodeGenOptions) -> str:
+    """Ascend MIX counterpart of :func:`make_mega_kernel_src`.
+
+    Emits ``MEGA_TRITON_KERNEL`` with independent AIC (cube) and AIV (vector)
+    queues and per-core ``al.scope(core_mode=...)`` blocks.  Shape- and
+    schedule-dependent metadata (``MAX_TASK_ID``, ``MAX_NUM_TILES_PER_OP``,
+    ``NUM_SMS``, ``INT_PER_DEPS``, ``INT_PER_TASK``, ``SCOREBOARD_SLOT_STRIDE``)
+    are runtime ``i32`` arguments rather than ``tl.constexpr``, so changing
+    tensor shapes or tile counts reuses the compiled kernel without recompiling.
+    """
+    from .task_base import MAX_NUM_TENSOR_DIMS
+
+    num_sub_vectors = int(getattr(codegen_options, "num_sub_vectors", 2))
+    aic_block = textwrap.indent(aic_dispatch_code, " " * 28)
+    aiv_block = textwrap.indent(aiv_dispatch_code, " " * 28)
+    src = f"""
+            import triton
+            import triton_dist
+            import triton.language as tl
+            import triton.language.extra.cann.extension as al
+
+            from triton_dist.mega_triton_kernel.kernels import *
+            from triton_dist.mega_triton_kernel.kernels.task_context import (
+                Scoreboard,
+                TaskBaseInfo,
+            )
+
+            @triton_dist.jit
+            def MEGA_TRITON_KERNEL(
+                aic_wq,
+                aiv_wq,
+                aic_counts,
+                aiv_counts,
+                scoreboard_ptr,
+                task_deps_ptr,
+                INT_PER_DEPS,
+                INT_PER_TASK,
+                MAX_TASK_ID,
+                MAX_NUM_TILES_PER_OP,
+                SCOREBOARD_SLOT_STRIDE,
+                NUM_SMS,
+            ):
+                block_id = tl.program_id(axis=0)
+                MAX_NUM_TENSOR_DIMS: tl.constexpr = {MAX_NUM_TENSOR_DIMS}
+
+                scoreboard = Scoreboard(
+                    task_deps_ptr,
+                    INT_PER_DEPS,
+                    scoreboard_ptr,
+                    MAX_TASK_ID,
+                    MAX_NUM_TILES_PER_OP,
+                    SCOREBOARD_SLOT_STRIDE,
+                    tl.constexpr(1),
+                )
+
+                # AIC and AIV have independent queue storage and cursors.
+                # The compiler sees owner scopes, so SplitMixKernel keeps
+                # synchronization and compute local to each core type.
+
+                # -------------------------
+                # AIC / Cube core
+                # -------------------------
+                with al.scope(core_mode="cube"):
+                    aic_count = tl.load(aic_counts + block_id)
+                    if aic_count > 0:
+                        aic_idx = 0
+                        while aic_idx < aic_count:
+                            task_base_info = FETCH_TASK_AFFINE(
+                                aic_wq, block_id, aic_idx, INT_PER_TASK, NUM_SMS,
+                                MAX_NUM_TENSOR_DIMS,
+                            )
+                            task_type = task_base_info.task_type
+                            scoreboard.wait_deps(task_base_info)
+{aic_block}
+                            aic_idx += 1
+
+                # -------------------------
+                # AIV / Vector core
+                # -------------------------
+                with al.scope(core_mode="vector"):
+                    sub_id = al.sub_vec_id()
+
+                    aiv_worker = block_id * {num_sub_vectors} + sub_id
+
+                    aiv_count = tl.load(aiv_counts + aiv_worker)
+                    if aiv_count > 0:
+                        aiv_idx = 0
+                        while aiv_idx < aiv_count:
+                            task_base_info = FETCH_TASK_AFFINE(
+                                aiv_wq, aiv_worker, aiv_idx, INT_PER_TASK,
+                                NUM_SMS * {num_sub_vectors},
+                                MAX_NUM_TENSOR_DIMS,
+                            )
+                            task_type = task_base_info.task_type
+                            scoreboard.wait_deps(task_base_info)
+{aiv_block}
+                            aiv_idx += 1
+
+
+            @triton_dist.jit
+            def FETCH_TASK_AFFINE(
+                work_queues,
+                worker,
+                idx,
+                INT_PER_TASK,
+                NUM_WORKERS,
+                MAX_NUM_TENSOR_DIMS: tl.constexpr,
+            ):
+                base = (
+                    work_queues
+                    + idx * NUM_WORKERS * INT_PER_TASK
+                    + worker * INT_PER_TASK
+                )
+
+                task_type = tl.load(base + 0).to(tl.int32)
+                layer_id = tl.load(base + 1).to(tl.int32)
+                task_id = tl.load(base + 2).to(tl.int32)
+                tile_id = tl.load(base + 3).to(tl.int32)
+                dep_l = tl.load(base + 4).to(tl.int32)
+                dep_r = tl.load(base + 5).to(tl.int32)
+
+                return TaskBaseInfo(
+                    base + 6,
+                    task_type,
+                    layer_id,
+                    task_id,
+                    tile_id,
+                    dep_l,
+                    dep_r,
+                    MAX_NUM_TENSOR_DIMS,
+                )
+            """
+    return textwrap.dedent(src)

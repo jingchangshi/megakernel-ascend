@@ -258,3 +258,4 @@ class TaskBase:
 @dataclass
 class DeviceProp:
     NUM_SMS: int
+    backend: str = "cuda"

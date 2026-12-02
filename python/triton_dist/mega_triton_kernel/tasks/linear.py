@@ -167,7 +167,7 @@ class LinearTaskBuilder(TaskBuilderBase):
     def _build_tasks_impl(cls, device_prop, layer_id: int, dependency: TaskDependency, io_tensors, extra_params,
                           tile_wise=True, config_args={}) -> List[TaskBase]:
         assert tile_wise == True  # noqa: E712
-        kernel_config = cls.create_config(**config_args)
+        kernel_config = cls.create_config(backend=getattr(device_prop, "backend", None), **config_args)
         task_id = cls.get_task_id(layer_id)
         BLOCK_SIZE_M = kernel_config.BLOCK_SIZE_M
         BLOCK_SIZE_N = kernel_config.BLOCK_SIZE_N

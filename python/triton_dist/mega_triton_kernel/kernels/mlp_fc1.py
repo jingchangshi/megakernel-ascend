@@ -48,3 +48,29 @@ def fc1_task_compute(task_base_info: TaskBaseInfo, scoreboard: Scoreboard, BLOCK
     tile_wise_matmul_compute(tile_id, a_ptr, b_ptr, c_ptr, M, N, K, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
                              NUM_STAGES)
     scoreboard.release_tile(task_base_info, tile_id)
+
+
+@triton.jit
+def fc2_task_compute(task_base_info: TaskBaseInfo, scoreboard: Scoreboard, BLOCK_SIZE_M: tl.constexpr,
+                     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, NUM_STAGES: tl.constexpr):
+    """MLP FC2 tile compute.
+
+    FC1 and FC2 share the tiled matmul implementation but remain distinct entry
+    points so generated task dispatch cannot conflate FC1 and FC2 descriptors.
+    """
+    input: TensorDesc = task_base_info.get_tensor(0)
+    weight: TensorDesc = task_base_info.get_tensor(1)
+    output: TensorDesc = task_base_info.get_tensor(2)
+
+    M = input.size(0)
+    K = input.size(1, 16)
+    N = weight.size(0)
+
+    a_ptr = input.data_ptr(tl.bfloat16)
+    b_ptr = weight.data_ptr(tl.bfloat16)
+    c_ptr = output.data_ptr(tl.bfloat16)
+
+    tile_id = task_base_info.tile_id_or_start
+    tile_wise_matmul_compute(tile_id, a_ptr, b_ptr, c_ptr, M, N, K, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
+                             NUM_STAGES)
+    scoreboard.release_tile(task_base_info, tile_id)
