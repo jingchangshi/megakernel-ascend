@@ -52,27 +52,19 @@ def _reference(query, logical_key, weights, query_scale, logical_key_scale,
             score *= logical_key_scale[batch, :visible, 0].float()
             if not is_int8:
                 score = score.to(torch.bfloat16).float()
-            # The C++ golden uses stable_sort: equal scores prefer the lower
-            # logical index. torch.topk does not guarantee that tie order.
-            eligible = torch.where(~score.isnan())[0]
-            order = torch.argsort(score[eligible], descending=True, stable=True)
-            indices = eligible[order[:sparse_count]]
-            if visible > 256:
-                # Native chunk merging retains the previous candidate order.
-                # In each merge, GT precedes EQ and each group is stable.
-                chunk = 6144 if is_int8 else 16384
-                indices = torch.empty(0, dtype=torch.int64)
-                for start in range(0, visible, chunk):
-                    merged = torch.cat((indices, torch.arange(start, min(start + chunk, visible))))
-                    merged = merged[~score[merged].isnan()]
-                    take = min(sparse_count, merged.numel())
-                    if take:
-                        cutoff = score[merged].topk(take).values[-1]
-                        greater = merged[score[merged] > cutoff]
-                        equal = merged[score[merged] == cutoff]
-                        indices = torch.cat((greater, equal[:take - greater.numel()]))
-                    else:
-                        indices = merged
+            chunk = 6144 if is_int8 else 16384
+            indices = torch.empty(0, dtype=torch.int64)
+            for start in range(0, visible, chunk):
+                merged = torch.cat((indices, torch.arange(start, min(start + chunk, visible))))
+                merged = merged[~score[merged].isnan()]
+                take = min(sparse_count, merged.numel())
+                if take:
+                    cutoff = score[merged].topk(take).values[-1]
+                    greater = merged[score[merged] > cutoff]
+                    equal = merged[score[merged] == cutoff]
+                    indices = torch.cat((greater, equal[:take - greater.numel()]))
+                else:
+                    indices = merged
             out.fill_(torch.iinfo(torch.int32).max)
             out[:indices.numel()] = indices.to(torch.int32)
     return result
@@ -181,7 +173,7 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
     assert block_topk >= keep and block_topk & (block_topk - 1) == 0
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
     assert tile_rows > 0
-    assert resolved.tilecnt == (B * S1 + tile_rows - 1) // tile_rows
+    assert resolved.tilecnt == B * ((S1 + tile_rows - 1) // tile_rows)
     assert struct.unpack("<11i", resolved.packed_args) == (
         B, S1, G, D, s2, sparse_count, sparse_mode,
         2 if key_layout == "PA_BSND" else 0,
@@ -205,6 +197,10 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
 CASES = {
     "int8_bsnd": dict(key_layout="BSND", sparse_mode=0, qk_kind="int8", s2=8208),
     "fp8_pa_causal": dict(key_layout="PA_BSND", sparse_mode=3, qk_kind="fp8", s2=4112),
+    "fp8_short_threshold_order": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                      s2=64, sparse_count=16, ranked_fixture=True),
+    "int8_short_threshold_order": dict(key_layout="BSND", sparse_mode=0, qk_kind="int8",
+                                       s2=64, sparse_count=16, ranked_fixture=True),
     "fp8_single_to_multiblock": dict(key_layout="BSND", sparse_mode=3, qk_kind="fp8",
                                      s2=257, key_length=257, ranked_fixture=True),
     "fp8_compact_k2048": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
@@ -245,6 +241,83 @@ CASES = {
 }
 
 
+def _prefill_case(builder, batches=1, rows=8, heads=32):
+    width, page, keep = 128, 128, 2048
+    gen = torch.Generator().manual_seed(189)
+
+    def fp8(shape):
+        return torch.randint(-2, 3, shape, generator=gen).to(torch.float8_e4m3fn)
+
+    q = fp8((batches, rows, heads, width))
+    k = fp8((batches + 1, page, 1, width))
+    w = torch.randn((batches, rows, heads), generator=gen).bfloat16()
+    qs = torch.rand((batches, rows, heads), generator=gen)
+    ks = torch.rand((batches + 1, page, 1), generator=gen)
+    lengths = [rows - b for b in range(batches)]
+    seq = torch.tensor(lengths, dtype=torch.int32, device="npu")
+    pages = torch.arange(batches, 0, -1, dtype=torch.int32)
+    output = torch.full((batches, rows, 1, keep), -7, dtype=torch.int32, device="npu")
+    scores = torch.full((batches, rows, page), -7.0, device="npu")
+    op = builder.make_quant_lightning_indexer(
+        q.npu(), k.npu(), w.npu(), qs.npu(), ks.npu(), seq, seq,
+        pages[:, None].npu(), output, scores, sparse_count=keep, sparse_mode=3, key_layout="PA_BSND",
+    )
+    tile_rows = builder.tiling_table()[op].tile_geometry["TILE_ROWS"]
+    assert builder.tiling_table()[op].tilecnt == batches * ((rows + tile_rows - 1) // tile_rows)
+    expected_scores = torch.full((batches, rows, page), -7.0)
+    expected_ids = torch.full((batches, rows, 1, keep), -7, dtype=torch.int32)
+    for b, length in enumerate(lengths):
+        for row in range(length):
+            visible = row + 1
+            qk = (q[b, row].float() @ k[pages[b], :visible, 0].float().T).clamp_min(0)
+            values = torch.zeros(visible)
+            for h in range(heads):
+                values += (w[b, row, h].float() * qs[b, row, h]) * qk[h]
+            expected_scores[b, row].fill_(-float("inf"))
+            expected_scores[b, row, :visible] = (values * ks[pages[b], :visible, 0]).bfloat16().float()
+            expected_ids[b, row].fill_(-1)
+            expected_ids[b, row, 0, :visible] = torch.arange(visible)
+    return output, scores, expected_ids, expected_scores
+
+
+def _paged_boundary_case(builder):
+    rows, heads, width, page, pages, keep = 8, 32, 128, 128, 18, 2048
+    actual_q, actual_k = 7, 2050
+    capacity = pages * page
+    page_ids = (torch.arange(pages) * 7 + 3) % (pages + 1)
+    q = torch.ones((1, rows, heads, width), dtype=torch.float8_e4m3fn)
+    k = torch.ones((pages + 1, page, 1, width), dtype=torch.float8_e4m3fn)
+    weights = torch.ones((1, rows, heads), dtype=torch.bfloat16)
+    qs = torch.ones((1, rows, heads))
+    ks = (torch.arange((pages + 1) * page) % 5).float().view(-1, page, 1)
+    ids = torch.full((1, rows, 1, keep), -7, device="npu", dtype=torch.int32)
+    scores = torch.full((1, rows, capacity), -7.0, device="npu")
+    builder.make_quant_lightning_indexer(
+        q.npu(), k.npu(), weights.npu(), qs.npu(), ks.npu(),
+        torch.tensor([actual_q], dtype=torch.int32, device="npu"),
+        torch.tensor([actual_k], dtype=torch.int32, device="npu"),
+        page_ids.int().view(1, -1).npu(), ids, scores,
+        sparse_count=keep, sparse_mode=3, key_layout="PA_BSND",
+    )
+    expected_ids = torch.full((1, rows, 1, keep), -7, dtype=torch.int32)
+    expected_scores = torch.full((1, rows, capacity), -7.0)
+    logical_scores = (heads * width * ks[page_ids].flatten()).bfloat16().float()
+    for row in range(actual_q):
+        visible = actual_k - actual_q + row + 1
+        row_scores = logical_scores[:visible]
+        expected_scores[0, row].fill_(-float("inf"))
+        expected_scores[0, row, :visible] = row_scores
+        if visible < keep:
+            expected_ids[0, row].fill_(-1)
+            expected_ids[0, row, 0, :visible] = torch.arange(visible)
+        else:
+            cutoff = row_scores.topk(keep).values[-1]
+            greater = torch.where(row_scores > cutoff)[0]
+            ties = torch.where(row_scores == cutoff)[0]
+            expected_ids[0, row, 0] = torch.cat((greater, ties[:keep - greater.numel()]))
+    return ids, scores, expected_ids, expected_scores
+
+
 def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0):
     torch.npu.set_device(device_id)
     builder = builder_factory()
@@ -253,6 +326,11 @@ def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0):
         for name, case in CASES.items():
             output, expected = add_case(builder, **case, expect_auto=expect_auto)
             results.append((name, output, expected))
+        score_cases = (
+            ("paired_prefill", _prefill_case(builder)),
+            ("four_row_g24", _prefill_case(builder, batches=2, rows=35, heads=24)),
+            ("paged_boundary", _paged_boundary_case(builder)),
+        )
         # Like the abs tests, compile all dtype/layout cases into one graph
         # and launch once: the driver retains its first kernel per device.
         source, op_src = compile_exported(builder)
@@ -265,6 +343,10 @@ def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0):
                 assert f"{name}={value}" in op_src
         assert builder.tile_dependency_gap() is None
         builder.run(device_id=device_id)
+        for name, (ids, scores, reference_ids, reference_scores) in score_cases:
+            torch.testing.assert_close(ids.cpu(), reference_ids, atol=0, rtol=0)
+            torch.testing.assert_close(scores.cpu(), reference_scores, atol=0, rtol=0)
+            print(f"[PASS] quant_lightning_indexer {name} indices and scores")
         for name, output, expected in results:
             if CASES[name].get("ranked_fixture"):
                 torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0,

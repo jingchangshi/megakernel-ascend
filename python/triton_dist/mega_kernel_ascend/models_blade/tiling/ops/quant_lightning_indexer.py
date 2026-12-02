@@ -31,6 +31,10 @@ QLI_ROWS_V1 = TilingContract(
 )
 
 
+def query_block_rows(query):
+    return 2 if int(query.shape[0]) * int(query.shape[1]) <= 64 else 4
+
+
 def _attrs(problem):
     return problem.semantic_attrs or {}
 
@@ -58,15 +62,15 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
             raise ValueError("query head count must be one of {8, 16, 24, 32, 64}")
         return b, s1, g, d
 
-    def qk_workspace_shape(self, query):
-        """Private per-row GM scratch, independent of the outer TILE_ROWS."""
-        b, s1, g, _ = self._query_shape(query)
-        return b, s1, 32, max(16, 1 << (g - 1).bit_length())
+    @staticmethod
+    def qk_workspace_shape(query):
+        return (*query.shape[:2], 1)
 
     @staticmethod
     def score_workspace_shape(workspace):
-        """Full 32-lane TopK loads include initialized physical padding."""
-        return (*workspace.shape[:-1], cdiv(int(workspace.shape[-1]), 32) * 32)
+        b, s1, s2 = workspace.shape
+        width = cdiv(int(s2), 32) * 16 if s2 > 4096 else 1
+        return b, s1, width
 
     def _inner_block(self, problem):
         # Compile a bounded candidate capacity; SPARSE_COUNT itself stays in
@@ -74,8 +78,11 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
         sparse_count = int(_attrs(problem).get("sparse_count", 2048))
         if not 1 <= sparse_count <= 2048:
             raise ValueError("sparse_count must be in [1, 2048]")
-        self._shape(problem)
-        _, _, block_s2, block_g = self.qk_workspace_shape(problem.inputs[0])
+        _, _, _, _, s2, layout, page_size, _ = self._shape(problem)
+        block_s2 = 128 if s2 >= 128 else 32
+        if layout == 2:
+            block_s2 = min(block_s2, page_size & -page_size)
+        block_g = max(16, 1 << (int(problem.inputs[0].shape[2]) - 1).bit_length())
         # Logical candidate-capacity metadata stays independent of the
         # 32-lane vectors used by the streaming selection consumer.
         keep = max(256, 1 << (sparse_count - 1).bit_length())
@@ -83,7 +90,7 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
             "BLOCK_S2": block_s2, "BLOCK_D": 128,
             "BLOCK_G": block_g,
             # Runtime traversal window; no full-trunk UB allocation is needed.
-            "BLOCK_TOPK": 2048, "BLOCK_TOPK_KEEP": keep,
+            "BLOCK_TOPK": max(keep, min(16384, 1 << (max(s2, 256) - 1).bit_length())), "BLOCK_TOPK_KEEP": keep,
         }
 
     def baseline(self, problem, request):
@@ -180,11 +187,13 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
             raise ValueError("workspace must be FP32 with shape [B,S1,S2]")
         qk_shape = self.qk_workspace_shape(query)
         qk_dtype = torch.int32 if query.dtype == torch.int8 else torch.float32
-        if tuple(qk_workspace.shape) != qk_shape or qk_workspace.dtype != qk_dtype:
-            raise ValueError(f"qk_workspace must be {qk_dtype} with shape {qk_shape}")
+        legacy_qk = (b, s1, 32, max(16, 1 << (g - 1).bit_length()))
+        if tuple(qk_workspace.shape) not in (qk_shape, legacy_qk) or qk_workspace.dtype != qk_dtype:
+            raise ValueError(f"qk_workspace must be {qk_dtype} with shape {qk_shape} or {legacy_qk}")
         score_shape = self.score_workspace_shape(workspace)
-        if tuple(score_workspace.shape) != score_shape or score_workspace.dtype != torch.float32:
-            raise ValueError(f"score_workspace must be FP32 with shape {score_shape}")
+        legacy_score = (b, s1, cdiv(s2, 32) * 32)
+        if tuple(score_workspace.shape) not in (score_shape, legacy_score) or score_workspace.dtype != torch.float32:
+            raise ValueError(f"score_workspace must be FP32 with shape {score_shape} or {legacy_score}")
         tensors = (
             query, key, weights, query_dequant_scale, key_dequant_scale,
             actual_seq_lengths_query, actual_seq_lengths_key, block_table,
@@ -218,8 +227,7 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
         return b, s1, g, d, s2, layout_code, block_size, max_blocks
 
     def _default_geometry(self, problem):
-        del problem
-        return {"TILE_ROWS": 1}
+        return {"TILE_ROWS": query_block_rows(problem.inputs[0])}
 
     def _geometry_candidates(self, problem, inner_block):
         del problem, inner_block
@@ -242,7 +250,7 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
                 "KEY_LAYOUT": layout, "BLOCK_SIZE": block_size,
                 "MAX_BLOCKS": max_blocks, "TILE_ROWS": tile_rows,
             },
-            tilecnt=cdiv(b * s1, tile_rows),
+            tilecnt=b * cdiv(s1, tile_rows),
         )
 
     def estimate_resources(self, problem, inner_block):
@@ -311,21 +319,13 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
         tile_rows = int(resolved.runtime.args["TILE_ROWS"])
         is_row_tensor = role == "output" or (role == "input" and index in (0, 2, 3))
         if is_row_tensor and len(shape) >= 2 and shape[:2] == (b, s1):
-            start = int(tile_id) * tile_rows
-            stop = min(start + tile_rows, b * s1)
-            if start >= stop:
+            batch, tile = divmod(int(tile_id), cdiv(s1, tile_rows))
+            start = tile * tile_rows
+            if batch >= b:
                 return None
-            first_batch, first_row = divmod(start, s1)
-            last_batch = (stop - 1) // s1
-            if first_batch != last_batch:
-                # A single rectangle cannot encode partial rows in two batches.
-                return TileFootprint(
-                    (first_batch, 0) + (0,) * (len(shape) - 2),
-                    (last_batch - first_batch + 1, s1) + shape[2:],
-                )
             return TileFootprint(
-                (first_batch, first_row) + (0,) * (len(shape) - 2),
-                (1, stop - start) + shape[2:],
+                (batch, start) + (0,) * (len(shape) - 2),
+                (1, min(tile_rows, s1 - start)) + shape[2:],
             )
         return TileFootprint.whole(tensor)
 
