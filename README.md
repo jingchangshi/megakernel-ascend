@@ -188,6 +188,21 @@ mkdir build
 ./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compiler=$ASCEND_HOME_PATH/bin --build-shmem-template
 ```
 
+A5 operator export needs a compiler that honors `--enable-bin-relocation=false`
+and emits a relocatable ELF object. The TD setup pin `af366381` predates this
+fix. Build the revision from [AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270)
+or a revision containing the fix using the command above. From that checkout,
+select the compiler and check the path TA will actually use.
+
+```bash
+export PATH="$PWD/build/bin:$PATH"
+python -c 'from triton.backends.ascend.utils import _get_npucompiler_path; print(_get_npucompiler_path()[0])'
+```
+
+TA gives a bundled `triton/backends/ascend/bishengir` installation priority
+over `PATH`. If the check reports a bundled compiler, use a package containing
+the matching `bin` and `lib` from the fixed build.
+
 ### 6. Build and Install shmem
 
 ```bash

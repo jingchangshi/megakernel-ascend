@@ -6,7 +6,7 @@
 
 - **`mega_kernel_ascend` 目录本身不需要单独编译**，它是 Python 适配层（stub CUDA/nvshmem、把 `ModelBuilder` 接到 NPU）。
 - 需要先按仓库根目录 [README](../../../../../README.md) 装好 **CANN + torch_npu + 本仓 `./python`（含 triton-ascend / shmem）**。
-- TA Blade 设备测试先分别编译算子，再调用 `builder.compile(export_dir=...)` 生成和链接 MK.
+- TA Blade 设备测试先调用 `builder.compile_ops(directory)` 编译或复用算子 bc，再调用 `builder.compile()` 生成和链接 MK。
 - 完整用例需要 **Ascend NPU**；仅 OpGraph 字节比对可在有 stub/假设备的环境做（见文末）。
 
 ## 依赖

@@ -49,14 +49,18 @@ def resolve_callback(path=None):
 
 def device_bitcode_identity(directory=None):
     """Invalidate compiled graphs when TD's linked device helpers change."""
+    from triton.backends.ascend.device_object import file_digest
+
     if directory is None:
         from triton.backends.ascend.compiler import get_libdevice
         directory = Path(get_libdevice()).parent
+    directory = Path(directory)
+    paths = [directory / f"megakernel_op.{variant}.c310.bc" for variant in ("aic", "aiv", "mix.aic", "mix.aiv")]
+    paths.extend(sorted(directory.glob("dtile_ascendc_*.c310.o")))
     digest = hashlib.sha256()
-    for variant in ("aic", "aiv", "mix.aic", "mix.aiv"):
-        name = f"megakernel_op.{variant}.c310.bc"
-        digest.update(name.encode())
-        digest.update(hashlib.sha256((Path(directory) / name).read_bytes()).digest())
+    for path in paths:
+        digest.update(path.name.encode())
+        digest.update(bytes.fromhex(file_digest(path)))
     return digest.hexdigest()
 
 

@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Tiling plugin for the AscendC-route all_reduce (bitcode entry).
+"""Tiling plugin for the AscendC-route all_reduce.
 
 External mode forwards the vendor extension's tiling fields. Planned mode
 packs the native len/rowSize/rank/rankSize ABI without that extension.
@@ -36,7 +36,7 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    # No compiled inner block: the AscendC entry is vendor bitcode and the
+    # No compiled inner block: the AscendC helper is compiled separately and the
     # codegen ignores inner_block entirely (contract declares none).
     fixed_inner_block = MappingProxyType({})
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)

@@ -2,11 +2,9 @@
 #
 # Megakernel backend for the Blade route.
 #
-# Reuses the whole triton-ascend stage pipeline (ttir -> ttadapter -> npubin) by
-# subclassing ``AscendBackend``; the only injection is the megakernel bitcode in
-# ``parse_options``, which has to happen before bishengir runs. The compiled
-# object itself needs no interception -- the npubin stage output *is* the ``.o``
-# bishengir produced, and triton already persists it in the kernel cache.
+# AscendBackend compiles the dispatch kernel. TD supplies the runtime and
+# fusion bitcode, plus the AscendC objects called by native fusion wrappers.
+# TA links the objects and caches the finished npubin.
 #
 # Lives under a distinct target backend string so that ``make_backend``'s
 # single-active-backend assertion still sees exactly one candidate for plain
@@ -45,7 +43,7 @@ _DISPATCH_ARTIFACT_CACHE = {}
 _DISPATCH_ARTIFACT_LOCK = threading.RLock()
 
 
-def dispatch_artifact_key(source: str, target, options) -> str:
+def dispatch_artifact_key(source: str, target, options, libraries=()) -> str:
     """Return the identity of a compiled megakernel dispatch artifact."""
     options = dict(options)
     if "bisheng_options" in options:
@@ -57,7 +55,8 @@ def dispatch_artifact_key(source: str, target, options) -> str:
                 flags[i + 1] = hashlib.sha256(Path(flags[i + 1]).read_bytes()).hexdigest()
         options["bisheng_options"] = flags
     options_repr = repr(sorted(options.items(), key=lambda item: str(item[0])))
-    payload = "\0".join((str(target), options_repr, device_bitcode_identity(), source))
+    library_keys = sorted({(lib.symbol, lib.mode, lib.content_hash) for lib in libraries})
+    payload = "\0".join((str(target), options_repr, device_bitcode_identity(), source, repr(library_keys)))
     digest = hashlib.sha256(payload.encode("utf-8"))
     return digest.hexdigest()
 
@@ -66,7 +65,7 @@ class DispatchNotPreparedError(RuntimeError):
     """Inference requested a dispatch binary that startup did not prepare."""
 
 
-def compile_dispatch(source: str, target, options, compile_fn, *, require_cached=False):
+def compile_dispatch(source: str, target, options, compile_fn, *, libraries=(), require_cached=False):
     """Compile once per dispatch identity and report whether it was reused.
 
     ``compile_fn`` is called while holding the process-local lock.  This keeps
@@ -76,7 +75,7 @@ def compile_dispatch(source: str, target, options, compile_fn, *, require_cached
     a miss raises before calling ``compile_fn``, even if Triton's disk cache
     might have contained the artifact.
     """
-    key = dispatch_artifact_key(source, target, options)
+    key = dispatch_artifact_key(source, target, options, libraries)
     with _DISPATCH_ARTIFACT_LOCK:
         compiled = _DISPATCH_ARTIFACT_CACHE.get(key)
         if compiled is not None:
@@ -140,6 +139,17 @@ def compile_fusion_groups(op_table, registry, target, options):
     return compile_fusions(op_table, registry, context)
 
 
+def fusion_device_objects(op_table, registry, entries):
+    """Pin native children called by fusion bitcode, which are absent from the caller IR."""
+    from triton.backends.ascend.device_object import cache_import
+    from triton.language.extra.cann.extension.custom_op import _get_op_class
+
+    symbols = {registry.get_op_mapping(child.op_type).native_fusion_symbol
+               for op_id in entries for child in op_table[op_id].fusion.tasks}
+    return tuple(cache_import(_get_op_class(symbol))[0] for symbol in sorted(symbols)
+                 if symbol.startswith("dtile_ascendc_"))
+
+
 def get_tritondist(arch: str) -> str:
     """Path to the megakernel device bitcode.
 
@@ -186,7 +196,10 @@ class MegaKernelBackend(AscendBackend):
     def parse_options(self, opts) -> Any:
         opts = dict(opts)
         bitcodes = tuple(opts.pop("mega_fusion_bitcodes", ()))
+        objects = opts.pop("extern_device_objects", ())
         options = super().parse_options(opts)
+        if objects:
+            object.__setattr__(options, "extern_device_objects", objects)
         lib_dir = get_tritondist(options.arch)
 
         megakernel_bitcodes = [

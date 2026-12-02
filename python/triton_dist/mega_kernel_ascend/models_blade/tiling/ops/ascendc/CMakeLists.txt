@@ -59,7 +59,7 @@ set(_ascendc_tiling_ops
 )
 
 # Platform define DERIVED, not configured: the tiling ABI must match the
-# device bitcode, and lib/Template/CMakeLists.txt bakes ENABLE_PLATFORM_A5
+# device objects, and lib/Template/CMakeLists.txt bakes ENABLE_PLATFORM_A5
 # unconditionally
 set(ASCENDC_TILING_PLATFORM_DEFINE "ENABLE_PLATFORM_A5")
 

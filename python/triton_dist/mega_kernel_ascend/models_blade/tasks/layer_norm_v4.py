@@ -28,6 +28,7 @@ registry.register_op(
     compute=layer_norm_v4_compute,
     codegen_func=codegen_layer_norm_v4,
     wire_op_name="layer_norm_v4",
+    device_core="aiv",
     tiling_spec_key="layer_norm_v4.rows",
     io_policy=OpIOPolicy(
         external=True,

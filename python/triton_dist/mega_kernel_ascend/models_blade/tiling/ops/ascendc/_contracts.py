@@ -491,7 +491,7 @@ def ascendc_all_reduce_contract() -> TilingContract:
     (4 x uint32, 16 B).
 
     A5 branch only: the A3 header variant drops rowSize (12 B); the ext
-    and the device bitcode must both bake ENABLE_PLATFORM_A5. len counts
+    and the device object must both bake ENABLE_PLATFORM_A5. len counts
     ELEMENTS (bf16-only kernel). The tile axis is the chunk index
     (tilecnt = rankSize), so TILE_ROWS is a scheduling geometry field but
     not a packed member.

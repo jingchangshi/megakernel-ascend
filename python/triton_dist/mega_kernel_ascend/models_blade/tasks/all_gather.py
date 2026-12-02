@@ -18,8 +18,8 @@ def _data_dtype(tensor: torch.Tensor) -> str:
 
 def codegen_all_gather(task: OpTask) -> str:
     local = task.io_tensors[0][0]
-    extra = task.extra_params or {}
-    if extra.get("planned_collective"):
+    extra = task.extra_params if task.extra_params is not None else {}
+    if task.op_type == "planned_all_gather":
         return ("planned_all_gather_compute(ios, args, tileid, tilecnt, "
                 f"RANK={extra['rank']}, RANKS={extra['world_size']}, ELEM_BYTES={local.element_size()})")
     return (
@@ -37,12 +37,13 @@ registry.register_op(
     compute=all_gather_compute,
     codegen_func=codegen_all_gather,
     wire_op_name="all_gather",
+    device_core="aiv",
     tiling_spec_key="all_gather.rows",
     io_policy=OpIOPolicy(external=True),
 )
 
 registry.register_op(
-    op_type="planned_all_gather", compute=planned_all_gather_compute, codegen_func=codegen_all_gather,
+    op_type="planned_all_gather", device_core="aiv", compute=planned_all_gather_compute, codegen_func=codegen_all_gather,
     wire_op_name="planned_all_gather", tiling_spec_key="planned_all_gather.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices={1, 2}, borrowed_workspace_outputs={1, 2}),
 )

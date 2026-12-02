@@ -22,6 +22,7 @@ registry.register_op(
     compute=compact_active_experts_compute,
     codegen_func=codegen_compact_active_experts,
     wire_op_name="CompactActiveExperts",
+    device_core="aiv",
     tiling_spec_key="compact_active_experts.single",
     io_policy=OpIOPolicy(external=True),
 )

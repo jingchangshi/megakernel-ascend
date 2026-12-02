@@ -21,6 +21,7 @@ registry.register_op(
     compute=grouped_matmul_w4a8_compute,
     codegen_func=codegen_grouped_matmul_w4a8,
     wire_op_name="tiled_grouped_matmul_down_w4a8",
+    device_core="mix",
     tiling_spec_key="grouped_matmul_w4a8.workers",
     io_policy=OpIOPolicy(external=True, weight_input_indices=frozenset({1, 4})),
 )

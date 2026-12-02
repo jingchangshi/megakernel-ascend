@@ -51,7 +51,7 @@ from triton_dist.mega_kernel_ascend.core.registry import registry
 from triton_dist.mega_kernel_ascend.core.task_base import OpTask
 from triton_dist.mega_triton_kernel.core.graph import Graph
 from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool, _tensor_key
-from .compiler import mega_target, compile_fusion_groups, inline_fusion_options, observe_compile, compile_dispatch
+from .compiler import mega_target, compile_fusion_groups, fusion_device_objects, inline_fusion_options, observe_compile, compile_dispatch
 from .tiling.plan import (
     PlanEntry, PlanError, PlanSelectionSource,
     build_plan, check_plan_hardware,
@@ -150,113 +150,12 @@ TRITON_FLAG = 0x100
 
 _BLADE_KERNEL_TYPE = {"aiv": 1, "mix": 2, "aic": 0}
 
-# Per-op dispatch type for the AICPU manager: base value only (0=aic, 1=aiv,
-# 2=mix); driver.cpp adds TRITON_FLAG.  Ops not listed fall back to the
-# compiled megakernel type.
-_OP_KERNEL_TYPE = {
-    "add": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_add": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
-    "add_1d": _BLADE_KERNEL_TYPE["aiv"],
-    "add_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
-    "layer_norm_v4": _BLADE_KERNEL_TYPE["aiv"],
-    "silu_mul_up": _BLADE_KERNEL_TYPE["aiv"],
-    "swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
-    "equal_scalar_1d": _BLADE_KERNEL_TYPE["aiv"],
-    "zeros_like": _BLADE_KERNEL_TYPE["aiv"],
-    "moe_finalize_routing_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "matmul": _BLADE_KERNEL_TYPE["aic"],
-    "matmul_colmajor": _BLADE_KERNEL_TYPE["aic"],
-    "matmul_lmhead": _BLADE_KERNEL_TYPE["aic"],
-    "matmul_rope": _BLADE_KERNEL_TYPE["mix"],
-    "select_v2": _BLADE_KERNEL_TYPE["aiv"],
-    # Planned operator slots: replace only the matching comment after the
-    # implementation determines its actual op_type and dispatch engine.
-    "abs": _BLADE_KERNEL_TYPE["aiv"],
-    "all_gather": _BLADE_KERNEL_TYPE["aiv"],
-    "planned_all_gather": _BLADE_KERNEL_TYPE["aiv"],
-    "allreduce": _BLADE_KERNEL_TYPE["aiv"],
-    "planned_allreduce": _BLADE_KERNEL_TYPE["aiv"],
-    "arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "batchmatmul": _BLADE_KERNEL_TYPE["mix"],
-    "compact_active_experts": _BLADE_KERNEL_TYPE["aiv"],
-    "concat_d": _BLADE_KERNEL_TYPE["aiv"],
-    "cumsum": _BLADE_KERNEL_TYPE["aiv"],
-    "dynamic_mx_quant": _BLADE_KERNEL_TYPE["aiv"],
-    "dynamic_mx_quant_3d": _BLADE_KERNEL_TYPE["aiv"],
-    "dynamic_quant_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "gather_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "grouped_matmul_w4a8": _BLADE_KERNEL_TYPE["mix"],
-    "grouped_matmul_w4a8_swiglu_quant": _BLADE_KERNEL_TYPE["mix"],
-    "index": _BLADE_KERNEL_TYPE["aiv"],
-    "index_3d": _BLADE_KERNEL_TYPE["aiv"],
-    "indexer_rope": _BLADE_KERNEL_TYPE["aiv"],
-    "kv_quant_sparse_prepare": _BLADE_KERNEL_TYPE["aiv"],
-    "kv_quant_sparse_qk_cube": _BLADE_KERNEL_TYPE["aic"],
-    "kv_quant_sparse_softmax": _BLADE_KERNEL_TYPE["aiv"],
-    "kv_quant_sparse_pv_cube": _BLADE_KERNEL_TYPE["aic"],
-    "kv_quant_sparse_flash_attention": _BLADE_KERNEL_TYPE["mix"],
-    # OP_SLOT: matmul_colmajor
-    "matmul_f32_bf16": _BLADE_KERNEL_TYPE["aic"],
-    "matmul_mxfp8": _BLADE_KERNEL_TYPE["aic"],
-    "matmul_mxfp8_colmajor": _BLADE_KERNEL_TYPE["aic"],
-    # OP_SLOT: matmul_rope
-    "matmul_transpose": _BLADE_KERNEL_TYPE["aic"],
-    "moe_gating_topk": _BLADE_KERNEL_TYPE["aiv"],
-    "moe_init_routing": _BLADE_KERNEL_TYPE["aiv"],
-    "moe_init_routing_v3": _BLADE_KERNEL_TYPE["aiv"],
-    "moe_sort_expertidx_and_token_count": _BLADE_KERNEL_TYPE["aiv"],
-    "quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
-    "rms_norm": _BLADE_KERNEL_TYPE["aiv"],
-    "rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
-    "rms_norm_rope_scatter": _BLADE_KERNEL_TYPE["aiv"],
-    "scatter_update": _BLADE_KERNEL_TYPE["aiv"],
-    "scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
-    "shared_for_add": _BLADE_KERNEL_TYPE["aiv"],
-    "swiglu": _BLADE_KERNEL_TYPE["aiv"],
-    # OP_SLOT: zeros_like
-    "ascendc_abs": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_rms_norm": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_gather_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_layer_norm_v4_a5": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_dynamic_quant_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_scatter_update": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_swiglu_forward_2d": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_indexer_rope": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_dynamic_mx_quant": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_swiglu_group_quant": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_moe_gating_topk": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_moe_sort_expertidx_and_token_count":
-        _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_moe_init_routing_v3": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_rms_norm_dynamic_mxfp8": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_rms_norm_rope_scatter": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_moe_finalize_routing_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_matmul_mxfp8": _BLADE_KERNEL_TYPE["aic"],
-    "ascendc_matmulA5": _BLADE_KERNEL_TYPE["aic"],
-    "ascendc_matmul_lmheadA5": _BLADE_KERNEL_TYPE["aic"],
-    "ascendc_matmulA5_f32_bf16": _BLADE_KERNEL_TYPE["aic"],
-    "ascendc_matmulA5_fp8_transB": _BLADE_KERNEL_TYPE["aic"],
-    "ascendc_matmul_transpose": _BLADE_KERNEL_TYPE["aic"],
-    "ascendc_grouped_matmul_down": _BLADE_KERNEL_TYPE["mix"],
-    "ascendc_grouped_matmul_gateup_swiglu": _BLADE_KERNEL_TYPE["mix"],
-    "ascendc_matmul_rope": _BLADE_KERNEL_TYPE["mix"],
-    "ascendc_kv_quant_sparse_flash_attention": _BLADE_KERNEL_TYPE["mix"],
-    "ascendc_quant_lightning_indexer": _BLADE_KERNEL_TYPE["mix"],
-    "ascendc_all_gather": _BLADE_KERNEL_TYPE["aiv"],
-    "planned_ascendc_all_gather": _BLADE_KERNEL_TYPE["aiv"],
-    "planned_ascendc_all_reduce": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_all_reduce": _BLADE_KERNEL_TYPE["aiv"],
-    # MTP op set (all vector-side).
-    "ascendc_equal": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_zeros_like": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_select_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_concat_d": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_index": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_index_3d": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_arg_max_v2": _BLADE_KERNEL_TYPE["aiv"],
-    "ascendc_scatter_update_scalar": _BLADE_KERNEL_TYPE["aiv"],
-}
+
+def _op_kernel_type(op_type):
+    return _BLADE_KERNEL_TYPE[get_op_spec(op_type).device_core]
+
+def _registered_kernel_types():
+    return {kind: _op_kernel_type(kind) for kind in registry.supported_ops()}
 
 
 class _DispatchTypeRegistry:
@@ -399,6 +298,8 @@ class ModelBuilder:
         if self._intended_block_dim <= 0:
             raise ValueError("intended_block_dim must be positive")
         self._compiled_mix_mode = None
+        self._compiled_ops = None
+        self._compiled_ops_graph = None
         self._tiling_decisions: Dict[int, TilingDecision] = {}
         self._code_generator = CodeGenerator()
         self._op_table: Dict[int, OpTask] = {}
@@ -2487,8 +2388,8 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Register the AscendC-route add: dispatches to the add_impl entry
-        assembled in the megakernel bitcode (megakernel_op.*.bc).
+        """Register the AscendC-route add: calls the AscendC add helper
+        from dtile_ascendc_add.c310.o.
         """
         del layer_id
         assert lhs.shape == output.shape
@@ -2583,7 +2484,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route abs: y = |x| (abs_impl bitcode entry)."""
+        """AscendC-route abs: y = |x| (abs_impl device entry)."""
         del layer_id
         assert x.shape == output.shape and x.ndim == 2
         tiling_data = self._ascendc_tiling("abs", [x], [output])
@@ -2611,7 +2512,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route RMSNorm: y = rms_norm(x) * gamma (rms_norm_forward
-        bitcode entry; per-head mode via head_dim/num_heads)."""
+        device entry; per-head mode via head_dim/num_heads)."""
         del layer_id
         assert x.ndim == 2 and gamma.ndim == 1 and gamma.shape[0] == x.shape[1]
         assert y.shape == x.shape
@@ -2644,7 +2545,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route gather (embedding lookup): y = x[indices]
-        (gather_v2_impl bitcode entry)."""
+        (gather_v2_impl device entry)."""
         del layer_id
         assert x.ndim == 2 and indices.ndim <= 2 and y.ndim == 2
         assert y.shape[1] == x.shape[1]
@@ -2672,7 +2573,7 @@ class ModelBuilder:
         rank_carrier: Optional[torch.Tensor] = None,
         *, sync_shmem: Optional[torch.Tensor] = None,
     ) -> int:
-        """AscendC-route all_gather (all_gather_kernel_impl bitcode
+        """AscendC-route all_gather (all_gather_kernel_impl device
         entry): y = concat of every rank's x along dim 1, token-major
         (y[t, r*n + j] = rank r's x[t, j]).
 
@@ -2879,7 +2780,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route LayerNorm (tiled_layer_norm_v4_a5_impl bitcode
+        """AscendC-route LayerNorm (tiled_layer_norm_v4_a5_impl device
         entry, the A5 two-pass kernel).
 
         mean/rstd are [M, 1] F32; gamma/beta may be empty (nullptr path).
@@ -2913,7 +2814,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route per-token dynamic quant to FP8 (tiled_
-        dynamic_quant_v2_impl bitcode entry): y [M,N] FP8, scale/offset
+        dynamic_quant_v2_impl device entry): y [M,N] FP8, scale/offset
         [M] F32."""
         del layer_id
         assert x.ndim == 2 and y.shape == x.shape
@@ -2971,7 +2872,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route SwiGLU on [M, 2N] -> [M, N]
-        (swiglu_forward_impl bitcode entry, struct ABI)."""
+        (swiglu_forward_impl device entry, struct ABI)."""
         del layer_id
         assert x.ndim == 2 and output.ndim == 2
         assert output.shape == (x.shape[0], x.shape[1] // 2)
@@ -3059,7 +2960,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route grouped SwiGLU + MX quant (swiglu_group_quant_impl
-        bitcode entry): y FP8, y_scale E8M0, y_origin BF16, per expert lane."""
+        device entry): y FP8, y_scale E8M0, y_origin BF16, per expert lane."""
         del layer_id
         assert x.ndim == 2 and y.ndim == 2
         assert y.shape == (x.shape[0], x.shape[1] // 2)
@@ -3095,7 +2996,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route MoE gating topk (moe_gating_topk_impl bitcode
+        """AscendC-route MoE gating topk (moe_gating_topk_impl device
         entry): x [M,E] F32 logits -> y/expert_idx [M,k], out [M,E]."""
         del layer_id
         assert x.ndim == 2 and out.shape == x.shape
@@ -3163,7 +3064,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route MoE gather-out + MX quant (moe_init_routing_v3_impl
-        bitcode entry): expanded_x [n*k, cols] FP8, expanded_scale E8M0."""
+        device entry): expanded_x [n*k, cols] FP8, expanded_scale E8M0."""
         del layer_id
         assert x.ndim == 2 and expert_idx.ndim == 2
         assert expanded_x.shape == (expert_idx.numel(), x.shape[1])
@@ -3196,7 +3097,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route fused RMSNorm + MX FP8 quant (rms_norm_
-        dynamic_mxfp8_impl bitcode entry): x F32, y FP8_E4M3,
+        dynamic_mxfp8_impl device entry): x F32, y FP8_E4M3,
         y_scale FP8_E8M0."""
         del layer_id
         assert x.ndim == 2 and y.shape == x.shape
@@ -3273,7 +3174,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route MoE finalize routing (moe_finalize_routing_v2_impl
-        bitcode entry). The tiling ext queries the ACL core count through
+        device entry). The tiling ext queries the ACL core count through
         weak fallback stubs (20 cores) unless real symbols are linked."""
         del layer_id
         assert y.ndim == 2 and expanded_row_idx.ndim == 1
@@ -3309,7 +3210,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route equal: y = (x == scalar), blockrt calling
-        convention (equal_impl bitcode entry). The scalar rides as the
+        convention (equal_impl device entry). The scalar rides as the
         ``scalar_value`` attr, not a tensor ios slot.
 
         x is INT32 [N]; y is BOOL/U8 [N] (the position-zero mask in MTP).
@@ -3339,7 +3240,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route zeros_like (zeros_like_impl bitcode entry).
+        """AscendC-route zeros_like (zeros_like_impl device entry).
 
         INT32 only: the vendor kernel is compiled for int32 elements
         (sizeof(int32_t) byte math, no dtype field in the tiling), so a
@@ -3371,7 +3272,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route select: y = cond ? true_val : false_val
-        (select_v2_impl bitcode entry, row-broadcast).
+        (select_v2_impl device entry, row-broadcast).
 
         cond is 1-D BOOL/U8 [M]; true/false are [M, inner] INT32 or BF16
         (the output dtype follows true_val).
@@ -3407,7 +3308,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route feature-dim concat (concat_D_impl bitcode
+        """AscendC-route feature-dim concat (concat_D_impl device
         entry, 2-D schema): y = cat([x1, x2], dim=-1).
 
         The bundle also registers a 3-D schema; the MTP wiring is 2-D
@@ -3440,7 +3341,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route leading-dim index_select (index_impl bitcode
+        """AscendC-route leading-dim index_select (index_impl device
         entry): yBefore[m] = x[indices[m]]; INT32 x additionally gets
         y = yBefore + 1 (the position+1 convention), BF16 x gets a pure
         copy with y_before left unwritten by the kernel.
@@ -3476,7 +3377,7 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """AscendC-route 3-D index_select (index_impl bitcode entry,
+        """AscendC-route 3-D index_select (index_impl device entry,
         index_3d schema): y[m] = x[indices[m]] over [D, H, W] with the
         [H, W] tail flattened to inner = H * W. Same INT32 dual-output
         convention as the 2-D schema."""
@@ -3513,7 +3414,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route arg-max over the last dimension
-        (tiled_arg_max_v2_impl bitcode entry): logits [batch, vocab] ->
+        (tiled_arg_max_v2_impl device entry): logits [batch, vocab] ->
         token_ids [batch] INT32. Only dim=-1 is supported (the kernel is
         hard-wired to the innermost dimension); dim/keepdim ride as
         attrs for op-contract completeness."""
@@ -3547,7 +3448,7 @@ class ModelBuilder:
         configs: Optional[Sequence] = None,
     ) -> int:
         """AscendC-route scalar-row scatter (scatter_update_scalar_impl
-        bitcode entry): data[index, :] = updates[0, :], strictly in-place
+        device entry): data[index, :] = updates[0, :], strictly in-place
         blockrt calling convention -- the kernel copies every data row to
         y and replaces row ``index``, so the output is an alias
         manufactured from data and data stays the tensor's re-producer in
@@ -5810,7 +5711,7 @@ class ModelBuilder:
 
     def _apply_static_fusions(self):
         from .static_fusion import apply_fusions
-        return apply_fusions(self, _OP_KERNEL_TYPE)
+        return apply_fusions(self, _registered_kernel_types())
 
     def build_opgraph(self) -> bytes:
         from triton_dist.mega_triton_kernel.core.op_graph import (
@@ -6248,6 +6149,7 @@ class ModelBuilder:
         """Keep Triton and AscendC CUBE pipelines off shared event counters."""
         triton_cube = ascendc_cube = False
         aliases = {"Matmul", "matmulA5", "mlp_fc1", "mlp_fc2", "qkv_proj", "o_proj"}
+        kernel_types = _registered_kernel_types()
         pending = list(self._op_table.values())
         while pending:
             task = pending.pop()
@@ -6258,7 +6160,7 @@ class ModelBuilder:
             kind = task.op_type
             if kind in aliases:
                 triton_cube = True
-            elif _OP_KERNEL_TYPE.get(kind, _BLADE_KERNEL_TYPE["aiv"]) in (
+            elif kernel_types.get(kind, _BLADE_KERNEL_TYPE["aiv"]) in (
                     _BLADE_KERNEL_TYPE["aic"], _BLADE_KERNEL_TYPE["mix"]):
                 if kind.startswith("ascendc_"):
                     ascendc_cube = True
@@ -6266,16 +6168,25 @@ class ModelBuilder:
                     triton_cube = True
         return triton_cube and ascendc_cube
 
-    def export_ops(self, manifest, *, options=None):
-        """
-        Resolve op_tables, and write a CMake export manifest for them"""
-        from .exports import write_manifest
-        program = self._execution_program()
-        self._finalize_plan()
-        return write_manifest({i: task for i, task in program._op_table.items()
-                               if getattr(task, "fusion", None) is None}, manifest, options=options)
+    def compile_ops(self, directory, *, options=None):
+        """Compile the graph's TA operators to directory, reusing cached objects.
 
-    def compile(self, *, export_dir=None) -> str:
+        options maps op types to compiler options. The "*" entry applies to
+        every operator; per-op entries override it and registered defaults.
+        compile() uses the prepared libraries without additional arguments.
+        """
+        from triton.backends.compiler import GPUTarget
+        from .exports import compile_ops, graph_signature
+
+        self._finalize_plan()
+        target = mega_target()
+        target = GPUTarget("npu", target.arch, target.warp_size)
+        program = self._execution_program()
+        calls = compile_ops(program._op_table, directory, target=target, options=options)
+        self._compiled_ops = calls
+        self._compiled_ops_graph = graph_signature(program._op_table)
+
+    def compile(self) -> str:
         """Generate + compile ONE megakernel; returns the generated source.
 
         Returning the source matches the scoreboard builder's call sites, which
@@ -6286,12 +6197,12 @@ class ModelBuilder:
             raise RuntimeError("compile before preparing the graph")
         program = self._execution_program()
         self._finalize_plan()
-        export_dir = export_dir or os.environ.get("TRITON_ASCEND_EXPORT_DIR")
         exported_calls = {}
-        if export_dir:
-            from .exports import load_exported_calls
-            exported_calls = load_exported_calls({i: task for i, task in program._op_table.items()
-                                                  if getattr(task, "fusion", None) is None}, export_dir)
+        if self._compiled_ops is not None:
+            from .exports import graph_signature
+            if graph_signature(program._op_table) != self._compiled_ops_graph:
+                raise RuntimeError("Graph operators changed; call compile_ops() again before compile()")
+            exported_calls = self._compiled_ops
 
         self._compiled_aicore_profile = aicore_profile_enabled()
         isolate_cube_events = program._needs_cube_event_isolation()
@@ -6304,18 +6215,14 @@ class ModelBuilder:
         compile_options = inline_fusion_options(program._op_table, registry, fusion_entries, compile_options)
         if bitcodes:
             compile_options["mega_fusion_bitcodes"] = bitcodes
+            objects = fusion_device_objects(program._op_table, registry, fusion_entries)
+            if objects:
+                compile_options["extern_device_objects"] = objects
         if getattr(program, "_is_execution_program", False):
             program.refresh_dispatch_types(fusion_entries, exported_calls)
         self._dsl_src = self._code_generator.generate_code(
             program._op_table, fusion_entries,
             exported_calls=exported_calls)
-        if exported_calls:
-            from triton_dist.tools.ascend_exports import link_options
-            compile_options = link_options(
-                *(call.function for call in exported_calls.values()),
-                options=compile_options,
-                target=_dataclass_replace(target, backend="npu"),
-            )
         observation = {"compiled": False}
         with self._load_kernel_module(self._dsl_src, exported_calls) as module:
             def compile_one():
@@ -6327,6 +6234,7 @@ class ModelBuilder:
 
             compiled, dispatch_cache_hit = compile_dispatch(
                 self._dsl_src, target, compile_options, compile_one,
+                libraries=tuple(call.function for call in exported_calls.values()),
                 require_cached=getattr(self, "_require_cached_dispatch", False))
 
         o_path = next(p for k, p in compiled.metadata_group.items() if k.endswith(".npubin"))
@@ -6345,10 +6253,11 @@ class ModelBuilder:
                 "cores this kernel actually uses.",
                 self._mix_mode, self._compiled_mix_mode)
         self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
-        self._compiled_op_kernel_types = {
-            op_id: _BLADE_KERNEL_TYPE[call.function.mode]
-            for op_id, call in exported_calls.items()
-        }
+        # The scheduler indexes core types by execution op ID, including fused groups.
+        self._compiled_op_kernel_types = tuple(
+            task.fusion.schedule.kernel_type if task.fusion is not None else _op_kernel_type(task.op_type)
+            for _, task in sorted(program._op_table.items())
+        )
         self._compiled_tiling = program._tiling_signature()
         self._compiled_dispatch = program._dispatch_signature()
         self._compiled_intended_block_dim = self._intended_block_dim
@@ -6543,12 +6452,10 @@ class ModelBuilder:
         # The native session owns the loaded device copy. Keep its validated
         # artifact identity and wire context stable across replay and templates.
         files = (os.path.realpath(object_path), callback.identity, callback.context)
-        op_kernel_types = [self._compiled_op_kernel_types.get(i, (task.fusion.schedule.kernel_type if getattr(task, "fusion", None)
-                            else _OP_KERNEL_TYPE.get(task.op_type, self._blade_kernel_type)))
-                           for i, task in sorted(program._op_table.items())]
-        dispatch_types = [task.dispatch_type for _, task in sorted(program._op_table.items())]
+        op_kernel_types = self._compiled_op_kernel_types
+        dispatch_types = tuple(task.dispatch_type for _, task in sorted(program._op_table.items()))
         runtime_signature = (program._session_structure(), device_id, block_dim, aicpu_block_dim,
-                             self._blade_kernel_type, tuple(op_kernel_types), tuple(dispatch_types), files, tuple(tensor_metadata),
+                             self._blade_kernel_type, op_kernel_types, dispatch_types, files, tuple(tensor_metadata),
                              num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
         if self._runtime_session is not None and runtime_signature != self._runtime_signature:
             raise RuntimeError("prepared session graph/device/kernel/callback changed; rebuild the builder")
@@ -6577,7 +6484,7 @@ class ModelBuilder:
             if inactive_expert_groups:
                 from .inactive_experts import skip_pre_dispatch_ops
                 skip_ops = skip_pre_dispatch_ops(self._tilegraph(), inactive_expert_groups)
-            launch_key = (self._blade_kernel_type, tuple(op_kernel_types), tuple(dispatch_types),
+            launch_key = (self._blade_kernel_type, op_kernel_types, dispatch_types,
                           callback.identity, callback.context,
                           num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups, tuple(skip_ops))
             cached_plan = None
@@ -6880,7 +6787,7 @@ class ModelBuilder:
                         for child in task.fusion.tasks:
                             child.io_tensors = [[staged.mapping.get(id(t), t) for t in group] for group in child.io_tensors]
                 from .static_fusion import source_identity
-                program._source_identity = source_identity(self, _OP_KERNEL_TYPE)
+                program._source_identity = source_identity(self, _registered_kernel_types())
             self._declared = declared
             self._prepared_memory.owners = staged.owners
             self._prepared_structure = self._session_structure()

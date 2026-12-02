@@ -196,6 +196,7 @@ def test_registry_rejects_duplicate_op_type():
 
     kwargs = dict(
         op_type="fake",
+        device_core="aiv",
         compute=compute,
         codegen_func=codegen,
         tiling_spec_key="fake.elementwise",

@@ -555,8 +555,8 @@ class QuantizedRoutingTests(unittest.TestCase):
         op = b.make_moe_init_routing_v3(*args)
         task = b._op_table[op]
         assert task.op_type == "moe_init_routing_v3"
-        from triton_dist.mega_kernel_ascend.models_blade.model_builder import _OP_KERNEL_TYPE
-        assert _OP_KERNEL_TYPE[task.op_type] == 1
+        from triton_dist.mega_kernel_ascend.models_blade.model_builder import _op_kernel_type
+        assert _op_kernel_type(task.op_type) == 1
         assert dict(b.tiling_table()[op].inner_block) == {"BLOCK_H": 2048}
         assert b.tiling_table()[op].tilecnt == 24
         assert "quantized" not in task.extra_params

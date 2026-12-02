@@ -84,6 +84,7 @@ registry.register_op(
     compute=kv_quant_sparse_prepare_compute,
     codegen_func=codegen_kv_quant_sparse_prepare,
     wire_op_name="kv_quant_sparse_prepare",
+    device_core="aiv",
     tiling_spec_key="kv_quant_sparse_flash_attention.prepare",
     io_policy=OpIOPolicy(external=True),
 )
@@ -93,6 +94,7 @@ registry.register_op(
     compute=kv_quant_sparse_qk_cube_compute,
     codegen_func=codegen_kv_quant_sparse_qk_cube,
     wire_op_name="kv_quant_sparse_qk_cube",
+    device_core="aic",
     tiling_spec_key="kv_quant_sparse_flash_attention.qk_cube",
     io_policy=OpIOPolicy(external=True),
 )
@@ -102,6 +104,7 @@ registry.register_op(
     compute=kv_quant_sparse_softmax_compute,
     codegen_func=codegen_kv_quant_sparse_softmax,
     wire_op_name="kv_quant_sparse_softmax",
+    device_core="aiv",
     tiling_spec_key="kv_quant_sparse_flash_attention.softmax",
     io_policy=OpIOPolicy(external=True),
 )
@@ -111,6 +114,7 @@ registry.register_op(
     compute=kv_quant_sparse_pv_cube_compute,
     codegen_func=codegen_kv_quant_sparse_pv_cube,
     wire_op_name="kv_quant_sparse_pv_cube",
+    device_core="aic",
     tiling_spec_key="kv_quant_sparse_flash_attention.pv_cube",
     io_policy=OpIOPolicy(external=True),
 )
@@ -136,6 +140,7 @@ registry.register_op(
     compute=kv_quant_sparse_flash_attention_compute,
     codegen_func=codegen_kv_quant_sparse_flash_attention,
     wire_op_name="kv_quant_sparse_flash_attention",
+    device_core="mix",
     tiling_spec_key="kv_quant_sparse_flash_attention.query",
     io_policy=OpIOPolicy(external=True),
 )

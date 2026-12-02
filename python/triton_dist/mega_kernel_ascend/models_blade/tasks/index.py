@@ -27,6 +27,7 @@ registry.register_op(
     compute=index_compute,
     codegen_func=codegen_index,
     wire_op_name="index",
+    device_core="aiv",
     tiling_spec_key="index.rows",
     io_policy=OpIOPolicy(external=True),
 )

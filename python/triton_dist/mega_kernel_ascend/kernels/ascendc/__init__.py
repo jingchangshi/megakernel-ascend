@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# The ``ascendc`` namespace: bindings for AscendC device functions linked
-# into the megakernel bitcode (megakernel_op.*.bc).
+# The ``ascendc`` namespace: bindings for AscendC device functions imported
+# from the installed per-operator .o files.
 #
-#   device.call(symbol, args)     Python implementation used by builtin bindings
+#   ascendc.call(symbol, args)      call a registered device helper
 #   ascendc.add / ascendc.add_rms_norm / ...    per-op sugar
 #   ascendc_<op>_compute            @triton.jit task wrappers for codegen
 #
