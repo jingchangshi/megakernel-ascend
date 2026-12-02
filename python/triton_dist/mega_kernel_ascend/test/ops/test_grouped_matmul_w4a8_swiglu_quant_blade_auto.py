@@ -119,7 +119,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         self.assertEqual(
             struct.unpack("<4Q", builder.tiling_table()[op].packed_args),
             (21, 256, 128, 6))
-        self.assertIn("WEIGHT_PACKED_K=16",
+        self.assertIn("weight_layout='k32'",
                       codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op]))
 
     def test_genuine_k64_layout_is_explicit(self):
@@ -127,7 +127,8 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         args[1] = args[1].reshape(6, 2, 16, 16, 32)
         builder = self.builder()
         op = plan_op(builder, args, attrs={"weight_layout": "k64"})
-        self.assertIn("WEIGHT_PACKED_K=32",
+        self.assertEqual(builder.tiling_table()[op].inner_block["BLOCK_SIZE_N"], 128)
+        self.assertIn("weight_layout='k64'",
                       codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op]))
         for inputs, layout in ((tensors(), "k64"), (args, "unknown")):
             with self.subTest(layout=layout), self.assertRaises(ValueError):
@@ -160,7 +161,34 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         self.assertIn("BLOCK_SIZE_M=16", source)
         self.assertIn("BLOCK_SIZE_N=64", source)
         self.assertIn("BLOCK_SIZE_K=128", source)
-        self.assertIn("WEIGHT_PACKED_K=16", source)
+        self.assertIn("weight_layout='k32'", source)
+
+    def test_layout_and_shape_select_compiled_tiles_and_scale_loading(self):
+        # Meta tensors cover GLM dimensions without allocating expert weights.
+        for auto in (False, True):
+            for n, k, g, layout, block_n, cube_scales in (
+                (512, 6144, 256, "k32", 256, True),
+                (1024, 6144, 256, "k32", 64, True),
+                (160, 96, 6, "k32", 64, False),
+                (512, 6144, 256, "k64", 128, False),
+                (288, 320, 3, "k64", 128, False),
+            ):
+                with self.subTest(auto=auto, n=n, k=k, layout=layout):
+                    with torch.device("meta"):
+                        args = list(tensors(n=n, k=k, g=g))
+                    if layout == "k64":
+                        args[1] = args[1].reshape(g, k // 64, n // 16, 16, 32)
+                    builder = self.builder(auto=auto)
+                    op = plan_op(builder, args, attrs={"weight_layout": layout})
+                    resolved = builder.tiling_table()[op]
+                    self.assertEqual(dict(resolved.inner_block), {
+                        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": block_n,
+                        "BLOCK_SIZE_K": 128,
+                    })
+                    source = codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op])
+                    self.assertIn(f"BLOCK_SIZE_N={block_n}", source)
+                    self.assertIn(f"weight_layout={layout!r}", source)
+                    self.assertIn(f"CUBE_SCALE_LOADS={cube_scales}", source)
 
     def test_invalid_metadata_is_rejected_before_registration(self):
         mutations = [

@@ -20,6 +20,7 @@ from ..types import (
     cdiv,
 )
 from ._base import FixedInnerBlockSpec
+from ._selection import fixed_inner_candidates, fixed_selection
 
 
 _OP = "grouped_matmul_w4a8_swiglu_quant"
@@ -46,13 +47,12 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
     Each worker owns strided active-expert ordinals. Cumulative row ends
     define the actual row ranges at runtime, so dependency footprints conservatively cover complete
     tensors. ``BLOCK_SIZE_N`` covers each gate/up half of the projection.
-    The weight_layout attribute selects a physical 16- or 32-byte NZ row.
-    Default K/32 bytes also support AscendC's K/64-shaped descriptor;
-    genuine K/64 bytes require an explicit attribute, without repacking data.
+    The existing weight_layout attribute selects physical K32 or K64 packing.
+    K32 bytes may also use AscendC's logical K/64 descriptor without repacking.
     """
 
     key = "grouped_matmul_w4a8_swiglu_quant.workers"
-    policy_version = "v5"
+    policy_version = "v22-k32-k64"
     engine = "aic"
     contract = TilingContract(
         packed_layout=_GroupedArgsLayout(("M", "N", "K", "numGroups")),
@@ -75,8 +75,9 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
                 f"{_OP} expects X, weight, group_list, scale_a, scale_b, "
                 "active_experts, expert_depend and outputs gate_up, Y, "
                 "Y_scale, y_origin, expert")
-        if set(problem.semantic_attrs) - {"weight_layout"}:
-            raise ValueError(f"{_OP} only accepts the weight_layout attribute")
+        allowed = {"weight_layout"}
+        if set(problem.semantic_attrs) - allowed:
+            raise ValueError(f"{_OP} unsupported attributes: {sorted(set(problem.semantic_attrs) - allowed)}")
         weight_layout = problem.semantic_attrs.get("weight_layout", "k32")
         if weight_layout not in ("k32", "k64"):
             raise ValueError(f"{_OP} weight_layout must be 'k32' or 'k64'")
@@ -201,6 +202,23 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
         # Cumulative ends in [0,M] and the compact active-expert list are a
         # runtime input contract. Do not synchronize device data for tiling.
         return m, n, k, groups
+
+    def compiled_block(self, problem):
+        _, n, k, groups = self._shape(problem)
+        if problem.semantic_attrs.get("weight_layout", "k32") == "k64":
+            block_n = 128
+        elif (n, k, groups) == (512, 6144, 256):
+            block_n = 256
+        else:
+            block_n = 64
+        return {**self.fixed_inner_block, "BLOCK_SIZE_N": block_n, "BLOCK_SIZE_K": 128}
+
+    def baseline(self, problem, request):
+        return fixed_selection(request, self.contract, self.compiled_block(problem),
+                               self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(request, self.contract, self.compiled_block(problem))
 
     def _default_geometry(self, problem):
         self._shape(problem)
