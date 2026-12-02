@@ -83,7 +83,9 @@ The Triton-distributed Python frontend annotates each externalCallOp with a `dis
 | `cube` | CUBE |
 | `vector` | VECTOR |
 | `cube_and_vector` | CUBE_AND_VECTOR |
-| `cube_or_vector` | Currently inferred from `existDot` |
+| `cube_or_vector` | CUBE_OR_VECTOR |
+
+Conversion preserves `CUBE_OR_VECTOR` for downstream core assignment instead of inferring it from `tl.dot`. Other distributed dialect operations also use this flexible core type.
 
 For an externalCallOp, if the `distributed.core_type` attribute is missing or has an unrecognized value, the pass reports an error immediately. This ensures that the Python frontend must be updated together with the pass; otherwise, the pass could infer an incorrect `TCoreType`.
 
@@ -93,9 +95,10 @@ The core type for each primitive is shown below:
 
 | Python primitive | `distributed.core_type` |
 | --- | --- |
-| `aclshmem_barrier_all` / `aclshmem_barrier` | `cube_and_vector` |
-| `aclshmemx_barrier_all_vec` / `aclshmemx_barrier_vec` | `vector` |
-| rma & udma apis | `vector` |
+| `aclshmem_barrier_all` / `aclshmem_barrier` / `aclshmem_sync` / `aclshmem_sync_all` | `cube_and_vector` |
+| `aclshmemx_barrier_all_vec` / `aclshmemx_barrier_vec` / `aclshmemx_sync_vec` / `aclshmemx_sync_vec_all` | `vector` |
+| Bulk RMA, UDMA and atomic APIs | `vector` |
+| Scalar get (`g`) | `cube_or_vector` |
 | others | `cube_or_vector` |
 
 The marking of `aclshmem_barrier_all` as CUBE_AND_VECTOR is important: it means the barrier exists in both functions simultaneously after the kernel is split into cube func and vector func, which is the mechanism that enables computation-communication overlap.

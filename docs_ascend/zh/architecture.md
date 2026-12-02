@@ -83,7 +83,9 @@ Triton-distributed 的 Python 前端会给每一个 externalCallOp  打上 `dist
 | `cube` | CUBE |
 | `vector` | VECTOR |
 | `cube_and_vector` | CUBE_AND_VECTOR |
-| `cube_or_vector` | 目前暂时通过 `existDot` 推导 |
+| `cube_or_vector` | CUBE_OR_VECTOR |
+
+转换过程保留 `CUBE_OR_VECTOR`，交由下游决定执行核类型，不再通过 `tl.dot` 推导。其他 distributed 方言操作也使用这个灵活的核类型。
 
 对于externalCallOp，无 `distributed.core_type` 属性或者无法识别的取值，都会在pass中直接报错，这保证了当pass更新时，python前端也必须同步更新，否则可能推导出错误的 `TCoreType`。
 
@@ -93,9 +95,10 @@ Triton-distributed 的 Python 前端会给每一个 externalCallOp  打上 `dist
 
 | Python 原语 | `distributed.core_type` |
 | --- | --- |
-| `aclshmem_barrier_all` / `aclshmem_barrier` | `cube_and_vector` |
-| `aclshmemx_barrier_all_vec` / `aclshmemx_barrier_vec` | `vector` |
-| rma & udma apis | `vector` |
+| `aclshmem_barrier_all` / `aclshmem_barrier` / `aclshmem_sync` / `aclshmem_sync_all` | `cube_and_vector` |
+| `aclshmemx_barrier_all_vec` / `aclshmemx_barrier_vec` / `aclshmemx_sync_vec` / `aclshmemx_sync_vec_all` | `vector` |
+| 批量 RMA、UDMA 和原子操作 API | `vector` |
+| 标量读取（`g`） | `cube_or_vector` |
 | 其他 | `cube_or_vector` |
 
 `aclshmem_barrier_all` 被标为 CUBE_AND_VECTOR 这一点很重要：它意味着 barrier 在 kernel 被拆分为 cube func 与 vector func 之后同时存在于两个 func 中，这正是计算-通信重叠得以成立的机制。

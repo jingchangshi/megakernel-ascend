@@ -4,7 +4,7 @@
 #
 # This test validates that distributed operations are assigned the correct core
 # types after conversion to hivm.custom, including explicit attributes and
-# kernel-level fallback inference.
+# preserved flexible core types.
 # Pure IR-level test, does not require NPU hardware.
 #
 # Note: This test need NPU driver, beccause libshmem_device will check npu-smi
@@ -258,7 +258,7 @@ def test_downstream_infer_ops_core_types():
         _downstream_infer_ops_kernel,
         {"int_dest": "*i32"},
         [(symbol, "cube_or_vector") for symbol in expected_symbols],
-        {symbol: "VECTOR" for symbol in expected_symbols},
+        {symbol: "CUBE_OR_VECTOR" for symbol in expected_symbols},
     )
 
 
@@ -354,7 +354,7 @@ def test_native_64bit_notify_signedness(dtype, suffix, monkeypatch):
     _assert_two_stages(
         _signal_add_native,
         {"dest": "*fp32", "source": "*fp16", "signal": f"*{dtype}"},
-        [], {f"aclshmem_atomic_add_{suffix}": "CUBE_AND_VECTOR"},
+        [], {f"aclshmem_atomic_add_{suffix}": "CUBE_OR_VECTOR"},
     )
     module = _make_ir(_signal_set_native, {"signal": f"*{dtype}"})
     notify = next(
@@ -367,7 +367,7 @@ def test_native_64bit_notify_signedness(dtype, suffix, monkeypatch):
     _run_pass(module)
     symbol = f"aclshmem_{suffix}_p"
     lowered = module.str()
-    _assert_coretypes_in_ir({symbol: "VECTOR"}, lowered)
+    _assert_coretypes_in_ir({symbol: "CUBE_OR_VECTOR"}, lowered)
     assert _extract_gm_addr_indices(lowered) == [(symbol, [0])]
 
 
@@ -399,13 +399,13 @@ def _cube_or_vector_op_in_pure_vector_kernel(dest, source):
 
 @pytest.mark.ci
 @pytest.mark.dist
-def test_cube_or_vector_infer_fallback_to_vector():
-    """Verify cube_or_vector falls back to VECTOR without ``tl.dot``."""
+def test_cube_or_vector_preserved_without_dot():
+    """Preserve the flexible core annotation without ``tl.dot``."""
     _assert_two_stages(
         _cube_or_vector_op_in_pure_vector_kernel,
         {"dest": "*fp32", "source": "*fp32"},
         [("aclshmem_quiet", "cube_or_vector")],
-        {"aclshmem_quiet": "VECTOR"},
+        {"aclshmem_quiet": "CUBE_OR_VECTOR"},
     )
 
 
@@ -422,11 +422,11 @@ def _cube_or_vector_op_in_cube_and_vector_kernel(dest, source):
 
 @pytest.mark.ci
 @pytest.mark.dist
-def test_cube_or_vector_infer_fallback_to_cube_and_vector():
-    """Verify cube_or_vector falls back to CUBE_AND_VECTOR with ``tl.dot``."""
+def test_cube_or_vector_preserved_with_dot():
+    """Preserve the flexible core annotation with ``tl.dot``."""
     _assert_two_stages(
         _cube_or_vector_op_in_cube_and_vector_kernel,
         {"dest": "*fp32", "source": "*fp32"},
         [("aclshmem_quiet", "cube_or_vector")],
-        {"aclshmem_quiet": "CUBE_AND_VECTOR"},
+        {"aclshmem_quiet": "CUBE_OR_VECTOR"},
     )

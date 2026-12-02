@@ -21,9 +21,11 @@
  */
 #include "TritonDistributed/Conversion/TritonDistributedToHIVM/Passes.h"
 #include "TritonDistributed/Dialect/Distributed/IR/Dialect.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Pass/Pass.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/STLExtras.h"
 #include <utility>
 
@@ -54,17 +56,6 @@ struct ConvertTritonDistributedToHIVM
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
-    // Check if the kernel contains tl.dot. Without tl.dot,
-    // the kernel would be pure AIV kernel.
-    bool existDot = false;
-    mod.walk([&](triton::DotOp dotOp) {
-      existDot = true;
-      return WalkResult::interrupt();
-    });
-    mod.walk([&](triton::DotScaledOp dotScaledOp) {
-      existDot = true;
-      return WalkResult::interrupt();
-    });
     RewritePatternSet patterns(context);
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
 
@@ -90,7 +81,17 @@ struct ConvertTritonDistributedToHIVM
             << cube << ":" << vector << "'";
         return signalPassFailure();
       }
-      if (cube == 0 && existDot) {
+      bool hasCubeOps = false;
+      if (cube == 0) {
+        mod.walk([&](Operation *op) {
+          if (isa<triton::DotOp, triton::DotScaledOp>(op)) {
+            hasCubeOps = true;
+            return WalkResult::interrupt();
+          }
+          return WalkResult::advance();
+        });
+      }
+      if (hasCubeOps) {
         mod.emitError("invalid core-ratio '")
             << cube << ":" << vector << "' with a MIX kernel";
         return signalPassFailure();
@@ -104,10 +105,14 @@ struct ConvertTritonDistributedToHIVM
     }
 
     // Populate patterns to convert distributed ops to hivm.custom
-    mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(patterns, benefit,
-                                                              existDot);
+    mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(patterns,
+                                                              benefit);
 
-    if (failed(applyPatternsGreedily(mod, std::move(patterns))))
+    ConversionTarget target(*context);
+    target.addIllegalDialect<distributed::DistributedDialect>();
+    target.addLegalDialect<arith::ArithDialect, tensor::TensorDialect,
+                           annotation::AnnotationDialect, hivm::HIVMDialect>();
+    if (failed(applyPartialConversion(mod, target, std::move(patterns))))
       return signalPassFailure();
   }
 };

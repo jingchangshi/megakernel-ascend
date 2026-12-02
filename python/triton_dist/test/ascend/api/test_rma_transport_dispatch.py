@@ -476,7 +476,12 @@ def test_rma_jit_lowering(monkeypatch, name, kind, symbol, gm, payload_type, tra
     lines = [line for line in module.str().splitlines() if "hir.custom" in line]
     assert len(lines) == 1
     assert f'symbol = "{symbol}"' in lines[0]
-    assert "hivm.tcore_type = #hivm.tcore_type<VECTOR>" in lines[0]
+    expected_core = (
+        "CUBE_OR_VECTOR"
+        if transport == shmem.ACLSHMEM_TRANSPORT_MTE and name == "quiet"
+        else "VECTOR"
+    )
+    assert f"hivm.tcore_type = #hivm.tcore_type<{expected_core}>" in lines[0]
     # Payload pointers retain their types and remain entry-block operands.
     assert f"gm_addr_args_indices = array<i32{': ' + gm if gm else ''}>" in lines[0]
 

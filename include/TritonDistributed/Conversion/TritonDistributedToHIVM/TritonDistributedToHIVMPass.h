@@ -43,7 +43,7 @@ inline constexpr llvm::StringLiteral subBlockBindingExceptions[] = {
 static const llvm::DenseMap<llvm::StringRef, hivm::PIPE> pipeMap;
 static const int distributedDialectPrefixLen = 12;
 void populateDistributedOpToHIVMPatterns(RewritePatternSet &patterns,
-                                         PatternBenefit benefit, bool existDot);
+                                         PatternBenefit benefit);
 } // namespace ASCEND
 
 } // namespace triton
