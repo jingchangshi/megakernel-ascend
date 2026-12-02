@@ -58,11 +58,10 @@ class DistributedOpToHIVM : public OpRewritePattern<DistOp> {
 public:
   using OpAdaptor = typename DistOp::Adaptor;
 
-  DistributedOpToHIVM(MLIRContext *context, bool existDot = false,
-                      StringRef customPrefix = "",
+  DistributedOpToHIVM(MLIRContext *context, StringRef customPrefix = "",
                       PatternBenefit benefit = PatternBenefit(1))
-      : OpRewritePattern<DistOp>(context, benefit), existDotFlag(existDot),
-        customPrefix(customPrefix) {}
+      : OpRewritePattern<DistOp>(context, benefit), customPrefix(customPrefix) {
+  }
 
   LogicalResult inferCoreType(DistOp op) const {
     if constexpr (std::is_same_v<DistOp, distributed::ExternCallOp>) {
@@ -76,8 +75,7 @@ public:
         } else if (attr.getValue() == "cube_and_vector") {
           coreType = hivm::TCoreType::CUBE_AND_VECTOR;
         } else if (attr.getValue() == "cube_or_vector") {
-          // TODO: Pass TCoreType::CUBE_OR_VECTOR and rewrite it in npu-ir.
-          // currently inferred from `existDotFlag`
+          coreType = hivm::TCoreType::CUBE_OR_VECTOR;
         } else {
           return op.emitError("invalid distributed.core_type '")
                  << attr.getValue()
@@ -95,10 +93,7 @@ public:
             " expected one of: cube, vector, cube_and_vector, cube_or_vector");
       }
     }
-    // TODO: Remove existDotFlag, Pass TCoreType::CUBE_OR_VECTOR and rewrite it
-    // in npu-ir.
-    auto coreType = existDotFlag ? hivm::TCoreType::CUBE_AND_VECTOR
-                                 : hivm::TCoreType::VECTOR;
+    auto coreType = hivm::TCoreType::CUBE_OR_VECTOR;
     op->setAttr(hivm::TCoreTypeAttr::name,
                 hivm::TCoreTypeAttr::get(op->getContext(), coreType));
     return success();
@@ -370,7 +365,6 @@ public:
 
 private:
   std::string customPrefix;
-  bool existDotFlag;
 
   bool isSubBlockBindingException(StringRef symbol) const {
     return llvm::is_contained(ASCEND::subBlockBindingExceptions, symbol);
@@ -379,10 +373,10 @@ private:
 
 /// Helper function to register distributed op to hivm.custom patterns
 template <typename... Args>
-void registerDistributedOpToHIVM(RewritePatternSet &patterns, bool existDot,
+void registerDistributedOpToHIVM(RewritePatternSet &patterns,
                                  StringRef calleePrefix = "",
                                  PatternBenefit benefit = PatternBenefit(1)) {
-  patterns.add<DistributedOpToHIVM<Args>...>(patterns.getContext(), existDot,
+  patterns.add<DistributedOpToHIVM<Args>...>(patterns.getContext(),
                                              calleePrefix, benefit);
 }
 
@@ -390,12 +384,12 @@ void registerDistributedOpToHIVM(RewritePatternSet &patterns, bool existDot,
 
 /// Populate the pattern set with distributed op to hivm.custom patterns
 void mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(
-    RewritePatternSet &patterns, PatternBenefit benefit, bool existDot) {
+    RewritePatternSet &patterns, PatternBenefit benefit) {
   // Use the template function to register all distributed ops
   // All ops convert to hivm.custom with the name "dist.<op_name>"
   registerDistributedOpToHIVM<distributed::GetRankOp,
                               distributed::GetNumRanksOp, distributed::SymmAtOp,
                               distributed::WaitOp, distributed::ConsumeTokenOp,
                               distributed::NotifyOp, distributed::ExternCallOp>(
-      patterns, existDot, "dist", benefit);
+      patterns, "dist", benefit);
 }

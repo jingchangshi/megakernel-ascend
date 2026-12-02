@@ -227,7 +227,7 @@ def test_scalar_get_lowering(dtype, suffix, ir_type, mixed):
         f"aclshmem_g_{suffix}",
         [f"!tt.ptr<{ir_type}>", "i32"],
         ir_type,
-        "VECTOR",
+        "CUBE_OR_VECTOR",
         False,
         mixed,
     )

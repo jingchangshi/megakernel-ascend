@@ -93,7 +93,7 @@ def test_team_pe_mapping_extern_abi(monkeypatch):
 
 @pytest.mark.ci
 @pytest.mark.parametrize(
-    "mixed,core_type", [(False, "VECTOR"), (True, "CUBE_AND_VECTOR")]
+    "mixed,core_type", [(False, "CUBE_OR_VECTOR"), (True, "CUBE_OR_VECTOR")]
 )
 def test_team_pe_mapping_extern_lowering(mixed, core_type):
     check_extern_lowering(
