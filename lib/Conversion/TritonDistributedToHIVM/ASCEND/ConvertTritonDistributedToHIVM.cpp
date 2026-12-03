@@ -74,6 +74,7 @@ struct ConvertTritonDistributedToHIVM
     // Cube compute.
     mod.walk([&](distributed::ExternCallOp callOp) {
       if (!callOp.getSymbol().starts_with("dtile_ascendc_") &&
+          !callOp.getSymbol().starts_with("td_mk_fused_") &&
           !callOp->hasAttr("distributed.prebuilt_compute"))
         return WalkResult::advance();
       auto coreType =
@@ -85,17 +86,6 @@ struct ConvertTritonDistributedToHIVM
       }
       return WalkResult::advance();
     });
-    // DTile control operations must execute on both halves of a mix kernel.
-    // Keep this feature-specific placement separate from upstream's flexible
-    // CUBE_OR_VECTOR dispatch for distributed operations.
-    mod.walk([&](Operation *op) {
-      if (op->getName().getDialectNamespace() == "dtile")
-        op->setAttr(hivm::TCoreTypeAttr::name,
-                    hivm::TCoreTypeAttr::get(
-                        context, existDot ? hivm::TCoreType::CUBE_AND_VECTOR
-                                          : hivm::TCoreType::VECTOR));
-    });
-    RewritePatternSet patterns(context);
     // TA custom calls can hide Cube compute just like distributed extern calls.
     mod.walk([&](hivm::CustomOp op) {
       // Native AscendC bindings emit hivm.custom directly.
@@ -108,6 +98,16 @@ struct ConvertTritonDistributedToHIVM
           core == hivm::TCoreType::CUBE_AND_VECTOR)
         existDot = true;
     });
+    // Assign placement only after all forms of Cube compute have been scanned.
+    // Keep DTile handshakes separate from distributed CUBE_OR_VECTOR dispatch.
+    mod.walk([&](Operation *op) {
+      if (op->getName().getDialectNamespace() == "dtile")
+        op->setAttr(hivm::TCoreTypeAttr::name,
+                    hivm::TCoreTypeAttr::get(
+                        context, existDot ? hivm::TCoreType::CUBE_AND_VECTOR
+                                          : hivm::TCoreType::VECTOR));
+    });
+    RewritePatternSet patterns(context);
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
 
     // Transfer TD's distributed.core_ratio into hivm.core_ratio.

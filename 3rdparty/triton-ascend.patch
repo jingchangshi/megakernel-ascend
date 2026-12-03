@@ -1,104 +1,106 @@
 diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
-index 51347e1..a3a240e 100644
+index c75fff2..d6674f7 100644
 --- a/python/triton/compiler/compiler.py
 +++ b/python/triton/compiler/compiler.py
-@@ -224,7 +224,7 @@ class CompileTimer:
-         )
- 
- 
+@@ -248,7 +248,7 @@ def _notify_compilation_listener(listener, **kwargs):
+     listener(**kwargs)
+
+
 -def compile(src, target=None, options=None, _env_vars=None):
 +def compile(src, target=None, options=None, _env_vars=None, _prepared=None):
+     # Backends may return a guarded bundle with independently cached variants.
+     # The default path and public call signature remain unchanged.
+     if target is None:
+@@ -263,10 +263,10 @@ def compile(src, target=None, options=None, _env_vars=None):
+                 return _compile(src if frozen_src is None else frozen_src, target, variant, env)
+             return hook(src, options, compile_variant, env_vars=env)
+         return hook(src, options, lambda variant, frozen_src=None: _compile(src if frozen_src is None else frozen_src, target, variant, _env_vars))
+-    return _compile(src, target, options, _env_vars)
++    return _compile(src, target, options, _env_vars, _prepared)
+
+
+-def _compile(src, target=None, options=None, _env_vars=None):
++def _compile(src, target=None, options=None, _env_vars=None, _prepared=None):
      compilation_listener = knobs.compilation.listener
      if compilation_listener:
          timer = CompileTimer()
-@@ -242,8 +242,12 @@ def compile(src, target=None, options=None, _env_vars=None):
- 
-     extra_options = src.parse_options()
+@@ -286,7 +286,22 @@ def _compile(src, target=None, options=None, _env_vars=None):
      options = backend.parse_options(dict(options or dict(), **extra_options))
--    # create cache manager
+     # create cache manager
      env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
 +    if target.backend == "npu" and getattr(options, "emit", None) == "obj":
 +        if ir_source:
 +            raise ValueError("Ascend device libraries can only be exported from Python source")
 +        return backend.compile_device_library(src, options, env_vars)
-+    # create cache manager
      key = get_cache_key(src, backend, options, env_vars=env_vars)
-     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
-     fn_cache_manager = get_cache_manager(hash)
-@@ -263,6 +267,20 @@ def compile(src, target=None, options=None, _env_vars=None):
-     metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
-     metadata_path = metadata_group.get(metadata_filename)
-     always_compile = knobs.compilation.always_compile
 +    prepare = getattr(backend, "prepare_device_libraries", None)
-+    if not ir_source and prepare is not None and (metadata_path is None or always_compile or _prepared is not None):
++    # Resolve mutable libraries before entering the backend cache scope so both
++    # cache reads and transactional writes use the same content-addressed key.
++    if not ir_source and prepare is not None:
 +        if _prepared is None:
 +            try:
 +                _prepared = prepare(src, options)
 +            except Exception as e:
 +                filter_traceback(e)
 +                raise
-+        _, _, library_key = _prepared
-+        if library_key:
-+            hash = hashlib.sha256((key + library_key).encode()).hexdigest()
-+            fn_cache_manager = get_cache_manager(hash)
-+            metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
-+            metadata_path = metadata_group.get(metadata_filename)
-     if not always_compile and metadata_path is not None:
-         # cache hit!
-         res = CompiledKernel(src, metadata_group, hash)
-@@ -294,18 +312,22 @@ def compile(src, target=None, options=None, _env_vars=None):
- 
-     # For IRSource, we have already grabbed the context + called both
-     # ir.load_dialects and backend.load_dialects.
--    if not isinstance(src, IRSource):
--        context = ir.context()
--        ir.load_dialects(context)
--        backend.load_dialects(context)
-+    if _prepared is not None:
-+        module, metadata["device_library_dependencies"], _ = _prepared
-+        context = module.context
-+    else:
-+        if not isinstance(src, IRSource):
-+            context = ir.context()
-+            ir.load_dialects(context)
-+            backend.load_dialects(context)
- 
--    codegen_fns = backend.get_codegen_implementation(options)
--    module_map = backend.get_module_map()
--    try:
--        module = src.make_ir(target, options, codegen_fns, module_map, context)
--    except Exception as e:
--        filter_traceback(e)
--        raise
-+        codegen_fns = backend.get_codegen_implementation(options)
-+        module_map = backend.get_module_map()
-+        try:
-+            module = src.make_ir(target, options, codegen_fns, module_map, context)
-+        except Exception as e:
-+            filter_traceback(e)
-+            raise
- 
-     if ir_source:
-         ir_filename = f"{file_name}.{src.ext}"
++        key += _prepared[2]
+     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+     # For dumping/overriding only hash the source as we want it to be independent of triton
+     # core changes to make it easier to track kernels by hash.
+@@ -345,18 +358,22 @@ def _compile(src, target=None, options=None, _env_vars=None):
+
+         # For IRSource, we have already grabbed the context + called both
+         # ir.load_dialects and backend.load_dialects.
+-        if not isinstance(src, IRSource):
+-            context = ir.context()
+-            ir.load_dialects(context)
+-            backend.load_dialects(context)
+-
+-        codegen_fns = backend.get_codegen_implementation(options)
+-        module_map = backend.get_module_map()
+-        try:
+-            module = src.make_ir(target, options, codegen_fns, module_map, context)
+-        except Exception as e:
+-            filter_traceback(e)
+-            raise
++        if _prepared is not None:
++            module, metadata["device_library_dependencies"], _ = _prepared
++            context = module.context
++        else:
++            if not isinstance(src, IRSource):
++                context = ir.context()
++                ir.load_dialects(context)
++                backend.load_dialects(context)
++
++            codegen_fns = backend.get_codegen_implementation(options)
++            module_map = backend.get_module_map()
++            try:
++                module = src.make_ir(target, options, codegen_fns, module_map, context)
++            except Exception as e:
++                filter_traceback(e)
++                raise
+
+         if ir_source:
+             ir_filename = f"{file_name}.{src.ext}"
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 43742c3..3c71276 100644
+index 9961a4e..14c25af 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
-@@ -728,8 +728,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
-         key = compute_cache_key(kernel_key_cache, specialization, options)
-         kernel = kernel_cache.get(key, None)
- 
+@@ -747,8 +747,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
+                 key = compute_cache_key(kernel_key_cache, specialization, options)
+             kernel = kernel_cache.get(key, None)
+
 -        # Kernel is not cached; we have to compile.
 -        if kernel is None:
 +        validate = getattr(backend, "libraries_current", None)
 +        if kernel is None or (validate is not None and not validate(kernel)):
-             options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization,
+             options, signature, constexprs, attrs = owner._pack_args(backend, kwargs, bound_args, specialization,
                                                                      options)
- 
-@@ -852,8 +852,15 @@ class JITFunction(JITCallable, KernelInterface[T]):
+
+@@ -881,8 +881,15 @@ class JITFunction(JITCallable, KernelInterface[T]):
              env_vars = get_cache_invalidating_env_vars()
              cache_key = get_cache_key(src, backend, options, env_vars)
- 
+
 +            prepared = None
 +            prepare = getattr(backend, "prepare_device_libraries", None)
 +            if prepare is not None:
@@ -109,28 +111,28 @@ index 43742c3..3c71276 100644
              def async_compile():
 -                return self.compile(src, target=target, options=options.__dict__, _env_vars=env_vars)
 +                return self.compile(src, target=target, options=options.__dict__, _env_vars=env_vars, _prepared=prepared)
- 
+
              def finalize_compile(kernel):
                  kernel_cache[key] = kernel
 diff --git a/python/triton/tools/compile.py b/python/triton/tools/compile.py
-index 73085d3..57f38ea 100644
+index a9e2efc..122c99e 100644
 --- a/python/triton/tools/compile.py
 +++ b/python/triton/tools/compile.py
 @@ -9,6 +9,7 @@ from typing import List
- 
+
  import triton
  import triton.backends
 +from triton.compiler import ASTSource
- 
- 
+
+
  @dataclass
 @@ -25,6 +26,7 @@ class CompileArgs:
      num_stages: int = 3
      out_name: str | None = None
      out_path: Path | None = None
 +    emit: str | None = None
- 
- 
+
+
  desc = """
 @@ -69,9 +71,11 @@ def main():
      parser.add_argument("--num-stages", "-ns", type=int, default=3,
@@ -157,7 +159,7 @@ index 73085d3..57f38ea 100644
 +    grid = args.grid.split(",") if args.grid else None
 +    if grid is not None and len(grid) != 3:
 +        raise ValueError("--grid must have three comma-separated dimensions")
- 
+
      # validate and parse signature
      signature = list(map(lambda s: s.strip(" "), args.signature.split(",")))
 @@ -132,12 +139,20 @@ def compile_kernel(args: CompileArgs):
@@ -183,12 +185,12 @@ index 73085d3..57f38ea 100644
 +    backend = triton.compiler.make_backend(target)
      options = backend.parse_options(kwargs)
      ccinfo = triton.compile(src, target=target, options=options.__dict__)
- 
+
 diff --git a/third_party/ascend/ascend_ir.cc b/third_party/ascend/ascend_ir.cc
-index 6717686..e13ed59 100644
+index ffa6ae6..b73efef 100644
 --- a/third_party/ascend/ascend_ir.cc
 +++ b/third_party/ascend/ascend_ir.cc
-@@ -1558,6 +1558,21 @@ void init_ascend_ir(py::module &&m) {
+@@ -1597,6 +1597,21 @@ void init_ascend_ir(py::module &&m) {
                   .create<hivm::CopyOp>(mlir::TypeRange{dst.getType()}, src, dst)
                   .getResult(0);
             })
@@ -217,7 +219,7 @@ index eea5c25..c26a6cf 100644
 @@ -549,6 +549,39 @@ class AscendInterpreterBuilder(InterpreterBuilder):
          vec_id = np.int64(self.sub_vec_id)
          return TensorHandle(np.array([vec_id], dtype=np.int64), tl.int64)
- 
+
 +    def create_physical_core_id(self):
 +        """
 +        Returns the physical core ID.
@@ -255,18 +257,18 @@ index eea5c25..c26a6cf 100644
          """
          Set synchronization event between compute and vector units.
 diff --git a/third_party/ascend/backend/compiler.py b/third_party/ascend/backend/compiler.py
-index cf447ca..4dcec3b 100644
+index e2bf769..40b046a 100644
 --- a/third_party/ascend/backend/compiler.py
 +++ b/third_party/ascend/backend/compiler.py
-@@ -33,6 +33,7 @@ from dataclasses import InitVar, dataclass, field
+@@ -35,6 +35,7 @@ from dataclasses import InitVar, dataclass, field
  from pathlib import Path
  from types import ModuleType
  from typing import Any, Dict, Optional, Tuple, Union
 +from . import device_object
  from .debug_line_rewriter import rewrite_debug_line
- 
- from triton._C.libtriton import ir, passes, ascend, buffer_ir
-@@ -297,6 +298,14 @@ def _graph_optimize_kwargs(opt):
+
+ from triton import knobs
+@@ -401,6 +402,14 @@ def make_tla_ttir(mod, metadata, opt):
  def make_ttir(mod, metadata, opt):
      if "hash" not in metadata:
          metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
@@ -281,22 +283,22 @@ index cf447ca..4dcec3b 100644
      # the same optimize pass for triton-ir as all other backends
      pm = ir.pass_manager(mod.context)
      pm.enable_debug()
-@@ -593,6 +602,8 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
+@@ -808,6 +817,8 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
      # init the ub bits of triton kernel for inductor autotune using
      metadata["required_ub_bits"] = 0
- 
+
 +    # Each native custom call identifies the cached .o to pass to the device linker.
 +    metadata["device_objects"] = re.findall(r'\bdevice_object\s*=\s*"([a-f0-9]{64})"', linalg)
      # Parse all bitcode paths
      bitcodes = re.findall(BITCODES_REGEX, linalg)
      metadata["bitcodes"] = [val for group in bitcodes for val in group if val]
-@@ -694,10 +705,37 @@ def try_compile_with_config(linalg: str, ub_config: Dict[str, Any], metadata: di
+@@ -988,10 +999,37 @@ def try_compile_with_config(linalg: str, ub_config: Dict[str, Any], metadata: di
          return (False, str(e))
- 
- 
+
+
 -def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 +def _split_bitcode_options(options):
-+    """Extract module paths and preserve the spelling of unrelated BiSheng options."""
++    """Extract module paths without rewriting unrelated BiSheng options."""
 +    flag = "-cce-link-aicore-ll-module"
 +    if not options or flag not in options:
 +        return options, ()
@@ -324,35 +326,14 @@ index cf447ca..4dcec3b 100644
      linalg, metadata = _parse_linalg_metadata(linalg, metadata)
      _finalize_program_launch_policy(metadata, opt)
 -    with tempfile.TemporaryDirectory() as tmpdir:
-+    # NPUIR treats commas in auxiliary bitcode arguments as list separators.
++    objects = (*metadata.get("device_objects", ()), *metadata.get("extern_device_objects", ()))
 +    temp_parent = "/tmp" if "," in tempfile.gettempdir() else None
 +    with tempfile.TemporaryDirectory(dir=temp_parent) as tmpdir:
-         tmp_file_name = "kernel.mlir"
+         tmp_file_name = "kernel.ttadapter.mlir"
          ttadapter_path = os.path.join(tmpdir, tmp_file_name)
          Path(ttadapter_path).write_text(linalg)
-@@ -742,24 +780,26 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
-         _compile_option_list += [
-             f"--enable-auto-bind-sub-block={get_auto_bind_sub_block_option(metadata)}",
-         ]
--        npu_utils = NPUUtils()
--        if npu_utils.has_device_limit():
--            _compile_option_list += [
--                f"--custom-aic-number={npu_utils.get_aicore_num()}",
--            ]
--            _compile_option_list += [
--                f"--custom-aiv-number={npu_utils.get_aivector_core_num()}",
--            ]
-+        # Linked bitcode may itself call helpers supplied as relocatable objects.
-+        objects = (*metadata.get("device_objects", ()), *metadata.get("extern_device_objects", ()))
-+        # To support offline query even when an NPU is not here.
-+        if os.getenv("NPU_DEVICE_LIMIT"):
-+            npu_utils = NPUUtils()
-+            if npu_utils.has_device_limit():
-+                _compile_option_list += [
-+                    f"--custom-aic-number={npu_utils.get_aicore_num()}",
-+                    f"--custom-aiv-number={npu_utils.get_aivector_core_num()}",
-+                ]
- 
+@@ -1059,13 +1097,13 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
+
          if force_disable_ffts(opt.target_arch):
              _compile_option_list += ["--disable-ffts"]
 -        if _is_ascend_sanitizer_enabled():
@@ -365,9 +346,9 @@ index cf447ca..4dcec3b 100644
 -        if _enable_print_ub_bits():
 +        if opt.print_ub_bits:
              _compile_option_list += ["--enable-print-memory-allocated-size"]
- 
+
          enable_hivm_auto_cv_balance = metadata["enable_hivm_auto_cv_balance"]
-@@ -839,11 +879,18 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
+@@ -1147,11 +1185,18 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
              _compile_option_list += \
                  [f"--disable-auto-inject-block-sync={disable_auto_inject_block_sync}"]
 
@@ -391,7 +372,7 @@ index cf447ca..4dcec3b 100644
 
          if metadata["auto_blockify_enabled"]:
              _compile_option_list += ["--enable-auto-blockify-loop"]
-@@ -858,8 +905,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
+@@ -1174,8 +1219,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                  _compile_option_list += ["--enable-hivm-batch-matmul"]
              if metadata.get("enable_vf_stack_limit"):
                  _compile_option_list += ["--enable-vf-stack-limit"]
@@ -399,32 +380,33 @@ index cf447ca..4dcec3b 100644
 -        if bisheng_options is not None:
 +        if bisheng_options:
              _compile_option_list += [f"--append-bisheng-options={bisheng_options}"]
-         _compile_option_list += ["--mlir-print-ir-after-failure"]
-         _compile_option_list += ["--mlir-print-stacktrace-on-diagnostic"]
-@@ -878,6 +924,19 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
+         if opt.debug:
+             _compile_option_list += ["--mlir-print-ir-after-failure"]
+@@ -1195,9 +1239,17 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
          if plan_memory_strategy is not None:
              _compile_option_list += [f"--plan-memory-strategy={plan_memory_strategy}"]
- 
+
+-        if opt.debug:
+-            save_temps = _get_save_temps_dir(metadata["hash"])
+-            _compile_option_list += [f"--save-temps={save_temps}"]
 +        save_temps = metadata.get("save_temps")
-+        # TA labels Cube operations as MIX. Use the core selected by NPUIR.
 +        need_core_type = relocatable and metadata["mix_mode"] == "mix"
-+        if need_core_type and save_temps is None:
-+            save_temps = tmpdir
++        if save_temps is None and (opt.debug or need_core_type):
++            save_temps = _get_save_temps_dir(metadata["hash"]) if opt.debug else tmpdir
 +        if save_temps is not None:
 +            save_dir = Path(save_temps).resolve()
 +            save_dir.mkdir(parents=True, exist_ok=True)
 +            _compile_option_list += [f"--save-temps={save_dir}"]
-+
 +        if relocatable or objects:
 +            _compile_option_list.append("--enable-bin-relocation=false")
 +            bin_path = os.path.join(tmpdir, "kernel.o")
-         cmd_list = ([npu_compiler_path, ttadapter_path] + _compile_option_list + ["-o", bin_file])
- 
-         if opt.debug or os.getenv("TRITON_PRINT_AUTOTUNING", None) == "1":
-@@ -895,6 +954,21 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
-         if opt.debug:
-             _save_npuir_debug_output(ret.stdout, ret.stderr, tmpdir, metadata["hash"])
- 
+
+         masked_options = _masked_batch_compile_options(metadata)
+         if isinstance(masked_options, BatchDecline):
+@@ -1217,6 +1269,21 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
+         if proton_metadata_path is not None:
+             metadata["proton_metadata"] = json.loads(proton_metadata_path.read_text(encoding="utf-8"))
+
 +        if need_core_type:
 +            module = (save_dir / "module.hivm.opt.mlir").read_text()
 +            core = re.search(r"hivm\.module_core_type\s*=\s*#hivm\.module_core_type<(AIC|AIV|MIX)>", module)
@@ -443,23 +425,23 @@ index cf447ca..4dcec3b 100644
          stdout_str = ret.stdout.decode('utf-8') if ret.stdout else ''
          match = re.search(r'UB\s+size\s*=\s*(\d+)\s*bits', stdout_str)
          if match:
-@@ -976,12 +1050,12 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
-             f"--enable-auto-bind-sub-block={get_auto_bind_sub_block_option(metadata)}",
-         ]
- 
+@@ -1300,12 +1367,12 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
+
+         _compile_option_list += [f"--enable-optimized-metaop={is_cann_version_at_least(9, 2, 0)}"]
+
 -        if _is_ascend_sanitizer_enabled():
 +        if opt.enable_sanitizer:
              _compile_option_list += ["--enable-sanitizer=true"]
          if not _is_debug_line_info_disabled():
              _compile_option_list += ["--enable-debug-info=true"]
- 
+
 -        if _enable_print_ub_bits():
 +        if opt.print_ub_bits:
              _compile_option_list += ["--enable-print-memory-allocated-size"]
- 
+
          if _enable_dump_memory_info():
-@@ -1167,8 +1241,17 @@ def _normalize_compile_mode(compile_mode, arch: str) -> str:
- 
+@@ -1510,8 +1577,17 @@ def _normalize_compile_mode(compile_mode, arch: str) -> str:
+
  @dataclass(frozen=True)
  class NPUOptions:
 +    emit: Optional[str] = None
@@ -476,52 +458,47 @@ index cf447ca..4dcec3b 100644
      # Backend-only construction input.  AscendBackend.parse_options injects
      # GPUTarget.arch and never forwards a user-supplied compile option.
      arch: InitVar[str] = ""
-@@ -1203,7 +1286,7 @@ class NPUOptions:
-     allowed_dot_input_precisions: Tuple[str] = ("ieee", "hf32")
-     max_num_imprecise_acc_default: int = 0
-     extern_libs: dict = None
--    bisheng_options: str = "-cce-link-aicore-ll-module " + get_libdevice()
-+    bisheng_options: str = shlex.join(["-cce-link-aicore-ll-module", get_libdevice()])
-     multibuffer: bool = True
-     vf_fusion_mode: str = None
-     enable_ubuf_saving: bool = None
-@@ -1314,8 +1397,14 @@ class NPUOptions:
-     use_bytecode: bool = field(default=True, init=False)
- 
+@@ -1682,6 +1758,12 @@ class NPUOptions:
+     use_bytecode: bool = field(default=False, init=False)
+
      def __post_init__(self, arch, rule_mask):
 +        if self.emit is not None:
 +            if self.emit != "obj":
 +                raise ValueError(f"Unsupported Ascend output kind: {self.emit}")
 +            object.__setattr__(self, "export_device", True)
-         from triton.backends.ascend import _apply_ascend_patch
- 
 +        if self.export_device:
 +            object.__setattr__(self, "device_function", True)
-         _apply_ascend_patch()
-         object.__setattr__(self, "target_arch", arch)
+         BatchRequest(1 if self.block_batching_factor == "auto" else self.block_batching_factor,
+                      self.block_batching_axis)
+         if self.block_batching_grid is not None:
+@@ -1707,7 +1789,7 @@ class NPUOptions:
+             object.__setattr__(
+                 self,
+                 "bisheng_options",
+-                "-cce-link-aicore-ll-module " + get_libdevice(arch),
++                shlex.join(["-cce-link-aicore-ll-module", get_libdevice(arch)]),
+             )
          # Plain init=False defaults live on the class. Materialize them in
-@@ -1358,7 +1447,12 @@ class NPUOptions:
-             object.__setattr__(self, "shared_mem_dynamic_size", 221184)
- 
+         # the instance because both Inductor and JIT inspect options.__dict__.
+@@ -1771,7 +1853,10 @@ class NPUOptions:
+             object.__setattr__(self, "block_compile_context", (arch, cores, limit, stack))
+
      def hash(self):
 -        key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
-+        # The output location does not affect the generated object.
 +        key = "_".join(f"{name}-{val}" for name, val in self.__dict__.items()
 +                       if name != "output_file" or self.emit != "obj")
-+        # A5 adds --custom-aic-number/--custom-aiv-number
 +        if self.compile_on_910_95:
 +            key += f"_NPU_DEVICE_LIMIT-{os.getenv('NPU_DEVICE_LIMIT', '')}"
          key = "_".join([key, get_cann_version_file_hash()])
          return hashlib.sha256(key.encode("utf-8")).hexdigest()
- 
-@@ -1495,6 +1589,29 @@ def get_simt_stack_limit(user_stack_limit=None):
- 
+
+@@ -1918,6 +2003,26 @@ def get_simt_stack_limit():
+
+
  class AscendBackend(BaseBackend):
- 
 +    libraries_current = staticmethod(device_object.libraries_current)
 +
 +    def prepare_device_libraries(self, src, options):
-+        # A custom op can select its library in __init__ or register it while tracing.
 +        dependencies = set()
 +        context = ir.context()
 +        ir.load_dialects(context)
@@ -532,18 +509,16 @@ index cf447ca..4dcec3b 100644
 +        dependencies = sorted(dependencies)
 +        digest = ""
 +        if dependencies:
-+            # The same linked bytes can come from different mutable declarations.
-+            key = repr(dependencies) + module.str_nodebug()
-+            digest = hashlib.sha256(key.encode()).hexdigest()
++            digest = hashlib.sha256((repr(dependencies) + module.str_nodebug()).encode()).hexdigest()
 +        return module, dependencies, digest
 +
 +    def compile_device_library(self, src, options, env_vars):
 +        from .device_export import compile_device_library
 +        return compile_device_library(self, src, options, env_vars)
 +
-     @staticmethod
-     def supports_target(target: GPUTarget):
-         return target.backend == "npu"
+     # Set by proton's InstrumentationHook; mirrors CUDABackend.instrumentation.
+     instrumentation = None
+
 diff --git a/third_party/ascend/backend/device_export.py b/third_party/ascend/backend/device_export.py
 new file mode 100644
 index 0000000..5fa4dee
@@ -566,12 +541,12 @@ index 0000000..5fa4dee
 +from triton.runtime.cache import get_cache_key, get_cache_manager
 +
 +from . import device_object
-+from .utils import _get_bishengir_opt_path, _get_npucompiler_path, _get_triton_mlir_opt_path
++from .utils import _get_triton_adapter_opt_path, _get_npucompiler_path, _get_triton_opt_path
 +
 +
 +def _toolchain_key(module):
 +    driver = Path(_get_npucompiler_path()[0]).resolve()
-+    files = [_get_triton_mlir_opt_path(), _get_bishengir_opt_path()[0], driver,
++    files = [_get_triton_opt_path(), _get_triton_adapter_opt_path(), driver,
 +             *device_object.native_tools()]
 +    # NPUIR selects the core and template optimization level during lowering.
 +    files.extend(sorted((driver.parent.parent / "lib").glob("meta_op.*.c310.*.bc")))
@@ -979,7 +954,7 @@ index 488e913..288956e 100644
 +++ b/third_party/ascend/include/Dialect/TritonAscend/IR/CMakeLists.txt
 @@ -10,6 +10,8 @@ add_mlir_doc(TritonAscendOps TritonAscendOps dialects/ -gen-op-doc)
  add_public_tablegen_target(TritonAscendTableGen)
- 
+
  set(LLVM_TARGET_DEFINITIONS TritonAscendAttrDefs.td)
 +mlir_tablegen(TritonAscendOpsEnums.h.inc -gen-enum-decls)
 +mlir_tablegen(TritonAscendOpsEnums.cpp.inc -gen-enum-defs)
@@ -993,7 +968,7 @@ index 7ce5eef..e1ccb8b 100644
 @@ -20,6 +20,27 @@ class TritonAscend_Attr<string name, string attrMnemonic, list<Trait> traits = [
    let cppNamespace = "::mlir::triton::ascend";
  }
- 
+
 +// DCCI enums mirror hivm::DCCIOp (HIVMAttrs.td) and CANN's CacheLine/DcciDst:
 +// ccec's dcci intrinsic encodes these as instruction immediates, so they must
 +// be compile-time constants.
@@ -1005,7 +980,7 @@ index 7ce5eef..e1ccb8b 100644
 +    ]> {
 +    let cppNamespace = "::mlir::triton::ascend";
 +}
- 
+
 +def TA_DataCacheKindAttr : I32EnumAttr<
 +    "DataCacheKind", "TA data cache kind",
 +    [
@@ -1016,7 +991,7 @@ index 7ce5eef..e1ccb8b 100644
 +    ]> {
 +    let cppNamespace = "::mlir::triton::ascend";
 +}
- 
+
  #endif // TRITON_ASCEND_ATTRDEFS
 diff --git a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h
 index 5864110..95c2d80 100644
@@ -1024,20 +999,20 @@ index 5864110..95c2d80 100644
 +++ b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h
 @@ -22,6 +22,7 @@
  #include "triton/Dialect/Triton/IR/Dialect.h"
- 
+
  #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h.inc"
 +#include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsEnums.h.inc"
- 
+
  #define GET_ATTRDEF_CLASSES
  #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsAttrDefs.h.inc"
 diff --git a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td
-index 63ccd7b..f636cd7 100644
+index ee09f8f..43bb9e2 100644
 --- a/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td
 +++ b/third_party/ascend/include/Dialect/TritonAscend/IR/TritonAscendOps.td
-@@ -653,4 +653,11 @@ def Conv2dOp : TT_Ascend_Op<"conv2d", [
+@@ -679,4 +679,11 @@ def Conv2dOp : TT_Ascend_Op<"conv2d", [
      let hasVerifier = 1;
  }
- 
+
 +def DcciOp : TT_Ascend_Op<"dcci"> {
 +  let summary = "Data cache clean/invalidate.";
 +  let arguments = (ins TT_Ptr:$ptr, TA_DCCIModeAttr:$mode, TA_DataCacheKindAttr:$data_cache_kind);
@@ -1046,14 +1021,14 @@ index 63ccd7b..f636cd7 100644
 +}
 +
  #endif // TRITON_ASCEND_OPS
-diff --git a/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h b/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h
-index 9f0fbf3..7b5339b 100644
---- a/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h
-+++ b/third_party/ascend/include/TritonToLinalg/TritonOpConverter.h
-@@ -809,6 +809,14 @@ public:
+diff --git a/third_party/ascend/include/TritonToLinalg/TritonAscendOpConverter.h b/third_party/ascend/include/TritonToLinalg/TritonAscendOpConverter.h
+index 9e8580b..88d45bf 100644
+--- a/third_party/ascend/include/TritonToLinalg/TritonAscendOpConverter.h
++++ b/third_party/ascend/include/TritonToLinalg/TritonAscendOpConverter.h
+@@ -59,6 +59,14 @@ struct SortOpConverter : public OpConversionPattern<triton::ascend::SortOp> {
                    ConversionPatternRewriter &rewriter) const override;
  };
- 
+
 +class DCCIConverter : public OpConversionPattern<triton::ascend::DcciOp> {
 +public:
 +  using OpConversionPattern::OpConversionPattern;
@@ -1066,7 +1041,7 @@ index 9f0fbf3..7b5339b 100644
      : public OpConversionPattern<triton::ascend::IndexPutOp> {
  public:
 diff --git a/third_party/ascend/language/cann/extension/__init__.py b/third_party/ascend/language/cann/extension/__init__.py
-index bab5ec0..bdcd0a7 100644
+index b7439ed..6d7fef9 100644
 --- a/third_party/ascend/language/cann/extension/__init__.py
 +++ b/third_party/ascend/language/cann/extension/__init__.py
 @@ -36,6 +36,9 @@ from .core import (
@@ -1079,7 +1054,7 @@ index bab5ec0..bdcd0a7 100644
      sub_vec_num,
      sync_block_all,
      sync_block_set,
-@@ -101,6 +104,9 @@ __all__ = [
+@@ -104,6 +107,9 @@ __all__ = [
      "EVENT_ID",
      "IteratorType",
      "sub_vec_id",
@@ -1090,7 +1065,7 @@ index bab5ec0..bdcd0a7 100644
      "sync_block_all",
      "SYNC_IN_VF",
 diff --git a/third_party/ascend/language/cann/extension/builder.py b/third_party/ascend/language/cann/extension/builder.py
-index 0144098..7b44373 100644
+index 37c22db..3e1cebd 100644
 --- a/third_party/ascend/language/cann/extension/builder.py
 +++ b/third_party/ascend/language/cann/extension/builder.py
 @@ -70,6 +70,9 @@ def setup_unified_builder(main_builder, ascend_builder):
@@ -1104,45 +1079,21 @@ index 0144098..7b44373 100644
          'create_copy_tensor',
          'create_fixpipe',
 diff --git a/third_party/ascend/language/cann/extension/core.py b/third_party/ascend/language/cann/extension/core.py
-index 52dd865..168b04b 100644
+index e7d952f..093d350 100644
 --- a/third_party/ascend/language/cann/extension/core.py
 +++ b/third_party/ascend/language/cann/extension/core.py
-@@ -20,14 +20,14 @@
- # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+@@ -21,6 +21,7 @@
  # THE SOFTWARE.
- 
--__all__ = [
--    "ascend_address_space", "builtin", "CORE", "copy_from_ub_to_l1", "copy", "debug_barrier", "fixpipe",
--    "FixpipeDMAMode", "FixpipeDualDstMode", "FixpipePreQuantMode", "FixpipePreReluMode", "int64", "is_builtin", "MODE",
--    "PIPE", "SYNC_HINT", "EVENT_ID", "IteratorType", "sub_vec_id", "sub_vec_num", "sync_block_all", "sync_block_set",
--    "sync_block_wait", "SYNC_IN_VF", "conv1d", "dot", "conv2d"
--]
--
--import enum
-+__all__ = [
-+    "ascend_address_space", "builtin", "CORE", "copy_from_ub_to_l1", "copy", "debug_barrier", "fixpipe",
-+    "FixpipeDMAMode", "FixpipeDualDstMode", "FixpipePreQuantMode", "FixpipePreReluMode", "int64", "is_builtin", "MODE",
-+    "PIPE", "SYNC_HINT", "EVENT_ID", "IteratorType", "sub_vec_id", "physical_core_id", "set_cond", "dcci",
-+    "sub_vec_num", "sync_block_all", "sync_block_set", "sync_block_wait", "SYNC_IN_VF", "conv1d", "dot", "conv2d"
-+]
-+
-+import enum
- from typing import TypeVar, List, Union
- from functools import wraps
- 
-@@ -168,12 +168,36 @@ def sub_vec_id(_semantic=None) -> tl.tensor:
-     """
-     Get the Vector Core index on the AI Core.
-     """
--    return semantic.sub_vec_id(_semantic)
--
--
--@builtin
--def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic: None) -> None:
--    """
-+    return semantic.sub_vec_id(_semantic)
-+
-+
+
+ __all__ = [
++    "physical_core_id", "set_cond", "dcci",
+     "ascend_address_space",
+     "builtin",
+     "CORE",
+@@ -220,6 +221,30 @@ def sub_vec_id(_semantic=None) -> tl.tensor:
+     return semantic.sub_vec_id(_semantic)
+
+
 +@builtin
 +def physical_core_id(_semantic=None) -> tl.tensor:
 +    """
@@ -1167,20 +1118,17 @@ index 52dd865..168b04b 100644
 +    semantic.dcci(ptr, mode, data_cache_kind, _semantic)
 +
 +
-+@builtin
-+def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic: None) -> None:
-+    """
-     Copies data from the Unified Buffer (UB) to the L1 Buffer.
- 
-     :param src: The source data located in the Unified Buffer.
+ @builtin
+ def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic: None) -> None:
+     """
 diff --git a/third_party/ascend/language/cann/extension/custom_op.py b/third_party/ascend/language/cann/extension/custom_op.py
-index 87d8dbb..e94ca4d 100644
+index 8c8f6c6..c922b19 100644
 --- a/third_party/ascend/language/cann/extension/custom_op.py
 +++ b/third_party/ascend/language/cann/extension/custom_op.py
-@@ -268,17 +268,6 @@ def _add_optional_attr(op, name, builder, attrs):
+@@ -318,17 +318,6 @@ def _add_optional_attr(op, name, builder, attrs):
          attrs[name] = builder.get_string_attr(getattr(op, name))
- 
- 
+
+
 -def _add_bitcode_attr(op, builder, attrs):
 -    name = 'bitcode'
 -    if not hasattr(op, name):
@@ -1195,8 +1143,8 @@ index 87d8dbb..e94ca4d 100644
  def _add_optional_extra_buffer_attr(op, builder, attrs):
      name = 'extra_buffers'
      if not hasattr(op, name):
-@@ -338,10 +327,8 @@ def _make_attrs(op, builder, is_macro):
- 
+@@ -388,10 +377,8 @@ def _make_attrs(op, builder, is_macro):
+
      if not op.name.startswith('__builtin_'):
          assert hasattr(op, 'symbol'), f"Non builtin custom op, symbol is required."
 -        assert hasattr(op, 'bitcode'), f"Non builtin custom op, bitcode path is required."
@@ -1205,19 +1153,19 @@ index 87d8dbb..e94ca4d 100644
 -    _add_bitcode_attr(op, builder, attrs)
 +        if hasattr(op, 'object_file') == hasattr(op, 'bitcode'):
 +            raise ValueError("A non-builtin custom op requires exactly one of bitcode or object_file")
- 
+
      _add_optional_indexing_map_attr(op, builder, attrs)
      _add_optional_iterator_types_attr(op, builder, attrs)
-@@ -353,6 +340,8 @@ def _make_attrs(op, builder, is_macro):
+@@ -403,6 +390,8 @@ def _make_attrs(op, builder, is_macro):
      _add_optional_attr(op, 'compile', builder, attrs)
      # Extra attributes can be added here, such as op.extra_attr="attr_a=xx"
      _add_optional_attr(op, 'extra_attr', builder, attrs)
 +    if not getattr(op, 'auto_bind_sub_block', True):
 +        attrs['already_sub_block_bound'] = builder.get_unit_attr()
- 
+
      return attrs
- 
-@@ -405,12 +394,25 @@ def custom_semantic(name: str, *args, _semantic=None, **kwargs):
+
+@@ -463,6 +452,16 @@ def custom_semantic(name: str, *args, _semantic=None, **kwargs):
      builder = getattr(_semantic.builder, '_ascend_builder')
      # Setup attributes.
      attrs = _make_attrs(op, builder, is_macro)
@@ -1230,22 +1178,11 @@ index 87d8dbb..e94ca4d 100644
 +            if not _is_a5_target_arch(options.target_arch) or options.is_pure_simt:
 +                raise ValueError("Native device objects require the A5 Linalg pipeline")
 +        digest, path = cache_import(op, _semantic.builder.codegen_fns.get("record_device_library"))
-+        if native:
-+            attrs['device_object'] = builder.get_string_attr(digest)
-+        else:
-+            attrs['bitcode'] = builder.get_string_attr(path)
++        attrs['device_object' if native else 'bitcode'] = builder.get_string_attr(digest if native else path)
      arg_attrs = _make_arg_attrs(op, builder)
      # Build IR for the custom op.
-     if is_macro:
--        res = builder.create_custom_macro_op(name, attrs, inputs, outputs, arg_attrs)
-+        res = _semantic.builder.create_custom_macro_op(name, attrs, inputs, outputs, arg_attrs)
-     else:
--        res = builder.create_custom_op(name, attrs, inputs, outputs, arg_attrs)
-+        res = _semantic.builder.create_custom_op(name, attrs, inputs, outputs, arg_attrs)
-     # Results with same types as outputs.
-     res_types = [out.type for out in outs]
-     return _to_result(res, res_types)
-@@ -445,6 +447,8 @@ def register_custom_op(op):
+     # Create the op through the unified (main) builder so its insertion point
+@@ -517,6 +516,8 @@ def register_custom_op(op):
      signature = inspect.signature(op)
      setattr(op, 'signature', signature)
      # Register the custom op configuration.
@@ -1253,24 +1190,15 @@ index 87d8dbb..e94ca4d 100644
 +        raise ValueError("object_file requires a symbol and is exclusive with bitcode")
      _custom_op_registry[op.name] = op
      return op
- 
+
 diff --git a/third_party/ascend/language/cann/extension/semantic.py b/third_party/ascend/language/cann/extension/semantic.py
-index 041b660..3c0f538 100644
+index 43e0d5c..e9dc3c9 100644
 --- a/third_party/ascend/language/cann/extension/semantic.py
 +++ b/third_party/ascend/language/cann/extension/semantic.py
-@@ -95,12 +95,33 @@ def create_sync_block_wait(sender, receiver, event_id, sender_pipe: PIPE, receiv
- 
- 
- def sub_vec_id(_semantic=None) -> tl.tensor:
--    return tl.tensor(_semantic.builder._ascend_builder.create_get_sub_vec_id(), tl.int64)
--
--
--def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic=None):
--    if not _semantic.builder.is_910_95():
--        raise RuntimeError("this feature is only supported on Ascend910_95")
-+    return tl.tensor(_semantic.builder._ascend_builder.create_get_sub_vec_id(), tl.int64)
-+
-+
+@@ -99,6 +99,24 @@ def sub_vec_id(_semantic=None) -> tl.tensor:
+     return tl.tensor(_semantic.builder._ascend_builder.create_get_sub_vec_id(), tl.int64)
+
+
 +def physical_core_id(_semantic=None):
 +    return tl.tensor(_semantic.builder._ascend_builder.create_physical_core_id(), tl.int64)
 +
@@ -1281,23 +1209,17 @@ index 041b660..3c0f538 100644
 +
 +
 +def dcci(ptr, mode, data_cache_kind, _semantic=None):
-+    assert not ptr.type.is_block() and ptr.type.is_ptr(), \
-+        "only support scalar pointer"
++    assert not ptr.type.is_block() and ptr.type.is_ptr(), "only support scalar pointer"
 +    mode = mode.value if isinstance(mode, tl.constexpr) else mode
-+    data_cache_kind = (data_cache_kind.value
-+                       if isinstance(data_cache_kind, tl.constexpr)
-+                       else data_cache_kind)
++    data_cache_kind = data_cache_kind.value if isinstance(data_cache_kind, tl.constexpr) else data_cache_kind
 +    assert isinstance(mode, int) and isinstance(data_cache_kind, int), \
 +        "dcci mode/data_cache_kind must be compile-time int constants"
 +    _semantic.builder._ascend_builder.create_dcci(ptr.handle, mode, data_cache_kind)
 +
 +
-+def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic=None):
-+    if not _semantic.builder.is_910_95():
-+        raise RuntimeError("this feature is only supported on Ascend910_95")
-     if isinstance(src, tl.tensor) or isinstance(dst, tl.tensor):
-         raise TypeError("tensor not support yet")
-     if src.shape != dst.shape:
+ def copy_from_ub_to_l1(src: Union[tl.tensor, bl.buffer], dst: Union[tl.tensor, bl.buffer], _semantic=None):
+     if not is_register_based_arch(_semantic.builder.options.arch):
+         raise RuntimeError("this feature is only supported on Ascend910_95 and Ascend960")
 diff --git a/third_party/ascend/lib/Dialect/TritonAscend/IR/TritonAscendDialect.cpp b/third_party/ascend/lib/Dialect/TritonAscend/IR/TritonAscendDialect.cpp
 index 952f94d..e124bc9 100644
 --- a/third_party/ascend/lib/Dialect/TritonAscend/IR/TritonAscendDialect.cpp
@@ -1305,18 +1227,18 @@ index 952f94d..e124bc9 100644
 @@ -37,6 +37,8 @@ void TritonAscendDialect::initialize() {
    addInterfaces<TritonAscendInlinerInterface>();
  }
- 
+
 +#include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsEnums.cpp.inc"
 +
  #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.cpp.inc"
  #define GET_ATTRDEF_CLASSES
  #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendOpsAttrDefs.cpp.inc"
 diff --git a/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp b/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp
-index 8367307..9ff0020 100644
+index 1c64918..9317cd8 100644
 --- a/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp
 +++ b/third_party/ascend/lib/TritonToLinalg/LoadStoreConverter.cpp
-@@ -1541,6 +1541,21 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
- 
+@@ -1629,6 +1629,21 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
+
    // 2. Simple load with no mask
    if (!mask) {
 +    // Transform scalar store with constant offset into a simple memref.store
@@ -1337,30 +1259,23 @@ index 8367307..9ff0020 100644
      auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
          loc, val, ptr);
      storeOp.setWritable(true);
-diff --git a/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp b/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp
-index 2ef5b14..6467c92 100644
---- a/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp
-+++ b/third_party/ascend/lib/TritonToLinalg/TritonOpConverter.cpp
-@@ -3500,6 +3500,25 @@ PtrToIntConverter::matchAndRewrite(triton::PtrToIntOp op, OpAdaptor adaptor,
+diff --git a/third_party/ascend/lib/TritonToLinalg/TritonAscendOpConverter.cpp b/third_party/ascend/lib/TritonToLinalg/TritonAscendOpConverter.cpp
+index ad74d4b..f7eb2cf 100644
+--- a/third_party/ascend/lib/TritonToLinalg/TritonAscendOpConverter.cpp
++++ b/third_party/ascend/lib/TritonToLinalg/TritonAscendOpConverter.cpp
+@@ -384,6 +384,18 @@ SortOpConverter::matchAndRewrite(triton::ascend::SortOp op, OpAdaptor adaptor,
    return success();
  }
- 
+
 +LogicalResult
 +DCCIConverter::matchAndRewrite(triton::ascend::DcciOp op, OpAdaptor adaptor,
-+                                   ConversionPatternRewriter &rewriter) const {
++                               ConversionPatternRewriter &rewriter) const {
 +  Value ptr = adaptor.getPtr();
-+  auto dcciMode = op.getMode();
-+  auto cacheKind = op.getDataCacheKind();
-+
-+  if (!mlir::isa<MemRefType>(ptr.getType())) {
-+    printf("DCCI input not memref");
++  if (!mlir::isa<MemRefType>(ptr.getType()))
 +    return rewriter.notifyMatchFailure(op, "input is not a memref type");
-+  }
-+
 +  rewriter.replaceOpWithNewOp<hivm::DCCIOp>(
-+      op, hivm::symbolizeDCCIMode(static_cast<uint32_t>(dcciMode)).value(),
-+      hivm::symbolizeDataCacheKind(static_cast<uint32_t>(cacheKind)).value(),
-+      ptr);
++      op, hivm::symbolizeDCCIMode(static_cast<uint32_t>(op.getMode())).value(),
++      hivm::symbolizeDataCacheKind(static_cast<uint32_t>(op.getDataCacheKind())).value(), ptr);
 +  return success();
 +}
 +
@@ -1368,65 +1283,61 @@ index 2ef5b14..6467c92 100644
  IndexPutConverter::matchAndRewrite(triton::ascend::IndexPutOp op,
                                     OpAdaptor adaptor,
 diff --git a/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp b/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
-index ea1dc7c..19dd75b 100644
+index 6827e01..9cad97b 100644
 --- a/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
 +++ b/third_party/ascend/lib/TritonToLinalg/TritonToLinalgPass.cpp
-@@ -57,6 +57,7 @@
- #include "triton/Dialect/Triton/IR/Dialect.h"
- 
+@@ -61,6 +61,7 @@
+ #include "triton/Tools/Sys/GetEnv.hpp"
+
  #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 +#include "bishengir/Dialect/HACC/IR/HACC.h"
  #include "bishengir/Dialect/HIVM/IR/HIVM.h"
  #include "bishengir/Dialect/Scope/IR/Scope.h"
- 
-@@ -932,6 +933,15 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
-   auto funcFunc = builder.create<func::FuncOp>(func.getLoc(), name, castType);
-   funcFunc.setAllArgAttrs(argAttrs);
-   funcFunc.setAllResultAttrs(resAttrs);
-+
+
+@@ -1013,6 +1014,13 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
+   // Preserve the original visibility: private jit-function callees must stay
+   // private.
+   funcFunc.setVisibility(func.getVisibility());
 +  if (func->hasAttr("device_function")) {
 +    funcFunc->setAttr(hacc::HACCFuncTypeAttr::name,
-+                      hacc::HACCFuncTypeAttr::get(builder.getContext(),
-+                                                  hacc::HACCFuncType::DEVICE));
++                     hacc::HACCFuncTypeAttr::get(builder.getContext(),
++                                               hacc::HACCFuncType::DEVICE));
 +    if (auto exportAttr = func->getAttr("export_device"))
 +      funcFunc->setAttr("export_device", exportAttr);
 +  }
-+
+   funcFunc.setAllArgAttrs(argAttrs);
+   funcFunc.setAllResultAttrs(resAttrs);
    auto kernelAttr = func->getAttr(globalKernelAttr);
-   if (kernelAttr) {
-     funcFunc->setAttr(globalKernelAttr, kernelAttr);
-@@ -958,6 +968,10 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
+@@ -1041,6 +1049,10 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
    if (autoBlockifyAttr)
      funcFunc->setAttr("auto_blockify_size", autoBlockifyAttr);
- 
+
 +  auto coreRatioAttr = func->getAttr("hivm.core_ratio");
 +  if (coreRatioAttr)
 +    funcFunc->setAttr("hivm.core_ratio", coreRatioAttr);
 +
    auto &funcFuncBody = funcFunc.getBody();
    auto &funcBody = func.getBody();
- 
-@@ -1006,6 +1020,11 @@ void TritonToLinalgPass::addDynamicLegal(
-     return tritonTypeConverter.isSignatureLegal(op.getFunctionType());
+
+@@ -1098,6 +1110,9 @@ void TritonToLinalgPass::addDynamicLegal(
+     return true;
    });
- 
-+  // For DCCIOp tt.ptr should be converted to memref.
+
 +  target.addDynamicallyLegalOp<hivm::DCCIOp>([&](hivm::DCCIOp op) {
 +    return tritonTypeConverter.isLegal(op);
 +  });
-+
    target.addDynamicallyLegalOp<arith::ConstantOp>([](arith::ConstantOp op) {
      auto res = op.getResult();
      if (!isa<RankedTensorType>(res.getType())) {
-@@ -1371,6 +1390,7 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
+@@ -1825,6 +1840,7 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
    patterns.add<TTOpConverters::IntToPtrConverter>(typeConverter,
                                                    patterns.getContext());
- 
-+  patterns.add<TTOpConverters::DCCIConverter>(patterns.getContext());
-   patterns.add<TTOpConverters::IndirectLoadConverter>(patterns.getContext());
-   patterns.add<TTOpConverters::StrideLoadConverter>(patterns.getContext());
-   patterns.add<TTOpConverters::StrideStoreConverter>(patterns.getContext());
-@@ -1713,6 +1733,19 @@ LogicalResult TritonToLinalgPass::prepareMemoryConversion(ModuleOp moduleOp) {
+
++  patterns.add<TritonAscendOpConverters::DCCIConverter>(patterns.getContext());
+   patterns.add<TritonAscendOpConverters::IndirectLoadConverter>(
+       patterns.getContext(), pointerInfos);
+   patterns.add<TritonAscendOpConverters::StrideLoadConverter>(
+@@ -2186,6 +2202,19 @@ LogicalResult TritonToLinalgPass::prepareMemoryConversion(ModuleOp moduleOp) {
    // function signature conversion so both conversion stages observe the same
    // kernel ABI.
    for (auto func : getOperation().getOps<triton::FuncOp>()) {
@@ -1445,12 +1356,12 @@ index ea1dc7c..19dd75b 100644
 +    }
      addProgramInfo(func, globalKernel);
    }
- 
+
 diff --git a/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py b/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py
-index 5154fed..c4b45ff 100644
+index fd75fc9..6aaa1a4 100644
 --- a/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py
 +++ b/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py
-@@ -450,7 +450,8 @@ def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op
+@@ -567,7 +567,8 @@ def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op
      result = getattr(compiler, function_name)(
          "module {}",
          {},
@@ -1460,14 +1371,23 @@ index 5154fed..c4b45ff 100644
      )
      assert result == b"npubin"
      assert len(commands) == 1
-@@ -615,6 +616,7 @@ def _run_make_ttir_with_recorded_graph_options(compiler, monkeypatch, options):
+@@ -732,6 +733,7 @@ def _run_make_ttir_with_recorded_graph_options(compiler, monkeypatch, options):
  def test_make_ttir_passes_canonical_compile_mode_to_graph_optimize(compiler_module, monkeypatch):
      options = SimpleNamespace(
          enable_graph_optimize=True,
 +        device_function=False,
+         block_batching_factor=1,
          target_arch="Ascend910B1",
-         compile_mode="simt_only",
-         debug=False,
+         compile_on_910_95=False,
+@@ -758,7 +760,7 @@ def test_make_ttir_passes_canonical_compile_mode_to_graph_optimize(compiler_module, monkeypatch):
+
+ def test_make_ttir_disables_graph_pipeline(compiler_module, monkeypatch):
+-    options = SimpleNamespace(enable_graph_optimize=False, debug=False)
++    options = SimpleNamespace(enable_graph_optimize=False, debug=False, device_function=False)
+      events, graph_calls = _run_make_ttir_with_recorded_graph_options(compiler_module, monkeypatch, options)
+      assert "graph_optimize" not in events
+      assert graph_calls == []
+
 diff --git a/third_party/ascend/unittest/pytest_ut/test_device_export.py b/third_party/ascend/unittest/pytest_ut/test_device_export.py
 new file mode 100644
 index 0000000..65126dc
@@ -1523,8 +1443,8 @@ index 0000000..65126dc
 +    template.write_bytes(b"v1")
 +    imported = tmp_path / "custom.bc"
 +    imported.write_bytes(b"custom")
-+    monkeypatch.setattr(device_export, "_get_triton_mlir_opt_path", lambda: driver)
-+    monkeypatch.setattr(device_export, "_get_bishengir_opt_path", lambda: (driver, None))
++    monkeypatch.setattr(device_export, "_get_triton_opt_path", lambda: driver)
++    monkeypatch.setattr(device_export, "_get_triton_adapter_opt_path", lambda: driver)
 +    monkeypatch.setattr(device_export, "_get_npucompiler_path", lambda: (driver, None))
 +    monkeypatch.setattr(device_object, "native_tools", lambda: (driver, driver, driver))
 +    header = b"\x7fELF\x02\x01" + bytes(10) + b"\x01\x00\x29\x10"
@@ -1888,7 +1808,7 @@ index 80b387a..6242c5f 100644
 @@ -1,4 +1,4 @@
 -include_directories(${PROJECT_SOURCE_DIR}/third_party/amd/include)
 +include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/amd/include)
- 
+
  add_triton_library(ProtonAMDGPUToLLVM
      TargetInfo.cpp
 diff --git a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt
@@ -1898,6 +1818,6 @@ index dc8ba18..a0f3a9d 100644
 @@ -1,4 +1,4 @@
 -include_directories(${PROJECT_SOURCE_DIR}/third_party/nvidia/include)
 +include_directories(${PROJECT_SOURCE_DIR}/3rdparty/triton-ascend/third_party/nvidia/include)
- 
+
  add_triton_library(ProtonNVIDIAGPUToLLVM
      TargetInfo.cpp

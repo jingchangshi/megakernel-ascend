@@ -141,8 +141,9 @@ function(compile_device_source cpp_with_path core_type platform_type)
     # Shmem device headers: ops under 3rdparty/ascendc-ops may include shmem.h
     # (e.g. communication-fused kernels). Same paths as bishengir's
     # compile_shmem_to_bc -- include/ for the public API, src/device/ for the
-    # internal shmemi_* headers it pulls in.
+    # internal shmemi_* headers, and src/ for shared host_device/ headers.
     list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/shmem/include/)
+    list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/shmem/src/)
     list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/shmem/src/device/)
 
     # catlass headers for ascendC op_kernel sources. 910D is the A5

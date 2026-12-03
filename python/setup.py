@@ -144,6 +144,26 @@ def _check_system_glibcxx_3_4_30():
             return False
 
 
+def prepare_ascend_npu_ir(TA_dir):
+    """Use the NPU-IR gitlink shipped with this triton-ascend revision.
+
+    Run even when the Triton patch stack is already applied, so existing
+    builds recover from older setup.py versions that overrode the gitlink.
+    Do not force checkout: local dependency edits must be preserved.
+    """
+    subprocess.check_call(
+        [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--checkout",
+            "third_party/ascend/AscendNPU-IR",
+        ],
+        cwd=TA_dir,
+    )
+
+
 def apply_upstream_ascend_patches(TA_dir):
     """Apply the patches that triton-ascend ships for its own sources.
 
@@ -216,7 +236,7 @@ class BackendInstaller:
 
             if backend_name == "ascend":
                 TA_dir = Path().resolve().parent / "3rdparty/triton-ascend"
-                NPU_IR_dir = TA_dir / "third_party/ascend/AscendNPU-IR"
+                prepare_ascend_npu_ir(TA_dir)
                 TA_patch = TA_dir / "../triton-ascend.patch"
                 TA_dirty = subprocess.call(
                     [
@@ -239,37 +259,27 @@ class BackendInstaller:
                         apply_upstream_ascend_patches(TA_dir)
                         # Check if patch file is not empty
                         if TA_patch.stat().st_size > 0:
+                            # Some pinned backend sources use CRLF; the TD
+                            # patch uses LF context lines.
                             subprocess.check_call(
-                                ["git", "apply", "--whitespace=fix", TA_patch],
+                                [
+                                    "git",
+                                    "apply",
+                                    "--ignore-space-change",
+                                    "--whitespace=fix",
+                                    TA_patch,
+                                ],
                                 cwd=TA_dir,
-                            )
-                            subprocess.check_call(
-                                [
-                                    "git",
-                                    "fetch",
-                                    "--depth=1",
-                                    "origin",
-                                    "af366381db32f9c4c73521a2fe54647bf77e0614",
-                                ],
-                                cwd=NPU_IR_dir,
-                            )
-                            subprocess.check_call(
-                                [
-                                    "git",
-                                    "checkout",
-                                    "af366381db32f9c4c73521a2fe54647bf77e0614",
-                                ],
-                                cwd=NPU_IR_dir,
                             )
                         else:
                             print("triton-ascend patch is empty, skipping...")
                     except BaseException as e:
-                        # git apply dirties triton-ascend before the HIVM
-                        # fetch. KeyboardInterrupt and SystemExit are
+                        # git apply dirties triton-ascend. KeyboardInterrupt
+                        # and SystemExit are
                         # BaseException, not Exception, so Ctrl-C between
                         # the two patch applies must restore the tree too.
                         # Leaving that dirt makes the next install take the
-                        # TA_dirty path and never retry the pin.
+                        # TA_dirty path and never retry the patch stack.
                         # reset --hard drops the applied patch files;
                         # submodule update alone does not, because those
                         # files belong to triton-ascend, not the submodule.
