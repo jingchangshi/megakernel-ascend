@@ -29,6 +29,9 @@ from ...kernels.ascendc import (
     ascendc_moe_gating_topk_compute,
     ascendc_moe_init_routing_v3_compute,
     ascendc_moe_sort_expertidx_and_token_count_compute,
+    ascendc_moe_dispatch_compute,
+    ascendc_moe_combine_compute,
+    ascendc_moe_metadata_exchange_compute,
     ascendc_rms_norm_compute,
     ascendc_rms_norm_dynamic_mxfp8_compute,
     ascendc_rms_norm_rope_scatter_compute,
@@ -104,6 +107,13 @@ _WAVE1_OPS = (
      "ascendc_all_gather.rows"),
     ("ascendc_all_reduce", "all_reduce", ascendc_all_reduce_compute,
      "ascendc_all_reduce.rows"),
+    ("ascendc_moe_dispatch", "moe_dispatch", ascendc_moe_dispatch_compute,
+     "ascendc_moe_dispatch.rows"),
+    ("ascendc_moe_combine", "moe_combine", ascendc_moe_combine_compute,
+     "ascendc_moe_combine.rows"),
+    ("ascendc_moe_metadata_exchange", "moe_metadata_exchange",
+     ascendc_moe_metadata_exchange_compute,
+     "ascendc_moe_metadata_exchange.rows"),
 )
 
 # MTP op set: index/index_3d and concat_d map to their own tiling entries

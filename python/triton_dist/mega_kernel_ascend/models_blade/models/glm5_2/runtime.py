@@ -105,7 +105,8 @@ class RuntimePlan:
         return str(configured)
 
 
-def load_model_args(checkpoint, *, layers=None, tp_size=1, tp_rank=0):
+def load_model_args(checkpoint, *, layers=None, tp_size=1, tp_rank=0,
+                    ep_size=1, ep_rank=0):
     raw = json.loads((Path(checkpoint) / "config.json").read_text(encoding="utf-8"))
     names = {field.name for field in fields(ModelArgsGLM5)}
     values = {key: value for key, value in raw.items() if key in names}
@@ -115,7 +116,8 @@ def load_model_args(checkpoint, *, layers=None, tp_size=1, tp_rank=0):
         if not 0 < layers <= int(values["num_hidden_layers"]):
             raise ValueError("layers must be within the checkpoint range")
         values["num_hidden_layers"] = layers
-    values.update(tp_size=tp_size, tp_rank=tp_rank)
+    values.update(tp_size=tp_size, tp_rank=tp_rank,
+                  ep_size=ep_size, ep_rank=ep_rank)
     return ModelArgsGLM5(**values)
 
 
@@ -732,10 +734,21 @@ class Glm52Runtime:
                  workspace_bytes=None, tp_group=None, rope_tables=None, op_backends=None,
                  weights_rank_local=False, _mtp_only=False, runtime_plan=None,
                  export_root=None, export_options=None, shmem_bytes=None):
+        self.ep_size = int(getattr(args, "ep_size", 1))
+        self.ep_rank = int(getattr(args, "ep_rank", 0))
+        if self.ep_size > 1 and args.tp_size > 1:
+            raise NotImplementedError("EP expert parallelism currently requires TP1")
         if args.tp_size > 1:
             import torch.distributed as dist
             if not dist.is_initialized() or (dist.get_world_size(tp_group), dist.get_rank(tp_group)) != (args.tp_size, args.tp_rank):
                 raise ValueError("TP process group must match model configuration")
+        elif self.ep_size > 1:
+            import torch.distributed as dist
+            if (not dist.is_initialized() or dist.get_world_size() != self.ep_size
+                    or dist.get_rank() != self.ep_rank):
+                raise ValueError("EP process group must match model configuration")
+        comm_world = self.ep_size if self.ep_size > 1 else args.tp_size
+        comm_rank = self.ep_rank if self.ep_size > 1 else args.tp_rank
         self.weights_rank_local = bool(weights_rank_local)
         self._mtp_only = bool(_mtp_only)
         if self._mtp_only:
@@ -755,10 +768,11 @@ class Glm52Runtime:
         # configured token capacity, including graphs captured after prefill.
         stage_bytes = int(capacity) * max(args.hidden_size, args.vocab_size // args.tp_size) * 2
         heap_bytes = ((SHMEM_PREFIX_BYTES + stage_bytes + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT
-        self.communication = SymmetricMemory(args.tp_rank, args.tp_size, device,
-                                             group=tp_group, heap_bytes=heap_bytes if shmem_bytes is None else shmem_bytes)
+        self.communication = SymmetricMemory(
+            comm_rank, comm_world, device, group=tp_group,
+            heap_bytes=heap_bytes if shmem_bytes is None else shmem_bytes)
         try:
-            if args.tp_size > 1:
+            if comm_world > 1:
                 self.communication.initialize()
             local_weights = dict(weights) if self.weights_rank_local else shard_weights(weights, args)
             self.context = RuntimeContext(local_weights,
@@ -800,12 +814,13 @@ class Glm52Runtime:
 
     @classmethod
     def from_checkpoint(cls, path=None, *, layers=None, tp_size=1, tp_rank=0,
-                        include_mtp=False, **kwargs):
+                        ep_size=1, ep_rank=0, include_mtp=False, **kwargs):
         if path is None:
             path = DEFAULT_MODEL_PATH
         if not path:
             raise ValueError("provide checkpoint path or set GLM52_MODEL_PATH")
-        args = load_model_args(path, layers=layers, tp_size=tp_size, tp_rank=tp_rank)
+        args = load_model_args(path, layers=layers, tp_size=tp_size, tp_rank=tp_rank,
+                               ep_size=ep_size, ep_rank=ep_rank)
         if include_mtp and args.num_hidden_layers != load_model_args(path).num_hidden_layers:
             raise ValueError("MTP requires the full target layer configuration")
         weights = load_glm5_2_weights(path, args, include_mtp=include_mtp,
@@ -823,7 +838,8 @@ class Glm52Runtime:
     def _builder(self):
         builder = RuntimeModelBuilder(context=self.context, hardware=self.hardware, prune=self.prune,
                                       communication=self.communication, op_backends=self.op_backends,
-                                      world_size=self.args.tp_size, rank=self.args.tp_rank,
+                                      world_size=self.communication.world_size,
+                                      rank=self.communication.rank,
                                       runtime_plan=self.runtime_plan,
                                       plan_cache=self.plan_cache,
                                       export_root=self.export_root,
@@ -913,7 +929,7 @@ class Glm52Runtime:
                 raise ValueError(f"{name} must be device-local BF16 [tokens,hidden_size]")
 
     def _graph_cache_key(self, ids, info):
-        return graph_cache_key(ids, info)
+        return (self.ep_size, self.ep_rank, *graph_cache_key(ids, info))
 
     def prepare_forward_graph(self, input_ids, positions, *, info,
                               intermediate_tensors=None, inputs_embeds=None):
@@ -938,7 +954,7 @@ class Glm52Runtime:
         layout_key = local_key[:-1]
         key = self._collective_keys.get(local_key)
         collective_layout = collective_binding = None
-        if self.args.tp_size > 1:
+        if self.args.tp_size > 1 or self.ep_size > 1:
             # A local hit cannot prove peer bindings/caches are unchanged.
             # Every rank must take the same host rendezvous, including hits.
             collective_layout, collective_binding = ("target", layout_key), local_key[-1]
@@ -1013,7 +1029,7 @@ class Glm52Runtime:
                     local: collective for local, collective in self._collective_keys.items()
                     if collective != key
                 }
-                if self.args.tp_size > 1:
+                if self.communication.world_size > 1:
                     self.communication.invalidate_graph_cache_keys()
                 self._replay_inputs.pop(key, None)
                 self._replay_binding_signatures.pop(key, None)
@@ -1071,7 +1087,7 @@ class Glm52Runtime:
             runner = getattr(self, name, None)
             if runner is not None:
                 runner.clear()
-        if self.args.tp_size > 1:
+        if self.communication.world_size > 1:
             self.communication.invalidate_graph_cache_keys()
         self.last_outputs, self.last_builder = {}, None
         self.model = self.mtp_model = None

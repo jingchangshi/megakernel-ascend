@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import textwrap
 import os
+from string import Template
 from typing import Dict, List, Mapping, Union
 
 from .registry import registry
@@ -23,24 +24,33 @@ if TYPE_CHECKING:
 # ``mega_triton_kernel.core.code_generator.generate_code`` walks.
 OpTable = Mapping[int, OpTask]
 
-_DISPATCH_PLACEHOLDER = "{dispatch_code}"
+_DISPATCH_PLACEHOLDER = "$DISPATCH_CODE"
 _FUSION_BINDINGS_PLACEHOLDER = "{fusion_bindings}"
+
+TASK_SYNC_DEP_COUNT_SHIFT = 4
+TASK_SYNC_DEP_COUNT_MASK = 0x3FF
+TASK_SYNC_NEXT_SKIP_MASK = 1 << 15
 
 def aicore_profile_enabled() -> bool:
     return os.getenv("ENABLE_PROFILE_AICORE", "").lower() in ("1", "on", "true")
 
 
-_MEGA_KERNEL_TEMPLATE = """
+def pre_dispatch_enabled() -> bool:
+    return os.getenv("ENABLE_PRE_DISPATCH", "").lower() in ("1", "on", "true")
+
+
+_MEGA_KERNEL_TEMPLATE = Template("""
 import triton
 import triton_dist
 import triton.language as tl
-import triton_dist.language as dl
+import triton_dist.language as dl$DEVICE_IMPORTS
 from triton_dist.mega_kernel_ascend.kernels.task_context_blade import (
     Context, Scoreboard, global_block_idx_mix,
     global_block_idx, query_ts_condition, wait_ts_ready,
     STAGE_START, STAGE_AICPU_HS, STAGE_READY, STAGE_START_LOOP,
     STAGE_QUIT, STAGE_QUIT_ACK,
     QUIT_OPCODE, TASK_RING_SIZE,
+    COND_STEP_COMPLETION_ONLY, COND_STEP_PRE_NOTIFY_AND_COMPLETION,
 )
 from triton_dist.mega_kernel_ascend.kernels import *
 from triton_dist.mega_kernel_ascend.kernels.memory_fusion import fusion_wait, fusion_notify, fusion_fence
@@ -71,6 +81,7 @@ def kernel(ctxData):
     lctx.set_sub_block_id(al.sub_vec_id())
     lctx.set_global_block_id(block_idx)
     lctx.reset()
+$PROFILE_INIT
 
     # === 2. Handshake ===
     lctx.set_status(STAGE_START)
@@ -83,18 +94,20 @@ def kernel(ctxData):
     # SetSyncBaseAddr (TODO)
 
     # === 4. Main loop ===
-    last_cond = tl.cast(0, tl.uint64)
+    ring_idx = tl.cast(0, tl.uint64)
     running = True
+$PREDISPATCH_INIT
 
     while running:
         dmb = query_ts_condition()
         dmb_low = (dmb & 0xFFFFFFFF).to(tl.int32)
 
-        if last_cond != dmb_low:
-            idx = last_cond % TASK_RING_SIZE
+        if ring_idx != dmb_low:
+            idx = ring_idx % TASK_RING_SIZE
             ring = lctx.fetch_task(idx)
             header = ring.get_dispatch_header()
             op_id = (header >> 48).to(tl.int32)
+            ring_idx = ring_idx + 1
 
             if op_id == QUIT_OPCODE:
                 running = False
@@ -105,8 +118,8 @@ def kernel(ctxData):
                 tilecnt = ((header >> 16) & 0xFFFF).to(tl.int32)
                 dispatch_type = ring.get_dispatch_type()
 
-                # === wait_deps wrapper only for A3 ===
-                # lctx.wait_deps(depend_info)
+                # === wait_deps wrapper===
+$PREDISPATCH_WAIT
 
                 ios = ctxData + ring.args_offset()
                 data = ring.get_data()
@@ -120,20 +133,21 @@ def kernel(ctxData):
                 # op input, so recycled-pool scalar reads never hit stale lines.
                 dl.ascend.dcci(lctx.v_ref, 1, 0)
 
+$PROFILE_BEGIN
                 # TODO: replace op_id with task_type
-                {dispatch_code}
+$DISPATCH_CODE
 
                 # === notify wrapper for A3 ===
                 # lctx.release_tile(scoreboard, tile_id)
                 tl.debug_barrier()
-
-                al.set_cond(last_cond + 1)
-                last_cond = last_cond + 1
+$PROFILE_END
+$COMPLETION_CODE
 
     # === 5. Quit ===
     lctx.set_lastInfo(ctx.opcontext_ref(0).addr())
+$PROFILE_FINISH
     lctx.quit()
-"""
+""")
 
 
 def _placeholder_indent(template: str, placeholder: str = _DISPATCH_PLACEHOLDER) -> str:
@@ -142,6 +156,83 @@ def _placeholder_indent(template: str, placeholder: str = _DISPATCH_PLACEHOLDER)
         if placeholder in line:
             return line[: line.index(placeholder)]
     raise ValueError(f"{placeholder!r} not found in megakernel template")
+
+
+def _device_imports(pre_dispatch: bool, profile: bool) -> str:
+    names = []
+    if pre_dispatch:
+        names.extend(("mk_sync_wait", "notify_downstream"))
+    if profile:
+        names.extend(("profile_begin", "profile_end", "profile_finish"))
+    if not names:
+        return ""
+    body = ",\n    ".join(names)
+    return ("\nfrom triton_dist.mega_kernel_ascend.kernels.ascendc.device import (\n"
+            f"    {body},\n)")
+
+
+def _pre_dispatch_init(enabled: bool) -> str:
+    return "    counters = ctx.counters_base()" if enabled else ""
+
+
+def _mk_sync_wait(enabled: bool) -> str:
+    if not enabled:
+        return ""
+    return textwrap.indent(textwrap.dedent(f"""        # === pre-dispatch dependency ready ===
+        depend_info = ring.depend_info()
+        launch_meta = ring.launch_meta()
+        sync_meta = (launch_meta >> 32).to(tl.uint32)
+        pre_notify = (depend_info != 0) & ((sync_meta & {TASK_SYNC_NEXT_SKIP_MASK}) == 0)
+        mk_sync_wait(counters, depend_info, sync_meta)
+        if pre_notify:
+            lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
+    """), "                ")
+
+
+def _completion_code(pre_dispatch: bool) -> str:
+    if pre_dispatch:
+        return textwrap.indent(textwrap.dedent(f"""            # NotifyScheduler: publish tile completion to AICPU first, so the
+            # scheduler can overlap the next tile with downstream publication.
+            # A pre-dispatch tile advances COND by two in total: pre_notify
+            # (dependency-ready) already sent +1 above, so completion adds the
+            # remaining +1; without pre_notify, completion sends +2 at once.
+            if pre_notify:
+                lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
+            else:
+                lctx.notify_cond(COND_STEP_PRE_NOTIFY_AND_COMPLETION)
+
+            # PublishTile -> notifyDownstream: release downstream data counters.
+            # Successors may already be dispatched; they spin in mk_sync_wait
+            # until these counters reach zero.
+            dep_count = (sync_meta >> {TASK_SYNC_DEP_COUNT_SHIFT}) & {TASK_SYNC_DEP_COUNT_MASK}
+            notify_downstream(depend_info, dep_count, counters)
+        """), "                ")
+    return textwrap.indent(textwrap.dedent("""        # A5 transport: advance this core's HBM cond slot
+        lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
+    """), "                ")
+
+
+def _profile_init(enabled: bool) -> str:
+    if not enabled:
+        return ""
+    return ("    profile_metrics = ctx.profile_metrics_ref(block_idx)\n"
+            "    profile_count = tl.full((), 0, tl.int32)")
+
+
+def _profile_begin(enabled: bool) -> str:
+    return ("                profile_begin(profile_metrics, profile_count, "
+            "op_id, tileid)") if enabled else ""
+
+
+def _profile_end(enabled: bool) -> str:
+    if not enabled:
+        return ""
+    return ("                profile_end(profile_metrics, profile_count)\n"
+            "                profile_count += 1")
+
+
+def _profile_finish(enabled: bool) -> str:
+    return "    profile_finish(profile_metrics, profile_count)" if enabled else ""
 
 
 def _normalize_op_table(op_table: Union[OpTable, list]) -> Dict[int, OpTask]:
@@ -192,7 +283,10 @@ def _generate_dispatch_body(task: OpTask, fusion_entry=None, exported_call=None)
         if exported_call.function.mode == "mix":
             body = f"mix_task_sync()\n{body}"
         return body
-    return _generate_for_each_task(task, fusion_entry)
+    body = _generate_for_each_task(task, fusion_entry)
+    if getattr(task, "is_mix", False):
+        body = f"mix_task_sync()\n{body}"
+    return body
 
 
 def _generate_dispatch_code(op_table: Dict[int, OpTask], fusion_entries=None, *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
@@ -249,20 +343,29 @@ def _generate_dispatch_code(op_table: Dict[int, OpTask], fusion_entries=None, *,
             lines.append(textwrap.indent(body, "    "))
         return "\n".join(lines)
 
-    indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
+    indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE.template)
     return textwrap.indent(emit(list(zip(ids, [branches[t] for t in ids]))), indent)
 
 
 def make_mega_kernel_src(op_table: Union[OpTable, list], fusion_entries=None, *, exported_calls: Mapping[int, PrebuiltCall] | None = None) -> str:
-    """Generate megakernel source from ``op_id`` (Graph node index) -> OpTask.
-    """
+    """Generate megakernel source from ``op_id`` (Graph node index) -> OpTask."""
     table = _normalize_op_table(op_table)
-    indent = _placeholder_indent(_MEGA_KERNEL_TEMPLATE)
-    # Replace the whole placeholder line so multi-line dispatch keeps one indent source.
-    source = _MEGA_KERNEL_TEMPLATE.replace(
-        f"{indent}{_DISPATCH_PLACEHOLDER}",
-        _generate_dispatch_code(table, fusion_entries, exported_calls=exported_calls),
-        1,
+    pre_dispatch = pre_dispatch_enabled()
+    profile = aicore_profile_enabled()
+    source = _MEGA_KERNEL_TEMPLATE.substitute(
+        DEVICE_IMPORTS=_device_imports(pre_dispatch, profile),
+        PROFILE_INIT=_profile_init(profile),
+        PREDISPATCH_INIT=_pre_dispatch_init(pre_dispatch),
+        PREDISPATCH_WAIT=_mk_sync_wait(pre_dispatch),
+        PROFILE_BEGIN=_profile_begin(profile),
+        DISPATCH_CODE=textwrap.indent(
+            textwrap.dedent(_generate_dispatch_code(
+                table, fusion_entries, exported_calls=exported_calls)),
+            "                ",
+        ),
+        PROFILE_END=_profile_end(profile),
+        COMPLETION_CODE=_completion_code(pre_dispatch),
+        PROFILE_FINISH=_profile_finish(profile),
     )
     # Resolve symbol/placement in ordinary Python. The JIT body only sees
     # bound builtin functions and runtime scalar IO, never constexpr metadata.
@@ -270,20 +373,6 @@ def make_mega_kernel_src(op_table: Union[OpTable, list], fusion_entries=None, *,
     source = source.replace(_FUSION_BINDINGS_PLACEHOLDER, "\n".join(
         f"{_fusion_binding_name(entry)} = bind_fusion({entry[0]!r}, {entry[1]!r})"
         for entry in bindings), 1)
-    # Compile-time opt-in: ordinary kernels have no timer calls or extra barriers.
-    if aicore_profile_enabled():
-        source = source.replace("import triton_dist.language as dl", """import triton_dist.language as dl
-from triton_dist.mega_kernel_ascend.kernels.ascendc.device import (
-    profile_begin, profile_end, profile_finish,
-)""", 1)
-        source = source.replace("    lctx.reset()", "    lctx.reset()\n    profile_metrics = ctx.profile_metrics_ref(block_idx)\n    profile_count = tl.full((), 0, tl.int32)", 1)
-        source = source.replace("                # TODO: replace op_id with task_type", '''                profile_begin(profile_metrics, profile_count, op_id, tileid)
-                # TODO: replace op_id with task_type''', 1)
-        source = source.replace("                al.set_cond(last_cond + 1)", '''                profile_end(profile_metrics, profile_count)
-                profile_count += 1
-                al.set_cond(last_cond + 1)''', 1)
-        source = source.replace("    lctx.quit()", '''    profile_finish(profile_metrics, profile_count)
-    lctx.quit()''', 1)
     return source
 
 

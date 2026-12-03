@@ -51,12 +51,14 @@ class MatmulA5F32Bf16Spec(RowTilingSpec):
                            list(problem.outputs))
         ext = load_op_tiling_ext("matmulA5_f32_bf16")
         td, tiles = ext.matmulA5_f32_bf16_tiling(ctx)
+        tilecnt = (((int(td.M) + int(td.TM) - 1) // int(td.TM))
+                   * ((int(td.N) + int(td.TN) - 1) // int(td.TN)))
         return RuntimeTiling(
             args={
 "M": int(td.M), "N": int(td.N), "K": int(td.K), "TM": int(td.TM),
                 "TN": int(td.TN),
             },
-            tilecnt=int(tiles[0]["repeat"]),
+            tilecnt=tilecnt,
         )
 
     def estimate_resources(self, problem, inner_block):

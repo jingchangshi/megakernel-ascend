@@ -18,6 +18,7 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "rms_norm_rope_scatter", "rms_norm", "layer_norm_v4", "matmul_rope",
     "matmul_transpose", "router_projection", "scatter_update", "indexer_rope",
     "moe_gating_topk", "moe_init_routing_v3", "moe_sort_expertidx_and_token_count",
+    "moe_metadata_exchange", "moe_dispatch", "moe_combine",
     "grouped_matmul_w4a8", "grouped_matmul_gateup_swiglu_quant", "swiglu_group_quant",
     "moe_finalize_routing_v2", "quant_lightning_indexer", "kv_quant_sparse_flash_attention",
     "add", "abs", "equal_scalar_1d", "select_v2", "concat_d", "arg_max_v2",
@@ -517,6 +518,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         self, x, expert_idx, expanded_row_idx, sort_expert_and_token_count,
         expanded_x, expanded_scale, **kwargs,
     ):
+        kwargs.pop("num_experts", None)
         return ModelBuilder.make_moe_init_routing_v3(
             self, x, expert_idx, expanded_row_idx, sort_expert_and_token_count,
             expanded_x, expanded_scale, **kwargs)

@@ -38,6 +38,9 @@ set(_ascendc_tiling_ops
     moe_finalize_routing_v2
     all_gather
     all_reduce
+    moe_dispatch
+    moe_combine
+    moe_metadata_exchange
     # Cube/mix ops: matmul family (cube) + fused/attention (mix)
     matmul_mxfp8
     matmulA5
@@ -66,16 +69,21 @@ set(ASCENDC_TILING_PLATFORM_DEFINE "ENABLE_PLATFORM_A5")
 message(STATUS "ascendc host tiling ext: ${_ascendc_tiling_ops} -> megakernel_ascendc_tiling (${ASCENDC_TILING_PLATFORM_DEFINE})")
 
 # Collect pristine register sources and include dirs; a listed op without
-# a register source fails loudly (typo / wrong layout). All TD-side glue
-# lives in ONE file (_glue_ops.cpp): one license header, one set of
-# framework bindings, one td_register_<op>() per op. Bundle headers are
-# included ascendc-ops-root-relative ("abs/register/op_host/x.h") --
-# unique across bundles, unlike the bare "op_host/x.h" spelling
+# a register source fails loudly (typo / wrong layout). TD-side glue is
+# one TU per op under glue/ (td_<op>.cpp + td_module.cpp + shared
+# td_glue.h): cross-op macro/struct hygiene is scoped to each TU, and
+# only link-level renames (e.g. clampToSupportedTN) remain. Bundle
+# headers are included ascendc-ops-root-relative
+# ("abs/register/op_host/x.h") -- unique across bundles, unlike the bare
+# "op_host/x.h" spelling
 # (add_rms_norm and rms_norm both ship op_host/rms_norm_tiling_data.h).
 set(_ext_sources)
 set(_per_op_include_dirs
     "${CMAKE_CURRENT_SOURCE_DIR}/compat"
-    "${_td_repo_root}/3rdparty/ascendc-ops")
+    "${_td_repo_root}/3rdparty/ascendc-ops"
+    # Vendored blade headers (mk_sync.h etc.): host-side register sources
+    # (e.g. swiglu_forward_tiling.cpp) include them.
+    "${_td_repo_root}/python/triton_dist/mega_kernel_ascend/models_blade/include")
 # Directories whose tiling funcs are static (internal linkage): their
 # section of _glue_ops.cpp embeds the register source itself, so the
 # register TU is NOT compiled separately (a separate copy would leave the static funcs
@@ -150,8 +158,10 @@ list(APPEND _per_op_include_dirs "${ASCENDC_TILING_ASC_INCLUDE}")
 message(STATUS "ascendc tiling ext: linking ascendcl at "
     "${ASCENDC_TILING_ASCENDCL}")
 
+file(GLOB _td_glue_tds "${CMAKE_CURRENT_SOURCE_DIR}/glue/td_*.cpp")
+list(SORT _td_glue_tds)
 pybind11_add_module(megakernel_ascendc_tiling
-    "${CMAKE_CURRENT_SOURCE_DIR}/_glue_ops.cpp"
+    ${_td_glue_tds}
     ${_ext_sources})
 # Include order: per-op dirs first (compat shim, each register dir for
 # register_<op>.h), then the shared TD fallbacks (models_blade/include for

@@ -34,6 +34,18 @@ function(add_ascendc_object name core bundle implementation)
         message(FATAL_ERROR "Missing AscendC implementation for ${name}: ${source}")
     endif()
     set(symbol "dtile_ascendc_${name}")
+    # Detect the extern "C" _impl entry arity: some take a fifth dead MkSyncCtx
+    # parameter, others take four. The extern "C" entry is unique per op even
+    # when a same-named C++ template helper also exists, so scan the definition
+    # (from "<impl>(" up to the opening brace) for MkSyncCtx.
+    file(READ "${source}" _impl_text)
+    string(REGEX MATCH "${implementation}[ \t\r\n]*\\([^)]*MkSyncCtx[^)]*\\)"
+           _impl_has_sync "${_impl_text}")
+    if(_impl_has_sync)
+        set(extra_arg ",\n                     noSync")
+    else()
+        set(extra_arg "")
+    endif()
     # A single-core operator can also be called from its half of a MIX kernel.
     # Compile both modes: vendor code may depend on __CCE_AICORE_ENABLE_MIX__.
     if(core STREQUAL "mix")
@@ -94,6 +106,9 @@ if(TRITON_ENABLE_ASCENDC_OPS)
     add_ascendc_object(moe_finalize_routing_v2 aiv moe_finalize_routing_v2 moe_finalize_routing_v2_impl)
     add_ascendc_object(all_gather aiv all_gather all_gather_kernel_impl)
     add_ascendc_object(all_reduce aiv all_reduce allreduce_kernel_impl)
+    add_ascendc_object(moe_dispatch aiv moe_dispatch moe_dispatch_impl)
+    add_ascendc_object(moe_combine aiv moe_combine moe_combine_impl)
+    add_ascendc_object(moe_metadata_exchange aiv moe_metadata_exchange moe_metadata_exchange_impl)
     add_ascendc_object(equal aiv equal equal_impl)
     add_ascendc_object(zeros_like aiv zeros_like zeros_like_impl)
     add_ascendc_object(select_v2 aiv select_v2 select_v2_impl)
