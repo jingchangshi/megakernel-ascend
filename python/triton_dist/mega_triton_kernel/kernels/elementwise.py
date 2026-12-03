@@ -28,6 +28,25 @@ from .task_context import TaskBaseInfo, Scoreboard
 
 
 @triton.jit
+def add_tile_compute(
+    tile_id,
+    lhs_ptr,
+    rhs_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    block_start = tile_id * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+
+    x = tl.load(lhs_ptr + offsets, mask=mask)
+    y = tl.load(rhs_ptr + offsets, mask=mask)
+    output = x + y
+    tl.store(out_ptr + offsets, output, mask=mask)
+
+
+@triton.jit
 def add_task_compute(
     task_base_info: TaskBaseInfo,
     scoreboard: Scoreboard,
@@ -41,12 +60,5 @@ def add_task_compute(
     out_ptr = out_tensor.data_ptr(tl.bfloat16)
 
     n_elements = out_tensor.size(0)
-    block_start = task_base_info.tile_id_or_start * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    x = tl.load(lhs_ptr + offsets, mask=mask)
-    y = tl.load(rhs_ptr + offsets, mask=mask)
-    output = x + y
-    tl.store(out_ptr + offsets, output, mask=mask)
+    add_tile_compute(task_base_info.tile_id_or_start, lhs_ptr, rhs_ptr, out_ptr, n_elements, BLOCK_SIZE)
     scoreboard.release_tile(task_base_info, task_base_info.tile_id_or_start)

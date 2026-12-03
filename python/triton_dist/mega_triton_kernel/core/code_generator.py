@@ -22,7 +22,7 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
-from typing import List, Dict, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 import textwrap
 from .registry import registry
 from .task_base import TaskBase, CodeGenKey
@@ -35,6 +35,7 @@ class CodeGenOptions:
     enable_runtime_scheduler: bool = False
     enalbe_task_prefetch: bool = False
     num_sub_vectors: int = 2
+    use_exported_ops: bool = True
 
 
 def make_mega_kernel_src(tasks_dispatch_code: str, task_types_and_str: Dict[int, str],
@@ -242,9 +243,10 @@ class CodeGenerator:
 """
 
     def generate_code(self, tasks: List['TaskBase'], codegen_options: CodeGenOptions,
-                      backend: str = "cuda"):
+                      backend: str = "cuda",
+                      exported_calls: Optional[Mapping[int, Any]] = None):
         if backend == "npu":
-            return self._generate_code_ascend(tasks, codegen_options)
+            return self._generate_code_ascend(tasks, codegen_options, exported_calls=exported_calls)
 
         self._condition_and_codes.clear()
         self._task_types_and_str.clear()
@@ -271,7 +273,8 @@ class CodeGenerator:
                                                                          codegen_options)
         return mege_kernel_src, self._task_types_and_str
 
-    def _generate_code_ascend(self, tasks: List['TaskBase'], codegen_options: CodeGenOptions):
+    def _generate_code_ascend(self, tasks: List['TaskBase'], codegen_options: CodeGenOptions,
+                              exported_calls: Optional[Mapping[int, Any]] = None):
         """Ascend counterpart of the CUDA dispatch builder: splits AIC/AIV branches."""
         from .scheduler import resolve_core_type
 
@@ -279,13 +282,38 @@ class CodeGenerator:
         if num_sub_vectors <= 0:
             raise ValueError(f"num_sub_vectors must be positive, got {num_sub_vectors}")
 
+        use_exported_ops = bool(getattr(codegen_options, "use_exported_ops", True))
+        exported_map = exported_calls if (use_exported_ops and exported_calls) else {}
+
         task_codes: Dict[int, str] = {}
         task_names: Dict[int, str] = {}
         task_cores: Dict[int, str] = {}
         for task in tasks:
             task_type = type(task)
             tid = task_type.get_task_type_id()
-            task_codes[tid] = registry.get_codegen(task_type, backend="npu")(task).strip()
+            exported_call = exported_map.get(tid)
+            if exported_call is not None:
+                fn = exported_call.function
+                bind_sub_block = getattr(exported_call, "bind_sub_block", -1)
+                code = (
+                    f"io_u64 = task_base_info.io_tensors_ptr.to(tl.uint64)\n"
+                    f"dl.ascend.mk_dispatch_arm_call(\n"
+                    f"    _export_{fn.symbol},\n"
+                    f"    [io_u64, task_base_info.tile_id_or_start],\n"
+                    f"    bind_sub_block={bind_sub_block},\n"
+                    f")\n"
+                    f"scoreboard.release_tile(task_base_info, task_base_info.tile_id_or_start)"
+                )
+            else:
+                code = registry.get_codegen(task_type, backend="npu")(task).strip()
+
+            prev_code = task_codes.get(tid)
+            if prev_code is not None and prev_code != code:
+                raise ValueError(
+                    f"conflicting Ascend dispatch codegen for {task_type.__name__} "
+                    f"(task_type_id={tid})"
+                )
+            task_codes[tid] = code
             task_names[tid] = task_type.__name__
             task_cores[tid] = resolve_core_type(task)
 
@@ -324,6 +352,9 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
     requires only two runtime scalar arguments (``INT_PER_TASK`` and
     ``num_active_blocks``).  Changing ``ASCEND_SCOREBOARD_SLOT_STRIDE`` alters
     the generated source string and automatically invalidates ``compile_dispatch``.
+    When standalone exported ``DeviceFunction`` calls are supplied, operator
+    arms emit ``dl.ascend.mk_dispatch_arm_call(...)`` followed by
+    ``scoreboard.release_tile(...)``.
     """
     from . import scoreboard_layout
     from .task_base import MAX_NUM_TENSOR_DIMS
@@ -339,6 +370,7 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
             import triton_dist
             import triton.language as tl
             import triton.language.extra.cann.extension as al
+            import triton_dist.language as dl
 
             from triton_dist.mega_triton_kernel.kernels import *
             from triton_dist.mega_triton_kernel.kernels.task_context import (

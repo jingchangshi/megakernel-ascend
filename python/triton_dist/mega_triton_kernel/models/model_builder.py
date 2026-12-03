@@ -83,7 +83,7 @@ class ModelBuilder:
 
     def __init__(self, rank=0, world_size=1, local_world_size=1, num_warps=4, enable_profiling=False,
                  enable_dep_opt=True, enable_runtime_scheduler=False, enable_graph_passes=False,
-                 device="auto"):
+                 device="auto", use_exported_ops: bool = True):
         self._backend = get_backend(device)
         self._backend.validate_options(
             enable_profiling=enable_profiling,
@@ -100,6 +100,7 @@ class ModelBuilder:
         self.megakernel_tasks = []
         self.scoreboard = None
         self.scoreboard_slot_stride = 1
+        self.scoreboard_op_sb_base = {}
         self.wq_tensor = None  # work queue
         self.num_task_tensor = None  # num task in each work queue
         self.MAX_NUM_TILES_PER_OP = 1
@@ -121,7 +122,8 @@ class ModelBuilder:
         self._enable_dep_opt = enable_dep_opt
         self._enable_runtime_scheduler = enable_runtime_scheduler
         self._codegen_options = CodeGenOptions(enable_profiling=enable_profiling,
-                                               enable_runtime_scheduler=enable_runtime_scheduler)
+                                               enable_runtime_scheduler=enable_runtime_scheduler,
+                                               use_exported_ops=use_exported_ops)
         self.task_types_to_str = None
         self._graph = Graph()
         self._enable_graph_passes = enable_graph_passes
@@ -130,6 +132,8 @@ class ModelBuilder:
         self._megakernel_o_path = None
         self._compiled_mix_mode = None
         self._compilation_report = None
+        self._exported_calls = {}
+        self._all_ops_exported = False
         self._require_cached_dispatch = False
 
     @property

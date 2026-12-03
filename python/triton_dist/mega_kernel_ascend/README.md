@@ -3,6 +3,8 @@
 Ascend blade ModelBuilder (`make_*` → named compute / OpGraph).
 
 - Ops tests: [`test/ops/README.md`](test/ops/README.md)
+- Decentralized Scoreboard Architecture (`mega_triton_kernel` on Ascend):
+  [`decentralized scoreboard design`](docs/decentralized_scoreboard_architecture.md)
 - KV-quant Sparse FlashAttention:
   [`design guide`](docs/kv_quant_sparse_flash_attention_design.md) /
   [`fusion guide`](docs/kv_quant_sparse_flash_attention_fuse.md)

@@ -238,7 +238,7 @@ class AscendBackend(DeviceBackend):
         raise NotImplementedError("symmetric nvshmem tensors are not supported on Ascend NPU")
 
     @contextmanager
-    def _load_kernel_module(self, source: str) -> Iterator[ModuleType]:
+    def _load_kernel_module(self, source: str, exported_calls=None) -> Iterator[ModuleType]:
         """Materialize generated DSL source only for the duration of compilation."""
         with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as tmp:
             tmp.write(source.encode("utf-8"))
@@ -249,6 +249,11 @@ class AscendBackend(DeviceBackend):
             spec = importlib.util.spec_from_file_location(module_name, tmp_path)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
+            if exported_calls:
+                module.__dict__.update({
+                    f"_export_{call.function.symbol}": module.tl.constexpr(call.function)
+                    for call in exported_calls.values()
+                })
             yield module
         finally:
             if os.environ.get("BLADE_KEEP_GENERATED_SRC") == "1":
@@ -276,20 +281,24 @@ class AscendBackend(DeviceBackend):
         except Exception as exc:
             _LOGGER.debug("could not resolve triton cache dir, skipped: %s", exc)
 
-    def _launch_config(self, builder):
+    def _launch_config(self, builder, *, all_exported: bool = False):
         runtime_scalars = {
             "INT_PER_TASK": int(builder.aic_wq_tensor.shape[2]),
             "num_active_blocks": int(builder.num_logical_blocks),
         }
         # Bitcode linking (libdevice + megakernel_op.*.c310.bc) is handled by
         # MegaKernelBackend.parse_options, shared with models_blade.
+        # When all tasks use standalone exported TA device objects, outer
+        # MEGA_TRITON_KERNEL only runs queue control + mk_dispatch_arm_call and
+        # no longer needs global inject_barrier_all=True.
         options = {
             "disable_auto_inject_block_sync": True,
             "enable_auto_bind_sub_block": False,
-            "inject_barrier_all": True,
             "multibuffer": True,
             "num_warps": builder.num_warps,
         }
+        if not all_exported:
+            options["inject_barrier_all"] = True
         return runtime_scalars, options
 
     def _print_wq_descriptors(self, name, wq_tensor, num_workers, task_deps_tensor,
@@ -374,6 +383,21 @@ class AscendBackend(DeviceBackend):
             lines.append(f"\n-- {title} --")
             for k, v in table.items():
                 lines.append(f"  {k:<{width}} = {v}")
+
+        exported_calls = getattr(builder, "_exported_calls", None) or {}
+        if exported_calls:
+            lines.append("\n-- exported device objects (TA .o) --")
+            seen = set()
+            for call in exported_calls.values():
+                fn = call.function
+                if fn.symbol in seen:
+                    continue
+                seen.add(fn.symbol)
+                obj_path = getattr(getattr(fn, "library", None), "object_file", None)
+                lines.append(
+                    f"  {fn.symbol} (mode={fn.mode}, hash={fn.content_hash[:12]}, obj={obj_path})"
+                )
+
         _LOGGER.debug("\n%s", "\n".join(lines))
 
         int_per_tensor = builder._max_tensor_dim + 2
@@ -393,6 +417,7 @@ class AscendBackend(DeviceBackend):
             mega_target,
             observe_compile,
         )
+        from .ascend_op_exports import export_tasks
 
         _ensure_triton_dist_jit_ascend_compat()
         self.register_task_overrides()
@@ -424,19 +449,41 @@ class AscendBackend(DeviceBackend):
         builder.scoreboard_slot_stride = schedule.slot_stride
         builder.scoreboard_op_sb_base = schedule.op_sb_base
 
+        ensure_mega_backend_registered()
+        target = mega_target()
+
+        use_exported_ops = bool(getattr(builder._codegen_options, "use_exported_ops", True))
+        if use_exported_ops:
+            exported_calls = export_tasks(
+                megakernel_tasks,
+                target=target,
+                export_dir=getattr(builder, "_export_dir", None),
+                op_compile_options=getattr(builder, "_op_compile_options", None),
+            )
+        else:
+            exported_calls = {}
+
+        all_exported = bool(megakernel_tasks) and all(
+            int(type(t).get_task_type_id()) in exported_calls for t in megakernel_tasks
+        )
+        builder._exported_calls = exported_calls
+        builder._all_ops_exported = all_exported
+
         src, task_types_to_str = builder._code_generator.generate_code(
-            megakernel_tasks, builder._codegen_options, backend=self.name
+            megakernel_tasks,
+            builder._codegen_options,
+            backend=self.name,
+            exported_calls=exported_calls,
         )
         builder.task_types_to_str = task_types_to_str
         builder._dsl_src = src
         self._dump_dsl_src(src)
 
-        _, compile_options = self._launch_config(builder)
-        ensure_mega_backend_registered()
-        target = mega_target()
+        _, compile_options = self._launch_config(builder, all_exported=all_exported)
+        libraries = tuple({call.function.symbol: call.function for call in exported_calls.values()}.values())
         observation = {"compiled": False}
 
-        with self._load_kernel_module(builder._dsl_src) as module:
+        with self._load_kernel_module(builder._dsl_src, exported_calls=exported_calls) as module:
             def compile_one():
                 with observe_compile() as observed:
                     compiled = triton.compile(
@@ -455,6 +502,7 @@ class AscendBackend(DeviceBackend):
                 target,
                 compile_options,
                 compile_one,
+                libraries=libraries,
                 require_cached=getattr(builder, "_require_cached_dispatch", False),
             )
 
@@ -464,24 +512,38 @@ class AscendBackend(DeviceBackend):
         builder._megakernel_o_path = o_path
         builder._compiled_mix_mode = getattr(getattr(compiled, "metadata", None), "mix_mode", None)
         _LOGGER.debug(
-            "megakernel .o: %s (mix_mode=%s, dispatch_cache_hit=%s)",
+            "megakernel .o: %s (mix_mode=%s, dispatch_cache_hit=%s, exported_ops=%d)",
             o_path,
             builder._compiled_mix_mode,
             dispatch_cache_hit,
+            len(libraries),
         )
         builder._compilation_report = {
+            "exported_ops": {
+                call.function.symbol: {
+                    "op_name": call.spec.op_name,
+                    "core_type": call.function.mode,
+                    "cache_hit": call.cache_hit,
+                    "content_hash": call.function.content_hash,
+                    "object_file": str(getattr(getattr(call.function, "library", None), "object_file", "")),
+                }
+                for call in exported_calls.values()
+            },
             "whole_graph": {
                 "cache_hit": dispatch_cache_hit or not observation["compiled"],
                 "dispatch_cache_hit": dispatch_cache_hit,
                 "object_file": o_path,
-            }
+                "use_exported_ops": all_exported,
+            },
         }
         return builder._dsl_src
 
     def run(self, builder) -> None:
         if getattr(builder, "_compiled_kernel", None) is None:
             raise RuntimeError("call compile() before run()")
-        runtime_scalars, options = self._launch_config(builder)
+        runtime_scalars, options = self._launch_config(
+            builder, all_exported=bool(getattr(builder, "_all_ops_exported", False))
+        )
         self._print_launch_preview(builder, runtime_scalars, options)
         builder._compiled_kernel[(builder.num_logical_blocks, 1, 1)](
             builder.aic_wq_tensor,
