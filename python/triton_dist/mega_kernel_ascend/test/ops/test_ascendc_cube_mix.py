@@ -21,7 +21,7 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 # Tiling-struct packed sizes (must stay in sync with the contracts in
 # models_blade/tiling/ops/ascendc/_contracts.py).
 _SPECS = {
-    "ascendc_matmul_mxfp8.rows": 40,
+    "ascendc_matmul_mxfp8.rows": 48,
     "ascendc_matmulA5.rows": 40,
     "ascendc_matmul_lmheadA5.rows": 40,
     "ascendc_matmulA5_f32_bf16.rows": 40,
@@ -808,7 +808,7 @@ def test_quant_lightning_indexer():
 def main():
     """Script entry: run this file through pytest (-v)."""
     import pytest
-    raise SystemExit(pytest.main([__file__, "-v", "--forked"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))
 
 
 if __name__ == "__main__":

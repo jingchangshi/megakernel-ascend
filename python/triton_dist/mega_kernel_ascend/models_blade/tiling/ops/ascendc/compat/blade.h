@@ -82,11 +82,8 @@ namespace op_defs {
 // Instantiated by the glue blocks; never used at runtime in the ext.
 }  // namespace op_defs
 
-// ---- Logging macros: no-ops (the real blade.h logs through its runtime) --
-#define mk_info(...)
-#define mk_warn(...)
-#define mk_err(...)
-#define mk_debug(...)
+// ---- Logging macros: provided by the canonical logger.h ----
+#include "logger.h"
 
 // ---- Registration macros: no-ops ----
 // The ext needs neither registration nor harness call glue: the glue
@@ -128,6 +125,7 @@ struct SchemaStub {
     template <typename... A> SchemaStub &shapeLike(A &&...) { return *this; }
     SchemaStub &coarse() { return *this; }
     SchemaStub &skipPreDispatch() { return *this; }
+    SchemaStub &inlineSync() { return *this; }
 };
 
 using SchemaBuilder = SchemaStub;

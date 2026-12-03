@@ -38,6 +38,7 @@ struct __attribute__((aligned(64))) HostCounterSyncInfo {
     uint32_t myCounter[MY_COUNTER_MAX_NUM];      // 相对 countersBase 的字节偏移, 自身节点+虚拟节点
     uint16_t depCount;                           // 出边数
     uint16_t skipPreDispatch;
+    uint16_t inlineSync;                // syncCounter 下沉到算子 _impl: 1=走 5 参数 + MK_SYNC_WAIT
     uint16_t nextTileSkipPreDispatch;
     uint32_t depListOffset;       // 相对 countersBase 的字节偏移, 指向 dst 计数器
 };
@@ -209,7 +210,8 @@ inline size_t CbCtxBase::serializedSize() const {
     reserveSegment<int32_t>(cursor, totalTileCount); // scoreboard
     reserveSegment<int32_t>(cursor, totalTileCount); // scoreboardProgress
     reserveSegment<char>(cursor, opTypesBytes(*this)); // opTypesData
-    cursor = alignUp(cursor, 64); // 确保counters的起始位置是64位对齐, aicore.cpp dcci接口刷新1个完整cacheline
+    cursor = alignUp(cursor, 64);
+    cursor += 64; // Keep the readCond callback-blob ABI; slot is now reserved.
     reserveSegment<int32_t>(cursor, totalTileCount * COUNTER_INTERVAL / sizeof(int32_t));                           // counters
     reserveSegment<int32_t>(cursor, totalTileCount * COUNTER_INTERVAL / sizeof(int32_t));                           // countersCopy
     reserveSegment<uint32_t>(cursor, edgeCount);                                                                   // counterDepList
@@ -234,6 +236,7 @@ inline std::vector<uint8_t> CbCtxBase::serialize() const {
     writeZeroSegment<int32_t>(blob.data(), cursor, totalTileCount);
     writeSegment<char>(blob.data(), cursor, opTypesData, opTypesBytes(*this));
     cursor = alignUp(cursor, 64); // 确保counters的起始位置是64位对齐, aicore.cpp dcci接口刷新1个完整cacheline
+    cursor += 64; // Reserved compatibility cacheline; serialize() leaves it zero.
     writeScalarConst<uint64_t>(blob.data(), 0, cursor); // countersSegmentOffset
     writeSegment<int32_t>(blob.data(), cursor, counters, totalTileCount * COUNTER_INTERVAL / sizeof(int32_t));
     writeSegment<int32_t>(blob.data(), cursor, countersCopy, totalTileCount * COUNTER_INTERVAL / sizeof(int32_t));
@@ -270,6 +273,7 @@ inline bool CbCtxBase::deserialize(const void *blob) {
     scoreboardProgress = const_cast<int32_t *>(readSegment<int32_t>(src, cursor, static_cast<size_t>(totalTileCount)));
     opTypesData = readSegment<char>(src, cursor, static_cast<size_t>(opCount) * opTypeStride);
     cursor = alignUp(cursor, 64); // 确保counters的起始位置是64位对齐, aicore.cpp dcci接口刷新1个完整cacheline
+    cursor += 64; // Skip the reserved compatibility cacheline.
     counters = const_cast<int32_t *>(readSegment<int32_t>(src, cursor, static_cast<size_t>(totalTileCount) * COUNTER_INTERVAL / sizeof(int32_t)));
     countersCopy = const_cast<int32_t *>(readSegment<int32_t>(src, cursor, static_cast<size_t>(totalTileCount) * COUNTER_INTERVAL / sizeof(int32_t)));
     counterDepList = readSegment<uint32_t>(src, cursor, static_cast<size_t>(edgeCount));

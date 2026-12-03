@@ -53,7 +53,14 @@ class AscendCMoeSortRowsSpec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
-        ctx = make_ctx("moe_sort_expertidx_and_token_count", list(problem.inputs), list(problem.outputs))
+        # num_experts is a mandatory vendor tiling attr (register cpp reads
+        # it with a 0 default and throws): thread it from the op's semantic
+        # attrs the same way the gating_topk spec does.
+        ctx = make_ctx(
+            "moe_sort_expertidx_and_token_count", list(problem.inputs),
+            list(problem.outputs),
+            attrs={"num_experts": int(
+                (problem.semantic_attrs or {}).get("num_experts", 0))})
         ext = load_op_tiling_ext("moe_sort_expertidx_and_token_count")
         td, _ = ext.moe_sort_expertidx_and_token_count_tiling(ctx)
         return RuntimeTiling(

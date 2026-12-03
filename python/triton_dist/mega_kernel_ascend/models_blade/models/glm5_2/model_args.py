@@ -18,6 +18,7 @@ class ModelArgsGLM5:
     dtype: str = "bfloat16"
     eos_token_id: tuple[int, ...] = (154820, 154827, 154829)
     ep_size: int = 1
+    ep_rank: int = 0
     first_k_dense_replace: int = 3
     hidden_act: str = "silu"
     head_dim: int = 64
@@ -73,6 +74,12 @@ class ModelArgsGLM5:
             self.rope_parameters = {"rope_theta": 1000000, "rope_type": "default"}
         if self.num_hidden_layers <= 0 or self.tp_size <= 0 or not 0 <= self.tp_rank < self.tp_size:
             raise ValueError("invalid layer count or TP configuration")
+        if self.ep_size <= 0 or not 0 <= self.ep_rank < self.ep_size:
+            raise ValueError("invalid EP configuration")
+        if self.n_routed_experts % self.ep_size:
+            raise ValueError("routed expert count must divide EP size")
+        if self.ep_size > 1 and self.tp_size > 1:
+            raise NotImplementedError("EP expert parallelism currently requires TP1")
         for dimension in (self.num_attention_heads, self.intermediate_size,
                           self.moe_intermediate_size, self.vocab_size):
             if dimension % self.tp_size:

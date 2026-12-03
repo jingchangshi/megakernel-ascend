@@ -484,7 +484,9 @@ def _contract_fusions(builder, kernel_types):
     for anchor, node in replacements.items():
         i, program = new_index[anchor], node.static_fusion
         resolved = FusionTiling(program)
-        builder._op_table[i] = OpTask(i, node.op_type, node.io_tensors, node.extra_params, {}, fusion=program)
+        builder._op_table[i] = OpTask(
+            i, node.op_type, node.io_tensors, node.extra_params, {},
+            fusion=program, is_mix=(program.schedule.kernel_type == 2))
         builder._tiling[i] = resolved
         builder._tiling_specs[i] = SimpleNamespace(key=node.op_type, policy_version="static-fusion-v1", contract=resolved.contract)
         builder._op_types[i] = node.op_type

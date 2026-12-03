@@ -124,7 +124,9 @@ class AicoreProfileTest(unittest.TestCase):
                 begin = source.index('profile_begin(')
                 compute = source.index('fake_compute(ios, args)')
                 end = source.index('profile_end(')
-                notify = source.index('al.set_cond(last_cond + 1)')
+                # Pre-dispatch also emits a pre-notify before the op body.
+                # The completion notify is the last occurrence.
+                notify = source.rindex('lctx.notify_cond(COND_STEP_COMPLETION_ONLY)')
                 finish = source.index('profile_finish(')
                 quit_ = source.index('lctx.quit()')
                 self.assertLess(begin, compute)
@@ -153,7 +155,7 @@ class AicoreProfileTest(unittest.TestCase):
                     source = ast.get_source_segment(source, worker)
                     compute = source.index('dl.ascend.mk_dispatch_arm_call(')
                     completion = source.index('tl.debug_barrier()', compute)
-                    notify = source.index('al.set_cond(last_cond + 1)')
+                    notify = source.rindex('lctx.notify_cond(COND_STEP_COMPLETION_ONLY)')
                     self.assertLess(compute, completion)
                     self.assertLess(completion, notify)
                     self.assertNotIn('{post_dispatch_sync}', source)
