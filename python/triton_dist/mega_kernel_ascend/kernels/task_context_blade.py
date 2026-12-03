@@ -22,6 +22,11 @@ STAGE_QUIT_ACK = tl.constexpr(6)
 
 QUIT_OPCODE = tl.constexpr(0xFFFF)
 TASK_RING_SIZE = tl.constexpr(16)
+# Cond-slot step widths, matching the vendor loop's NotifyScheduler: one
+# per tile completion; two when a pre-dispatch dependency-ready pre-notify
+# folds into the same update.
+COND_STEP_COMPLETION_ONLY = tl.constexpr(1)
+COND_STEP_PRE_NOTIFY_AND_COMPLETION = tl.constexpr(2)
 
 # Native Metrics/TaskStat ABI, mirrored by lib/Template/Megakernel/AicoreProfile.h.
 PROFILE_METRICS_HEADER_BYTES = tl.constexpr(64)
@@ -143,6 +148,18 @@ class TaskBaseInfo:
             (self.v_ref.to(tl.uint64) + self.ADDR_OFFSET).to(tl.pointer_type(tl.uint64))
         ).to(tl.int32)
 
+    @triton.jit
+    def launch_meta(self):
+        return tl.load(
+            (self.v_ref.to(tl.uint64) + self.LAUNCH_META_OFFSET).to(tl.pointer_type(tl.uint64))
+        )
+
+    @triton.jit
+    def depend_info(self):
+        return tl.load(
+            (self.v_ref.to(tl.uint64) + self.DEPEND_INFO_OFFSET).to(tl.pointer_type(tl.uint64))
+        )
+
 @tl.core._aggregate
 class Scoreboard:
     """LocalContext over AicLocal: status, fetch_task, handshake (aicore.cpp)."""
@@ -155,6 +172,7 @@ class Scoreboard:
     SUB_BLOCK_ID_OFFSET: tl.constexpr
     GLOBAL_BLOCK_ID_OFFSET: tl.constexpr
     DFX_STATUS_OFFSET: tl.constexpr
+    COND_ADDR_OFFSET: tl.constexpr
     TASK_BASE_INFO_OFFSET : tl.constexpr
 
     @triton.constexpr_function
@@ -167,6 +185,7 @@ class Scoreboard:
         self.SUB_BLOCK_ID_OFFSET = tl.constexpr(12)
         self.GLOBAL_BLOCK_ID_OFFSET = tl.constexpr(14)
         self.DFX_STATUS_OFFSET = tl.constexpr(16)
+        self.COND_ADDR_OFFSET = tl.constexpr(24)
         self.TASK_BASE_INFO_OFFSET = tl.constexpr(64) # __attribute__(aligned(64))
 
     @triton.jit
@@ -213,6 +232,16 @@ class Scoreboard:
     @triton.jit
     def set_status(self, val):
         dl.ascend.set_status(self.v_ref.to(tl.uint64) + self.DFX_STATUS_OFFSET, tl.cast(val, tl.uint32))
+
+    @triton.jit
+    def notify_cond(self, step):
+        # A5 completion transport: load the armed slot pointer (written by
+        # the manager's handShakeAic), then atomicAdd through the native
+        # dtile wrapper. tl.atomic_add lowers to set_atomic/st_atomic with
+        # set_flag pairs that collide with the AscendC ops' pipe events.
+        cond_addr = tl.load(
+            (self.v_ref.to(tl.uint64) + self.COND_ADDR_OFFSET).to(tl.pointer_type(tl.uint64)))
+        dl.ascend.atomic_add_s32(cond_addr, step)
 
     @triton.jit
     def reset(self):
@@ -357,6 +386,12 @@ class Context:
     def profile_metrics_ref(self, block_idx):
         base = tl.load((self.ctx_ptr + self.PROF_STS_OFFSET).to(tl.pointer_type(tl.uint64)))
         return base + block_idx.to(tl.uint64) * PROFILE_METRICS_BYTES
+
+    @triton.jit
+    def counters_base(self):
+        return tl.load(
+            (self.ctx_ptr + self.COUNTERS_BASE_OFFSET).to(tl.pointer_type(tl.uint64))
+        )
 
     @triton.jit
     def scoreboard_ref(self, block_idx):

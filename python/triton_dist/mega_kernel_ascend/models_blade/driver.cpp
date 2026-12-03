@@ -5,6 +5,7 @@
 #include <TritonDistributed/TileGraph.h>
 #include "launch_plan.h"
 #include "cb_ctx.h"
+#include "logger.h"
 #include "print_callback.h"
 #include "skip_inactive_callback.h"
 #include "utils.h"
@@ -111,6 +112,7 @@ struct GraphContext {
     void *cbData = nullptr;
     std::string callbackIdentity;
     uint32_t callbackContext = 0;
+    void *condRegion = nullptr;
     uint64_t cbDependScoreBoardOffset = 0;
     uint64_t cbDependScoreBoardSize = 0;
     bool ctxCopied = false;
@@ -480,6 +482,9 @@ static void init_graph(GraphContext &env, const std::string &objectPath, int ker
     MK_ASSERT(0 == aclrtMalloc(&env.aicCtx, MEGA_MAX_AIC_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
     MK_ASSERT(0 == aclrtMalloc(&env.cbData, MEGA_DEFAULT_CB_CTX_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
     env.cbDataCapacity = MEGA_DEFAULT_CB_CTX_SIZE;
+    MK_ASSERT(0 == aclrtMalloc(&env.condRegion, MEGA_COND_REGION_SIZE, ACL_MEM_MALLOC_HUGE_FIRST));
+    MK_ASSERT(0 == aclrtMemsetAsync(env.condRegion, MEGA_COND_REGION_SIZE, 0,
+                                    MEGA_COND_REGION_SIZE, env.device->aicStream));
     MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.ev, ACL_EVENT_SYNC));
     MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.doneEv, ACL_EVENT_SYNC));
     MK_ASSERT(0 == aclrtCreateEventExWithFlag(&env.inputReadyEv, ACL_EVENT_SYNC));
@@ -622,6 +627,12 @@ static int prepare_callback(GraphContext &env, const std::string &callback, aclr
     const std::string identity = callback_runtime_identity(env);
     const size_t localBytes = std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim) * sizeof(AicLocal);
     MK_ASSERT(0 == aclrtMemsetAsync(env.device->aicLocal, localBytes, 0, localBytes, env.device->aicStream));
+    // Reset the cond slots for this launch: the manager's checkComplete
+    // starts from a zero finishedIdx view at every handShakeAic, and the
+    // slots are persistent HBM (vendor clears them per launch, right here
+    // between setup_or_update_ctx and the event record).
+    MK_ASSERT(0 == aclrtMemsetAsync(env.condRegion, MEGA_COND_REGION_SIZE, 0,
+                           MEGA_COND_REGION_SIZE, env.device->aicStream));
     MK_ASSERT(0 == aclrtRecordEvent(env.ev, env.device->aicStream));
     auto &callbacks = g_loadedCallbacks.at(env.device->devId);
     if (!callbacks.count(identity)) {
@@ -644,6 +655,8 @@ static int mega_launch_aicpu(const GraphContext &env, uint32_t aicpuBlockDim, ac
     args.ctx = (AicCtx *)env.aicCtx;
     args.aicpuDim = aicpuBlockDim;
     args.flags = flags;
+    args.condRegion = env.condRegion;
+    args.graphId = 0;
     args.kernel_type = kernel_type;  // 0=cube, 1=aiv, 2=mix; 3=uninitialized
 #ifdef ENABLE_PLATFORM_A3
     args.regBaseAddr = get_register_base_addr(static_cast<int32_t>(env.device->devId));
@@ -1623,7 +1636,7 @@ struct SessionResources {
         pendingConsumers.clear();
     }
     void release() {
-        for (void **ptr : {&env.aicCtx, &env.cbData, &env.aicProfSts}) {
+        for (void **ptr : {&env.aicCtx, &env.cbData, &env.aicProfSts, &env.condRegion}) {
             if (*ptr) { MK_ASSERT(0 == aclrtFree(*ptr)); *ptr = nullptr; }
         }
         if (env.aicProfInitialHeader) {

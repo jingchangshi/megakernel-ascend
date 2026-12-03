@@ -42,8 +42,8 @@ def main():
     expert_idx = torch.randint(0, E, (N, K), dtype=torch.int32,
                                device="npu")
     total = N * K
-    sort_out = torch.empty(total * 2 + E * 2, dtype=torch.int32,
-                           device="npu")
+    sort_out = torch.empty((total + 7) // 8 * 8 * 2 + (E + 7) // 8 * 8 + 1,
+                           dtype=torch.int32, device="npu")
     expanded_row_idx = torch.empty(total, dtype=torch.int32, device="npu")
     counts = torch.empty(E, dtype=torch.int64, device="npu")
     active_experts = torch.empty(E + 1, dtype=torch.int32, device="npu")
@@ -69,8 +69,10 @@ def main():
     # Validate against the vendor's own permutation so the check does not
     # depend on hardware tie-order within equal experts.
     flat = expert_idx.flatten().to(torch.int64)
+    aligned_rows = (total + 7) // 8 * 8
     sorted_experts = sort_out[:total].to(torch.int64)
-    perm = sort_out[total:2 * total].to(torch.int64)  # perm[dst] = src
+    # perm segment starts at the 8-aligned row boundary (vendor harness)
+    perm = sort_out[aligned_rows:aligned_rows + total].to(torch.int64)  # perm[dst] = src
     assert bool((sorted_experts == flat[perm]).all())
     assert bool((sorted_experts.sort().values == flat.sort().values).all())
     inv = torch.empty_like(perm)

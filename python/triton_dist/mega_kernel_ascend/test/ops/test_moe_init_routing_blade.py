@@ -554,7 +554,8 @@ def _quantized_worker(case, mode, backend, directory):
                 inputs["ids"], outputs["order"], outputs["inverse"], outputs["counts"], outputs["active"])
         if backend == "ascendc":
             b.make_ascendc_moe_init_routing_v3(inputs["x"], inputs["ids"], outputs["inverse"],
-                                            outputs["order"], outputs["y"], outputs["scale"])
+                                            outputs["order"], outputs["y"], outputs["scale"],
+                                            num_experts=256)
         else:
             b.make_moe_init_routing_v3(inputs["x"], inputs["ids"], outputs["inverse"], outputs["order"],
                                        outputs["y"], outputs["scale"])

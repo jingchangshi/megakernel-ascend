@@ -38,8 +38,78 @@ class MoeInitRouting:
         scale = tensor((total, x.shape[1] // 64, 2), torch.uint8)
         validate_quantized_routing(x, expert_idx, inverse, order, expanded, scale)
         self.builder.make_moe_sort_expertidx_and_token_count(expert_idx, order, inverse, cumulative, active)
-        self.builder.make_moe_init_routing_v3(x, expert_idx, inverse, order, expanded, scale)
+        self.builder.make_moe_init_routing_v3(x, expert_idx, inverse, order, expanded, scale,
+                                               num_experts=self.num_experts)
         return expanded, inverse, cumulative, scale, active, active
+
+
+class MoeEPCommunication:
+    """Coarse EP metadata/dispatch/combine around local expert computation.
+
+    ``ep_size == 1`` never constructs this class, so the ordinary routing path
+    keeps its exact op set and callback. EP requires TP1 and one shared
+    symmetric stage slot, matching the vendor protocol.
+    """
+
+    def __init__(self, builder: ReferenceModelBuilder, *, global_experts: int,
+                 ep_size: int, ep_rank: int):
+        self.builder = builder
+        self.global_experts = int(global_experts)
+        self.ep_size = int(ep_size)
+        self.ep_rank = int(ep_rank)
+        if not 1 <= self.ep_size <= 8:
+            raise ValueError("EP rank_size must be in [1, 8]")
+        if self.global_experts % self.ep_size:
+            raise ValueError("routed experts must divide EP size")
+        if not 0 <= self.ep_rank < self.ep_size:
+            raise ValueError("EP rank is outside the group")
+        self._matrix = None
+        self._comm = None
+
+    @staticmethod
+    def _comm_bytes(send_rows: int, hidden: int, ep_size: int) -> int:
+        aligned_x = (send_rows * hidden + 63) // 64 * 64
+        scale_bytes = send_rows * (hidden // 64) * 2
+        combine_bytes = send_rows * hidden * 2
+        return 2048 + aligned_x + max(scale_bytes, combine_bytes)
+
+    def __call__(self, expanded_x, expanded_scale, global_cumsum):
+        total, hidden = int(expanded_x.shape[0]), int(expanded_x.shape[1])
+        local_experts = self.global_experts // self.ep_size
+        matrix = tensor((self.global_experts, self.ep_size), torch.int64)
+        recv_x = tensor((total * self.ep_size, hidden), torch.float8_e4m3fn)
+        recv_scale = tensor((total * self.ep_size, hidden // 64, 2),
+                            torch.uint8).view(torch.float8_e8m0fnu)
+        local_cumsum = tensor((local_experts,), torch.int64)
+        local_active = tensor((local_experts + 1,), torch.int32)
+        comm = tensor((self._comm_bytes(total, hidden, self.ep_size),),
+                      torch.uint8, no_reuse=True)
+        context = getattr(self.builder, "context", None)
+        if hasattr(self.builder, "_symmetric") and context is not None and \
+                hasattr(context, "symmetric_allocator"):
+            self.builder._symmetric(comm)
+        self.builder.make_moe_metadata_exchange(
+            global_cumsum, matrix, comm,
+            rank=self.ep_rank, rank_size=self.ep_size,
+            global_expert_num=self.global_experts)
+        self.builder.make_moe_dispatch(
+            expanded_x, expanded_scale.view(torch.float8_e8m0fnu), matrix,
+            recv_x, recv_scale, local_cumsum, local_active, comm,
+            rank=self.ep_rank, rank_size=self.ep_size,
+            global_expert_num=self.global_experts)
+        self._matrix, self._comm = matrix, comm
+        return recv_x, recv_scale, local_cumsum, local_active, matrix
+
+    def combine(self, local_output, matrix):
+        if self._comm is None or self._matrix is not matrix:
+            raise RuntimeError("EP combine requires the matching dispatch stage")
+        total = int(local_output.shape[0]) // self.ep_size
+        returned = tensor((total, int(local_output.shape[1])), torch.bfloat16)
+        self.builder.make_moe_combine(
+            local_output, matrix, returned, self._comm,
+            rank=self.ep_rank, rank_size=self.ep_size,
+            global_expert_num=self.global_experts)
+        return returned
 
 
 class MoeGating:
@@ -121,7 +191,11 @@ class Glm52MoEExpert:
 
     def __init__(self, builder: ReferenceModelBuilder, args, *, prefix=""):
         self.builder, self.args = builder, args
-        groups = int(args.n_routed_experts)
+        self.ep_size = int(getattr(args, "ep_size", 1))
+        self.ep_rank = int(getattr(args, "ep_rank", 0))
+        self.global_experts = int(args.n_routed_experts)
+        self.local_experts = self.global_experts // self.ep_size
+        groups = self.global_experts
         hidden = int(args.hidden_size)
         intermediate = int(args.moe_intermediate_size // args.tp_size)
         self.prefix = prefix
@@ -141,10 +215,25 @@ class Glm52MoEExpert:
         self.down_scale = parameter(f"{prefix}.down_proj.weight_scale",
             (groups, hidden, (intermediate + 63) // 64, 2),
             torch.uint8, layout="mxscale")
+        start = self.ep_rank * self.local_experts
+        stop = start + self.local_experts
+        self.up_proj_local = self.up_proj[start:stop]
+        self.up_scale_local = self.up_scale[start:stop]
+        self.down_proj_local = self.down_proj[start:stop]
+        self.down_scale_local = self.down_scale[start:stop]
         self.init_routing = MoeInitRouting(builder, args.n_routed_experts)
         self.activ = SwigluGroupQuant(builder, -1, args.num_experts_per_tok)
         self.finalize_routing = MoeFinalizeRouting(builder, moe_scale=args.routed_scaling_factor)
-        self.fuse_gateup_swiglu = os.environ.get("MK_GLM52_FUSED_GATEUP_SWIGLU", "1").strip().lower() not in {"0", "false", "off"}
+        # The vendor validates independent EP stages; fusion only runs for
+        # the ordinary single-rank path.
+        self.fuse_gateup_swiglu = (
+            self.ep_size == 1 and
+            os.environ.get("MK_GLM52_FUSED_GATEUP_SWIGLU", "1").strip().lower()
+            not in {"0", "false", "off"})
+        self.ep_comm = (
+            MoeEPCommunication(builder, global_experts=self.global_experts,
+                               ep_size=self.ep_size, ep_rank=self.ep_rank)
+            if self.ep_size > 1 else None)
 
     def __call__(self, x: ShapeTensor, topk: ShapeTensor, expert_idx: ShapeTensor, *, skip1=None):
         """Build routing, grouped projections, activation, and combine."""
@@ -153,24 +242,40 @@ class Glm52MoEExpert:
         row_idx = Abs(self.builder)(row_idx)
         record(f"{self.prefix}.counts", group_list)
         record(f"{self.prefix}.row_indices", row_idx)
+        matrix = None
+        if self.ep_comm is not None:
+            global_cumsum = group_list
+            expanded, scale, group_list, active, matrix = self.ep_comm(
+                expanded, scale, global_cumsum)
+            depend = group_list
+            record(f"{self.prefix}.global_cumsum", global_cumsum)
+            record(f"{self.prefix}.ep_cumsum_matrix", matrix)
         if self.fuse_gateup_swiglu:
             gate_up, quantized, quant_scale, origin, ready = (
                 self.builder.make_grouped_matmul_gateup_swiglu_quant(
-                    expanded, self.up_proj, group_list, scale, self.up_scale, active, depend))
+                    expanded, self.up_proj_local, group_list, scale,
+                    self.up_scale_local, active, depend))
             up_op = len(self.builder._graph._nodes) - 1
         else:
             gate_up, ready = self.builder.make_grouped_matmul_w4a8(
-                expanded, self.up_proj, group_list, scale, self.up_scale,
-                active_experts=active, expert_depend=depend)
+                expanded, self.up_proj_local, group_list, scale,
+                self.up_scale_local, active_experts=active,
+                expert_depend=depend)
             up_op = len(self.builder._graph._nodes) - 1
             quantized, quant_scale, origin, ready = self.activ(gate_up, group_list, ready)
         record(f"{self.prefix}.gate_up", gate_up)
         record(f"{self.prefix}.swiglu", origin)
         down, _ = self.builder.make_grouped_matmul_w4a8(
-            quantized, self.down_proj, group_list, quant_scale, self.down_scale,
-            active_experts=active, expert_depend=ready)
-        self.builder.register_inactive_expert_group(
-            routing_op, up_op, len(self.builder._graph._nodes) - 1)
+            quantized, self.down_proj_local, group_list, quant_scale,
+            self.down_scale_local, active_experts=active,
+            expert_depend=ready)
+        if self.ep_comm is not None:
+            returned = self.ep_comm.combine(down, matrix)
+            record(f"{self.prefix}.combine", returned)
+            down = returned
+        else:
+            self.builder.register_inactive_expert_group(
+                routing_op, up_op, len(self.builder._graph._nodes) - 1)
         record(f"{self.prefix}.down", down)
         output = self.finalize_routing(down, row_idx, expert_idx, topk, skip1=skip1)
         return record(f"{self.prefix}.output", output)
