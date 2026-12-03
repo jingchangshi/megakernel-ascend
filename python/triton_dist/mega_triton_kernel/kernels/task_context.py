@@ -31,6 +31,10 @@ _IS_ASCEND = is_ascend()
 if _IS_ASCEND:
     import triton.language.extra.cann.extension as al
     import triton_dist.language as dl
+    from ..core.scoreboard_layout import (
+        ASCEND_SCOREBOARD_SLOT_STRIDE,
+        SCOREBOARD_DEP_STRIDE,
+    )
 else:
     from triton_dist.language.extra.language_extra import tid, st, __syncthreads, ld
     from triton.language.extra.cuda.utils import num_warps
@@ -63,6 +67,87 @@ if _IS_ASCEND:
             dim = tl.multiple_of(dim, multiple)
             dim = dim.to(tl.int32)
             return dim
+
+    @tl.core._aggregate
+    class TaskBaseInfo:
+        io_tensors_ptr: tl.tensor
+        task_type: tl.tensor
+        task_sb_base: tl.tensor
+        task_id: tl.tensor
+        tile_id_or_start: tl.tensor
+        depend_entry_start: tl.tensor
+        depend_entry_end: tl.tensor
+        MAX_NUM_TENSOR_DIMS: tl.constexpr
+        INT_PER_TENSOR: tl.constexpr
+        is_tile_wise: tl.constexpr
+
+        def __init__(self, io_tensors_ptr, task_type, task_sb_base, task_id, tile_id_or_start, depend_entry_start,
+                     depend_entry_end, MAX_NUM_TENSOR_DIMS, is_tile_wise=tl.constexpr(True)):
+            self.io_tensors_ptr = io_tensors_ptr
+            self.task_type = task_type
+            self.task_sb_base = task_sb_base
+            self.task_id = task_id
+            self.tile_id_or_start = tile_id_or_start
+            self.depend_entry_start = depend_entry_start
+            self.depend_entry_end = depend_entry_end
+            self.MAX_NUM_TENSOR_DIMS = MAX_NUM_TENSOR_DIMS
+            self.is_tile_wise = is_tile_wise
+            # (ptr_low, ptr_high, shape[0], ..., shape[MAX_NUM_TENSOR_DIMS - 1])
+            self.INT_PER_TENSOR = self.MAX_NUM_TENSOR_DIMS + 2
+
+        @triton.jit
+        def get_tensor(self, idx):
+            return TensorDesc(self.io_tensors_ptr + idx * self.INT_PER_TENSOR)
+
+        @triton.jit
+        def get_extra_params_ptr(self, num_io_tensors):
+            return self.io_tensors_ptr + num_io_tensors * self.INT_PER_TENSOR
+
+    @tl.core._aggregate
+    class Scoreboard:
+        scoreboard_table: tl.tensor
+        task_deps_ptr: tl.tensor
+        INT_PER_DEPS: tl.constexpr
+        SLOT_STRIDE: tl.constexpr
+        TILE_READY_SIGNAL: tl.constexpr
+
+        def __init__(self, task_deps_ptr, scoreboard_table):
+            self.task_deps_ptr = task_deps_ptr
+            self.scoreboard_table = scoreboard_table
+            # Protocol and hardware-preset constants baked as tl.constexpr to keep
+            # MEGA_TRITON_KERNEL's runtime ABI minimal (only 2 scalar args).
+            self.INT_PER_DEPS = tl.constexpr(SCOREBOARD_DEP_STRIDE)
+            self.SLOT_STRIDE = tl.constexpr(ASCEND_SCOREBOARD_SLOT_STRIDE)
+            self.TILE_READY_SIGNAL = tl.constexpr(1)
+
+        @triton.jit
+        def wait_deps(self, task_base_info: TaskBaseInfo):
+            entry_start = task_base_info.depend_entry_start
+            entry_end = task_base_info.depend_entry_end
+            for t in range(entry_start, entry_end):
+                l = tl.load(self.task_deps_ptr + t * self.INT_PER_DEPS + 0)
+                r = tl.load(self.task_deps_ptr + t * self.INT_PER_DEPS + 1)
+                num_signals = r - l
+                sb_wait_base_ptr = self.scoreboard_table + l * self.SLOT_STRIDE
+
+                for i in range(num_signals):
+                    # Pure load spin: wait for producer's st_dev to write
+                    # TILE_READY_SIGNAL. DO_NOT_DCE prevents eliminating the poll.
+                    s = tl.load(sb_wait_base_ptr + i * self.SLOT_STRIDE)
+                    while s != self.TILE_READY_SIGNAL:
+                        s = tl.load(sb_wait_base_ptr + i * self.SLOT_STRIDE)
+                    al.compile_hint(s, "DO_NOT_DCE")
+
+        @triton.jit
+        def release_tile(self, task_base_info: TaskBaseInfo, tile_id):
+            slot = self.scoreboard_table + (task_base_info.task_sb_base + tile_id) * self.SLOT_STRIDE
+            dl.ascend.st_dev(slot, self.TILE_READY_SIGNAL)
+
+    # triton-ascend's @tl.core._aggregate includes plain-Python __init__ in
+    # hash_attrs, which DependenciesFinder rejects ("Unsupported function referenced").
+    from triton.runtime.jit import JITCallable as _JITCallable
+    for _agg in (Scoreboard, TaskBaseInfo, TensorDesc):
+        _agg.hash_attrs = [a for a in _agg.hash_attrs if isinstance(a, _JITCallable)]
 else:
     @tl.core._aggregate
     class TensorDesc:
@@ -87,102 +172,41 @@ else:
             return dim
 
 
-@tl.core._aggregate
-class TaskBaseInfo:
-    io_tensors_ptr: tl.tensor
-    task_type: tl.tensor
-    layer_id: tl.tensor
-    task_id: tl.tensor
-    tile_id_or_start: tl.tensor
-    depend_entry_start: tl.tensor
-    depend_entry_end: tl.tensor
-    MAX_NUM_TENSOR_DIMS: tl.constexpr
-    INT_PER_TENSOR: tl.constexpr
-    is_tile_wise: tl.constexpr
-
-    def __init__(self, io_tensors_ptr, task_type, layer_id, task_id, tile_id_or_start, depend_entry_start,
-                 depend_entry_end, MAX_NUM_TENSOR_DIMS, is_tile_wise=tl.constexpr(True)):
-        self.io_tensors_ptr = io_tensors_ptr
-        self.task_type = task_type
-        self.layer_id = layer_id
-        self.task_id = task_id
-        self.tile_id_or_start = tile_id_or_start
-        self.depend_entry_start = depend_entry_start
-        self.depend_entry_end = depend_entry_end
-        self.MAX_NUM_TENSOR_DIMS = MAX_NUM_TENSOR_DIMS
-        self.is_tile_wise = is_tile_wise
-        self.INT_PER_TENSOR = self.MAX_NUM_TENSOR_DIMS + 2  # (data_ptr, shape[0], shape[1], ..., shape[MAX_NUM_TENSOR_DIMS - 1])
-
-    @triton.jit
-    def get_tensor(self, idx):
-        return TensorDesc(self.io_tensors_ptr + idx * self.INT_PER_TENSOR)
-
-    @triton.jit
-    def get_extra_params_ptr(self, num_io_tensors):
-        return self.io_tensors_ptr + num_io_tensors * self.INT_PER_TENSOR
-
-
-if _IS_ASCEND:
     @tl.core._aggregate
-    class Scoreboard:
-        scoreboard_table: tl.tensor
-        task_deps_ptr: tl.tensor
-        INT_PER_DEPS: tl.tensor
-        MAX_TASK_ID: tl.tensor
-        MAX_NUM_TASK_PER_OP: tl.tensor
-        SLOT_STRIDE: tl.tensor
-        TILE_READY_SIGNAL: tl.constexpr
+    class TaskBaseInfo:
+        io_tensors_ptr: tl.tensor
+        task_type: tl.tensor
+        layer_id: tl.tensor
+        task_id: tl.tensor
+        tile_id_or_start: tl.tensor
+        depend_entry_start: tl.tensor
+        depend_entry_end: tl.tensor
+        MAX_NUM_TENSOR_DIMS: tl.constexpr
+        INT_PER_TENSOR: tl.constexpr
+        is_tile_wise: tl.constexpr
 
-        def __init__(self, task_deps_ptr, INT_PER_DEPS, scoreboard_table, MAX_TASK_ID, MAX_NUM_TASK_PER_OP,
-                     SLOT_STRIDE, TILE_READY_SIGNAL):
-            self.task_deps_ptr = task_deps_ptr
-            # Runtime int32 scalars (non-constexpr) so changing tensor shapes,
-            # op counts, tile counts, or scoreboard stride never requires
-            # recompiling MEGA_TRITON_KERNEL.
-            self.INT_PER_DEPS = INT_PER_DEPS
-            self.scoreboard_table = scoreboard_table
-            self.MAX_TASK_ID = MAX_TASK_ID
-            self.MAX_NUM_TASK_PER_OP = MAX_NUM_TASK_PER_OP
-            self.SLOT_STRIDE = SLOT_STRIDE
-            self.TILE_READY_SIGNAL = TILE_READY_SIGNAL
-
-        @triton.jit
-        def wait_deps(self, task_base_info: TaskBaseInfo):
-            entry_start = task_base_info.depend_entry_start
-            entry_end = task_base_info.depend_entry_end
-            for t in range(entry_start, entry_end):
-                l = tl.load(self.task_deps_ptr + t * self.INT_PER_DEPS + 0)
-                r = tl.load(self.task_deps_ptr + t * self.INT_PER_DEPS + 1)
-                num_signals = r - l
-                sb_wait_base_ptr = self.scoreboard_table + l * self.SLOT_STRIDE
-
-                for i in range(num_signals):
-                    # Pure load spin: wait for producer's st_dev to write
-                    # TILE_READY_SIGNAL. DO_NOT_DCE prevents eliminating the poll.
-                    s = tl.load(sb_wait_base_ptr + i * self.SLOT_STRIDE)
-                    while s != self.TILE_READY_SIGNAL:
-                        s = tl.load(sb_wait_base_ptr + i * self.SLOT_STRIDE)
-                    al.compile_hint(s, "DO_NOT_DCE")
+        def __init__(self, io_tensors_ptr, task_type, layer_id, task_id, tile_id_or_start, depend_entry_start,
+                     depend_entry_end, MAX_NUM_TENSOR_DIMS, is_tile_wise=tl.constexpr(True)):
+            self.io_tensors_ptr = io_tensors_ptr
+            self.task_type = task_type
+            self.layer_id = layer_id
+            self.task_id = task_id
+            self.tile_id_or_start = tile_id_or_start
+            self.depend_entry_start = depend_entry_start
+            self.depend_entry_end = depend_entry_end
+            self.MAX_NUM_TENSOR_DIMS = MAX_NUM_TENSOR_DIMS
+            self.is_tile_wise = is_tile_wise
+            self.INT_PER_TENSOR = self.MAX_NUM_TENSOR_DIMS + 2  # (data_ptr, shape[0], shape[1], ..., shape[MAX_NUM_TENSOR_DIMS - 1])
 
         @triton.jit
-        def task_scoredboard_start(self, task_base_info: TaskBaseInfo):
-            sb_layer_offset = task_base_info.layer_id * self.MAX_TASK_ID * self.MAX_NUM_TASK_PER_OP
-            sb_set_base_offset = sb_layer_offset + task_base_info.task_id * self.MAX_NUM_TASK_PER_OP
-            sb_set_base_ptr = self.scoreboard_table + sb_set_base_offset * self.SLOT_STRIDE
-            return sb_set_base_ptr
+        def get_tensor(self, idx):
+            return TensorDesc(self.io_tensors_ptr + idx * self.INT_PER_TENSOR)
 
         @triton.jit
-        def release_tile(self, task_base_info: TaskBaseInfo, tile_id):
-            sb_set_base_ptr = self.task_scoredboard_start(task_base_info)
-            slot = sb_set_base_ptr + tile_id * self.SLOT_STRIDE
-            dl.ascend.st_dev(slot, self.TILE_READY_SIGNAL)
+        def get_extra_params_ptr(self, num_io_tensors):
+            return self.io_tensors_ptr + num_io_tensors * self.INT_PER_TENSOR
 
-    # triton-ascend's @tl.core._aggregate includes plain-Python __init__ in
-    # hash_attrs, which DependenciesFinder rejects ("Unsupported function referenced").
-    from triton.runtime.jit import JITCallable as _JITCallable
-    for _agg in (Scoreboard, TaskBaseInfo, TensorDesc):
-        _agg.hash_attrs = [a for a in _agg.hash_attrs if isinstance(a, _JITCallable)]
-else:
+
     @tl.core._aggregate
     class Scoreboard:
         scoreboard_table: tl.tensor

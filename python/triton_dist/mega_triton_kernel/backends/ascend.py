@@ -28,9 +28,11 @@ from .base import DeviceBackend
 
 _LOGGER = logging.getLogger(__name__)
 
-# Runtime ABI of Ascend MEGA_TRITON_KERNEL (6 device pointers + 6 runtime i32
-# scalars). Keeping MAX_TASK_ID / MAX_NUM_TILES_PER_OP / NUM_SMS / strides as
-# runtime i32 avoids recompiling when tensor shapes or tile counts change.
+# Runtime ABI of Ascend MEGA_TRITON_KERNEL (6 device pointers + 2 runtime i32
+# scalars: INT_PER_TASK and num_active_blocks). Protocol/hardware constants
+# (SCOREBOARD_DEP_STRIDE, ASCEND_SCOREBOARD_SLOT_STRIDE) and host-precomputed
+# task_sb_base remove MAX_TASK_ID / MAX_NUM_TILES_PER_OP from the signature so
+# dynamic shapes/batches/tile counts hit compile_dispatch with zero recompiles.
 _SCOREBOARD_KERNEL_SIGNATURE = {
     "aic_wq": "*u32",
     "aiv_wq": "*u32",
@@ -38,12 +40,8 @@ _SCOREBOARD_KERNEL_SIGNATURE = {
     "aiv_counts": "*i32",
     "scoreboard_ptr": "*i32",
     "task_deps_ptr": "*i32",
-    "INT_PER_DEPS": "i32",
     "INT_PER_TASK": "i32",
-    "MAX_TASK_ID": "i32",
-    "MAX_NUM_TILES_PER_OP": "i32",
-    "SCOREBOARD_SLOT_STRIDE": "i32",
-    "NUM_SMS": "i32",
+    "num_active_blocks": "i32",
 }
 
 _ASCEND_OVERRIDES_REGISTERED = False
@@ -280,12 +278,8 @@ class AscendBackend(DeviceBackend):
 
     def _launch_config(self, builder):
         runtime_scalars = {
-            "INT_PER_DEPS": int(builder.task_deps_tensor.shape[1]),
             "INT_PER_TASK": int(builder.aic_wq_tensor.shape[2]),
-            "MAX_TASK_ID": int(builder.scoreboard.shape[1]),
-            "MAX_NUM_TILES_PER_OP": int(builder.scoreboard.shape[2]),
-            "SCOREBOARD_SLOT_STRIDE": int(builder.scoreboard_slot_stride),
-            "NUM_SMS": int(builder.num_logical_blocks),
+            "num_active_blocks": int(builder.num_logical_blocks),
         }
         # Bitcode linking (libdevice + megakernel_op.*.c310.bc) is handled by
         # MegaKernelBackend.parse_options, shared with models_blade.
@@ -312,13 +306,13 @@ class AscendBackend(DeviceBackend):
             if all(v == 0xFFFFFFFF for v in row):
                 lines.append(f"    worker {worker:>2}: PAD (no task)")
                 continue
-            task_type, layer_id, task_id, tile_id, dep_l, dep_r = row[0:6]
+            task_type, task_sb_base, task_id, tile_id, dep_l, dep_r = row[0:6]
             dep_rows = []
             for t in range(dep_l, min(dep_r, deps_len)):
                 lo, hi = task_deps_tensor[t].tolist()
                 dep_rows.append(f"[{lo},{hi})")
             lines.append(
-                f"    worker {worker:>2}: task_type={task_type} layer={layer_id} "
+                f"    worker {worker:>2}: task_type={task_type} task_sb_base={task_sb_base} "
                 f"task_id={task_id} tile_id={tile_id} deps={dep_rows or '[]'}"
             )
             num_tensors = (int_per_task - 6) // int_per_tensor
@@ -355,7 +349,7 @@ class AscendBackend(DeviceBackend):
             ("aiv_wq",     "AIV work-queue [task][sm][field] (uint32, PAD=0xFFFFFFFF)", builder.aiv_wq_tensor),
             ("aic_counts", "tasks per AIC queue [sm]", builder.num_aic_tasks_tensor),
             ("aiv_counts", "tasks per AIV queue [sm]", builder.num_aiv_tasks_tensor),
-            ("scoreboard", "tile scoreboard [layer][task][tile]", builder.scoreboard),
+            ("scoreboard", "1D compact tile scoreboard [total_logical_slots]", builder.scoreboard),
             ("task_deps",  "dependency flat ranges [dep][start, end)", builder.task_deps_tensor),
         )
         for name, desc, value in kernel_args:
@@ -366,7 +360,7 @@ class AscendBackend(DeviceBackend):
             )
             if name in ("aic_wq", "aiv_wq"):
                 lines.append(
-                    "    fields: [0]task_type [1]layer_id [2]task_id [3]tile_id "
+                    "    fields: [0]task_type [1]task_sb_base [2]task_id [3]tile_id "
                     "[4]dep_l [5]dep_r | per io-tensor (INT_PER_TENSOR=6): "
                     "[ptr_low, ptr_high, shape0..3]"
                 )
@@ -428,6 +422,7 @@ class AscendBackend(DeviceBackend):
             builder.task_deps_tensor,
         ) = schedule
         builder.scoreboard_slot_stride = schedule.slot_stride
+        builder.scoreboard_op_sb_base = schedule.op_sb_base
 
         src, task_types_to_str = builder._code_generator.generate_code(
             megakernel_tasks, builder._codegen_options, backend=self.name
@@ -495,12 +490,8 @@ class AscendBackend(DeviceBackend):
             builder.num_aiv_tasks_tensor,
             builder.scoreboard,
             builder.task_deps_tensor,
-            runtime_scalars["INT_PER_DEPS"],
             runtime_scalars["INT_PER_TASK"],
-            runtime_scalars["MAX_TASK_ID"],
-            runtime_scalars["MAX_NUM_TILES_PER_OP"],
-            runtime_scalars["SCOREBOARD_SLOT_STRIDE"],
-            runtime_scalars["NUM_SMS"],
+            runtime_scalars["num_active_blocks"],
         )
         # Clear all tile tokens after launch so the next invocation cannot
         # observe stale ready signals.

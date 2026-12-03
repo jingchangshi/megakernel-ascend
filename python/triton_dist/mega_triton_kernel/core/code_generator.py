@@ -317,18 +317,24 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
     """Ascend MIX counterpart of :func:`make_mega_kernel_src`.
 
     Emits ``MEGA_TRITON_KERNEL`` with independent AIC (cube) and AIV (vector)
-    queues and per-core ``al.scope(core_mode=...)`` blocks.  Shape- and
-    schedule-dependent metadata (``MAX_TASK_ID``, ``MAX_NUM_TILES_PER_OP``,
-    ``NUM_SMS``, ``INT_PER_DEPS``, ``INT_PER_TASK``, ``SCOREBOARD_SLOT_STRIDE``)
-    are runtime ``i32`` arguments rather than ``tl.constexpr``, so changing
-    tensor shapes or tile counts reuses the compiled kernel without recompiling.
+    queues and per-core ``al.scope(core_mode=...)`` blocks.  Each task's
+    1D compact scoreboard base ``task_sb_base`` is precomputed on host and stored
+    in descriptor slot ``[1]``, while ``SCOREBOARD_DEP_STRIDE`` and
+    ``ASCEND_SCOREBOARD_SLOT_STRIDE`` are statically baked so the kernel
+    requires only two runtime scalar arguments (``INT_PER_TASK`` and
+    ``num_active_blocks``).  Changing ``ASCEND_SCOREBOARD_SLOT_STRIDE`` alters
+    the generated source string and automatically invalidates ``compile_dispatch``.
     """
+    from . import scoreboard_layout
     from .task_base import MAX_NUM_TENSOR_DIMS
 
     num_sub_vectors = int(getattr(codegen_options, "num_sub_vectors", 2))
+    dep_stride = int(scoreboard_layout.SCOREBOARD_DEP_STRIDE)
+    slot_stride = int(scoreboard_layout.ASCEND_SCOREBOARD_SLOT_STRIDE)
     aic_block = textwrap.indent(aic_dispatch_code, " " * 28)
     aiv_block = textwrap.indent(aiv_dispatch_code, " " * 28)
     src = f"""
+            # Ascend MIX megakernel (SCOREBOARD_DEP_STRIDE={dep_stride}, ASCEND_SCOREBOARD_SLOT_STRIDE={slot_stride})
             import triton
             import triton_dist
             import triton.language as tl
@@ -348,25 +354,17 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
                 aiv_counts,
                 scoreboard_ptr,
                 task_deps_ptr,
-                INT_PER_DEPS,
                 INT_PER_TASK,
-                MAX_TASK_ID,
-                MAX_NUM_TILES_PER_OP,
-                SCOREBOARD_SLOT_STRIDE,
-                NUM_SMS,
+                num_active_blocks,
             ):
                 block_id = tl.program_id(axis=0)
                 MAX_NUM_TENSOR_DIMS: tl.constexpr = {MAX_NUM_TENSOR_DIMS}
+                SCOREBOARD_DEP_STRIDE: tl.constexpr = {dep_stride}
+                ASCEND_SCOREBOARD_SLOT_STRIDE: tl.constexpr = {slot_stride}
 
-                scoreboard = Scoreboard(
-                    task_deps_ptr,
-                    INT_PER_DEPS,
-                    scoreboard_ptr,
-                    MAX_TASK_ID,
-                    MAX_NUM_TILES_PER_OP,
-                    SCOREBOARD_SLOT_STRIDE,
-                    tl.constexpr(1),
-                )
+                scoreboard = Scoreboard(task_deps_ptr, scoreboard_ptr)
+                tl.static_assert(scoreboard.INT_PER_DEPS == SCOREBOARD_DEP_STRIDE)
+                tl.static_assert(scoreboard.SLOT_STRIDE == ASCEND_SCOREBOARD_SLOT_STRIDE)
 
                 # AIC and AIV have independent queue storage and cursors.
                 # The compiler sees owner scopes, so SplitMixKernel keeps
@@ -381,8 +379,8 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
                         aic_idx = 0
                         while aic_idx < aic_count:
                             task_base_info = FETCH_TASK_AFFINE(
-                                aic_wq, block_id, aic_idx, INT_PER_TASK, NUM_SMS,
-                                MAX_NUM_TENSOR_DIMS,
+                                aic_wq, block_id, aic_idx, INT_PER_TASK,
+                                num_active_blocks, MAX_NUM_TENSOR_DIMS,
                             )
                             task_type = task_base_info.task_type
                             scoreboard.wait_deps(task_base_info)
@@ -403,7 +401,7 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
                         while aiv_idx < aiv_count:
                             task_base_info = FETCH_TASK_AFFINE(
                                 aiv_wq, aiv_worker, aiv_idx, INT_PER_TASK,
-                                NUM_SMS * {num_sub_vectors},
+                                num_active_blocks * {num_sub_vectors},
                                 MAX_NUM_TENSOR_DIMS,
                             )
                             task_type = task_base_info.task_type
@@ -428,7 +426,7 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
                 )
 
                 task_type = tl.load(base + 0).to(tl.int32)
-                layer_id = tl.load(base + 1).to(tl.int32)
+                task_sb_base = tl.load(base + 1).to(tl.int32)
                 task_id = tl.load(base + 2).to(tl.int32)
                 tile_id = tl.load(base + 3).to(tl.int32)
                 dep_l = tl.load(base + 4).to(tl.int32)
@@ -437,7 +435,7 @@ def make_mega_kernel_src_ascend(aic_dispatch_code: str, aiv_dispatch_code: str,
                 return TaskBaseInfo(
                     base + 6,
                     task_type,
-                    layer_id,
+                    task_sb_base,
                     task_id,
                     tile_id,
                     dep_l,

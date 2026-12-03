@@ -25,7 +25,10 @@
 import copy
 from enum import Enum
 import logging
+from types import MappingProxyType
 import torch
+
+from .scoreboard_layout import SCOREBOARD_DEP_STRIDE
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +147,7 @@ def work_queue_list_to_device_tensor(sm_wq_list, *, scoreboard_shape=None, devic
     wq_tensor = wq_tensor.permute(1, 0, 2).contiguous()
     task_deps_tensor = torch.tensor(task_deps_entrys, dtype=torch.int32, device=target_device)
     if len(task_deps_entrys) == 0:
-        task_deps_tensor = task_deps_tensor.reshape(0, 2)
+        task_deps_tensor = task_deps_tensor.reshape(0, SCOREBOARD_DEP_STRIDE)
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug("[tensor] wq_tensor shape=%s strides=%s", tuple(wq_tensor.shape), tuple(wq_tensor.stride()))
         logger.debug("[tensor] num_tasks=%s task_deps shape=%s", num_tasks_tensor.tolist(),
@@ -258,12 +261,14 @@ def resolve_core_type(task) -> str:
 
 class CoreAffineSchedule(tuple):
     """6-tuple ``(aic_wq, aiv_wq, aic_counts, aiv_counts, scoreboard, deps)``
-    carrying the exact physical ``slot_stride`` decided by ``ScoreboardLayout``.
+    carrying ``slot_stride`` and the precomputed 1D ``op_sb_base`` map.
     """
 
-    def __new__(cls, aic_wq, aiv_wq, aic_counts, aiv_counts, scoreboard, deps, *, slot_stride: int):
+    def __new__(cls, aic_wq, aiv_wq, aic_counts, aiv_counts, scoreboard, deps, *,
+                slot_stride: int, op_sb_base=None):
         obj = super().__new__(cls, (aic_wq, aiv_wq, aic_counts, aiv_counts, scoreboard, deps))
         obj.slot_stride = int(slot_stride)
+        obj.op_sb_base = MappingProxyType(dict(op_sb_base or {}))
         return obj
 
     @property
@@ -361,14 +366,182 @@ def _validate_no_schedule_cycle(queues) -> None:
         )
 
 
+def _iter_valid_deps(raw_deps):
+    """Yield non-empty dependency entries, skipping unassigned sentinel deps."""
+    if raw_deps is None:
+        return
+    deps = raw_deps if isinstance(raw_deps, (tuple, list)) else [raw_deps]
+    for dep in deps:
+        if dep is None or dep.layer_id < 0 or dep.task_id < 0 or dep.end_tiles <= dep.start_tiles:
+            continue
+        yield dep
+
+
+def _encode_ascend_queues(
+    all_queues,
+    *,
+    device=None,
+    scoreboard_slots=None,
+    slot_stride=None,
+):
+    """Encode Ascend AIC/AIV queues with a 1D compact prefix-sum scoreboard.
+
+    Unlike CUDA's 3D ``(L, T, P)`` sparse allocation, each unique operator
+    instance ``(layer_id, task_id)`` receives a tight contiguous slice of size
+    ``num_tiles`` starting at ``op_sb_base[(layer_id, task_id)]``. That base
+    is pre-encoded in descriptor slot ``[1]`` (``task_sb_base``), eliminating
+    ``MAX_TASK_ID`` and ``MAX_NUM_TILES_PER_OP`` from the kernel ABI.
+    """
+    from .scoreboard_layout import ScoreboardLayout
+
+    op_tiles = {}
+    for queue in all_queues:
+        for task in queue:
+            num_tiles = int(task.num_tiles)
+            tile_id = int(task.tile_id_or_start)
+            if num_tiles <= 0:
+                raise ValueError(f"task.num_tiles must be positive, got {num_tiles} ({task})")
+            if not (0 <= tile_id < num_tiles):
+                raise ValueError(
+                    f"task.tile_id_or_start={tile_id} out of range [0, {num_tiles}) ({task})"
+                )
+            op_key = (int(task.layer_id), int(task.task_id))
+            prev = op_tiles.get(op_key)
+            if prev is not None and prev != num_tiles:
+                raise ValueError(
+                    f"inconsistent num_tiles for op {op_key}: {prev} vs {num_tiles}"
+                )
+            op_tiles[op_key] = num_tiles
+
+    for queue in all_queues:
+        for task in queue:
+            for dep in _iter_valid_deps(task.dependency):
+                if int(dep.start_tiles) < 0:
+                    raise ValueError(f"dependency start_tiles must be >= 0, got {dep}")
+                dep_key = (int(dep.layer_id), int(dep.task_id))
+                op_tiles[dep_key] = max(op_tiles.get(dep_key, 0), int(dep.end_tiles))
+
+    op_sb_base = {}
+    running_offset = 0
+    for key in sorted(op_tiles.keys()):
+        op_sb_base[key] = running_offset
+        running_offset += op_tiles[key]
+
+    derived_slots = max(1, running_offset)
+    if scoreboard_slots is not None:
+        total_logical_slots = int(scoreboard_slots)
+        if total_logical_slots < derived_slots:
+            raise ValueError(
+                f"scoreboard_slots={total_logical_slots} is smaller than required "
+                f"compact slots={derived_slots}"
+            )
+    else:
+        total_logical_slots = derived_slots
+
+    if device is None:
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            target_device = f"npu:{torch.npu.current_device()}"
+        else:
+            target_device = torch.cuda.current_device()
+    else:
+        target_device = device
+
+    layout = ScoreboardLayout((total_logical_slots,), device=target_device, slot_stride=slot_stride)
+
+    num_tasks_per_worker = [len(q) for q in all_queues]
+    max_num_tasks = max(num_tasks_per_worker, default=0)
+    task_deps_entries = []
+    encoded_queues = []
+    max_tuple_len = 0
+
+    for worker_idx, queue in enumerate(all_queues):
+        encoded_q = []
+        for slot_idx, task in enumerate(queue):
+            deps_l = len(task_deps_entries)
+            for dep in _iter_valid_deps(task.dependency):
+                dep_base = op_sb_base[(int(dep.layer_id), int(dep.task_id))]
+                task_deps_entries.append((dep_base + int(dep.start_tiles), dep_base + int(dep.end_tiles)))
+            deps_r = len(task_deps_entries)
+
+            task_sb_base = op_sb_base[(int(task.layer_id), int(task.task_id))]
+            entry = (
+                (
+                    int(task.get_task_type_id()),
+                    int(task_sb_base),
+                    int(task.task_id),
+                    int(task.tile_id_or_start),
+                    int(deps_l),
+                    int(deps_r),
+                )
+                + tuple(task.io_to_tuple())
+                + tuple(task.extra_params_to_tuple())
+            )
+            for val in entry:
+                if not isinstance(val, int) or isinstance(val, bool):
+                    raise ValueError(f"got unexpected non-int descriptor field {val!r}")
+            max_tuple_len = max(max_tuple_len, len(entry))
+            encoded_q.append(entry)
+            logger.debug(
+                "[encode_ascend] worker=%d slot=%d task_id=%d task_sb_base=%d deps=[%d, %d)",
+                worker_idx,
+                slot_idx,
+                int(task.task_id),
+                task_sb_base,
+                deps_l,
+                deps_r,
+            )
+        encoded_queues.append(encoded_q)
+
+    padding = -1
+    padded_queues = []
+    for encoded_q in encoded_queues:
+        padded_q = [
+            row + (padding,) * (max_tuple_len - len(row)) if len(row) < max_tuple_len else row
+            for row in encoded_q
+        ]
+        if len(padded_q) < max_num_tasks:
+            padded_q.extend([(padding,) * max_tuple_len] * (max_num_tasks - len(padded_q)))
+        padded_queues.append(padded_q)
+
+    if max_num_tasks == 0 or max_tuple_len == 0:
+        wq_tensor = torch.empty((max_num_tasks, len(all_queues), max_tuple_len), dtype=torch.uint32, device=target_device)
+    else:
+        # uint32 avoids signed int32 sign-extension when combining 64-bit data_ptr halves.
+        wq_tensor = torch.tensor(padded_queues, dtype=torch.uint32, device=target_device)
+        wq_tensor = wq_tensor.permute(1, 0, 2).contiguous()
+
+    num_tasks_tensor = torch.tensor(num_tasks_per_worker, dtype=torch.int32, device=target_device)
+    task_deps_tensor = torch.tensor(task_deps_entries, dtype=torch.int32, device=target_device)
+    if len(task_deps_entries) == 0:
+        task_deps_tensor = task_deps_tensor.reshape(0, SCOREBOARD_DEP_STRIDE)
+
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "_encode_ascend_queues: workers=%d max_tasks=%d slots=%d layout=%r op_sb_base=%s",
+            len(all_queues),
+            max_num_tasks,
+            total_logical_slots,
+            layout,
+            op_sb_base,
+        )
+        logger.debug(
+            "[tensor] wq_tensor shape=%s strides=%s task_deps shape=%s",
+            tuple(wq_tensor.shape),
+            tuple(wq_tensor.stride()),
+            tuple(task_deps_tensor.shape),
+        )
+
+    return wq_tensor, num_tasks_tensor, layout.tensor, task_deps_tensor, layout.slot_stride, op_sb_base
+
+
 def enque_tasks_ascend(
     num_blocks: int,
     megakernel_tasks,
     enable_dependency_opt: bool = True,
     num_sub_vectors: int = 2,
     device=None,
-    scoreboard_shape=None,
-    cacheline_bytes=None,
+    scoreboard_slots=None,
+    slot_stride=None,
 ) -> CoreAffineSchedule:
     """Ascend counterpart of :func:`enque_tasks`: build core-affine AIC/AIV queues.
 
@@ -377,8 +550,6 @@ def enque_tasks_ascend(
     each physical Vector sub-core consumes a disjoint queue without an extra
     runtime ownership test.
     """
-    from .scoreboard_layout import ScoreboardLayout
-
     if num_blocks <= 0:
         raise ValueError(f"num_blocks must be positive, got {num_blocks}")
     if num_sub_vectors <= 0:
@@ -401,30 +572,18 @@ def enque_tasks_ascend(
         aic_queues = task_dependency_opt(aic_queues)
         aiv_queues = task_dependency_opt(aiv_queues)
 
-    layout_state = {"slot_stride": 1}
-
-    def _build_scoreboard(shape, target_device):
-        layout = ScoreboardLayout(
-            shape,
-            device=target_device,
-            cacheline_bytes=cacheline_bytes,
-        )
-        layout_state["slot_stride"] = layout.slot_stride
-        logger.debug("Ascend scoreboard layout: %r", layout)
-        return layout.tensor, layout.logical_strides
-
-    # Encode both queue families together so dependency entries use one shared
-    # scoreboard address space, then split the worker dimension back apart.
+    # Encode both queue families together so dependency entries and 1D prefix-sum
+    # offsets share one compact scoreboard address space, then split workers apart.
     all_queues = aic_queues + aiv_queues
-    wq, counts, scoreboard, deps = work_queue_list_to_device_tensor(
+    wq, counts, scoreboard, deps, resolved_slot_stride, op_sb_base = _encode_ascend_queues(
         all_queues,
-        scoreboard_shape=scoreboard_shape,
         device=device,
-        scoreboard_factory=_build_scoreboard,
+        scoreboard_slots=scoreboard_slots,
+        slot_stride=slot_stride,
     )
     aic_workers = num_blocks
     # contiguous() compacts the sliced worker dimension, so kernel-side strides
-    # are NUM_SMS for AIC and NUM_SMS * num_sub_vectors for AIV respectively.
+    # are num_active_blocks for AIC and num_active_blocks * num_sub_vectors for AIV.
     aic_wq = wq[:, :aic_workers, :].contiguous()
     aiv_wq = wq[:, aic_workers:, :].contiguous()
     aic_counts = counts[:aic_workers].contiguous()
@@ -436,5 +595,6 @@ def enque_tasks_ascend(
         aiv_counts,
         scoreboard,
         deps,
-        slot_stride=layout_state["slot_stride"],
+        slot_stride=resolved_slot_stride,
+        op_sb_base=op_sb_base,
     )

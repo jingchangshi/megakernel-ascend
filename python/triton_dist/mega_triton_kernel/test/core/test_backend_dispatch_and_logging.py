@@ -140,6 +140,8 @@ def test_unified_task_context_matches_active_platform():
         assert "SLOT_STRIDE" in tc.Scoreboard.wait_deps.src
         assert "DO_NOT_DCE" in tc.Scoreboard.wait_deps.src
         assert "dl.ascend.st_dev" in tc.Scoreboard.release_tile.src
+        assert "task_sb_base" in tc.Scoreboard.release_tile.src
+        assert not hasattr(tc.Scoreboard, "task_scoredboard_start")
         assert "high << 32" in tc.TensorDesc.data_ptr.src
         from triton.runtime.jit import JITCallable
         for agg in (tc.Scoreboard, tc.TaskBaseInfo, tc.TensorDesc):
@@ -203,14 +205,25 @@ def test_model_builder_npu_compiles_via_megakernel_backend_without_global_cuda_p
 
     src = builder.compile()
     assert "def MEGA_TRITON_KERNEL(" in src
-    assert "MAX_TASK_ID: tl.constexpr" not in src
-    assert "MAX_NUM_TILES_PER_OP: tl.constexpr" not in src
-    assert "NUM_SMS: tl.constexpr" not in src
+    assert "MAX_TASK_ID" not in src
+    assert "MAX_NUM_TILES_PER_OP" not in src
+    assert "SCOREBOARD_DEP_STRIDE: tl.constexpr = 2" in src
+    assert "ASCEND_SCOREBOARD_SLOT_STRIDE: tl.constexpr = 1" in src
     assert registered == [True]
     assert len(compile_calls) == 1
     ast_src, target_used, opts_used = compile_calls[0]
     assert target_used == fake_target
     assert ast_src.constants == {}
+    assert list(ast_src.signature.keys()) == [
+        "aic_wq",
+        "aiv_wq",
+        "aic_counts",
+        "aiv_counts",
+        "scoreboard_ptr",
+        "task_deps_ptr",
+        "INT_PER_TASK",
+        "num_active_blocks",
+    ]
     assert set(ast_src.signature.keys()) == set(ascend_backend_mod._SCOREBOARD_KERNEL_SIGNATURE.keys())
     assert opts_used["disable_auto_inject_block_sync"] is True
     assert opts_used["enable_auto_bind_sub_block"] is False
@@ -219,9 +232,8 @@ def test_model_builder_npu_compiles_via_megakernel_backend_without_global_cuda_p
     assert builder._compiled_mix_mode == "mix"
     assert builder.compilation_report()["whole_graph"]["dispatch_cache_hit"] is False
 
-    # Different tensor shape / task count / tile count (MAX_TASK_ID,
-    # MAX_NUM_TILES_PER_OP, NUM_SMS all change) MUST reuse the compiled binary
-    # via compile_dispatch without recompiling!
+    # Different tensor shape / task count / tile count / op count MUST reuse
+    # the compiled binary via compile_dispatch without recompiling!
     builder.megakernel_tasks = [
         MLPFC1Task(0, 0, tile, 4, fc1_cfg, TaskDependency(), dummy_io, {})
         for tile in range(4)
@@ -232,22 +244,25 @@ def test_model_builder_npu_compiles_via_megakernel_backend_without_global_cuda_p
     builder.compile()
     assert len(compile_calls) == 1
     assert builder.compilation_report()["whole_graph"]["dispatch_cache_hit"] is True
+    assert tuple(builder.scoreboard.shape) == (8,)
 
     builder.run()
     assert len(launch_calls) == 1
     grid, runtime_args = launch_calls[0]
     assert grid == (builder.num_logical_blocks, 1, 1)
-    assert len(runtime_args) == 12
-    # Verify updated runtime i32 scalars: INT_PER_DEPS, INT_PER_TASK,
-    # MAX_TASK_ID, MAX_NUM_TILES_PER_OP, SCOREBOARD_SLOT_STRIDE, NUM_SMS.
-    int_per_deps, int_per_task, max_task_id, max_num_tiles, slot_stride, num_sms = runtime_args[6:]
-    assert int_per_deps == 2
+    assert len(runtime_args) == 8
+    int_per_task, num_active_blocks = runtime_args[6:]
     assert int_per_task == builder.aic_wq_tensor.shape[2]
-    assert max_task_id == 2
-    assert max_num_tiles == 4
-    assert slot_stride == 1
-    assert num_sms == 4
+    assert num_active_blocks == 4
     assert torch.all(builder.scoreboard == 0)
+
+    # Mutating ASCEND_SCOREBOARD_SLOT_STRIDE must alter generated DSL and miss cache.
+    from triton_dist.mega_triton_kernel.core import scoreboard_layout
+    monkeypatch.setattr(scoreboard_layout, "ASCEND_SCOREBOARD_SLOT_STRIDE", 64)
+    src_strided = builder.compile()
+    assert "ASCEND_SCOREBOARD_SLOT_STRIDE: tl.constexpr = 64" in src_strided
+    assert len(compile_calls) == 2
+    assert builder.compilation_report()["whole_graph"]["dispatch_cache_hit"] is False
     blade_compiler.clear_dispatch_artifact_cache()
 
 
@@ -268,7 +283,7 @@ def test_scheduler_logger_is_hierarchical_and_propagates(caplog):
         r.levelno == logging.DEBUG and r.name == scheduler.__name__
         for r in caplog.records
     )
-    assert any("work_queue_list_to_device_tensor" in r.getMessage() for r in caplog.records)
+    assert any("_encode_ascend_queues" in r.getMessage() for r in caplog.records)
 
 
 def test_ascend_launch_preview_skips_tensor_reads_when_debug_disabled(caplog):
@@ -320,11 +335,17 @@ def test_ascend_launch_preview_emits_debug_when_enabled(caplog):
     )
 
     with caplog.at_level(logging.DEBUG, logger=ascend_backend_mod.__name__):
-        backend._print_launch_preview(builder, {"NUM_SMS": 1}, {"multibuffer": True})
+        backend._print_launch_preview(
+            builder,
+            {"INT_PER_TASK": int(aic_wq.shape[2]), "num_active_blocks": 1},
+            {"multibuffer": True},
+        )
 
     joined = "\n".join(r.getMessage() for r in caplog.records)
     assert "MEGAKERNEL LAUNCH PREVIEW" in joined
     assert "aic_wq descriptor decode" in joined
+    assert "task_sb_base=" in joined
+    assert "1D compact tile scoreboard" in joined
     assert all(r.levelno == logging.DEBUG for r in caplog.records)
 
 
