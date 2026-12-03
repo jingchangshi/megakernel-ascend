@@ -15,10 +15,15 @@ class Glm52MTPMegaKernel:
     An already device-resident contiguous BF16 embedding aliases its source.
     """
 
-    def __init__(self, model_args, weight_dict, tp_size=1, tp_rank=0, **runtime_kwargs):
+    def __init__(self, model_args, weight_dict, tp_size=1, tp_rank=0,
+                 ep_size=1, ep_rank=0, **runtime_kwargs):
         if model_args.num_nextn_predict_layers <= 0:
             raise ValueError("num_nextn_predict_layers must be positive")
-        self.model_args = replace(deepcopy(model_args), tp_size=int(tp_size), tp_rank=int(tp_rank))
+        if int(ep_size) > 1:
+            raise NotImplementedError("MTP expert parallelism is not supported")
+        self.model_args = replace(deepcopy(model_args), tp_size=int(tp_size),
+                                  tp_rank=int(tp_rank), ep_size=int(ep_size),
+                                  ep_rank=int(ep_rank))
         self.tp_size, self.tp_rank = int(tp_size), int(tp_rank)
         self._runtime_kwargs = dict(runtime_kwargs)
         self.runtime = None
@@ -86,8 +91,11 @@ class Glm52MTPMegaKernel:
 class Glm52MegaKernel:
     """Executable target facade accepting rank-local TD checkpoint tensors."""
 
-    def __init__(self, model_args, weight_dict, tp_size=1, tp_rank=0, **runtime_kwargs):
-        self.model_args = replace(deepcopy(model_args), tp_size=int(tp_size), tp_rank=int(tp_rank))
+    def __init__(self, model_args, weight_dict, tp_size=1, tp_rank=0,
+                 ep_size=1, ep_rank=0, **runtime_kwargs):
+        self.model_args = replace(deepcopy(model_args), tp_size=int(tp_size),
+                                  tp_rank=int(tp_rank), ep_size=int(ep_size),
+                                  ep_rank=int(ep_rank))
         self.runtime = Glm52Runtime(self.model_args, weight_dict,
                                     weights_rank_local=True, **runtime_kwargs)
 

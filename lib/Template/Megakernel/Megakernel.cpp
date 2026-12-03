@@ -19,6 +19,7 @@
 // arguments.
 #include "Utils.h"
 #include "AicoreProfile.h"
+#include "MkSync.h"
 
 // --- Internal helpers ---
 
@@ -48,6 +49,11 @@ dtile_set_status(__gm__ uint32_t *ptr, uint32_t val) {
     *ptr = val | (2 << 16);
 #endif
     dcci(ptr, SINGLE_CACHE_LINE, CACHELINE_OUT);
+}
+
+static __aicore__ __attribute__((always_inline)) void
+dtile_atomic_add_s32(__gm__ int32_t *ptr, int32_t val) {
+    atomicAdd(ptr, val);
 }
 
 // --- MLIR C interface wrappers ---
@@ -100,6 +106,11 @@ __aicore__ __attribute__((always_inline)) void
 _mlir_ciface_dtile_set_status(uint64_t addr, int32_t val) {
     auto gm_ptr = reinterpret_cast<__gm__ uint32_t *>(addr);
     dtile_set_status(gm_ptr, static_cast<uint32_t>(val));
+}
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_atomic_add_s32(uint64_t addr, int32_t val) {
+    dtile_atomic_add_s32(reinterpret_cast<__gm__ int32_t *>(addr), val);
 }
 
 // --- st_dev / ld_dev ---

@@ -98,10 +98,10 @@ def main():
     torch.npu.set_device(device_id)
 
     check_tiling_unit()
-    N, K, H = 16, 8, 512
+    N, K, H, E = 16, 8, 512, 256
     torch.manual_seed(0)
     x = torch.randn(N, H, dtype=torch.bfloat16, device="npu")
-    expert_idx = torch.randint(0, 256, (N, K), dtype=torch.int32,
+    expert_idx = torch.randint(0, E, (N, K), dtype=torch.int32,
                                device="npu")
     total = N * K
     flat = expert_idx.flatten()
@@ -110,14 +110,17 @@ def main():
     # SCATTER mode (rowIdxType=1, the tiling default): the kernel reads
     # each output row's source from the expandedRowIdx INPUT
     # (srcRow = value // K). The sort_out scratch mirrors the vendor
-    # harness: zero-filled; the [total:2*total] perm segment is the
-    # GATHER-mode path (unused in SCATTER, harness fills it anyway); and
-    # the MANDATORY expertTotalCount at [2*Align(total,4) + 256] -- the
-    # kernel reads GetValue(0) there, and garbage truncates the gather.
-    sort_out = torch.zeros(total * 2 + 512, dtype=torch.int32,
-                           device="npu")
-    sort_out[total:2 * total] = expanded_row_idx
-    sort_out[2 * total + 256] = total  # expertTotalCount
+    # harness: zero-filled; the perm segment at the 8-aligned row
+    # boundary is the GATHER-mode path (unused in SCATTER, harness fills
+    # it anyway); and the MANDATORY expertTotalCount at
+    # 2*Align(total,4)+Align(E,4) -- the kernel reads GetValue(0) there,
+    # and garbage truncates the gather.
+    aligned_rows = (total + 7) // 8 * 8
+    sort_out = torch.zeros(
+        2 * aligned_rows + (E + 7) // 8 * 8 + 1,
+        dtype=torch.int32, device="npu")
+    sort_out[aligned_rows:aligned_rows + total] = expanded_row_idx
+    sort_out[2 * ((total + 3) // 4 * 4) + (E + 3) // 4 * 4] = total
     expanded_x = torch.empty(total, H, dtype=torch.float8_e4m3fn,
                              device="npu")
     expanded_scale = torch.empty(total, (H + 63) // 64, 2,
@@ -126,7 +129,7 @@ def main():
     builder = ModelBuilder()
     builder.make_ascendc_moe_init_routing_v3(
         x, expert_idx, expanded_row_idx, sort_out, expanded_x,
-        expanded_scale)
+        expanded_scale, E)
     builder.compile()
     check_codegen(builder._dsl_src)
     resolved = builder.tiling_table()[0]

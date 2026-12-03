@@ -157,6 +157,26 @@ class ShapeTensor:
         view._device = self._device
         return view
 
+    def __getitem__(self, key):
+        """Return a leading-dimension metadata view (EP expert shard)."""
+        if not isinstance(key, slice) or key.step not in (None, 1):
+            raise TypeError("ShapeTensor only supports a leading-dim slice")
+        if self.ndim == 0:
+            raise IndexError("cannot slice a scalar ShapeTensor")
+        start, stop, _ = key.indices(self.shape[0])
+        if stop < start:
+            raise IndexError("slice stop precedes start")
+        if (start, stop) == (0, self.shape[0]):
+            return self
+        shape = (stop - start,) + self.shape[1:]
+        view = ShapeTensor(shape, self.dtype, name=self.name, value=self._value)
+        view._ptr = self._ptr + start * self.stride()[0] * self.element_size()
+        view._allocation = self._allocation
+        view._device = self._device
+        if hasattr(self, "_strides"):
+            view._strides = self._strides
+        return view
+
     def is_contiguous(self) -> bool:
         """Check layout metadata, including transposed output views."""
         expected = 1
@@ -450,6 +470,18 @@ class ReferenceModelBuilder(ModelBuilder):
         return super().make_ascendc_moe_init_routing_v3(
             x, expert_idx, expanded_row_idx, sort_expert_and_token_count,
             expanded_x, expanded_scale, **kwargs)
+
+    def make_moe_metadata_exchange(self, *args, **kwargs):
+        """Native EP cumsum all-to-all; no TD provider exists."""
+        return super().make_ascendc_moe_metadata_exchange(*args, **kwargs)
+
+    def make_moe_dispatch(self, *args, **kwargs):
+        """Native EP dispatch; no TD provider exists."""
+        return super().make_ascendc_moe_dispatch(*args, **kwargs)
+
+    def make_moe_combine(self, *args, **kwargs):
+        """Native EP combine; no TD provider exists."""
+        return super().make_ascendc_moe_combine(*args, **kwargs)
 
     def make_grouped_matmul_w4a8(self, x, weight, group_list, xs, ws, *,
                                  active_experts, expert_depend, expert_tile_count=None):
