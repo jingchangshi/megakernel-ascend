@@ -30,7 +30,7 @@ class AscendCScatterUpdateRowsSpec(RowTilingSpec):
     ScatterUpdateTilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_scatter_update.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_SCATTER_UPDATE_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -76,9 +76,13 @@ class AscendCScatterUpdateRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Scattered rows: whole-tensor footprint (conservative)."""
-        del role, index
-        del resolved, tile_id
+        """Updates/indices are sequential; destination rows are data-dependent."""
+        if role == "input" and index in (1, 2):
+            shape = tuple(int(v) for v in tensor.shape)
+            if shape and shape[0] == int(resolved.runtime.args["updateRows"]):
+                rows = int(resolved.runtime.args["TILE_ROWS"])
+                return TileFootprint((int(tile_id) * rows,) + (0,) * (len(shape) - 1),
+                                     (rows,) + shape[1:])
         return TileFootprint.whole(tensor)
 
 

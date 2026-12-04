@@ -75,7 +75,11 @@ class GroupedMatmulW4a8Spec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Matmul tiles read whole operands (swizzled); conservative."""
+        """Runtime active-expert compaction owns lanes and routed row ranges.
+
+        Static tile_id is not an expert ID; retain all possible expert
+        weights and activation rows, matching Golden's coarse schema.
+        """
         del resolved, tile_id, role, index
         return TileFootprint.whole(tensor)
 

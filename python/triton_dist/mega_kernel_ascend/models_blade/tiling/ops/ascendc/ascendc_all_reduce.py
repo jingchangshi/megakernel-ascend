@@ -19,6 +19,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_all_reduce_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 ASCENDC_ALL_REDUCE_V1 = ascendc_all_reduce_contract()
 
@@ -28,10 +29,17 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
 
     Planned chunks balance all len elements; the vendor kernel truncates
     len/rankSize. Both keep source A5 BF16 accumulation in rank order.
+
+    The TD planned entry is ``td_mk_all_reduce_v4``. Its packed tiling is
+    ``(len, rowSize, rank, rankSize)`` and its tile count is ``rankSize``;
+    tile ``i`` owns the output interval selected by the native one-shot
+    partitioner. The input, stage and flag operands intentionally retain whole
+    tensor footprints: tile zero stages the complete local input before it
+    publishes the ready flag, and every tile may read every rank's stage.
     """
 
     key = "ascendc_all_reduce.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_ALL_REDUCE_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -44,7 +52,13 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
     ) -> RuntimeTiling:
-        """Pack native planned fields or forward the external vendor fields."""
+        """Pack ``len,rowSize,rank,rankSize`` and derive one tile per rank.
+
+        Planned ``td_mk_all_reduce_v4`` consumes the same four-field payload;
+        its native entry computes the outer interval from ``len`` and the tile
+        index before reducing in rank order. The legacy external AscendC
+        route obtains the equivalent fields from its host tiling extension.
+        """
         del selection
         attrs = {
             "rank": int((problem.semantic_attrs or {}).get("rank", 0)),
@@ -88,12 +102,26 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Conservative whole-tensor footprints for both routes.
+        """Describe TD planned tiling and its dependency footprint.
 
-        Tile 0 stages the full input before publishing ready. Declaring only
-        its output chunk as input would let it publish incomplete input.
+        For the output, mirror ``GetOneShotChunkInfo``: when there are at
+        least as many rows as ranks, tile ranges are contiguous row windows;
+        when rows are fewer than ranks, the native fallback partitions the
+        flattened element range. The staging input and synchronization buffers
+        remain whole because their ready/read-done protocol is collective.
         """
-        del role, index, resolved, tile_id
+        if role == "output" and index == 0:
+            a = resolved.runtime.args
+            total, width, ranks = (int(a[name]) for name in ("len", "rowSize", "rankSize"))
+            rows = total // width
+            if rows >= ranks:
+                base, extra = divmod(rows, ranks)
+                start = (int(tile_id) * base + min(int(tile_id), extra)) * width
+                count = (base + (int(tile_id) < extra)) * width
+            else:
+                count = total // ranks
+                start = int(tile_id) * count
+            return flat_window(tensor.shape, start, start + count)
         return TileFootprint.whole(tensor)
 
 

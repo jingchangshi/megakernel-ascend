@@ -24,18 +24,13 @@ from ._ext_loader import load_op_tiling_ext, make_ctx
 
 ASCENDC_MOE_FINALIZE_ROUTING_V2_V1 = ascendc_moe_finalize_routing_v2_contract()
 
-# Positional roles of the expanded (total-row) inputs that follow the
-# per-core row window; every other io tensor is token-axis or a leaf.
-_EXPANDED_X_INPUT = 0
-_EXPANDED_ROW_IDX_INPUT = 1
-
 @dataclass(frozen=True)
 class AscendCMoeFinalizeRoutingV2RowsSpec(RowTilingSpec):
     """Row-window scheduling whose packed args are
     MoeFinalizeRoutingV2TilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_moe_finalize_routing_v2.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_MOE_FINALIZE_ROUTING_V2_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -106,23 +101,25 @@ class AscendCMoeFinalizeRoutingV2RowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Per-core row window over the expanded (total-row) inputs
-        (expanded_x, expanded_row_idx). Every other tensor is token-axis
-        or a leaf (skip1/shared, skip2, bias, scales, expert_idx, user_ws,
-        output y -- the y rows a tile writes are named by row_idx values,
-        not by position), so whole is the honest answer there. The
-        nHParallel (CutH) mode flattens (token, H-slice) across cores,
-        which a row window cannot decode -- whole for everything there."""
-        if int(resolved.runtime.args.get("nHParallelMode", 0)) != 0:
+        """DB kernels write token rows but gather expanded_x by runtime index.
+
+        CutH/CutK have different worker axes and retain whole coverage.
+        expanded_row_idx can be top-k-major, so it is not a token-row slice.
+        """
+        a = resolved.runtime.args
+        if (int(a["nHParallelMode"]) != 0 or int(a["tilingKey"]) not in
+                (20003, 20004, 20005, 20022, 20023, 20024)):
             return TileFootprint.whole(tensor)
-        if role == "input" and index in (_EXPANDED_X_INPUT,
-                                         _EXPANDED_ROW_IDX_INPUT):
-            rows = int(resolved.runtime.args["TILE_ROWS"])
-            shape = tuple(int(x) for x in tensor.shape)
-            return TileFootprint(
-                (int(tile_id) * rows,) + (0,) * (len(shape) - 1),
-                (rows,) + shape[1:],
-            )
+        shape = tuple(int(v) for v in tensor.shape)
+        # expanded_x is gathered and bias is indexed by expert ID. Both
+        # must retain all possible sources regardless of output token rows.
+        token_axis = role == "output" and index == 0
+        token_axis |= role == "input" and index in (2, 3, 5, 6)
+        if token_axis and shape and shape[0] == int(a["totalRowNum"]):
+            rows = int(a["TILE_ROWS"])
+            count = int(a["tailCoreHandleNum"]) if int(tile_id) == int(a["usedCoreNum"]) - 1 else rows
+            return TileFootprint((int(tile_id) * rows,) + (0,) * (len(shape) - 1),
+                                 (count,) + shape[1:])
         return TileFootprint.whole(tensor)
 
 
