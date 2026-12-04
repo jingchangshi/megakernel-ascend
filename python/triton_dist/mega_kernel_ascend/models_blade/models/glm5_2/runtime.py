@@ -46,10 +46,15 @@ class RuntimePlan:
     skip_steps: int = 0
     moe_experts_per_tile: int = 1
     fusion_groups: tuple = ()
+    execution_backend: str = "aicpu"
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
             raise ValueError("manual fusion_groups require static_fusion=False")
+        if self.execution_backend not in ("aicpu", "decentralized"):
+            raise ValueError(
+                f"execution_backend must be 'aicpu' or 'decentralized', got {self.execution_backend!r}"
+            )
 
     def cache_key(self):
         return (
@@ -59,6 +64,7 @@ class RuntimePlan:
             int(self.skip_steps),
             int(self.moe_experts_per_tile),
             tuple(self.fusion_groups),
+            self.execution_backend,
         )
 
     def for_graph(self, *, has_moe):
@@ -129,7 +135,8 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         super().__init__(memory_policy="planned", auto_declare=True, hardware=HardwareProfile.pinned(hardware),
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
-                         enable_static_fusion=self.runtime_plan.static_fusion)
+                         enable_static_fusion=self.runtime_plan.static_fusion,
+                         execution_backend=self.runtime_plan.execution_backend)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
@@ -171,6 +178,9 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                 self.retain_output(self._graph._write_tensor(writers[-1]))
 
     def _configure_dispatch(self):
+        if self.runtime_plan.execution_backend == "decentralized":
+            self._callback_metadata = self.configure_inactive_expert_dispatch(False)
+            return
         self.runtime_plan = self.runtime_plan.for_graph(
             has_moe=bool(self._inactive_expert_groups))
         self._callback_metadata = self.configure_inactive_expert_dispatch(
@@ -250,20 +260,27 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             raise RuntimeError("session completion unknown; storage retained, restart this process")
         if not self._compiled:
             raise RuntimeError("compile the captured graph before running it")
-        if self._prepared_launch is not None:
-            plan, device, callback, memory = self._prepared_launch
-            if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
-                raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
-            if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
-                raise ValueError("callback_path differs from the prepared session")
-            callback_path = callback
+        if self.runtime_plan.execution_backend == "decentralized":
+            if self._prepared_launch is not None:
+                plan, device, callback, memory = self._prepared_launch
+                if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
+                    raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
+            callback_path = None
         else:
-            callback_path = self.runtime_plan.resolve_callback(callback_path)
-        # Host extension compilation/loading is part of rank readiness too.
-        # Finish it before the rendezvous, not after peers start collectives.
-        from ...driver import MegaKernelDriver
-        if self._runtime_session is None:
-            MegaKernelDriver()
+            if self._prepared_launch is not None:
+                plan, device, callback, memory = self._prepared_launch
+                if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
+                    raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
+                if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
+                    raise ValueError("callback_path differs from the prepared session")
+                callback_path = callback
+            else:
+                callback_path = self.runtime_plan.resolve_callback(callback_path)
+            # Host extension compilation/loading is part of rank readiness too.
+            # Finish it before the rendezvous, not after peers start collectives.
+            from ...driver import MegaKernelDriver
+            if self._runtime_session is None:
+                MegaKernelDriver()
         if self._runtime_session is None and self._world_size > 1:
             # Compilation may finish at different times on each rank. Do not
             # start device-side collectives while a peer is still compiling.
@@ -845,8 +862,9 @@ class Glm52Runtime:
         """
         # Finish the driver's lazy host-extension build/load during startup,
         # without creating a native Session or allocating execution storage.
-        from ...driver import MegaKernelDriver
-        MegaKernelDriver()
+        if self.runtime_plan.execution_backend != "decentralized":
+            from ...driver import MegaKernelDriver
+            MegaKernelDriver()
         self._dispatch_frozen = True
 
     @contextmanager
