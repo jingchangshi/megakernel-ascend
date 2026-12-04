@@ -57,15 +57,16 @@ def test_planned_connected_ta_and_ascendc(device_id: int) -> None:
     hw = HardwareProfile.pinned("950")
     torch.manual_seed(0)
 
-    rows, width = 16, 512  # width = 4 * (64 + 64) for matmul_rope
+    rows, width = 16, 6144
     heads, k_dim, n_dim, rope_dim = 4, 64, 128, 64
+    rope_in_width = heads * (k_dim + rope_dim)  # 512
     x0 = torch.randn((rows, width), dtype=torch.bfloat16, device=device)
     x1 = torch.randn((rows, width), dtype=torch.bfloat16, device=device)
     residual = torch.randn((rows, width), dtype=torch.bfloat16, device=device)
-    gamma = torch.rand((width,), dtype=torch.float32, device=device) + 0.5
-    w = torch.randn((width, width), dtype=torch.bfloat16, device=device)
+    gamma = (torch.rand((width,), dtype=torch.float32, device=device) + 0.5).to(torch.bfloat16)
+    w = (torch.randn((rope_in_width, width), dtype=torch.float32, device=device) * 0.02).to(torch.bfloat16)
 
-    rope_w = torch.randn((heads, k_dim, n_dim), dtype=torch.bfloat16, device=device)
+    rope_w = (torch.randn((heads, k_dim, n_dim), dtype=torch.float32, device=device) * 0.05).to(torch.bfloat16)
     sin = torch.randn((rows, rope_dim), dtype=torch.bfloat16, device=device)
     cos = torch.randn((rows, rope_dim), dtype=torch.bfloat16, device=device)
     rope_bias = torch.randn((rows * heads, n_dim + rope_dim), dtype=torch.bfloat16, device=device)
@@ -81,18 +82,14 @@ def test_planned_connected_ta_and_ascendc(device_id: int) -> None:
         h_norm = builder.intermediate("h_norm", like=x0)
         h_res = builder.intermediate("h_res", like=x0)
         h_rstd = builder.intermediate("h_rstd", shape=(rows, 1), dtype=torch.float32, device=device)
-        mm_out = builder.intermediate("mm_out", shape=(rows, width), dtype=torch.float32, device=device)
+        mm_out = builder.intermediate("mm_out", shape=(rows, rope_in_width), dtype=torch.float32, device=device)
         rope_out = torch.empty((rows, heads, n_dim + rope_dim), dtype=torch.bfloat16, device=device)
         branch_sum = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
         final_out = torch.empty((rows * heads, n_dim + rope_dim), dtype=torch.bfloat16, device=device)
 
         builder.make_add(x0, x1, h_add)
         builder.make_ascendc_add_rms_norm(h_add, residual, gamma, h_norm, h_res, h_rstd, rms_eps=1e-5)
-        builder.make_matmul_f32_bf16(
-            h_norm, w, mm_out,
-            BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64,
-            TILE_M=64, TILE_N=128,
-        )
+        builder.make_matmul_f32_bf16(h_norm, w, mm_out)
         builder.make_ascendc_add(h_norm, h_res, branch_sum)
         builder.make_matmul_rope(mm_out, rope_w, sin, cos, rope_out, TILE_M=16, TILE_HEADS=2)
         builder.make_ascendc_add(rope_out.reshape(rows * heads, n_dim + rope_dim), rope_bias, final_out)
@@ -105,7 +102,7 @@ def test_planned_connected_ta_and_ascendc(device_id: int) -> None:
         sum_xy = x0 + x1
         added = sum_xy + residual
         inv_rms = torch.rsqrt(added.float().pow(2).mean(dim=-1, keepdim=True) + 1e-5)
-        expected_norm = (added.float() * inv_rms * gamma.unsqueeze(0)).to(torch.bfloat16)
+        expected_norm = (added.float() * inv_rms * gamma.float().unsqueeze(0)).to(torch.bfloat16)
         expected_mm = expected_norm.float() @ w.float().T
         expected_branch = expected_norm + added
         expected_rope = _matmul_rope_ref(expected_mm, rope_w, sin, cos)
