@@ -148,6 +148,24 @@ def test_connected_mix_schedule_s3_and_s1():
     assert len(sched_s1.task_slots[11]) == 1
     assert sched_s1.completion_buf.numel() == 5
 
+    # Verify per-role debug delays and distinct MIX trace slots (AIC/AIV0/AIV1 -> +0/+1/+2)
+    dbg_tasks = [
+        TaskSpec(task_id=0, op_name="cube_matmul", core_group=0, role="aic", delay_iters=11, trace_slot=0),
+        TaskSpec(task_id=1, op_name="mix_rope", core_group=0, role="mix", deps=(0,), role_delays=(100, 200, 300), trace_slot=1),
+    ]
+    dbg_sched = build_static_schedule(dbg_tasks, ops, num_core_groups=1, include_debug=True)
+    assert dbg_sched.debug_table is not None and dbg_sched.trace_buf is not None
+    # Trace slots used: 0 (task 0), 1/2/3 (task 1 AIC/AIV0/AIV1) => 4 entries * 10 i64s
+    assert dbg_sched.trace_buf.numel() == 4 * 10
+    rows = dbg_sched.debug_table.tolist()
+    # Worker 0 (AIC): task 0 then task 1; Worker 1 (AIV0): task 1; Worker 2 (AIV1): task 1
+    assert rows == [
+        [0, 0, 11, 0],
+        [1, 0, 100, 1],
+        [1, 0, 200, 2],
+        [1, 0, 300, 3],
+    ]
+
 
 def test_pure_aiv_schedule_allows_empty_and_unbalanced_queues():
     ops = [OpSpec(op_id=0, name="vec_add", core_mode="aiv", ascendc_symbol="dtile_ascendc_add")]
@@ -232,6 +250,11 @@ def test_negative_schedule_validation():
         build_static_schedule(
             [TaskSpec(task_id=0, op_name="vec_add", core_group=2, role="aiv0")],
             ops, num_core_groups=2,
+        )
+    with pytest.raises(ValueError, match="role_delays"):
+        build_static_schedule(
+            [TaskSpec(task_id=0, op_name="mix_rope", core_group=0, role="mix", role_delays=(1, -2, 0))],
+            ops, num_core_groups=1,
         )
 
 
@@ -424,6 +447,101 @@ def test_offline_compile_and_isa_sync_poll_audit():
         assert "LD_DEV" in disasm and "ST_DEV" in disasm
         assert aic_sec["ld_dev_poll_loop"] and aic_sec["has_st_dev"]
         assert aiv_sec["ld_dev_poll_loop"] and aiv_sec["has_st_dev"]
+        # Verify BAR.ALL appears between DCCI and ST_DEV in both MIX split halves
+        for sec_name in (aic_secs[0], aiv_secs[0]):
+            sec_insns: list[str] = []
+            in_sec = False
+            for raw in disasm.splitlines():
+                s = raw.strip()
+                m_f = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:$", s)
+                if m_f:
+                    in_sec = (m_f.group(1) == sec_name)
+                    continue
+                if in_sec and re.match(r"^[0-9a-fA-F]+:", s):
+                    sec_insns.append(s)
+            st_indices = [idx for idx, line in enumerate(sec_insns) if "ST_DEV" in line]
+            assert st_indices, f"Missing ST_DEV in {sec_name}"
+            for st_idx in st_indices:
+                window = sec_insns[max(0, st_idx - 12):st_idx]
+                assert any("BAR.ALL" in line for line in window), (
+                    f"Missing BAR.ALL before ST_DEV in {sec_name}: {window}"
+                )
+                assert any("DCCI" in line for line in window), (
+                    f"Missing DCCI before ST_DEV in {sec_name}: {window}"
+                )
+            if sec_name == aiv_secs[0]:
+                assert any("ST_DEV.b32" in line for line in sec_insns), (
+                    f"Missing ST_DEV.b32 in {sec_name}"
+                )
+                for idx, line in enumerate(sec_insns):
+                    m_sub = re.search(r"\bMOV\s+([XxRrSs]\d+)\s*,\s*SUBBLOCKID\b", line)
+                    if not m_sub:
+                        continue
+                    reg = m_sub.group(1).upper()
+                    for lookahead in sec_insns[idx + 1 : idx + 4]:
+                        assert not re.search(rf"\bCMPI\.NE\s+{reg}\s*,\s*#0\b", lookahead, re.IGNORECASE), (
+                            f"Unexpected SUBBLOCKID == 0 guard in {sec_name}: {sec_insns[idx : idx + 5]}"
+                        )
+
+        # Verify IR ratchets: per-worker device memory ops carry already_sub_block_bound
+        ir_candidates = [
+            p for p in (npubin.with_suffix(".ttadapter"), npubin.with_suffix(".bcmlir")) if p.exists()
+        ]
+        ir_texts = [p.read_text(encoding="utf-8") for p in ir_candidates]
+        if ttadapter:
+            ir_texts.append(ttadapter)
+        assert ir_texts, f"Missing .ttadapter/.bcmlir IR near {npubin}"
+        for sym in ("dtile_st_dev_u32", "dtile_ld_dev_u32"):
+            sym_lines = [line for txt in ir_texts for line in txt.splitlines() if sym in line]
+            assert sym_lines, f"Missing {sym} in uninstrumented HIVM IR"
+            assert any("already_sub_block_bound" in line for line in sym_lines), (
+                f"Missing already_sub_block_bound on {sym} in IR: {sym_lines[:3]}"
+            )
+
+        # Verify instrumented build (role_delays + 10-field trace) compiles in BOTH mix & pure_aiv
+        inst_mix = compile_decentralized_kernel(
+            ops,
+            launch_mode="mix",
+            slot_stride=1,
+            use_dcci=True,
+            emit_mix_sync=True,
+            enable_instrumentation=True,
+            target=mega_target_obj,
+        )
+        assert inst_mix.npubin_path is not None and Path(inst_mix.npubin_path).exists()
+        inst_disasm = subprocess.check_output([str(objdump_bin), "-d", str(inst_mix.npubin_path)], text=True)
+        inst_secs = _extract_section_sync_and_poll_audit(inst_disasm)
+        inst_aic_sec = next(k for k in inst_secs if k.startswith("decentralized_worker_kernel_mix_aic"))
+        inst_aiv_sec = next(k for k in inst_secs if k.startswith("decentralized_worker_kernel_mix_aiv"))
+        in_sec = False
+        aic_st64 = 0
+        aiv_st64 = 0
+        for raw in inst_disasm.splitlines():
+            s = raw.strip()
+            m_f = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:$", s)
+            if m_f:
+                in_sec = m_f.group(1)
+                continue
+            if "ST_DEV.b64" in s:
+                if in_sec == inst_aic_sec:
+                    aic_st64 += 1
+                elif in_sec == inst_aiv_sec:
+                    aiv_st64 += 1
+        assert aic_st64 >= 10, f"Expected >= 10 ST_DEV.b64 trace stores in {inst_aic_sec}, got {aic_st64}"
+        assert aiv_st64 >= 10, f"Expected >= 10 ST_DEV.b64 trace stores in {inst_aiv_sec}, got {aiv_st64}"
+        inst_pure_aiv = compile_decentralized_kernel(
+            [
+                OpSpec(op_id=0, name="ta_add", core_mode="aiv", device_fn=ta_add),
+                OpSpec(op_id=1, name="ascendc_add", core_mode="aiv", ascendc_symbol="dtile_ascendc_add"),
+            ],
+            launch_mode="pure_aiv",
+            slot_stride=1,
+            use_dcci=True,
+            emit_mix_sync=False,
+            enable_instrumentation=True,
+            target=mega_target_obj,
+        )
+        assert inst_pure_aiv.npubin_path is not None and Path(inst_pure_aiv.npubin_path).exists()
 
         # Also compile and audit PureAiv launch mode (dtile_ascendc_add + TA add)
         pure_aiv_compiled = compile_decentralized_kernel(

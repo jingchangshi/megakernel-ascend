@@ -27,7 +27,7 @@ CompletionMode = Literal["per_role", "mix_leader"]
 
 _TASK_STRIDE_U64 = 8
 _DEBUG_STRIDE_U64 = 4
-_TRACE_STRIDE_I64 = 8
+_TRACE_STRIDE_I64 = 10
 
 _ASCENDC_PLACEMENT_TO_MODE: Dict[str, CoreMode] = {
     "cube": "aic",
@@ -92,6 +92,7 @@ class TaskSpec:
     tile_count: int = 1
     deps: tuple[int, ...] = ()
     delay_iters: int = 0
+    role_delays: tuple[int, int, int] = (0, 0, 0)
     trace_slot: int = -1
 
 
@@ -165,6 +166,10 @@ def _validate_and_project(
             )
         if task.delay_iters < 0:
             raise ValueError(f"task {task.task_id} delay_iters must be >= 0")
+        if len(task.role_delays) != 3 or any(d < 0 for d in task.role_delays):
+            raise ValueError(
+                f"task {task.task_id} role_delays must be 3 non-negative integers, got {task.role_delays}"
+            )
 
         op = ops_by_name[task.op_name]
         if launch_mode == "pure_aiv":
@@ -196,7 +201,7 @@ def _validate_and_project(
                 raise ValueError(f"task {task.task_id} references missing dependency {dep}")
 
     num_workers = num_core_groups if launch_mode == "pure_aiv" else 3 * num_core_groups
-    worker_entries: list[list[tuple[TaskSpec, int]]] = [[] for _ in range(num_workers)]
+    worker_entries: list[list[tuple[TaskSpec, int, int]]] = [[] for _ in range(num_workers)]
     task_slots: Dict[int, tuple[int, ...]] = {}
     next_slot = 0
 
@@ -216,21 +221,21 @@ def _validate_and_project(
                 s_aiv1 = -1
                 next_slot += 1
                 task_slots[task.task_id] = (s_aic,)
-            worker_entries[aic_w].append((task, s_aic))
-            worker_entries[aiv0_w].append((task, s_aiv0))
-            worker_entries[aiv1_w].append((task, s_aiv1))
+            worker_entries[aic_w].append((task, s_aic, 0))
+            worker_entries[aiv0_w].append((task, s_aiv0, 1))
+            worker_entries[aiv1_w].append((task, s_aiv1, 2))
         else:
             slot = next_slot
             next_slot += 1
             task_slots[task.task_id] = (slot,)
             w = _worker_index(launch_mode, num_core_groups, task.core_group, task.role)
-            worker_entries[w].append((task, slot))
+            worker_entries[w].append((task, slot, 0))
 
     # Verify every core group's 3 workers observe an identical MIX subsequence.
     if launch_mode == "mix":
         for cg in range(num_core_groups):
             seqs = [
-                tuple(t.task_id for t, _ in worker_entries[w] if ops_by_name[t.op_name].core_mode == "mix")
+                tuple(t.task_id for t, _, _ in worker_entries[w] if ops_by_name[t.op_name].core_mode == "mix")
                 for w in (cg, num_core_groups + 2 * cg, num_core_groups + 2 * cg + 1)
             ]
             if not (seqs[0] == seqs[1] == seqs[2]):
@@ -350,7 +355,7 @@ def build_static_schedule(
     for w_list in worker_entries:
         worker_offsets.append(len(task_rows))
         worker_counts.append(len(w_list))
-        for task, pub_slot in w_list:
+        for task, pub_slot, role_idx in w_list:
             op = ops_by_name[task.op_name]
             dep_start = len(dep_list)
             for dep_tid in task.deps:
@@ -361,6 +366,13 @@ def build_static_schedule(
             ios_ptr = ios_base_addr + ios_off * 8 if ios_off >= 0 else 0
             args_off = task_args_offset[task.task_id]
             args_ptr = args_base_addr + args_off if args_off >= 0 else 0
+
+            if op.core_mode == "mix":
+                delay_val = task.role_delays[role_idx] if any(task.role_delays) else task.delay_iters
+                row_trace_slot = (task.trace_slot + role_idx) if task.trace_slot >= 0 else -1
+            else:
+                delay_val = task.delay_iters
+                row_trace_slot = task.trace_slot
 
             task_rows.append([
                 op.op_id,
@@ -375,11 +387,11 @@ def build_static_schedule(
             debug_rows.append([
                 int(task.task_id),
                 int(task.core_group),
-                int(task.delay_iters),
-                int(task.trace_slot),
+                int(delay_val),
+                int(row_trace_slot),
             ])
-            if task.trace_slot > max_trace_slot:
-                max_trace_slot = task.trace_slot
+            if row_trace_slot > max_trace_slot:
+                max_trace_slot = row_trace_slot
 
     if not task_rows:
         task_rows.append([0] * _TASK_STRIDE_U64)
@@ -403,7 +415,7 @@ def build_static_schedule(
             (trace_entries * _TRACE_STRIDE_I64,), -1, dtype=torch.int64, device=device
         )
 
-    worker_queues = tuple(tuple(t.task_id for t, _ in w_list) for w_list in worker_entries)
+    worker_queues = tuple(tuple(t.task_id for t, _, _ in w_list) for w_list in worker_entries)
 
     return StaticSchedule(
         launch_mode=launch_mode,
@@ -453,6 +465,9 @@ def _format_op_dispatch_call(op: OpSpec, *, emit_mix_sync: bool) -> str:
         "tl.debug_barrier()",
         call_line,
         "tl.debug_barrier()",
+        "if USE_DCCI:",
+        "    al.dcci(completion_ptr, 1, 0)",
+        "    tl.debug_barrier()",
         "_mix_exit_sync()",
     ])
 
@@ -512,6 +527,7 @@ def generate_decentralized_kernel_src(
         extra_params = (
             "    debug_table_ptr,\n"
             "    trace_buf_ptr,\n"
+            "    trace_buf_addr,\n"
         )
         debug_load = textwrap.indent(
             textwrap.dedent(f"""
@@ -523,23 +539,37 @@ def generate_decentralized_kernel_src(
             """).strip(),
             "        ",
         )
+        if launch_mode == "mix":
+            sub_vec_store = textwrap.dedent("""
+                with al.scope(core_mode="cube"):
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 16, tl.cast(-1, tl.int64)])
+                with al.scope(core_mode="vector"):
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 16, al.sub_vec_id().to(tl.int64)])
+            """).strip()
+        else:
+            sub_vec_store = 'ascendc_device.call("dtile_st_dev_u64", [tr_addr + 16, tl.cast(0, tl.int64)])'
         pre_dispatch_hook = textwrap.indent(
             textwrap.dedent(f"""
                 if dbg_delay > 0:
                     spin = tl.cast(0, tl.int32)
                     while spin < dbg_delay:
-                        al.compile_hint(spin, "DO_NOT_DCE")
+                        _delay_val = ascendc_device.call("dtile_ld_dev_u32", [completion_addr.to(tl.uint64)], ret_dtype=tl.int32)
+                        al.compile_hint(_delay_val, "DO_NOT_DCE")
                         spin = spin + 1
                 if dbg_trace_slot >= 0:
-                    tr_base = trace_buf_ptr + dbg_trace_slot * {_TRACE_STRIDE_I64}
-                    tl.store(tr_base + 0, worker_id.to(tl.int64))
-                    tl.store(tr_base + 1, tl.program_id(0).to(tl.int64))
-                    tl.store(tr_base + 2, al.physical_core_id().to(tl.int64))
-                    tl.store(tr_base + 3, dbg_core_group.to(tl.int64))
-                    tl.store(tr_base + 4, dbg_task_id.to(tl.int64))
-                    tl.store(tr_base + 5, op_id.to(tl.int64))
-                    tl.store(tr_base + 6, tileid.to(tl.int64))
-                    tl.store(tr_base + 7, tilecnt.to(tl.int64))
+                    tr_addr = trace_buf_addr.to(tl.uint64) + dbg_trace_slot.to(tl.uint64) * {_TRACE_STRIDE_I64 * 8}
+                    prev_cnt = ascendc_device.call("dtile_ld_dev_u64", [tr_addr + 72], ret_dtype=tl.int64)
+                    next_cnt = tl.where(prev_cnt < 0, tl.cast(1, tl.int64), prev_cnt + 1)
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 0, worker_id.to(tl.int64)])
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 8, tl.program_id(0).to(tl.int64)])
+{textwrap.indent(sub_vec_store, "                    ")}
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 24, al.physical_core_id().to(tl.int64)])
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 32, dbg_core_group.to(tl.int64)])
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 40, dbg_task_id.to(tl.int64)])
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 48, op_id.to(tl.int64)])
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 56, tileid.to(tl.int64)])
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 64, tilecnt.to(tl.int64)])
+                    ascendc_device.call("dtile_st_dev_u64", [tr_addr + 72, next_cnt])
                     tl.debug_barrier()
             """).strip(),
             "        ",
@@ -599,12 +629,14 @@ def decentralized_worker_kernel(
         tl.debug_barrier()
         if USE_DCCI:
             al.dcci(completion_ptr, 1, 0)
+            tl.debug_barrier()
 {pre_dispatch_hook}
 {dispatch_block}
 
         tl.debug_barrier()
         if USE_DCCI:
             al.dcci(completion_ptr, 1, 0)
+            tl.debug_barrier()
         if pub_slot >= 0:
             pub_addr = completion_addr.to(tl.uint64) + pub_slot.to(tl.uint64) * (SLOT_STRIDE * 4)
             ascendc_device.call("dtile_st_dev_u32", [pub_addr, expected_gen])
@@ -667,6 +699,7 @@ class CompiledDecentralizedKernel:
         if self.enable_instrumentation:
             if schedule.debug_table is None or schedule.trace_buf is None:
                 raise ValueError("instrumented kernel requires include_debug=True on StaticSchedule")
+            trace_buf_addr = int(schedule.trace_buf.data_ptr())
             self.compiled_kernel[grid](
                 schedule.worker_queue_offsets,
                 schedule.worker_queue_counts,
@@ -676,6 +709,7 @@ class CompiledDecentralizedKernel:
                 completion_addr,
                 schedule.debug_table,
                 schedule.trace_buf,
+                trace_buf_addr,
                 int(expected_gen),
             )
         else:
@@ -721,11 +755,12 @@ def compile_decentralized_kernel(
         "dep_slots_ptr": "*i32",
         "completion_ptr": "*i32",
         "completion_addr": "i64",
-        "expected_gen": "i32",
     }
     if enable_instrumentation:
         signature["debug_table_ptr"] = "*i64"
         signature["trace_buf_ptr"] = "*i64"
+        signature["trace_buf_addr"] = "i64"
+    signature["expected_gen"] = "i32"
 
     constants = {
         "SLOT_STRIDE": int(slot_stride),
