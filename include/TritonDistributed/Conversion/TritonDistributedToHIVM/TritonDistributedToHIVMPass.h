@@ -33,11 +33,16 @@ template <typename T> class OperationPass;
 namespace triton {
 
 namespace ASCEND {
-// Collective barriers must run on every participating sub-block and therefore
-// must not be wrapped by NPU-IR's sub-block binding pass.
+// Collective barriers and per-worker device memory/identity/profiling
+// primitives must run on every participating sub-block and therefore must not
+// be wrapped by NPU-IR's sub-block binding pass.
 inline constexpr llvm::StringLiteral subBlockBindingExceptions[] = {
     "aclshmem_barrier_all", "aclshmemx_barrier_all_vec", "aclshmem_barrier",
-    "aclshmemx_barrier_vec"};
+    "aclshmemx_barrier_vec",
+    "dtile_ld_dev_u16", "dtile_ld_dev_u32", "dtile_ld_dev_u64",
+    "dtile_st_dev_u16", "dtile_st_dev_u32", "dtile_st_dev_u64",
+    "dtile_global_block_idx_mix",
+    "dtile_profile_begin", "dtile_profile_end", "dtile_profile_finish"};
 static const llvm::DenseMap<llvm::StringRef, hivm::PIPE> pipeMap;
 static const int distributedDialectPrefixLen = 12;
 void populateDistributedOpToHIVMPatterns(RewritePatternSet &patterns,
