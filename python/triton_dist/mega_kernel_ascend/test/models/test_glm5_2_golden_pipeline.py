@@ -1486,6 +1486,7 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
         reports.append(dict(kind=label, **report))
         print("[TD_PRECOMPILE_DONE] " + json.dumps(dict(rank=rank, kind=label, **report)), flush=True)
 
+    retain_storage = conditions["scope"] == "boundaries"
     rank_root = reference / f"rank_{rank}"
     for step in range(conditions["decode_steps"] + 1):
         if step:
@@ -1493,8 +1494,8 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
                                  map_location="cpu", weights_only=True)
             ids, positions = (request[name].to(device) for name in ("input_ids", "positions"))
             info = _step_info(info, rope, positions, device)
-        prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info)),
-                lambda: model.prepare_forward_graph(ids, positions, info=info))
+        prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info), retain_storage),
+                lambda: model.prepare_forward_graph(ids, positions, info=info, dump=retain_storage))
         if not conditions["mtp_steps"]:
             continue
         _, _, name = _mtp_names(step)
@@ -1507,13 +1508,13 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
             infos = tuple(_step_info(mtp_info, rope, mtp_positions + index, device)
                           for index in range(steps))
             signature = ("mtp", steps, str(mtp_ids.dtype), str(mtp_positions.dtype),
-                         tuple(_batch_key(i.index_rope_positions, i) for i in infos))
+                         tuple(_batch_key(i.index_rope_positions, i) for i in infos), retain_storage)
 
             def build():
                 indices = torch.arange(mtp_ids.numel(), dtype=torch.int64, device=device)
                 return model.prepare_mtp_sequence(
                     infos[0], mtp_ids, mtp_positions, hidden, indices, steps,
-                    next_batch_infos=infos[1:])
+                    next_batch_infos=infos[1:], dump=retain_storage)
 
             prepare(label, signature, build)
     return reports

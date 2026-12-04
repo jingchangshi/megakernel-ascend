@@ -15,6 +15,7 @@ class Glm52MTPGraphCacheKey:
     first_batch_info_hash: tuple
     next_batch_infos_hash: tuple
     return_step_logits: bool
+    dump_enabled: bool = False
 
     def hash(self):
         return hash(self)
@@ -52,7 +53,7 @@ class Glm52MTPGraphRunner:
         step_keys = (key.first_batch_info_hash, *key.next_batch_infos_hash)
         return (key.batch_size, key.first_num_tokens, key.num_spec_steps,
                 key.num_mtp_layers, tuple(step[:-1] for step in step_keys),
-                key.return_step_logits)
+                key.return_step_logits, key.dump_enabled)
 
     @staticmethod
     def _step_infos(first_batch_info, next_batch_infos, num_spec_steps):
@@ -94,7 +95,8 @@ class Glm52MTPGraphRunner:
 
     def prepare(self, first_batch_info, input_ids, positions,
                 target_hidden_states, token_indices_to_sample, num_spec_steps,
-                *, next_batch_infos=None, return_step_logits=False, position_zero=None):
+                *, next_batch_infos=None, return_step_logits=False, position_zero=None,
+                dump=False):
         """Capture and compile the MTP Session without submitting it."""
         self.forward(
             first_batch_info, input_ids, positions, target_hidden_states,
@@ -102,6 +104,7 @@ class Glm52MTPGraphRunner:
             next_batch_infos=next_batch_infos,
             return_step_logits=return_step_logits,
             position_zero=position_zero,
+            dump=dump,
             _prepare_only=True,
         )
         return {"prepared": True}
@@ -110,18 +113,20 @@ class Glm52MTPGraphRunner:
                  target_hidden_states, token_indices_to_sample,
                  num_spec_steps, *, next_batch_infos=None,
                  return_step_logits=False, dump_dir=None, callback_path=None,
-                 position_zero=None, _prepare_only=False):
+                 position_zero=None, dump=False, _prepare_only=False):
         from ..runtime import (GraphEntry, external_signature, graph_cache_key,
                                _cache_binding_pairs, _tensor_signature, _ReplayPlan)
         infos = self._step_infos(first_batch_info, next_batch_infos, num_spec_steps)
         key_builder = getattr(self.runtime, "_graph_cache_key", graph_cache_key)
+        dump_enabled = bool(dump or dump_dir)
         local_key = Glm52MTPGraphCacheKey(
             token_indices_to_sample.numel(), input_ids.numel(), num_spec_steps,
             int(self.runtime.mtp_args.num_nextn_predict_layers),
             key_builder(input_ids, first_batch_info),
             tuple(key_builder(info.index_rope_positions, info)
                   for info in infos[1:]),
-            bool(return_step_logits))
+            bool(return_step_logits),
+            dump_enabled)
         key = self._collective_keys.get(local_key)
         collective_layout = collective_binding = None
         if self.runtime.args.tp_size > 1:
@@ -129,7 +134,7 @@ class Glm52MTPGraphRunner:
             collective_layout = ("mtp", local_key.batch_size, local_key.first_num_tokens,
                                  local_key.num_spec_steps, local_key.num_mtp_layers,
                                  tuple(step[:-1] for step in step_keys),
-                                 local_key.return_step_logits)
+                                 local_key.return_step_logits, local_key.dump_enabled)
             collective_binding = tuple(step[-1] for step in step_keys)
             key = self.runtime.communication.graph_cache_key(
                 collective_layout, collective_binding, self.graph_cache)
@@ -180,7 +185,7 @@ class Glm52MTPGraphRunner:
                     builder, infos, input_ids, positions, target_hidden_states,
                     token_indices_to_sample, num_spec_steps,
                     return_step_logits=return_step_logits, position_zero=position_zero,
-                    dump=bool(dump_dir))
+                    dump=dump_enabled)
                 retained = [result.final_hidden_states, result.final_positions]
                 # Hidden-only MTP never writes the placeholder draft storage.
                 # Only a generated draft is a retained graph output.
@@ -224,6 +229,8 @@ class Glm52MTPGraphRunner:
                 self._replay_binding_signatures.pop(key, None)
                 builder.close()
                 raise
+        elif dump_dir:
+            entry.builder.write_dump_artifacts(dump_dir)
         if replay is None:
             self._replay_inputs[key] = _ReplayPlan(inputs)
         if collective_layout is not None:

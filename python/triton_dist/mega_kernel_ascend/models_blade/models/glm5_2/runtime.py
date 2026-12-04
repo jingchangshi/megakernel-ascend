@@ -206,6 +206,17 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def _compile_exported(self):
         return compile_exported(self, options=self.export_options, directory=self.export_root)
 
+    def write_dump_artifacts(self, dump_dir):
+        if not dump_dir:
+            return
+        root = Path(dump_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        self.save_opgraph(str(root / "opgraph.bin"))
+        self.save_tilegraph(str(root / "tilegraph.bin"))
+        from .visualize import tiling_report_json
+        (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
+        (root / "memory.json").write_text(json.dumps(self.memory_report(), indent=2), encoding="utf-8")
+
     def compile_pipeline(self, dump_dir=None, *, outputs=()):
         if self._compiled:
             return
@@ -220,14 +231,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                 self.communication.bind(self)
             self.prepare(device_id=self.context.device.index or 0)
             self._compiled = True
-            if dump_dir:
-                root = Path(dump_dir)
-                root.mkdir(parents=True, exist_ok=True)
-                self.save_opgraph(str(root / "opgraph.bin"))
-                self.save_tilegraph(str(root / "tilegraph.bin"))
-                from .visualize import tiling_report_json
-                (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
-                (root / "memory.json").write_text(json.dumps(self.memory_report(), indent=2), encoding="utf-8")
+            self.write_dump_artifacts(dump_dir)
         except Exception:
             self.close()
             raise
@@ -916,7 +920,8 @@ class Glm52Runtime:
         return graph_cache_key(ids, info)
 
     def prepare_forward_graph(self, input_ids, positions, *, info,
-                              intermediate_tensors=None, inputs_embeds=None):
+                              intermediate_tensors=None, inputs_embeds=None,
+                              dump=False):
         """Prepare a target graph without submitting it and return its compile report."""
         return self.forward(
             input_ids,
@@ -924,19 +929,22 @@ class Glm52Runtime:
             info=info,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
+            dump=dump,
             _prepare_only=True,
         )
 
     def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None,
-                intermediate_tensors=None, inputs_embeds=None, _prepare_only=False):
+                intermediate_tensors=None, inputs_embeds=None, dump=False, _prepare_only=False):
         if not hasattr(self, "_replay_binding_signatures"):
             self._replay_binding_signatures = {}
         self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
         automatic = info is None
         info = self.state.batch(positions) if automatic else info
+        dump_enabled = bool(dump or dump_dir)
         local_key = self._graph_cache_key(input_ids, info)
-        layout_key = local_key[:-1]
-        key = self._collective_keys.get(local_key)
+        collective_lookup_key = (local_key, dump_enabled)
+        layout_key = (local_key[:-1], dump_enabled)
+        key = self._collective_keys.get(collective_lookup_key)
         collective_layout = collective_binding = None
         if self.args.tp_size > 1:
             # A local hit cannot prove peer bindings/caches are unchanged.
@@ -973,7 +981,7 @@ class Glm52Runtime:
             try:
                 model, logits = self._capture_forward(
                     builder, input_ids, info, intermediate_tensors=intermediate_tensors,
-                    inputs_embeds=inputs_embeds, dump=bool(dump_dir))
+                    inputs_embeds=inputs_embeds, dump=dump_enabled)
                 builder.compile_pipeline(dump_dir, outputs=(logits,))
                 outputs = {name: builder.resolve(value) for name, value in self.context.outputs.items()}
                 entry = GraphEntry(
@@ -994,13 +1002,15 @@ class Glm52Runtime:
                 self._replay_binding_signatures.pop(key, None)
                 builder.close()
                 raise
+        elif dump_dir:
+            entry.builder.write_dump_artifacts(dump_dir)
         if replay is None:
             self._replay_inputs[key] = _ReplayPlan(replay_inputs)
             self._replay_binding_signatures.setdefault(key, local_key[-1])
         if collective_layout is not None:
             self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
                                      if collective != key}
-            self._collective_keys[local_key] = key
+            self._collective_keys[collective_lookup_key] = key
         if not _prepare_only:
             try:
                 entry.builder.run_pipeline(
@@ -1169,7 +1179,7 @@ class Glm52Runtime:
     def prepare_mtp_sequence(self, first_batch_info, input_ids, positions,
                              target_hidden_states, token_indices_to_sample,
                              num_spec_steps, *, next_batch_infos=None,
-                             return_step_logits=False, position_zero=None):
+                             return_step_logits=False, position_zero=None, dump=False):
         """Precompile hidden-only (1 step) or greedy (>1 steps) MTP dispatch.
 
         This uses the same proposer as run_mtp_sequence(), with symbolic draft
@@ -1187,7 +1197,8 @@ class Glm52Runtime:
         return runner.prepare(
             first_batch_info, input_ids, positions, target_hidden_states,
             token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
-            return_step_logits=return_step_logits, position_zero=position_zero)
+            return_step_logits=return_step_logits, position_zero=position_zero,
+            dump=dump)
 
     def _validate_mtp_inputs(self, input_ids, positions, hidden):
         if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
