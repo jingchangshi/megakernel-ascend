@@ -521,7 +521,7 @@ index e2bf769..40b046a 100644
 
 diff --git a/third_party/ascend/backend/device_export.py b/third_party/ascend/backend/device_export.py
 new file mode 100644
-index 0000000..5fa4dee
+index 0000000..2622761
 --- /dev/null
 +++ b/third_party/ascend/backend/device_export.py
 @@ -0,0 +1,123 @@
@@ -634,11 +634,11 @@ index 0000000..5fa4dee
 +    metadata = {"target": backend.target, **options.__dict__, "hash": digest}
 +    stages = {}
 +    backend.add_stages(stages, options, language)
-+    if "bcmlir" not in stages:
++    if "ttadapter" not in stages:
 +        raise NotImplementedError("Device object export requires the TA Linalg pipeline")
 +    for name, stage in stages.items():
 +        module = stage(module, metadata)
-+        if name == "bcmlir":
++        if name == "ttadapter":
 +            break
 +
 +    try:
