@@ -2249,4 +2249,79 @@ PYBIND11_MODULE(megakernel_driver, m) {
        py::arg("moe_experts_per_tile") = 1,
        py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
        py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{}, py::arg("callback_context") = -1);
+
+    m.def("query_aicpu_build_info", [](int32_t device_id) {
+        struct BuildInfoProbeArgs {
+            char kernelName[64];
+            char soName[64];
+            uint64_t outHbmAddr;
+            uint32_t outCapacity;
+            uint32_t reserved;
+        };
+        struct BuildInfoProbeResult {
+            uint64_t magic;
+            uint32_t version;
+            uint32_t buildIdLen;
+            uint8_t buildId[32];
+            char buildTag[64];
+            uint32_t preDispatchEnabled;
+            uint32_t reserved;
+        };
+
+        DeviceScope scope(device_id);
+        aclrtStream stream = nullptr;
+        MK_ASSERT(0 == aclrtCreateStream(&stream));
+        void *outDev = nullptr;
+        int allocRet = aclrtMalloc(&outDev, sizeof(BuildInfoProbeResult), ACL_MEM_MALLOC_HUGE_FIRST);
+        if (allocRet != 0) {
+            aclrtDestroyStream(stream);
+            throw std::runtime_error("aclrtMalloc failed in query_aicpu_build_info: " + std::to_string(allocRet));
+        }
+        MK_ASSERT(0 == aclrtMemset(outDev, sizeof(BuildInfoProbeResult), 0, sizeof(BuildInfoProbeResult)));
+
+        BuildInfoProbeArgs args{};
+        std::snprintf(args.kernelName, sizeof(args.kernelName), "%s", "mkQueryBuildInfo");
+        std::snprintf(args.soName, sizeof(args.soName), "%s", "libaicpu_manager.so");
+        args.outHbmAddr = reinterpret_cast<uint64_t>(outDev);
+        args.outCapacity = sizeof(BuildInfoProbeResult);
+
+        rtAicpuArgsEx_t rtArgs{};
+        rtArgs.args = &args;
+        rtArgs.argsSize = sizeof(args);
+        rtArgs.kernelNameAddrOffset = offsetof(BuildInfoProbeArgs, kernelName);
+        rtArgs.soNameAddrOffset = offsetof(BuildInfoProbeArgs, soName);
+
+        int launchRet = rtAicpuKernelLaunchExWithArgs(
+            rtKernelType_t::KERNEL_TYPE_AICPU_KFC, "LOADCB_AICPU", 1, &rtArgs, nullptr,
+            reinterpret_cast<rtStream_t>(stream), 0);
+        int syncRet = (launchRet == 0) ? aclrtSynchronizeStream(stream) : launchRet;
+        BuildInfoProbeResult host{};
+        int copyRet = (syncRet == 0)
+            ? aclrtMemcpy(&host, sizeof(host), outDev, sizeof(host), ACL_MEMCPY_DEVICE_TO_HOST)
+            : syncRet;
+        aclrtFree(outDev);
+        aclrtDestroyStream(stream);
+        if (launchRet != 0 || syncRet != 0 || copyRet != 0) {
+            throw std::runtime_error(
+                "mkQueryBuildInfo probe failed launch=" + std::to_string(launchRet) +
+                " sync=" + std::to_string(syncRet) + " copy=" + std::to_string(copyRet));
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string buildIdHex;
+        const uint32_t len = std::min<uint32_t>(host.buildIdLen, 32U);
+        buildIdHex.reserve(len * 2);
+        for (uint32_t i = 0; i < len; ++i) {
+            buildIdHex.push_back(kHex[(host.buildId[i] >> 4) & 0xF]);
+            buildIdHex.push_back(kHex[host.buildId[i] & 0xF]);
+        }
+        host.buildTag[sizeof(host.buildTag) - 1] = '\0';
+        py::dict result;
+        result["magic"] = host.magic;
+        result["version"] = host.version;
+        result["build_id_len"] = host.buildIdLen;
+        result["build_id_hex"] = buildIdHex;
+        result["build_tag"] = std::string(host.buildTag);
+        result["pre_dispatch_enabled"] = (host.preDispatchEnabled != 0);
+        return result;
+    }, py::arg("device_id") = 0);
 }
