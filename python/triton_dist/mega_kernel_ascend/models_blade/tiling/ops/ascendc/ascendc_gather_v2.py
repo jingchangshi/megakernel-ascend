@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_gather_v2_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 ASCENDC_GATHER_V2_V1 = ascendc_gather_v2_contract()
 
@@ -30,7 +31,7 @@ class AscendCGatherV2RowsSpec(RowTilingSpec):
     GatherV2TilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_gather_v2.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_GATHER_V2_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -92,8 +93,8 @@ class AscendCGatherV2RowsSpec(RowTilingSpec):
     ):
         """y[i] = x[indices[i]].
         x: any row can be gathered (indices are runtime data) -- whole.
-        indices: whole -- the standard layout is [batch, count], whose
-        first dim is the batch axis, not the gathered-count axis.
+        indices: GetIndex may prefetch an entire batch of indices, so a
+        narrow gathered-count window would omit actual reads.
         y: the vendor head/tail core window (core t < lastCoreElements
         covers rows [t*(P+1), +P+1), the rest [lastCoreElements + t*P,
         +P), with P = perCoreElements and L = lastCoreElements).
@@ -109,11 +110,10 @@ class AscendCGatherV2RowsSpec(RowTilingSpec):
             start, rows = t * (p + 1), p + 1
         else:
             start, rows = head + t * p, p
-        shape = tuple(int(v) for v in tensor.shape)
-        return TileFootprint(
-            (start,) + (0,) * (len(shape) - 1),
-            (rows,) + shape[1:],
-        )
+        # The kernel partitions flattened [batch, outer, gather] rows.
+        # Map back into y's actual shape, including batch/outer axes.
+        inner = int(args["innerSize"])
+        return flat_window(tensor.shape, start * inner, (start + rows) * inner)
 
 
 ASCENDC_GATHER_V2_ROWS = AscendCGatherV2RowsSpec()

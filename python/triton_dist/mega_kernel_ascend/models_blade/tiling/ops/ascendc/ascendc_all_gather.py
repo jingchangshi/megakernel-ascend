@@ -25,7 +25,21 @@ ASCENDC_ALL_GATHER_V1 = ascendc_all_gather_contract()
 
 @dataclass(frozen=True)
 class AscendCAllGatherRowsSpec(RowTilingSpec):
-    """Rank-per-tile AllGatherTilingData for native planned or vendor external."""
+    """Rank-per-tile AllGatherTilingData for planned and vendor routes.
+
+    The planned AscendC entry is ``td_mk_all_gather_v4``. Its packed ABI is
+    ``(len_bytes, rank, rankSize, numTokens)`` and its tile count is exactly
+    ``rankSize``: tile ``i`` stages the complete local rank input, waits for
+    the collective ready state, and writes rank ``i`` into the token-major
+    output slice. The staging and synchronization operands therefore have
+    whole-tensor footprints; only the output is a rank-local column window.
+
+    The row-form entry ``td_mk_allgather_rows_v4`` uses the same tile axis but
+    receives explicit row geometry from its separate ABI. The public
+    ``ascendc_all_gather.rows`` contract describes the rank-form path here;
+    row geometry remains a launch-side value and is not packed into this
+    four-field payload.
+    """
 
     key = "ascendc_all_gather.rows"
     policy_version = "v1"
@@ -41,7 +55,7 @@ class AscendCAllGatherRowsSpec(RowTilingSpec):
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
     ) -> RuntimeTiling:
-        """Pack native planned fields or forward the external vendor fields."""
+        """Pack the byte-count ABI and derive one tile per rank."""
         del selection
         attrs = {
             "rank": int((problem.semantic_attrs or {}).get("rank", 0)),
@@ -79,8 +93,11 @@ class AscendCAllGatherRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Tile i (rank i) writes y's rank-i column slice; everything else
-        conservative whole (the shmem staging side is untrackable)."""
+        """Map rank ``i`` to its token-major output column window.
+
+        The kernel first copies the entire local input into symmetric memory,
+        so input, stage and flags stay conservative whole-tensor dependencies.
+        """
         args = resolved.runtime.args
         if role == "output" and index == 0 and tensor.ndim == 2:
             rank_size = int(args["rankSize"])

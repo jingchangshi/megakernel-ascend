@@ -8,6 +8,7 @@ the prebuilt ext and forwards its field values verbatim.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 from types import MappingProxyType
 
 from ...types import (
@@ -21,6 +22,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_dynamic_mx_quant_contract, _f32_bits
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import bounding_box, flat_window
 
 ASCENDC_DYNAMIC_MX_QUANT_V1 = ascendc_dynamic_mx_quant_contract()
 
@@ -30,7 +32,7 @@ class AscendCDynamicMxQuantRowsSpec(RowTilingSpec):
     DynamicMxQuantTilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_dynamic_mx_quant.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_DYNAMIC_MX_QUANT_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -85,19 +87,40 @@ class AscendCDynamicMxQuantRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Source 2-D tiling splits rows only, including the scale output."""
-        del role, index
-        args = resolved.runtime.args
-        shape = tuple(int(dim) for dim in tensor.shape)
-        rows = int(args["TILE_ROWS"])
-        if (len(shape) < 2 or shape[0] != int(args["rowNum"]) or rows <= 0 or
-                int(args["colTileNum"]) != 1 or
-                any(int(args[name]) != resolved.tilecnt for name in ("totalTiles", "rowTileNum", "usedCoreNum")) or
-                not 0 <= tile_id < resolved.tilecnt):
-            return TileFootprint.whole(tensor)
-        start = int(tile_id) * rows
-        return TileFootprint((start,) + (0,) * (len(shape) - 1),
-                             (max(0, min(rows, shape[0] - start)),) + shape[1:])
+        """Decode mk_impl's contiguous grid assignment and paired E8M0 scales."""
+        a = resolved.runtime.args
+        shape = tuple(int(v) for v in tensor.shape)
+        is_scale = role == "output" and index == 1
+        if is_scale:
+            scale_cols = cdiv(cdiv(int(a["colNum"]), int(a["blockSize"])), 2)
+            if len(shape) < 3 or shape[-2:] != (scale_cols, 2):
+                return None
+            prefix = shape[:-2]
+        else:
+            if len(shape) < 2 or shape[-1] != int(a["colNum"]):
+                return None
+            prefix = shape[:-1]
+        if prod(prefix) != int(a["rowNum"]):
+            return None
+        per_core = cdiv(int(a["totalTiles"]), int(resolved.tilecnt))
+        windows = []
+        for tid in range(int(tile_id) * per_core,
+                         min((int(tile_id) + 1) * per_core, int(a["totalTiles"]))):
+            ri, ci = divmod(tid, int(a["colTileNum"]))
+            row = ri * int(a["TILE_ROWS"])
+            nr = int(a["rowTailLen"] if ri == int(a["rowTileNum"]) - 1 else a["TILE_ROWS"])
+            col = ci * int(a["colNormalBlockNum"]) * 8 * int(a["blockSize"])
+            nc = int(a["colTailLen"]) if ci == int(a["colTileNum"]) - 1 else int(a["colNormalBlockNum"]) * 8 * int(a["blockSize"])
+            leading = flat_window(prefix, row, row + nr)
+            if is_scale:
+                first = col // int(a["blockSize"]) // 2
+                last = cdiv(cdiv(col + nc, int(a["blockSize"])), 2)
+                windows.append(TileFootprint(leading.start_indices + (first, 0),
+                                             leading.sizes + (last - first, 2)))
+            else:
+                windows.append(TileFootprint(leading.start_indices + (col,),
+                                             leading.sizes + (nc,)))
+        return bounding_box(windows, len(shape))
 
 
 ASCENDC_DYNAMIC_MX_QUANT_ROWS = AscendCDynamicMxQuantRowsSpec()
