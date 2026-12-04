@@ -177,6 +177,19 @@ static uint32_t get_device_count()
     return count;
 }
 
+static int resolve_hal_logic_device_id(int32_t userDeviceId, uint32_t &logicDevId)
+{
+    int32_t resolved = -1;
+    aclError err = aclrtGetLogicDevIdByUserDevId(userDeviceId, &resolved);
+    if (err != ACL_SUCCESS || resolved < 0) {
+        mk_err("aclrtGetLogicDevIdByUserDevId failed for userDevId=%d (err=%d, resolved=%d)\n",
+               userDeviceId, static_cast<int>(err), resolved);
+        return -1;
+    }
+    logicDevId = static_cast<uint32_t>(resolved);
+    return 0;
+}
+
 uint64_t get_register_base_addr(int32_t deviceId)
 {
     if (deviceId < 0 || static_cast<uint32_t>(deviceId) >= get_device_count()) {
@@ -189,6 +202,11 @@ uint64_t get_register_base_addr(int32_t deviceId)
         return regBaseAddrArray[deviceId].regBaseAddr;
     }
 
+    uint32_t logicDevId = 0;
+    if (resolve_hal_logic_device_id(deviceId, logicDevId) != 0) {
+        return 0;
+    }
+
     auto halFunc = (int (*)(int type, void *paramValue, size_t paramValueSize, void *outValue,
                             size_t *outSizeRet))dlsym(nullptr, "halMemCtl");
     if (halFunc == nullptr) {
@@ -198,12 +216,13 @@ uint64_t get_register_base_addr(int32_t deviceId)
 
     struct AddrMapInPara inMapPara;
     struct AddrMapOutPara outMapPara;
-    inMapPara.devid = static_cast<uint32_t>(deviceId);
+    inMapPara.devid = logicDevId;
     inMapPara.addr_type = ADDR_MAP_TYPE_REG_AIC_CTRL;  // ADDR_MAP_TYPE_REG_AIC_CTRL == 2
     auto ret = halFunc(0, reinterpret_cast<void *>(&inMapPara), sizeof(struct AddrMapInPara),
                        reinterpret_cast<void *>(&outMapPara), nullptr);
     if (ret != 0) {
-        mk_err("Map reg addr fail, maybe others are using current device. (ret=%d)\n", ret);
+        mk_err("Map reg addr fail, maybe others are using current device. (userDevId=%d, logicDevId=%u, ret=%d)\n",
+               deviceId, logicDevId, ret);
         return 0;
     }
     regBaseAddrArray[deviceId].regBaseAddr = outMapPara.ptr;
@@ -241,7 +260,10 @@ int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs
     auto halFunc = (int (*)(unsigned int devId, struct res_map_info *res_info, unsigned long *va,
         unsigned int *len))dlsym(nullptr, "halResMap");
     if (!halFunc) return -1;
-    unsigned int devId = deviceId; // GetLogDeviceId();
+    unsigned int devId = 0;
+    if (resolve_hal_logic_device_id(deviceId, devId) != 0) {
+        return -1;
+    }
 
     struct res_map_info mapInfo;
     mapInfo.target_proc_type = tagProcType::PROCESS_CP1;
@@ -252,7 +274,7 @@ int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs
     regs.resize(max_index);
     for (uint32_t coreIndex = 0; coreIndex < max_core; coreIndex++) {
         mapInfo.res_id = coreIndex;
-        unsigned long mapAddr;
+        unsigned long mapAddr = 0;
         unsigned int len = 0x300000;
         if (halFunc(devId, &mapInfo, &mapAddr, &len)) return -1;
         uint32_t dieIdx = coreIndex / aicore_per_die;
