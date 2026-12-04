@@ -4,7 +4,7 @@
 from dataclasses import dataclass
 import torch
 import math
-from ..types import PackedLayout, TilingContract, cdiv
+from ..types import PackedLayout, TileFootprint, TilingContract, cdiv
 from ._primitive import BoundedPrimitiveSpec, FLOAT_DTYPES, integer, real, tensors
 
 
@@ -128,6 +128,25 @@ class RMSNormSpec(BoundedPrimitiveSpec):
         executed = runtime.tilecnt * selection.tile_geometry["TILE_ROWS"] * cdiv(d["N"], i["BLOCK_N"]) * i["BLOCK_N"]
         return (logical, executed)
 
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        if role == "input" and index == 1:
+            return TileFootprint.whole(tensor)
+        a = resolved.runtime.args
+        start = int(tile_id) * int(a["TILE_ROWS"])
+        stop = min(int(a["M"]), start + int(a["TILE_ROWS"]))
+        if stop <= start:
+            return TileFootprint.from_flat_interval(tensor.shape, 0, 0)
+        n, heads = int(a["N"]), int(a["HEADS"])
+        if role == "input" and index == 0:
+            first = int(a["OFFSET"]) + start // heads * int(a["STRIDE"]) + start % heads * n
+            last = int(a["OFFSET"]) + (stop - 1) // heads * int(a["STRIDE"]) + (stop - 1) % heads * n + n
+        elif role == "output" and index in (0, 1):
+            width = n if index == 0 else 1
+            first, last = start * width, stop * width
+        else:
+            return None
+        return TileFootprint.from_flat_interval(tensor.shape, first, last)
+
 
 RMS_NORM = RMSNormSpec(
     "rms_norm.rows",
@@ -137,7 +156,7 @@ RMS_NORM = RMSNormSpec(
         frozenset(("BLOCK_N",)),
         frozenset(("TILE_ROWS",)),
     ),
-    policy_version="rms-layout-v3",
+    policy_version="rms-layout-v4",
 )
 
 TILING_SPECS = (RMS_NORM,)

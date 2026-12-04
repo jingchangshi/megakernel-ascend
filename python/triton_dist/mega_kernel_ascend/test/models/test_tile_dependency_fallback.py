@@ -145,15 +145,19 @@ def test_default_threshold_accepts_dense_gather_example():
 
 
 def test_aliased_views_preserve_all_producer_tiles():
-    """Reshape, transpose and dtype views must not reuse another layout's slice decoder."""
+    """Contiguous aliases compare bytes; transposes retain conservative ordering."""
     from triton_dist.mega_kernel_ascend.models_blade.model_builder import _same_tensor_view
 
     source = torch.empty((4, 8), dtype=torch.bfloat16)
+    offset_source = torch.empty((5, 8), dtype=torch.bfloat16)[1:]
     square = torch.empty((4, 4))
     row0 = TileFootprint((0, 0), (1, 8))
     row1 = TileFootprint((1, 0), (1, 8))
-    for registered, target in ((source, source.reshape(8, 4)),
-                               (source, source.view(torch.int16)), (square, square.T)):
+    for registered, target, expected in (
+            (source, source.reshape(8, 4), {(0, 2), (0, 3)}),
+            (source, source.view(torch.int16), {(0, 2), (1, 3)}),
+            (offset_source, offset_source.view(torch.uint8).reshape(8, 8), {(0, 2), (0, 3)}),
+            (square, square.T, {(0, 2), (0, 3), (1, 2), (1, 3)})):
         assert not _same_tensor_view(registered, target)
         builder = ModelBuilder(auto_declare=False)
         builder._tiling = {0: SimpleNamespace(tilecnt=2), 1: SimpleNamespace(tilecnt=2)}
@@ -163,8 +167,9 @@ def test_aliased_views_preserve_all_producer_tiles():
         nodes = {(0, 0): 0, (0, 1): 1, (1, 0): 2, (1, 1): 3}
         edges = builder._pair_edges(nodes, 0, 0, 1, 0, target, EdgeOrigin, TileEdge,
                                     source_tensor=registered)
-        assert {(edge.src, edge.dst) for edge in edges} == {(0, 2), (0, 3), (1, 2), (1, 3)}
-        assert all(edge.origin == EdgeOrigin.Conservative for edge in edges)
+        assert {(edge.src, edge.dst) for edge in edges} == expected
+        origin = EdgeOrigin.Exact if target.is_contiguous() else EdgeOrigin.Conservative
+        assert all(edge.origin == origin for edge in edges)
     assert _same_tensor_view(source, source.view_as(source))
 
 
@@ -179,9 +184,32 @@ def test_graph_reshape_uses_registered_producer_view():
     builder._tiling_specs = {0: _Footprints([TileFootprint((0, 0), (1, 8))] * 2),
                             1: _Footprints([TileFootprint((7, 0), (1, 4))] * 2)}
     graph = builder._tilegraph()
-    assert {(edge.src, edge.dst) for edge in graph.edges} == {(0, 2), (0, 3), (1, 2), (1, 3)}
-    assert all(edge.origin == EdgeOrigin.Conservative for edge in graph.edges)
-    assert builder.tile_dependency_gap() is None
+    # The producer writes row 0; consumer row 7 aliases elements 28..31.
+    assert not graph.edges
+
+
+def test_graph_construction_keeps_transitive_edge():
+    """Build A->B->C while retaining every dataflow dependency edge."""
+    a = torch.empty((2, 8))
+    b = torch.empty((2, 8))
+    c = torch.empty((2, 8))
+    builder = ModelBuilder(auto_declare=False)
+    builder._graph._nodes = [
+        SimpleNamespace(io_tensors=([], [a])),
+        SimpleNamespace(io_tensors=([a], [b])),
+        SimpleNamespace(io_tensors=([a, b], [c])),
+    ]
+    builder._op_original_order = [0, 1, 2]
+    builder._tiling = {
+        0: SimpleNamespace(tilecnt=1),
+        1: SimpleNamespace(tilecnt=1),
+        2: SimpleNamespace(tilecnt=1),
+    }
+    builder._tiling_specs = {}
+    graph = builder._tilegraph()
+    assert {(edge.src, edge.dst) for edge in graph.edges} == {
+        (0, 1), (0, 2), (1, 2),
+    }
 
 
 def main():
@@ -192,7 +220,8 @@ def main():
                   test_non_row_layout_retains_exact_intersections_and_warns_once,
                   test_default_threshold_accepts_dense_gather_example,
                   test_aliased_views_preserve_all_producer_tiles,
-                  test_graph_reshape_uses_registered_producer_view):
+                  test_graph_reshape_uses_registered_producer_view,
+                  test_graph_construction_keeps_transitive_edge):
         check()
         print(f"[PASS] {check.__name__} (host only)", flush=True)
 

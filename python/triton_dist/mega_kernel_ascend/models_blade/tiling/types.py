@@ -216,6 +216,47 @@ class TileFootprint:
         shape = tuple(int(s) for s in tensor.shape)
         return cls(start_indices=(0, ) * len(shape), sizes=shape)
 
+    @classmethod
+    def from_flat_interval(cls, shape, start, stop) -> "TileFootprint":
+        """Bound a flat element interval in contiguous row-major coordinates."""
+        from math import prod
+
+        shape = tuple(int(v) for v in shape)
+        start, stop = max(0, int(start)), min(prod(shape), int(stop))
+        if stop <= start:
+            return cls((0,) * len(shape), (0,) * len(shape))
+        lo, hi = [], []
+        for axis, extent in enumerate(shape):
+            stride = prod(shape[axis + 1:])
+            lo.append(start // stride % extent)
+            hi.append((stop - 1) // stride % extent)
+        for axis in range(len(shape)):
+            if lo[axis] != hi[axis]:
+                lo[axis + 1:] = [0] * (len(shape) - axis - 1)
+                hi[axis + 1:] = [v - 1 for v in shape[axis + 1:]]
+                break
+        return cls(tuple(lo), tuple(b - a + 1 for a, b in zip(lo, hi)))
+
+    def contiguous_byte_interval(self, tensor):
+        """Return an exact byte interval, or None for unknown/strided accesses."""
+        from math import prod
+
+        if not tensor.is_contiguous() or len(self.sizes) != tensor.ndim:
+            return None
+        shape = tuple(int(v) for v in tensor.shape)
+        lo = tuple(max(0, int(v)) for v in self.start_indices)
+        hi = tuple(min(n, int(s) + max(0, int(size)))
+                   for n, s, size in zip(shape, self.start_indices, self.sizes))
+        if any(b <= a for a, b in zip(lo, hi)):
+            return (0, 0)
+        strides = tuple(int(v) for v in tensor.stride())
+        start = sum(a * stride for a, stride in zip(lo, strides))
+        stop = 1 + sum((b - 1) * stride for b, stride in zip(hi, strides))
+        if stop - start != prod(b - a for a, b in zip(lo, hi)):
+            return None
+        width = tensor.element_size()
+        return start * width, stop * width
+
     def overlaps(self, other: "TileFootprint", shape) -> bool:
         """Return whether two footprints intersect within a tensor shape."""
         from triton_dist.mega_triton_kernel.core.utils import has_slice_intersection

@@ -13,7 +13,6 @@ from types import MappingProxyType
 from ...types import (
     ResourceEstimate,
     RuntimeTiling,
-    TileFootprint,
     TilingProblem,
     TilingSelection,
     cdiv,
@@ -21,6 +20,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_matmulA5_f32_bf16_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import catlass_matmul_footprint
 
 V1 = ascendc_matmulA5_f32_bf16_contract()
 
@@ -30,7 +30,7 @@ class MatmulA5F32Bf16Spec(RowTilingSpec):
     """Row/whole-tensor scheduling for matmulA5_f32_bf16."""
 
     key = "ascendc_matmulA5_f32_bf16.rows"
-    policy_version = "v1"
+    policy_version = "v3"
     contract = V1
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -73,9 +73,10 @@ class MatmulA5F32Bf16Spec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Matmul tiles read whole operands (swizzled); conservative."""
-        del resolved, tile_id, role, index
-        return TileFootprint.whole(tensor)
+        """Decode all Catlass blocks assigned to this dispatch worker."""
+        return catlass_matmul_footprint(
+            resolved, tile_id, tensor, role=role, index=index,
+            variant="f32_bf16")
 
 
 ROWS = MatmulA5F32Bf16Spec()

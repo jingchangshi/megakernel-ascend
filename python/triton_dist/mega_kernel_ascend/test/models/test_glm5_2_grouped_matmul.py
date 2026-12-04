@@ -184,15 +184,16 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.assertEqual(len(program._op_table), len(builder._op_table) - 1)
         self.assertEqual(callback_metadata(program)["inactive_expert_groups"],
                          ((routing_op - 1, up_op - 1, down_op - 1),))
+        expected_lanes = min(int(expanded.shape[0]), 256, 32)
         self.assertEqual(builder._callback_metadata, dict(
-            num_experts=256, skip_steps=1, moe_experts_per_tile=32,
+            num_experts=256, skip_steps=1, moe_experts_per_tile=expected_lanes,
             inactive_expert_groups=((routing_op, up_op, down_op),)))
         graph = builder._tilegraph()
         chain_edges = {(graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
                        for e in graph.edges
                        if graph.nodes[e.src].op_id == up_op - 1
                        and graph.nodes[e.dst].op_id == down_op - 1}
-        self.assertEqual(chain_edges, {(lane, lane) for lane in range(32)})
+        self.assertEqual(chain_edges, {(lane, lane) for lane in range(expected_lanes)})
 
     def test_callback_selection_uses_registered_moe_presence(self):
         self.assertEqual(RuntimePlan().for_graph(has_moe=True).callback,

@@ -32,15 +32,10 @@ def check_codegen(src: str) -> None:
     assert "if dispatch_type == 0:" in src
 
 
-def main():
-    device_id = 0
-    torch.npu.set_device(device_id)
-
-    check_tiling_unit()
-    M, N2 = 128, 1024  # input [M, 2N], output [M, N]
+def run_case(M, N2, device_id):
     x = torch.randn(M, N2, dtype=torch.bfloat16, device="npu")
     group_list = torch.zeros(1, dtype=torch.int32, device="npu")  # unused
-    out = torch.empty(M, N2 // 2, dtype=torch.bfloat16, device="npu")
+    out = torch.full((M, N2 // 2), float("nan"), dtype=torch.bfloat16, device="npu")
 
     builder = ModelBuilder()
     builder.make_ascendc_swiglu_forward_2d(x, group_list, out)
@@ -48,14 +43,20 @@ def main():
     check_codegen(builder._dsl_src)
     resolved = builder.tiling_table()[0]
     args = resolved.runtime.args
-    # Single tile: the vendor leaves rowLenPerTile 0 (row split lives in
-    # the kernel); the geometry pin is the full row count.
-    assert resolved.tilecnt == 1
+    assert resolved.tilecnt == M
+    assert resolved.tile_geometry["TILE_ROWS"] == 1
     assert (args["rowLen"], args["colLen"]) == (M, N2 // 2)
     assert args["TILE_ROWS"] == 1
     assert args["dataType"] == 1  # BF16
     assert args["basicColLen"] > 0
     assert len(resolved.packed_args) == 28
+    from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc import (
+        load_op_tiling_ext, make_ctx,
+    )
+    td, tiles = load_op_tiling_ext("swiglu_forward_2d").swiglu_forward_2d_tiling(
+        make_ctx("swiglu_forward_2d", [x, group_list], [out]))
+    assert tiles[0]["sizes"] == [1, N2 // 2]
+    assert resolved.packed_args == td.pack()
     print("[OK] ascendc_swiglu_forward_2d codegen+tiling_data registered")
 
     builder.run(device_id=device_id)
@@ -63,6 +64,14 @@ def main():
     ref = (g * torch.sigmoid(g) * u).to(torch.bfloat16)
     torch.testing.assert_close(ref, out, atol=2e-2, rtol=2e-2)
     print(f"[PASS] ascendc_swiglu_forward_2d ({M}x{N2} -> {M}x{N2 // 2})")
+
+
+def main():
+    device_id = 0
+    torch.npu.set_device(device_id)
+    check_tiling_unit()
+    for M, N2 in ((1, 24576), (8, 24576), (7, 1024), (128, 1024)):
+        run_case(M, N2, device_id)
 
 
 if __name__ == "__main__":

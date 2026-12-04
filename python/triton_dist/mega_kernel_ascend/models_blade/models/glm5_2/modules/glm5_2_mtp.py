@@ -289,9 +289,12 @@ class Glm52MTPProposer:
                 next_pos, selected_pos = self.builder.make_index_rows(
                     pos.reshape(-1, 1), indices)
             if step == 0 and topk is not None:
-                selected_topk = self._select_rows(self.builder, topk, indices)
-                first_topk = selected_topk.reshape(
-                    batch_size, 1, *selected_topk.shape[1:])
+                # Golden selects [token, query-group, topk] with index_3d.
+                # Keep the singleton group axis instead of flattening it into
+                # the 2-D index variant used for hidden/position rows.
+                _, selected_topk = self.builder.make_index_3d(
+                    topk.reshape(-1, 1, topk.shape[-1]), indices)
+                first_topk = selected_topk.reshape(batch_size, 1, selected_topk.shape[-1])
                 retain_output(first_topk)
             pos = (selected_pos.reshape(-1)
                    if step + 1 == num_spec_steps else next_pos.reshape(-1))

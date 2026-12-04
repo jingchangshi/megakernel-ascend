@@ -109,7 +109,7 @@ class AicoreProfileTest(unittest.TestCase):
                                    get_compute=lambda _: fake_compute)
         scope = {'registry': registry, 'OpTask': object}
         exec(compile(tree, str(GENERATOR), 'exec'), scope)
-        task = SimpleNamespace(op_type='fake', op_id=0, cache_refresh_ranges=[], dispatch_type=0)
+        task = SimpleNamespace(op_type='fake', op_id=0, dispatch_type=0)
         for enabled in ('', '0', 'off', 'ON', 'true', '1'):
             with self.subTest(enabled=enabled), patch.dict('os.environ', {'ENABLE_PROFILE_AICORE': enabled}):
                 source = scope['make_mega_kernel_src']({0: task})
@@ -141,7 +141,7 @@ class AicoreProfileTest(unittest.TestCase):
                      if not (isinstance(node, ast.ImportFrom) and node.level)]
         scope = {'registry': SimpleNamespace(), 'OpTask': object}
         exec(compile(tree, str(GENERATOR), 'exec'), scope)
-        task = SimpleNamespace(op_type='fake', op_id=0, cache_refresh_ranges=[], dispatch_type=0)
+        task = SimpleNamespace(op_type='fake', op_id=0, dispatch_type=0)
         for mode in ('aic', 'aiv', 'mix'):
             call = SimpleNamespace(function=SimpleNamespace(symbol='exported_op', mode=mode),
                                    bind_sub_block=False)
@@ -172,6 +172,47 @@ class AicoreProfileTest(unittest.TestCase):
                         self.assertLess(source.rindex('mix_task_sync()'), compute)
                     else:
                         self.assertNotIn('mix_task_sync()', source)
+
+    def test_registered_mix_task_gets_entry_sync(self):
+        tree = ast.parse(GENERATOR.read_text())
+        tree.body = [node for node in tree.body
+                     if not (isinstance(node, ast.ImportFrom) and node.level)]
+
+        def fake_compute():
+            pass
+
+        registry = SimpleNamespace(get_codegen=lambda _: lambda task: 'fake_compute(ios, args)',
+                                   get_compute=lambda _: fake_compute)
+        scope = {'registry': registry, 'OpTask': object}
+        exec(compile(tree, str(GENERATOR), 'exec'), scope)
+        task = SimpleNamespace(op_type='fake', op_id=0, dispatch_type=0)
+        for mode in ('aic', 'aiv', 'mix'):
+            with self.subTest(mode=mode):
+                task.is_mix = mode == 'mix'
+                source = scope['CodeGenerator']().generate_code({0: task})
+                parsed = ast.parse(source)
+                worker = next(node for node in parsed.body
+                              if isinstance(node, ast.FunctionDef) and node.name == 'kernel')
+                worker_source = ast.get_source_segment(source, worker)
+                self.assertEqual(worker_source.count('mix_task_sync()'), int(mode == 'mix'))
+                if mode == 'mix':
+                    self.assertLess(worker_source.index('mix_task_sync()'), worker_source.index('fake_compute('))
+                self.assertLess(worker_source.index('fake_compute('),
+                                worker_source.index('tl.debug_barrier()', worker_source.index('fake_compute(')))
+                repeated = SimpleNamespace(op_type='fake', op_id=1, dispatch_type=0,
+                                           is_mix=task.is_mix)
+                self.assertEqual(scope['CodeGenerator']().generate_code({0: task, 1: repeated}),
+                                 source)
+
+                call = SimpleNamespace(function=SimpleNamespace(symbol='exported_op', mode=mode),
+                                       bind_sub_block=False)
+                source = scope['CodeGenerator']().generate_code(
+                    {0: task}, exported_calls={0: call})
+                parsed = ast.parse(source)
+                worker = next(node for node in parsed.body
+                              if isinstance(node, ast.FunctionDef) and node.name == 'kernel')
+                self.assertEqual(ast.get_source_segment(source, worker).count('mix_task_sync()'),
+                                 int(mode == 'mix'))
 
     @unittest.skipUnless(shutil.which('g++'), 'g++ required')
     def test_device_recording_bounds_flush_and_native_layout(self):

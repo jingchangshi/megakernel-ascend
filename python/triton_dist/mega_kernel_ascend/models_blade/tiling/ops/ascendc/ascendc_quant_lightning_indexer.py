@@ -30,7 +30,7 @@ class QuantLightningIndexerSpec(RowTilingSpec):
     """Row/whole-tensor scheduling for quant_lightning_indexer."""
 
     key = "ascendc_quant_lightning_indexer.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = V1
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -104,8 +104,34 @@ class QuantLightningIndexerSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Matmul tiles read whole operands (swizzled); conservative."""
-        del resolved, tile_id, role, index
+        """Decode InitTileRange's batch/S1 block, preserving tail cleanup.
+
+        The kernel may clear ALL invalid S1 rows in this batch when runtime
+        query lengths shrink. Its output footprint must therefore include
+        the entire batch, not just the current s1BaseSize block.
+        """
+        a = resolved.runtime.args
+        if int(a["mkTileMode"]) != 0 or int(a["n2Size"]) != 1:
+            return None
+        batch, si = divmod(int(tile_id), cdiv(int(a["s1Size"]), int(a["s1BaseSize"])))
+        token = si * int(a["s1BaseSize"])
+        rows = min(int(a["s1BaseSize"]), int(a["s1Size"]) - token)
+        shape = tuple(int(v) for v in tensor.shape)
+        if role == "output":
+            if index == 0 and len(shape) == 4:
+                return TileFootprint((batch, 0, 0, 0), (1,) + shape[1:])
+            # Workspace follows the physical AIC, not logical tile_id.
+            return TileFootprint.whole(tensor)
+        if role == "input":
+            if index in (0, 2, 3) and int(a["queryLayout"]) == 0 and len(shape) >= 2 and shape[:2] == (int(a["bSize"]), int(a["s1Size"])):
+                return TileFootprint((batch, token) + (0,) * (len(shape) - 2),
+                                     (1, rows) + shape[2:])
+            if index in (1, 4) and int(a["keyLayout"]) == 0 and shape and shape[0] == int(a["bSize"]):
+                return TileFootprint((batch,) + (0,) * (len(shape) - 1), (1,) + shape[1:])
+            if index in (5, 6) and shape == (int(a["bSize"]),):
+                return TileFootprint((batch,), (1,))
+            if index == 7 and len(shape) == 2 and shape[0] == int(a["bSize"]):
+                return TileFootprint((batch, 0), (1, shape[1]))
         return TileFootprint.whole(tensor)
 
 

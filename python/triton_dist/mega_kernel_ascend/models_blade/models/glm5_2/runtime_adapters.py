@@ -8,7 +8,6 @@ from functools import wraps
 import os
 import torch
 from .graph_builder import ReferenceModelBuilder, tensor
-from .tiling import Glm52TDGroupedMatmulW4A8Spec
 from ...model_builder import ModelBuilder
 
 ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
@@ -166,7 +165,6 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     def __init__(self, *args, op_backends=None, world_size=1, rank=0, **kwargs):
         super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
-        self.set_tiling_spec("grouped_matmul_w4a8", Glm52TDGroupedMatmulW4A8Spec())
         self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS, rms_norm="td")
         self.provider_policy.update(op_backends or {})
         unknown = set(self.provider_policy) - set(ASCENDC_DEBUG_BACKENDS)
