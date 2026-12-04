@@ -6620,8 +6620,8 @@ class ModelBuilder:
                 raise RuntimeError("prepared graph/tiling/device changed; rebuild the builder")
         tensor_metadata = program._runtime_tensor_metadata(device_id)
         runtime_signature = (
-            "decentralized",
             program._session_structure(),
+            "decentralized",
             device_id,
             num_core_groups,
             self._blade_kernel_type,
@@ -6962,7 +6962,8 @@ class ModelBuilder:
             if self._runtime_signature is not None:
                 previous = list(self._runtime_signature)
                 previous[0] = self._prepared_structure
-                previous[7] = tuple(self._runtime_tensor_metadata(self._prepared_memory.device_id))
+                meta_idx = -1 if self._execution_backend == "decentralized" else 7
+                previous[meta_idx] = tuple(self._runtime_tensor_metadata(self._prepared_memory.device_id))
                 self._runtime_signature = tuple(previous)
         except BaseException:
             self._memory_closed = True
