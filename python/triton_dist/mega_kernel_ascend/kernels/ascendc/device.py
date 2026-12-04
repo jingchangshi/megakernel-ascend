@@ -6,6 +6,7 @@ import triton.language.extra.cann.extension as al
 from triton.backends.ascend.compiler import get_libdevice
 from triton.language import core as tlc
 from triton.language.core import builtin
+from triton.runtime.driver import driver
 
 CORE_TYPE = {
     # Per-worker diagnostics must execute on both halves of a mixed kernel.
@@ -64,7 +65,8 @@ CORE_TYPE = {
 
 
 def _register_device_helpers():
-    directory = Path(get_libdevice()).parent
+    arch = driver.active.get_current_target().arch
+    directory = Path(get_libdevice(arch)).parent
     for symbol, placement in CORE_TYPE.items():
         if symbol.startswith("dtile_ascendc_"):
             # A single declaration also covers MIX. BiSheng adds .cube or

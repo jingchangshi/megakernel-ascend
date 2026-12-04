@@ -23,6 +23,7 @@ from typing import Any
 
 from triton.backends.ascend.compiler import AscendBackend
 from triton.backends.compiler import GPUTarget
+from triton.runtime.driver import driver
 
 # NOTE: importing AscendBackend at module scope means this module exposes two
 # concrete BaseBackend subclasses, which triton's _find_concrete_subclasses
@@ -158,7 +159,9 @@ def get_tritondist(arch: str) -> str:
     that path has to be correct already or ordinary compiles would fail.
     """
     from triton.backends.ascend.compiler import get_libdevice
-    return str(Path(get_libdevice()).parent)
+
+    arch = driver.active.get_current_target().arch
+    return str(Path(get_libdevice(arch)).parent)
 
 
 def mega_target() -> GPUTarget:
