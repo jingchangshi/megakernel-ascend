@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Device mapping regression: physical vs ASCEND_RT_VISIBLE_DEVICES=1 logical IDs.
+"""Device mapping regression: physical vs ASCEND_RT_VISIBLE_DEVICES logical IDs.
 
 Tests both Triton-distributed `driver.cpp` and external runtime `libmega.so`.
 """
@@ -132,7 +132,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--child-mode", choices=("td", "libmega"), default=None)
     parser.add_argument("--device", type=int, default=None)
-    parser.add_argument("--physical-device", type=int, default=1)
+    parser.add_argument("--physical-device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     parser.add_argument("--expected-logic-dev", type=int, default=None)
     parser.add_argument("--libmega", type=Path, default=None)
     args = parser.parse_args()
