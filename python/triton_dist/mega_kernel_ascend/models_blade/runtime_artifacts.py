@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 from typing import NamedTuple
+from triton.runtime.driver import driver
 
 
 def driver_include_paths(directory=None):
@@ -52,8 +53,10 @@ def device_bitcode_identity(directory=None):
     from triton.backends.ascend.device_object import file_digest
 
     if directory is None:
+        arch = driver.active.get_current_target().arch
         from triton.backends.ascend.compiler import get_libdevice
-        directory = Path(get_libdevice()).parent
+
+        directory = Path(get_libdevice(arch)).parent
     directory = Path(directory)
     paths = [directory / f"megakernel_op.{variant}.c310.bc" for variant in ("aic", "aiv", "mix.aic", "mix.aiv")]
     paths.extend(sorted(directory.glob("dtile_ascendc_*.c310.o")))
