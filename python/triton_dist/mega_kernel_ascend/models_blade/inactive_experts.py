@@ -138,11 +138,11 @@ def build_inactive_tilegraph(builder, graph):
         targets = by_op[target_group[0]] if target_group else [edge.dst]
         for src in sources:
             for dst in targets:
-                add(src, dst, EdgeOrigin.Hidden)
+                add(src, dst, EdgeOrigin.Conservative)
     for producer, up, down in groups:
         for src in by_op[producer]:
             for dst in by_op[up]:
-                add(src, dst, EdgeOrigin.Hidden)
+                add(src, dst, EdgeOrigin.Conservative)
         for op in range(up, down):
             for src, dst in zip(by_op[op], by_op[op + 1]):
                 add(src, dst, EdgeOrigin.Exact)

@@ -898,7 +898,13 @@ static void adoptTileGraph(const triton_dist::TileGraph &tg, size_t opCount,
                            std::vector<triton_dist::TileEdge> &edges,
                            std::vector<std::pair<uint32_t, uint32_t>> &opTileRanges) {
     nodes = tg.nodes;
-    edges = tg.edges;
+    edges.clear();
+    edges.reserve(tg.edges.size());
+    for (const auto &e : tg.edges) {
+        if (e.origin != triton_dist::EdgeOrigin::Hidden) {
+            edges.push_back(e);
+        }
+    }
 
     // Verify dense ids, per-op contiguity, and tile-id order.
     if (opCount >= UINT16_MAX) {
@@ -1013,6 +1019,7 @@ static BuiltCbCtxData buildCbCtxData(
     std::vector<std::vector<uint32_t>> tileToPrevTiles(nodeCount);
     storage.scoreboardBuf.assign(nodeCount, 0);
     for (const auto &e : edges) {
+        if (e.origin == triton_dist::EdgeOrigin::Hidden) continue;
         tileToPostTiles[e.src].push_back(e.dst);
         tileToPrevTiles[e.dst].push_back(e.src);
         storage.scoreboardBuf[e.dst] += 1;
@@ -1055,6 +1062,7 @@ static BuiltCbCtxData buildCbCtxData(
     constexpr size_t counterStride = COUNTER_INTERVAL / sizeof(int32_t);
     storage.countersBuf.assign(static_cast<size_t>(nodeCount) * counterStride, 0);
     for (const auto &e : edges) {
+        if (e.origin == triton_dist::EdgeOrigin::Hidden) continue;
         // Virtual tiles run only on the scheduler. Successors wait on the
         // virtual tile's counter, not on a fictitious AICore completion.
         if (nodes[e.src].opId == UINT16_MAX) continue;
@@ -1102,13 +1110,28 @@ static BuiltCbCtxData buildCbCtxData(
             }
         }
         for (uint32_t post : tileToPostTiles[i]) {
-            bool skipPost = skipPreDispatchOps.count(nodes[post].opId) != 0;
+            bool skipPost = false;
             if (nodes[post].opId == UINT16_MAX) {
-                for (auto dst : tileToPostTiles[post])
-                    skipPost |= skipPreDispatchOps.count(nodes[dst].opId) != 0;
+                bool anySkip = false;
+                bool anyNonSkip = false;
+                for (auto dst : tileToPostTiles[post]) {
+                    if (skipPreDispatchOps.count(nodes[dst].opId) != 0) {
+                        anySkip = true;
+                    } else {
+                        anyNonSkip = true;
+                    }
+                }
+                if (anySkip) {
+                    info.nextTileSkipPreDispatch = 1;
+                }
+                skipPost = (anySkip && !anyNonSkip);
+            } else {
+                skipPost = skipPreDispatchOps.count(nodes[post].opId) != 0;
+                if (skipPost) {
+                    info.nextTileSkipPreDispatch = 1;
+                }
             }
             if (skipPost) {
-                info.nextTileSkipPreDispatch = 1;
                 continue;
             }
             if (info.depCount >= COUNTER_DEP_MAX_NUM) {
@@ -1543,7 +1566,7 @@ static void wait_upload(GraphContext &env) {
 static void allocate_core_profile(GraphContext &env) {
     static_assert(sizeof(TaskStat) == 64 && offsetof(TaskStat, execStart) == 8, "TaskStat ABI drift");
     static_assert(sizeof(Metrics) == 640064 && offsetof(Metrics, tasks) == 64, "Metrics ABI drift");
-    const size_t workers = env.device->aicDim + env.device->aivDim;
+    const size_t workers = static_cast<size_t>(std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim));
     if (!env.aicProfSts)
         MK_ASSERT(0 == aclrtMalloc(&env.aicProfSts, workers * sizeof(Metrics), ACL_MEM_MALLOC_HUGE_FIRST));
     if (!env.aicProfInitialHeader) {
@@ -1554,7 +1577,7 @@ static void allocate_core_profile(GraphContext &env) {
 }
 
 static void reset_core_profile(GraphContext &env) {
-    const size_t workers = env.device->aicDim + env.device->aivDim;
+    const size_t workers = static_cast<size_t>(std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim));
     const size_t bytes = workers * sizeof(Metrics);
     auto stream = env.device->aicStream;
     MK_ASSERT(0 == aclrtMemsetAsync(env.aicProfSts, bytes, 0, bytes, stream));
@@ -1569,7 +1592,8 @@ static void reset_core_profile(GraphContext &env) {
 static void validate_core_profile(const GraphContext &env) {
     int64_t total = 0;
     size_t saturated = 0;
-    for (size_t worker = 0; worker < static_cast<size_t>(env.device->aicDim + env.device->aivDim); ++worker) {
+    const size_t workers = static_cast<size_t>(std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim));
+    for (size_t worker = 0; worker < workers; ++worker) {
         int64_t header[2] = {};
         MK_ASSERT(0 == aclrtMemcpy(header, sizeof(header),
             static_cast<char *>(env.aicProfSts) + worker * sizeof(Metrics),
