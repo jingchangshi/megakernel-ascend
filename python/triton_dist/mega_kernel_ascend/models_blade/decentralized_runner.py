@@ -1,0 +1,777 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Minimal static-queue decentralized megakernel runner without AICPU scheduling."""
+
+from __future__ import annotations
+
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import textwrap
+from typing import Dict, Iterator, Literal, Sequence
+
+import torch
+
+from triton_dist.language.extra.ascend.device_export import DeviceFunction
+from triton_dist.mega_kernel_ascend.kernels.ascendc.device import CORE_TYPE as ASCENDC_CORE_TYPE
+from .compiler import compile_dispatch, mega_target, observe_compile
+
+
+CoreMode = Literal["aic", "aiv", "mix"]
+CoreRole = Literal["aic", "aiv0", "aiv1", "mix", "pure_aiv"]
+LaunchMode = Literal["mix", "pure_aiv"]
+CompletionMode = Literal["per_role", "mix_leader"]
+
+_TASK_STRIDE_U64 = 8
+_DEBUG_STRIDE_U64 = 4
+_TRACE_STRIDE_I64 = 8
+
+_ASCENDC_PLACEMENT_TO_MODE: Dict[str, CoreMode] = {
+    "cube": "aic",
+    "vector": "aiv",
+    "cube_and_vector": "mix",
+}
+
+
+@dataclass(frozen=True)
+class OpSpec:
+    """Device operator descriptor backed by a TA DeviceFunction or AscendC object."""
+
+    op_id: int
+    name: str
+    core_mode: CoreMode
+    device_fn: DeviceFunction | None = None
+    ascendc_symbol: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.op_id < 0:
+            raise ValueError(f"op_id must be non-negative, got {self.op_id}")
+        if not self.name or not self.name.isidentifier():
+            raise ValueError(f"op name must be a non-empty identifier, got {self.name!r}")
+        if self.core_mode not in ("aic", "aiv", "mix"):
+            raise ValueError(f"invalid core_mode {self.core_mode!r}")
+        has_ta = self.device_fn is not None
+        has_ascendc = self.ascendc_symbol is not None
+        if has_ta == has_ascendc:
+            raise ValueError(
+                f"OpSpec({self.name!r}) must set exactly one of device_fn or ascendc_symbol"
+            )
+        if has_ta and self.device_fn.mode != self.core_mode:
+            raise ValueError(
+                f"OpSpec({self.name!r}) core_mode={self.core_mode!r} does not match "
+                f"DeviceFunction.mode={self.device_fn.mode!r}"
+            )
+        if has_ascendc:
+            placement = ASCENDC_CORE_TYPE.get(self.ascendc_symbol)
+            if placement not in _ASCENDC_PLACEMENT_TO_MODE:
+                raise ValueError(
+                    f"Unsupported or unknown AscendC symbol {self.ascendc_symbol!r}"
+                )
+            expected_mode = _ASCENDC_PLACEMENT_TO_MODE[placement]
+            if expected_mode != self.core_mode:
+                raise ValueError(
+                    f"OpSpec({self.name!r}) core_mode={self.core_mode!r} does not match "
+                    f"AscendC placement {placement!r} ({expected_mode!r})"
+                )
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    """Single logical task executed by a core or 3-role MIX core group."""
+
+    task_id: int
+    op_name: str
+    core_group: int
+    role: CoreRole
+    ios_ptrs: tuple[int, ...] = ()
+    args_bytes: bytes = b""
+    tile_id: int = 0
+    tile_count: int = 1
+    deps: tuple[int, ...] = ()
+    delay_iters: int = 0
+    trace_slot: int = -1
+
+
+@dataclass(frozen=True)
+class StaticSchedule:
+    """Validated static worker queues and packed GM control buffers."""
+
+    launch_mode: LaunchMode
+    completion_mode: CompletionMode
+    num_core_groups: int
+    num_workers: int
+    slot_stride: int
+    num_completion_slots: int
+    task_slots: Dict[int, tuple[int, ...]]
+    worker_queues: tuple[tuple[int, ...], ...]
+    worker_queue_offsets: torch.Tensor
+    worker_queue_counts: torch.Tensor
+    task_table: torch.Tensor
+    dep_slots: torch.Tensor
+    ios_blob: torch.Tensor
+    args_blob: torch.Tensor
+    completion_buf: torch.Tensor
+    debug_table: torch.Tensor | None = None
+    trace_buf: torch.Tensor | None = None
+
+
+def _align_up(value: int, align: int) -> int:
+    return ((value + align - 1) // align) * align
+
+
+def _worker_index(launch_mode: LaunchMode, num_core_groups: int, core_group: int, role: CoreRole) -> int:
+    if launch_mode == "pure_aiv":
+        if role != "pure_aiv":
+            raise ValueError(f"pure_aiv launch mode requires role='pure_aiv', got {role!r}")
+        return core_group
+    if role == "aic":
+        return core_group
+    if role == "aiv0":
+        return num_core_groups + 2 * core_group
+    if role == "aiv1":
+        return num_core_groups + 2 * core_group + 1
+    raise ValueError(f"cannot map role={role!r} to a single worker index")
+
+
+def _validate_and_project(
+    tasks: Sequence[TaskSpec],
+    ops_by_name: Dict[str, OpSpec],
+    *,
+    num_core_groups: int,
+    launch_mode: LaunchMode,
+    completion_mode: CompletionMode,
+) -> tuple[list[list[tuple[TaskSpec, int]]], Dict[int, tuple[int, ...]], int]:
+    if num_core_groups < 1:
+        raise ValueError(f"num_core_groups must be >= 1, got {num_core_groups}")
+    if launch_mode not in ("mix", "pure_aiv"):
+        raise ValueError(f"invalid launch_mode {launch_mode!r}")
+    if completion_mode not in ("per_role", "mix_leader"):
+        raise ValueError(f"invalid completion_mode {completion_mode!r}")
+
+    tasks_by_id: Dict[int, TaskSpec] = {}
+    for task in tasks:
+        if task.task_id < 0:
+            raise ValueError(f"task_id must be >= 0, got {task.task_id}")
+        if task.task_id in tasks_by_id:
+            raise ValueError(f"duplicate task_id {task.task_id}")
+        if task.op_name not in ops_by_name:
+            raise ValueError(f"unknown op_name {task.op_name!r} in task {task.task_id}")
+        if not (0 <= task.core_group < num_core_groups):
+            raise ValueError(
+                f"task {task.task_id} core_group={task.core_group} out of [0, {num_core_groups})"
+            )
+        if task.delay_iters < 0:
+            raise ValueError(f"task {task.task_id} delay_iters must be >= 0")
+
+        op = ops_by_name[task.op_name]
+        if launch_mode == "pure_aiv":
+            if op.core_mode != "aiv" or task.role != "pure_aiv":
+                raise ValueError(
+                    f"pure_aiv mode requires aiv op and pure_aiv role (task {task.task_id}: "
+                    f"op.core_mode={op.core_mode!r}, role={task.role!r})"
+                )
+        else:
+            if op.core_mode == "aic" and task.role != "aic":
+                raise ValueError(
+                    f"task {task.task_id} uses aic op {op.name!r} with role={task.role!r}"
+                )
+            if op.core_mode == "aiv" and task.role not in ("aiv0", "aiv1"):
+                raise ValueError(
+                    f"task {task.task_id} uses aiv op {op.name!r} with role={task.role!r}"
+                )
+            if op.core_mode == "mix" and task.role != "mix":
+                raise ValueError(
+                    f"task {task.task_id} uses mix op {op.name!r} with role={task.role!r}"
+                )
+        tasks_by_id[task.task_id] = task
+
+    for task in tasks:
+        for dep in task.deps:
+            if dep == task.task_id:
+                raise ValueError(f"task {task.task_id} cannot depend on itself")
+            if dep not in tasks_by_id:
+                raise ValueError(f"task {task.task_id} references missing dependency {dep}")
+
+    num_workers = num_core_groups if launch_mode == "pure_aiv" else 3 * num_core_groups
+    worker_entries: list[list[tuple[TaskSpec, int]]] = [[] for _ in range(num_workers)]
+    task_slots: Dict[int, tuple[int, ...]] = {}
+    next_slot = 0
+
+    for task in tasks:
+        op = ops_by_name[task.op_name]
+        if op.core_mode == "mix":
+            aic_w = task.core_group
+            aiv0_w = num_core_groups + 2 * task.core_group
+            aiv1_w = num_core_groups + 2 * task.core_group + 1
+            if completion_mode == "per_role":
+                s_aic, s_aiv0, s_aiv1 = next_slot, next_slot + 1, next_slot + 2
+                next_slot += 3
+                task_slots[task.task_id] = (s_aic, s_aiv0, s_aiv1)
+            else:
+                s_aic = next_slot
+                s_aiv0 = -1
+                s_aiv1 = -1
+                next_slot += 1
+                task_slots[task.task_id] = (s_aic,)
+            worker_entries[aic_w].append((task, s_aic))
+            worker_entries[aiv0_w].append((task, s_aiv0))
+            worker_entries[aiv1_w].append((task, s_aiv1))
+        else:
+            slot = next_slot
+            next_slot += 1
+            task_slots[task.task_id] = (slot,)
+            w = _worker_index(launch_mode, num_core_groups, task.core_group, task.role)
+            worker_entries[w].append((task, slot))
+
+    # Verify every core group's 3 workers observe an identical MIX subsequence.
+    if launch_mode == "mix":
+        for cg in range(num_core_groups):
+            seqs = [
+                tuple(t.task_id for t, _ in worker_entries[w] if ops_by_name[t.op_name].core_mode == "mix")
+                for w in (cg, num_core_groups + 2 * cg, num_core_groups + 2 * cg + 1)
+            ]
+            if not (seqs[0] == seqs[1] == seqs[2]):
+                raise ValueError(
+                    f"core_group {cg} roles disagree on MIX sequence: {seqs}"
+                )
+
+    # Kahn topological sort across explicit deps and intra-worker program order.
+    adj: Dict[int, set[int]] = {t.task_id: set() for t in tasks}
+    indeg: Dict[int, int] = {t.task_id: 0 for t in tasks}
+
+    def add_edge(src: int, dst: int) -> None:
+        if dst not in adj[src]:
+            adj[src].add(dst)
+            indeg[dst] += 1
+
+    for task in tasks:
+        for dep in task.deps:
+            add_edge(dep, task.task_id)
+
+    for w_list in worker_entries:
+        for idx in range(len(w_list) - 1):
+            add_edge(w_list[idx][0].task_id, w_list[idx + 1][0].task_id)
+
+    q = deque(tid for tid, deg in indeg.items() if deg == 0)
+    visited = 0
+    while q:
+        cur = q.popleft()
+        visited += 1
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+
+    if visited != len(tasks):
+        raise ValueError(
+            "Cycle or cross-role MIX rendezvous deadlock detected in static task schedule"
+        )
+
+    return worker_entries, task_slots, next_slot
+
+
+def build_static_schedule(
+    tasks: Sequence[TaskSpec],
+    ops: Sequence[OpSpec],
+    *,
+    num_core_groups: int,
+    launch_mode: LaunchMode = "mix",
+    completion_mode: CompletionMode = "per_role",
+    slot_stride: int = 1,
+    device: str | torch.device = "cpu",
+    include_debug: bool = False,
+) -> StaticSchedule:
+    """Validate tasks and pack static per-worker queues into GM tensors."""
+    if slot_stride < 1:
+        raise ValueError(f"slot_stride must be >= 1, got {slot_stride}")
+
+    ops_by_name: Dict[str, OpSpec] = {}
+    seen_ids: set[int] = set()
+    for op in ops:
+        if op.name in ops_by_name:
+            raise ValueError(f"duplicate op name {op.name!r}")
+        if op.op_id in seen_ids:
+            raise ValueError(f"duplicate op_id {op.op_id}")
+        ops_by_name[op.name] = op
+        seen_ids.add(op.op_id)
+
+    worker_entries, task_slots, num_slots = _validate_and_project(
+        tasks,
+        ops_by_name,
+        num_core_groups=num_core_groups,
+        launch_mode=launch_mode,
+        completion_mode=completion_mode,
+    )
+    num_workers = len(worker_entries)
+
+    # Deduplicate task payload blobs across the 3 projections of each MIX task.
+    ios_words: list[int] = []
+    args_buf = bytearray()
+    task_ios_offset: Dict[int, int] = {}
+    task_args_offset: Dict[int, int] = {}
+    for task in tasks:
+        if task.ios_ptrs:
+            # Keep 64-byte (8 u64) alignment per task io array.
+            while len(ios_words) % 8 != 0:
+                ios_words.append(0)
+            task_ios_offset[task.task_id] = len(ios_words)
+            ios_words.extend(int(p) for p in task.ios_ptrs)
+        else:
+            task_ios_offset[task.task_id] = -1
+
+        if task.args_bytes:
+            aligned_len = _align_up(len(args_buf), 64)
+            if aligned_len > len(args_buf):
+                args_buf.extend(b"\x00" * (aligned_len - len(args_buf)))
+            task_args_offset[task.task_id] = len(args_buf)
+            args_buf.extend(task.args_bytes)
+        else:
+            task_args_offset[task.task_id] = -1
+
+    ios_blob = torch.tensor(
+        ios_words if ios_words else [0], dtype=torch.int64, device=device
+    )
+    args_blob = torch.tensor(
+        list(args_buf) if args_buf else [0], dtype=torch.uint8, device=device
+    )
+    ios_base_addr = int(ios_blob.data_ptr())
+    args_base_addr = int(args_blob.data_ptr())
+
+    worker_offsets: list[int] = []
+    worker_counts: list[int] = []
+    task_rows: list[list[int]] = []
+    debug_rows: list[list[int]] = []
+    dep_list: list[int] = []
+    max_trace_slot = -1
+
+    for w_list in worker_entries:
+        worker_offsets.append(len(task_rows))
+        worker_counts.append(len(w_list))
+        for task, pub_slot in w_list:
+            op = ops_by_name[task.op_name]
+            dep_start = len(dep_list)
+            for dep_tid in task.deps:
+                dep_list.extend(task_slots[dep_tid])
+            dep_end = len(dep_list)
+
+            ios_off = task_ios_offset[task.task_id]
+            ios_ptr = ios_base_addr + ios_off * 8 if ios_off >= 0 else 0
+            args_off = task_args_offset[task.task_id]
+            args_ptr = args_base_addr + args_off if args_off >= 0 else 0
+
+            task_rows.append([
+                op.op_id,
+                ios_ptr,
+                args_ptr,
+                int(task.tile_id),
+                int(task.tile_count),
+                dep_start,
+                dep_end,
+                pub_slot,
+            ])
+            debug_rows.append([
+                int(task.task_id),
+                int(task.core_group),
+                int(task.delay_iters),
+                int(task.trace_slot),
+            ])
+            if task.trace_slot > max_trace_slot:
+                max_trace_slot = task.trace_slot
+
+    if not task_rows:
+        task_rows.append([0] * _TASK_STRIDE_U64)
+        debug_rows.append([0, 0, 0, -1])
+    if not dep_list:
+        dep_list.append(0)
+
+    worker_queue_offsets = torch.tensor(worker_offsets, dtype=torch.int32, device=device)
+    worker_queue_counts = torch.tensor(worker_counts, dtype=torch.int32, device=device)
+    task_table = torch.tensor(task_rows, dtype=torch.int64, device=device).contiguous()
+    dep_slots = torch.tensor(dep_list, dtype=torch.int32, device=device)
+    completion_len = max(1, num_slots * slot_stride)
+    completion_buf = torch.zeros((completion_len,), dtype=torch.int32, device=device)
+
+    debug_table = None
+    trace_buf = None
+    if include_debug:
+        debug_table = torch.tensor(debug_rows, dtype=torch.int64, device=device).contiguous()
+        trace_entries = max(1, max_trace_slot + 1)
+        trace_buf = torch.full(
+            (trace_entries * _TRACE_STRIDE_I64,), -1, dtype=torch.int64, device=device
+        )
+
+    worker_queues = tuple(tuple(t.task_id for t, _ in w_list) for w_list in worker_entries)
+
+    return StaticSchedule(
+        launch_mode=launch_mode,
+        completion_mode=completion_mode,
+        num_core_groups=num_core_groups,
+        num_workers=num_workers,
+        slot_stride=slot_stride,
+        num_completion_slots=num_slots,
+        task_slots=task_slots,
+        worker_queues=worker_queues,
+        worker_queue_offsets=worker_queue_offsets,
+        worker_queue_counts=worker_queue_counts,
+        task_table=task_table,
+        dep_slots=dep_slots,
+        ios_blob=ios_blob,
+        args_blob=args_blob,
+        completion_buf=completion_buf,
+        debug_table=debug_table,
+        trace_buf=trace_buf,
+    )
+
+
+def _format_op_dispatch_call(op: OpSpec, *, emit_mix_sync: bool) -> str:
+    if op.device_fn is not None:
+        if op.core_mode == "mix":
+            call_line = (
+                f"dl.ascend.mk_dispatch_arm_call(_export_{op.device_fn.symbol}, "
+                f"[ios, args, tileid, tilecnt], bind_sub_block=-1)"
+            )
+        else:
+            call_line = (
+                f"dl.ascend.mk_dispatch_arm_call(_export_{op.device_fn.symbol}, "
+                f"[ios, args, tileid, tilecnt], bind_sub_block=-1)"
+            )
+    else:
+        call_line = (
+            f"ascendc_device.call({op.ascendc_symbol!r}, "
+            f"[ios, args, tileid, tilecnt])"
+        )
+
+    if op.core_mode != "mix" or not emit_mix_sync:
+        return call_line
+
+    return "\n".join([
+        "tl.debug_barrier()",
+        "_mix_entry_sync()",
+        "tl.debug_barrier()",
+        call_line,
+        "tl.debug_barrier()",
+        "_mix_exit_sync()",
+    ])
+
+
+def generate_decentralized_kernel_src(
+    ops: Sequence[OpSpec],
+    *,
+    launch_mode: LaunchMode = "mix",
+    emit_mix_sync: bool = True,
+    enable_instrumentation: bool = False,
+) -> str:
+    """Generate the self-contained AICPU-free static-queue caller source."""
+    if not ops:
+        raise ValueError("ops must be non-empty")
+
+    sorted_ops = sorted(ops, key=lambda op: op.op_id)
+    has_mix = any(op.core_mode == "mix" for op in sorted_ops)
+    if launch_mode == "pure_aiv" and has_mix:
+        raise ValueError("pure_aiv launch_mode cannot include mix ops")
+
+    branches: list[str] = []
+    for idx, op in enumerate(sorted_ops):
+        kw = "if" if idx == 0 else "elif"
+        body = _format_op_dispatch_call(op, emit_mix_sync=emit_mix_sync and launch_mode == "mix")
+        branches.append(f"{kw} op_id == {op.op_id}:\n{textwrap.indent(body, '    ')}")
+    dispatch_block = textwrap.indent("\n".join(branches), "        ")
+
+    mix_sync_helpers = ""
+    if launch_mode == "mix" and (has_mix or emit_mix_sync):
+        mix_sync_helpers = textwrap.dedent("""
+            @triton_dist.jit
+            def _mix_entry_sync():
+                with al.scope(core_mode="vector"):
+                    al.sync_block_set("vector", "cube", 13, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+                    al.sync_block_wait("cube", "vector", 12, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+                with al.scope(core_mode="cube"):
+                    al.sync_block_wait("vector", "cube", 13, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+                    al.sync_block_set("cube", "vector", 12, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+
+            @triton_dist.jit
+            def _mix_exit_sync():
+                with al.scope(core_mode="vector"):
+                    al.sync_block_set("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+                    al.sync_block_wait("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+                with al.scope(core_mode="cube"):
+                    al.sync_block_wait("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+                    al.sync_block_set("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+        """).lstrip()
+
+    worker_expr = (
+        "dl.ascend.global_block_idx_mix()"
+        if launch_mode == "mix"
+        else "tl.program_id(0)"
+    )
+
+    if enable_instrumentation:
+        extra_params = (
+            "    debug_table_ptr,\n"
+            "    trace_buf_ptr,\n"
+        )
+        debug_load = textwrap.indent(
+            textwrap.dedent(f"""
+                dbg_base = debug_table_ptr + (q_start + i) * {_DEBUG_STRIDE_U64}
+                dbg_task_id = tl.load(dbg_base + 0)
+                dbg_core_group = tl.load(dbg_base + 1)
+                dbg_delay = tl.load(dbg_base + 2).to(tl.int32)
+                dbg_trace_slot = tl.load(dbg_base + 3).to(tl.int32)
+            """).strip(),
+            "        ",
+        )
+        pre_dispatch_hook = textwrap.indent(
+            textwrap.dedent(f"""
+                if dbg_delay > 0:
+                    spin = tl.cast(0, tl.int32)
+                    while spin < dbg_delay:
+                        al.compile_hint(spin, "DO_NOT_DCE")
+                        spin = spin + 1
+                if dbg_trace_slot >= 0:
+                    tr_base = trace_buf_ptr + dbg_trace_slot * {_TRACE_STRIDE_I64}
+                    tl.store(tr_base + 0, worker_id.to(tl.int64))
+                    tl.store(tr_base + 1, tl.program_id(0).to(tl.int64))
+                    tl.store(tr_base + 2, al.physical_core_id().to(tl.int64))
+                    tl.store(tr_base + 3, dbg_core_group.to(tl.int64))
+                    tl.store(tr_base + 4, dbg_task_id.to(tl.int64))
+                    tl.store(tr_base + 5, op_id.to(tl.int64))
+                    tl.store(tr_base + 6, tileid.to(tl.int64))
+                    tl.store(tr_base + 7, tilecnt.to(tl.int64))
+                    tl.debug_barrier()
+            """).strip(),
+            "        ",
+        )
+    else:
+        extra_params = ""
+        debug_load = ""
+        pre_dispatch_hook = ""
+
+    header = textwrap.dedent("""
+        import triton
+        import triton_dist
+        import triton.language as tl
+        import triton_dist.language as dl
+        import triton.language.extra.cann.extension as al
+        from triton_dist.mega_kernel_ascend.kernels.ascendc import device as ascendc_device
+
+    """).lstrip()
+
+    kernel_body = f"""{header}{mix_sync_helpers}@triton_dist.jit
+def decentralized_worker_kernel(
+    worker_queue_offsets_ptr,
+    worker_queue_counts_ptr,
+    task_table_ptr,
+    dep_slots_ptr,
+    completion_ptr,
+    completion_addr,
+{extra_params}    expected_gen,
+    SLOT_STRIDE: tl.constexpr,
+    USE_DCCI: tl.constexpr,
+):
+    worker_id = {worker_expr}
+    q_start = tl.load(worker_queue_offsets_ptr + worker_id)
+    q_count = tl.load(worker_queue_counts_ptr + worker_id)
+
+    i = tl.cast(0, tl.int32)
+    while i < q_count:
+        entry_base = task_table_ptr + (q_start + i) * {_TASK_STRIDE_U64}
+        op_id = tl.load(entry_base + 0).to(tl.int32)
+        ios = tl.load(entry_base + 1).to(tl.uint64)
+        args = tl.load(entry_base + 2).to(tl.uint64)
+        tileid = tl.load(entry_base + 3).to(tl.int32)
+        tilecnt = tl.load(entry_base + 4).to(tl.int32)
+        dep_start = tl.load(entry_base + 5).to(tl.int32)
+        dep_end = tl.load(entry_base + 6).to(tl.int32)
+        pub_slot = tl.load(entry_base + 7).to(tl.int32)
+{debug_load}
+        d = dep_start
+        while d < dep_end:
+            slot_idx = tl.load(dep_slots_ptr + d)
+            slot_addr = completion_addr.to(tl.uint64) + slot_idx.to(tl.uint64) * (SLOT_STRIDE * 4)
+            val = ascendc_device.call("dtile_ld_dev_u32", [slot_addr], ret_dtype=tl.int32)
+            while val != expected_gen:
+                val = ascendc_device.call("dtile_ld_dev_u32", [slot_addr], ret_dtype=tl.int32)
+                al.compile_hint(val, "DO_NOT_DCE")
+            d = d + 1
+        tl.debug_barrier()
+        if USE_DCCI:
+            al.dcci(completion_ptr, 1, 0)
+{pre_dispatch_hook}
+{dispatch_block}
+
+        tl.debug_barrier()
+        if USE_DCCI:
+            al.dcci(completion_ptr, 1, 0)
+        if pub_slot >= 0:
+            pub_addr = completion_addr.to(tl.uint64) + pub_slot.to(tl.uint64) * (SLOT_STRIDE * 4)
+            ascendc_device.call("dtile_st_dev_u32", [pub_addr, expected_gen])
+
+        i = i + 1
+"""
+    return kernel_body
+
+
+@contextmanager
+def _load_kernel_module(
+    source: str,
+    exported_functions: Sequence[DeviceFunction],
+) -> Iterator[object]:
+    with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as tmp:
+        tmp.write(source.encode("utf-8"))
+        tmp_path = tmp.name
+
+    try:
+        module_name = os.path.basename(tmp_path)[:-3]
+        spec = importlib.util.spec_from_file_location(module_name, tmp_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.__dict__.update({
+            f"_export_{fn.symbol}": module.tl.constexpr(fn)
+            for fn in exported_functions
+        })
+        yield module
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+@dataclass
+class CompiledDecentralizedKernel:
+    """Compiled AICPU-free megakernel binary paired with its static dispatch source."""
+
+    source: str
+    compiled_kernel: object
+    launch_mode: LaunchMode
+    slot_stride: int
+    use_dcci: bool
+    enable_instrumentation: bool
+    dispatch_cache_hit: bool
+    npubin_path: str | None
+
+    def launch(self, schedule: StaticSchedule, *, expected_gen: int = 1) -> None:
+        if schedule.launch_mode != self.launch_mode:
+            raise ValueError(
+                f"schedule launch_mode={schedule.launch_mode!r} != compiled {self.launch_mode!r}"
+            )
+        if schedule.slot_stride != self.slot_stride:
+            raise ValueError(
+                f"schedule slot_stride={schedule.slot_stride} != compiled {self.slot_stride}"
+            )
+        grid = (schedule.num_core_groups, 1, 1)
+        completion_addr = int(schedule.completion_buf.data_ptr())
+        if self.enable_instrumentation:
+            if schedule.debug_table is None or schedule.trace_buf is None:
+                raise ValueError("instrumented kernel requires include_debug=True on StaticSchedule")
+            self.compiled_kernel[grid](
+                schedule.worker_queue_offsets,
+                schedule.worker_queue_counts,
+                schedule.task_table,
+                schedule.dep_slots,
+                schedule.completion_buf,
+                completion_addr,
+                schedule.debug_table,
+                schedule.trace_buf,
+                int(expected_gen),
+            )
+        else:
+            self.compiled_kernel[grid](
+                schedule.worker_queue_offsets,
+                schedule.worker_queue_counts,
+                schedule.task_table,
+                schedule.dep_slots,
+                schedule.completion_buf,
+                completion_addr,
+                int(expected_gen),
+            )
+
+
+def compile_decentralized_kernel(
+    ops: Sequence[OpSpec],
+    *,
+    launch_mode: LaunchMode = "mix",
+    slot_stride: int = 1,
+    use_dcci: bool = True,
+    emit_mix_sync: bool = True,
+    enable_instrumentation: bool = False,
+    target=None,
+) -> CompiledDecentralizedKernel:
+    """Compile the AICPU-free static-queue worker kernel via MegaKernelBackend."""
+    import triton
+    from triton.compiler import ASTSource
+
+    source = generate_decentralized_kernel_src(
+        ops,
+        launch_mode=launch_mode,
+        emit_mix_sync=emit_mix_sync,
+        enable_instrumentation=enable_instrumentation,
+    )
+    libraries = tuple(
+        {op.device_fn.symbol: op.device_fn for op in ops if op.device_fn is not None}.values()
+    )
+
+    signature = {
+        "worker_queue_offsets_ptr": "*i32",
+        "worker_queue_counts_ptr": "*i32",
+        "task_table_ptr": "*i64",
+        "dep_slots_ptr": "*i32",
+        "completion_ptr": "*i32",
+        "completion_addr": "i64",
+        "expected_gen": "i32",
+    }
+    if enable_instrumentation:
+        signature["debug_table_ptr"] = "*i64"
+        signature["trace_buf_ptr"] = "*i64"
+
+    constants = {
+        "SLOT_STRIDE": int(slot_stride),
+        "USE_DCCI": bool(use_dcci),
+    }
+
+    compile_target = target if target is not None else mega_target()
+    options = {
+        "disable_auto_inject_block_sync": True,
+        "enable_auto_bind_sub_block": False,
+        "multibuffer": True,
+    }
+    observation = {"compiled": False}
+
+    with _load_kernel_module(source, libraries) as module:
+        def compile_one():
+            with observe_compile() as observed:
+                compiled = triton.compile(
+                    ASTSource(
+                        fn=module.decentralized_worker_kernel,
+                        signature=signature,
+                        constexprs=constants,
+                    ),
+                    target=compile_target,
+                    options=options,
+                )
+                observation.update(observed)
+                return compiled
+
+        compiled, cache_hit = compile_dispatch(
+            source,
+            compile_target,
+            {**options, "constants": sorted(constants.items())},
+            compile_one,
+            libraries=libraries,
+        )
+
+    metadata_group = getattr(compiled, "metadata_group", {}) or {}
+    npubin_path = next((p for k, p in metadata_group.items() if k.endswith(".npubin")), None)
+    return CompiledDecentralizedKernel(
+        source=source,
+        compiled_kernel=compiled,
+        launch_mode=launch_mode,
+        slot_stride=slot_stride,
+        use_dcci=use_dcci,
+        enable_instrumentation=enable_instrumentation,
+        dispatch_cache_hit=cache_hit or not observation["compiled"],
+        npubin_path=npubin_path,
+    )
