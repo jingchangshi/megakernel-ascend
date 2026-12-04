@@ -165,7 +165,7 @@ def _run_standalone_script(times: int, device: int) -> tuple[int, list[str]]:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     parser.add_argument("--baseline-only", action="store_true")
     parser.add_argument("--stress", type=int, default=20)
     parser.add_argument("--artifact-dir", type=Path, default=None)

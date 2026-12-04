@@ -341,7 +341,7 @@ def run_moe_skip_inactive_subgraph(device_id: int) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     args = parser.parse_args()
     os.environ["TRITON_MEGAKERNEL"] = "1"
     torch.npu.set_device(args.device)

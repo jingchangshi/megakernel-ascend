@@ -78,7 +78,7 @@ for _name, _compute, _codegen, _core in (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     parser.add_argument("--block-dim", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=2048)
     parser.add_argument("--repeats", type=int, default=3)

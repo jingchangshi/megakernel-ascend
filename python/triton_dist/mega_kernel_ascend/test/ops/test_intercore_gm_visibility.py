@@ -556,7 +556,7 @@ def run_s1_vs_s3_mix_comparison(ops, mega_target_obj, device: torch.device) -> d
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     args = parser.parse_args()
 
     torch.npu.set_device(args.device)

@@ -597,6 +597,8 @@ def run_warm_ab_benchmark(device_id: int, *, warmup: int = 10, repeats: int = 50
             ops_dir.mkdir(parents=True, exist_ok=True)
             builder.compile_ops(ops_dir, options={"*": {"num_stages": 1}, "add": {"num_stages": 2}})
             builder.compile()
+            builder.run(device_id=device_id)
+            torch.npu.synchronize()
             builder._freeze_runtime()
 
             # Pre-timing parity verification on BOTH backends & cross-backend parity
@@ -691,7 +693,7 @@ def run_warm_ab_benchmark(device_id: int, *, warmup: int = 10, repeats: int = 50
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     parser.add_argument("--zero-aicpu-worker", action="store_true")
     args = parser.parse_args()
 

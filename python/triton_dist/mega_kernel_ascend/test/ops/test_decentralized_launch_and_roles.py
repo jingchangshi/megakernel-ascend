@@ -457,7 +457,7 @@ compiled_mix_ops: list[OpSpec] = []
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     args = parser.parse_args()
 
     torch.npu.set_device(args.device)
