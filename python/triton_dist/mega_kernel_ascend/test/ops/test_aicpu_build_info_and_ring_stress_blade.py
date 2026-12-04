@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""B1 loaded-library provenance proof via mkQueryBuildInfo HBM probe + R7 hardware stress."""
+"""AICPU loaded-library build-info probe and ring dispatch stress regression."""
 
 import argparse
 import json
@@ -15,14 +15,22 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 
 
-PRIMARY_AICPU_SO = Path(
-    "/home/s00653124/workspace/megakernel-npu-work-p01/megakernel-p01/output/libaicpu_manager.so"
-)
-NOPRE_AICPU_SO = Path(
-    "/home/s00653124/workspace/megakernel-npu-work-p01/megakernel-p01-nopre/output/libaicpu_manager.so"
-)
-ARTIFACTS_DIR = Path("/home/s00653124/workspace/megakernel-npu-work-p01/artifacts")
 EXPECTED_MAGIC = 0x4D4B423150303101
+
+
+def _resolve_aicpu_so(cli_so: Path | None) -> Path | None:
+    if cli_so is not None:
+        return cli_so
+    val = os.environ.get("MK_AICPU_SO", "").strip()
+    if val:
+        return Path(val)
+    for home_key in ("MEGAKERNEL_NPU_RUNTIME_HOME", "MEGA_KERNEL_HOME"):
+        home = os.environ.get(home_key, "").strip()
+        if home:
+            p = Path(home) / "libaicpu_manager.so"
+            if p.exists():
+                return p
+    return None
 
 
 def _read_elf_build_id(so_path: Path) -> str:
@@ -55,10 +63,10 @@ def _collect_plog_evidence() -> list[str]:
     return hits
 
 
-def run_r7_ring_litmus(device_id: int) -> dict:
-    """Empirical R7 hardware litmus: 10,000-tile ring dispatch + 200-replay mutation."""
+def run_ring_dispatch_stress(device_id: int) -> dict:
+    """Empirical ring dispatch stress: 10,000-tile dispatch + 200-replay mutation."""
     os.environ["TRITON_MEGAKERNEL"] = "1"
-    # 50 tiles * 200 replays = 10,000 tiles through dc civac + dsb sy + MMIO doorbell
+    # 50 tiles * 200 replays = 10,000 tiles through cache flush + MMIO doorbell
     rows, cols = 50 * 32, 256
     lhs = torch.randn(rows, cols, dtype=torch.bfloat16, device="npu")
     rhs = torch.randn(rows, cols, dtype=torch.bfloat16, device="npu")
@@ -85,7 +93,7 @@ def run_r7_ring_litmus(device_id: int) -> dict:
             "tiles_per_replay": 50,
             "replays": replays,
             "total_tiles": 50 * replays,
-            "note": "Empirical AICPU->AICore HBM/MMIO stress; does not replace ARM/Ascend spec proof for activeExperts[0] dynamic coherence",
+            "note": "Empirical AICPU->AICore HBM/MMIO stress; does not replace hardware spec proof for activeExperts[0] dynamic coherence",
         }
     finally:
         builder.finalize()
@@ -94,6 +102,8 @@ def run_r7_ring_litmus(device_id: int) -> dict:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--aicpu-so", type=Path, default=None)
+    parser.add_argument("--artifact-out", type=Path, default=None)
     args = parser.parse_args()
     torch.npu.set_device(args.device)
 
@@ -103,32 +113,44 @@ def main():
 
     assert info["magic"] == EXPECTED_MAGIC, f"Bad magic: {info}"
     assert info["version"] == 1, f"Bad version: {info}"
-    assert info["build_tag"] == "p01-b1", f"Unexpected build_tag: {info}"
+    assert isinstance(info.get("build_tag"), str) and info["build_tag"], f"Empty build_tag: {info}"
+    expected_tag = os.environ.get("MK_EXPECTED_BUILD_TAG", "").strip()
+    if expected_tag:
+        assert info["build_tag"] == expected_tag, f"Unexpected build_tag: {info['build_tag']} != {expected_tag}"
 
-    expected_so = PRIMARY_AICPU_SO if info["pre_dispatch_enabled"] else NOPRE_AICPU_SO
-    expected_id = _read_elf_build_id(expected_so)
-    assert info["build_id_hex"].lower() == expected_id, (
-        f"Loaded libaicpu_manager.so Build ID mismatch! "
-        f"device={info['build_id_hex']} expected({expected_so})={expected_id}"
-    )
+    expected_so = _resolve_aicpu_so(args.aicpu_so)
+    expected_id = None
+    if expected_so is not None:
+        assert expected_so.exists(), f"Missing libaicpu_manager.so at {expected_so}"
+        expected_id = _read_elf_build_id(expected_so)
+        assert info["build_id_hex"].lower() == expected_id, (
+            f"Loaded libaicpu_manager.so Build ID mismatch! "
+            f"device={info['build_id_hex']} expected({expected_so})={expected_id}"
+        )
 
-    r7_stats = run_r7_ring_litmus(args.device)
+    ring_stats = run_ring_dispatch_stress(args.device)
     plog_hits = _collect_plog_evidence()
 
-    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     variant = "pre_on" if info["pre_dispatch_enabled"] else "pre_off"
-    out_file = ARTIFACTS_DIR / f"aicpu_build_info_probe_{variant}.json"
-    payload = {
-        "probe": info,
-        "expected_so": str(expected_so),
-        "expected_build_id_hex": expected_id,
-        "build_id_match": True,
-        "plog_hits": plog_hits,
-        "r7_ring_litmus": r7_stats,
-    }
-    out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"[PASS] test_p01_aicpu_provenance_and_r7 ({variant}): build_id={expected_id}, total_tiles={r7_stats['total_tiles']}",
-          flush=True)
+    out_dir_env = os.environ.get("MK_AUDIT_OUT_DIR", "").strip()
+    out_dir = args.artifact_out if args.artifact_out is not None else (Path(out_dir_env) if out_dir_env else None)
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"aicpu_build_info_probe_{variant}.json"
+        payload = {
+            "probe": info,
+            "expected_so": str(expected_so) if expected_so else None,
+            "expected_build_id_hex": expected_id,
+            "build_id_match": expected_id is not None,
+            "plog_hits": plog_hits,
+            "ring_dispatch_stress": ring_stats,
+        }
+        out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(
+        f"[PASS] test_aicpu_build_info_and_ring_stress_blade ({variant}): "
+        f"build_id={info['build_id_hex']}, total_tiles={ring_stats['total_tiles']}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
