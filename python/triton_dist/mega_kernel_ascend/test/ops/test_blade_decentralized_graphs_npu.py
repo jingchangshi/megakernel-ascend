@@ -82,9 +82,7 @@ def test_planned_connected_ta_and_ascendc(device_id: int) -> None:
         h_res = builder.intermediate("h_res", like=x0)
         h_rstd = builder.intermediate("h_rstd", shape=(rows, 1), dtype=torch.float32, device=device)
         mm_out = builder.intermediate("mm_out", shape=(rows, width), dtype=torch.float32, device=device)
-        rope_out = builder.intermediate(
-            "rope_out", shape=(rows, heads, n_dim + rope_dim), dtype=torch.bfloat16, device=device
-        )
+        rope_out = torch.empty((rows, heads, n_dim + rope_dim), dtype=torch.bfloat16, device=device)
         branch_sum = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
         final_out = torch.empty((rows * heads, n_dim + rope_dim), dtype=torch.bfloat16, device=device)
 
