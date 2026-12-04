@@ -117,6 +117,7 @@ class StaticSchedule:
     completion_buf: torch.Tensor
     debug_table: torch.Tensor | None = None
     trace_buf: torch.Tensor | None = None
+    task_ios_offsets: Dict[int, int] | None = None
 
 
 def _align_up(value: int, align: int) -> int:
@@ -166,12 +167,22 @@ def _validate_and_project(
             )
         if task.delay_iters < 0:
             raise ValueError(f"task {task.task_id} delay_iters must be >= 0")
+        if task.tile_count < 1 or not (0 <= task.tile_id < task.tile_count):
+            raise ValueError(
+                f"task {task.task_id} has invalid tile bounds tile_id={task.tile_id}, "
+                f"tile_count={task.tile_count}"
+            )
         if len(task.role_delays) != 3 or any(d < 0 for d in task.role_delays):
             raise ValueError(
                 f"task {task.task_id} role_delays must be 3 non-negative integers, got {task.role_delays}"
             )
 
         op = ops_by_name[task.op_name]
+        if op.ascendc_symbol is not None and (task.tile_id > 0xFFFF or task.tile_count > 0xFFFF):
+            raise ValueError(
+                f"task {task.task_id} AscendC uint16 tile ABI overflow: "
+                f"tile_id={task.tile_id}, tile_count={task.tile_count}"
+            )
         if launch_mode == "pure_aiv":
             if op.core_mode != "aiv" or task.role != "pure_aiv":
                 raise ValueError(
@@ -312,9 +323,11 @@ def build_static_schedule(
     )
     num_workers = len(worker_entries)
 
-    # Deduplicate task payload blobs across the 3 projections of each MIX task.
+    # Deduplicate task payload blobs across the 3 projections of each MIX task,
+    # and deduplicate identical read-only tiling args across tiles of the same op.
     ios_words: list[int] = []
     args_buf = bytearray()
+    args_cache: Dict[bytes, int] = {}
     task_ios_offset: Dict[int, int] = {}
     task_args_offset: Dict[int, int] = {}
     for task in tasks:
@@ -328,11 +341,15 @@ def build_static_schedule(
             task_ios_offset[task.task_id] = -1
 
         if task.args_bytes:
-            aligned_len = _align_up(len(args_buf), 64)
-            if aligned_len > len(args_buf):
-                args_buf.extend(b"\x00" * (aligned_len - len(args_buf)))
-            task_args_offset[task.task_id] = len(args_buf)
-            args_buf.extend(task.args_bytes)
+            cached_off = args_cache.get(task.args_bytes)
+            if cached_off is None:
+                aligned_len = _align_up(len(args_buf), 64)
+                if aligned_len > len(args_buf):
+                    args_buf.extend(b"\x00" * (aligned_len - len(args_buf)))
+                cached_off = len(args_buf)
+                args_buf.extend(task.args_bytes)
+                args_cache[task.args_bytes] = cached_off
+            task_args_offset[task.task_id] = cached_off
         else:
             task_args_offset[task.task_id] = -1
 
@@ -435,7 +452,82 @@ def build_static_schedule(
         completion_buf=completion_buf,
         debug_table=debug_table,
         trace_buf=trace_buf,
+        task_ios_offsets=task_ios_offset,
     )
+
+
+def validate_static_schedule_invariants(
+    schedule: StaticSchedule,
+    tasks: Sequence[TaskSpec],
+    ops: Sequence[OpSpec],
+) -> None:
+    """Verify structural invariants on a packed StaticSchedule."""
+    ops_by_name = {op.name: op for op in ops}
+    _validate_and_project(
+        tasks,
+        ops_by_name,
+        num_core_groups=schedule.num_core_groups,
+        launch_mode=schedule.launch_mode,
+        completion_mode=schedule.completion_mode,
+    )
+    offsets = schedule.worker_queue_offsets.detach().cpu().tolist()
+    counts = schedule.worker_queue_counts.detach().cpu().tolist()
+    task_rows = schedule.task_table.detach().cpu().tolist()
+    dep_slots = schedule.dep_slots.detach().cpu().tolist()
+
+    if len(offsets) != schedule.num_workers or len(counts) != schedule.num_workers:
+        raise ValueError("worker queue header length mismatch")
+    if len(schedule.worker_queues) != schedule.num_workers:
+        raise ValueError("worker_queues tuple length mismatch")
+
+    expected_total_rows = sum(counts)
+    if expected_total_rows == 0 and len(task_rows) != 1:
+        raise ValueError("empty task table sentinel size mismatch")
+    if expected_total_rows > 0 and len(task_rows) != expected_total_rows:
+        raise ValueError(f"task_table row count {len(task_rows)} != sum(counts) {expected_total_rows}")
+
+    tasks_by_id = {t.task_id: t for t in tasks}
+    role_counts: Dict[int, int] = {}
+    published_slots: set[int] = set()
+    for w_idx in range(schedule.num_workers):
+        start = int(offsets[w_idx])
+        cnt = int(counts[w_idx])
+        q_tids = schedule.worker_queues[w_idx]
+        if len(q_tids) != cnt:
+            raise ValueError(f"worker {w_idx} queue length {len(q_tids)} != count {cnt}")
+        for pos, tid in enumerate(q_tids):
+            task = tasks_by_id[tid]
+            op = ops_by_name[task.op_name]
+            row = task_rows[start + pos]
+            if int(row[0]) != op.op_id:
+                raise ValueError(f"task {tid} op_id mismatch: {row[0]} != {op.op_id}")
+            if int(row[3]) != task.tile_id or int(row[4]) != task.tile_count:
+                raise ValueError(f"task {tid} tile mismatch in packed table")
+            dep_start, dep_end, pub_slot = int(row[5]), int(row[6]), int(row[7])
+            if not (0 <= dep_start <= dep_end <= len(dep_slots)):
+                raise ValueError(f"task {tid} invalid dep range [{dep_start}, {dep_end})")
+            for s in dep_slots[dep_start:dep_end]:
+                if not (0 <= int(s) < schedule.num_completion_slots):
+                    raise ValueError(f"task {tid} out-of-range dep slot {s}")
+            if pub_slot >= 0:
+                if pub_slot >= schedule.num_completion_slots:
+                    raise ValueError(f"task {tid} out-of-range pub_slot {pub_slot}")
+                if pub_slot in published_slots:
+                    raise ValueError(f"duplicate publisher for completion slot {pub_slot}")
+                published_slots.add(pub_slot)
+            role_counts[tid] = role_counts.get(tid, 0) + 1
+
+    for tid, task in tasks_by_id.items():
+        op = ops_by_name[task.op_name]
+        expected_projections = 3 if op.core_mode == "mix" else 1
+        if role_counts.get(tid, 0) != expected_projections:
+            raise ValueError(
+                f"task {tid} projected {role_counts.get(tid, 0)} times, expected {expected_projections}"
+            )
+    if schedule.num_completion_slots > 0 and len(published_slots) != schedule.num_completion_slots:
+        raise ValueError(
+            f"published {len(published_slots)} slots != expected {schedule.num_completion_slots}"
+        )
 
 
 def _format_op_dispatch_call(op: OpSpec, *, emit_mix_sync: bool) -> str:
@@ -684,6 +776,7 @@ class CompiledDecentralizedKernel:
     enable_instrumentation: bool
     dispatch_cache_hit: bool
     npubin_path: str | None
+    mix_mode: str = "mix"
 
     def launch(self, schedule: StaticSchedule, *, expected_gen: int = 1) -> None:
         if schedule.launch_mode != self.launch_mode:
@@ -733,6 +826,7 @@ def compile_decentralized_kernel(
     emit_mix_sync: bool = True,
     enable_instrumentation: bool = False,
     target=None,
+    require_cached: bool = False,
 ) -> CompiledDecentralizedKernel:
     """Compile the AICPU-free static-queue worker kernel via MegaKernelBackend."""
     import triton
@@ -796,10 +890,12 @@ def compile_decentralized_kernel(
             {**options, "constants": sorted(constants.items())},
             compile_one,
             libraries=libraries,
+            require_cached=require_cached,
         )
 
     metadata_group = getattr(compiled, "metadata_group", {}) or {}
     npubin_path = next((p for k, p in metadata_group.items() if k.endswith(".npubin")), None)
+    compiled_mix_mode = getattr(getattr(compiled, "metadata", None), "mix_mode", launch_mode)
     return CompiledDecentralizedKernel(
         source=source,
         compiled_kernel=compiled,
@@ -809,4 +905,5 @@ def compile_decentralized_kernel(
         enable_instrumentation=enable_instrumentation,
         dispatch_cache_hit=cache_hit or not observation["compiled"],
         npubin_path=npubin_path,
+        mix_mode=compiled_mix_mode,
     )

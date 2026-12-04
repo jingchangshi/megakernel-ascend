@@ -219,9 +219,14 @@ class ModelBuilder:
         plan_cache: Optional[GraphCache] = None,
         enable_static_fusion: bool = False,
         tensor_allocator: Optional[Callable[..., torch.Tensor]] = None,
+        execution_backend: Literal["aicpu", "decentralized"] = "aicpu",
     ):
         if memory_policy not in ("external", "planned"):
             raise ValueError("memory_policy must be 'external' or 'planned'")
+        if execution_backend not in ("aicpu", "decentralized"):
+            raise ValueError(
+                f"execution_backend must be 'aicpu' or 'decentralized', got {execution_backend!r}"
+            )
         if memory_policy == "planned" and not auto_declare:
             raise ValueError("planned memory requires auto_declare=True")
         if type(enable_static_fusion) is not bool:
@@ -231,6 +236,9 @@ class ModelBuilder:
         if not 0 <= rank < world_size:
             raise ValueError("requires 0 <= rank < world_size")
         self._memory_policy = memory_policy
+        self._execution_backend = execution_backend
+        self._decentralized_catalog = None
+        self._decentralized_kernel = None
         # Capture this once: an existing graph must never change its kernel ABI.
         self._ascendc_collective_impl = os.environ.get("MK_ASCENDC_COLLECTIVE_IMPL", "source")
         if self._ascendc_collective_impl not in ("planned", "source"):
@@ -5819,6 +5827,12 @@ class ModelBuilder:
         if (getattr(self, "_compiled_intended_block_dim", None) is not None or
                 self._prepared_memory is not None or self._runtime_session is not None or self._memory_closed):
             raise RuntimeError("configure inactive expert dispatch before compile()")
+        if self._execution_backend == "decentralized":
+            # Static decentralized execution delegates dynamic inactive lanes to
+            # device kernels instead of AICPU callbacks.
+            self._inactive_experts_enabled = False
+            self._invalidate_execution_program()
+            return {}
         previous = (self._inactive_experts_enabled, self._execution_cache, self._memory_report, self._plan_entry)
         try:
             self._inactive_experts_enabled = bool(enabled)
@@ -6204,6 +6218,51 @@ class ModelBuilder:
                 raise RuntimeError("Graph operators changed; call compile_ops() again before compile()")
             exported_calls = self._compiled_ops
 
+        if self._execution_backend == "decentralized":
+            from .decentralized_graph import collect_decentralized_ops
+            from .decentralized_runner import compile_decentralized_kernel
+
+            catalog = collect_decentralized_ops(program, exported_calls)
+            compiled_kernel = compile_decentralized_kernel(
+                catalog.ops,
+                launch_mode=catalog.launch_mode,
+                slot_stride=16,
+                use_dcci=True,
+                emit_mix_sync=True,
+                enable_instrumentation=False,
+                target=mega_target(),
+                require_cached=getattr(self, "_require_cached_dispatch", False),
+            )
+            self._dsl_src = compiled_kernel.source
+            self._megakernel_o_path = compiled_kernel.npubin_path
+            self._compiled_mix_mode = compiled_kernel.mix_mode
+            if self._mix_mode is not None and self._mix_mode != self._compiled_mix_mode:
+                _LOGGER.warning(
+                    "mix_mode hint %r does not match the compiled kernel (%r); the "
+                    "launch width was derived from the hint, so it may not match the "
+                    "cores this kernel actually uses.",
+                    self._mix_mode, self._compiled_mix_mode)
+            self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(self._compiled_mix_mode, 1)
+            self._compiled_op_kernel_types = tuple(
+                _op_kernel_type(task.op_type)
+                for _, task in sorted(program._op_table.items())
+            )
+            self._compiled_tiling = program._tiling_signature()
+            self._compiled_dispatch = program._dispatch_signature()
+            self._compiled_intended_block_dim = self._intended_block_dim
+            self._decentralized_catalog = catalog
+            self._decentralized_kernel = compiled_kernel
+            fusion_report = dict(groups=0, hits=0, compiles=0, inline_groups=0, artifacts=[])
+            self._compilation_report = dict(
+                fusion=fusion_report,
+                whole_graph=dict(
+                    cache_hit=compiled_kernel.dispatch_cache_hit,
+                    dispatch_cache_hit=compiled_kernel.dispatch_cache_hit,
+                    object_file=compiled_kernel.npubin_path,
+                ),
+            )
+            return self._dsl_src
+
         self._compiled_aicore_profile = aicore_profile_enabled()
         isolate_cube_events = program._needs_cube_event_isolation()
         compile_options = {'disable_auto_inject_block_sync': True,
@@ -6414,6 +6473,8 @@ class ModelBuilder:
         """Validate the graph and prepare its address-bound native Session."""
         program = self._execution_program()
         program._check_compiled_tiling_is_current()
+        if self._execution_backend == "decentralized":
+            return self._prepare_decentralized_runtime(program, block_dim, device_id)
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
         callback = resolve_callback(callback_path)
@@ -6521,6 +6582,103 @@ class ModelBuilder:
             None if callback_path is None else os.fspath(callback_path), callback,
             (device_id, block_dim, aicpu_block_dim, self._blade_kernel_type,
              num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups))
+
+    def _prepare_decentralized_runtime(self, program, block_dim, device_id):
+        """Build static per-worker queues and attach DecentralizedSession without AICPU."""
+        from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
+        from .decentralized_graph import DecentralizedSession, lower_tilegraph_to_tasks
+        from .decentralized_runner import build_static_schedule, validate_static_schedule_invariants
+
+        catalog = self._decentralized_catalog
+        compiled_kernel = self._decentralized_kernel
+        if catalog is None or compiled_kernel is None:
+            raise RuntimeError("call compile() before running decentralized ModelBuilder")
+        intended = self._compiled_intended_block_dim
+        if intended is None:
+            raise RuntimeError("compiled launch metadata is missing intended_block_dim; call compile() again")
+        if block_dim is None:
+            num_core_groups = intended
+        elif int(block_dim) != intended:
+            raise ValueError(f"block_dim={block_dim} differs from compiled intended_block_dim={intended}")
+        else:
+            num_core_groups = int(block_dim)
+        if self._hardware is not None:
+            max_groups = (self._hardware.aic_count if catalog.launch_mode == "mix"
+                          else self._hardware.aiv_count)
+            if max_groups is not None and not (1 <= num_core_groups <= max_groups):
+                raise ValueError(
+                    f"num_core_groups={num_core_groups} exceeds hardware limit {max_groups} "
+                    f"for launch_mode={catalog.launch_mode!r}"
+                )
+        if self._memory_policy == "planned":
+            if self._prepared_memory is None:
+                self.prepare(device_id=device_id)
+            if getattr(self, "_shmem_heap", None) is not None:
+                self._shmem_heap._validate()
+            program._graph.validate_unchanged()
+            if program._session_structure() != self._prepared_structure or device_id != self._prepared_memory.device_id:
+                raise RuntimeError("prepared graph/tiling/device changed; rebuild the builder")
+        tensor_metadata = program._runtime_tensor_metadata(device_id)
+        runtime_signature = (
+            "decentralized",
+            program._session_structure(),
+            device_id,
+            num_core_groups,
+            self._blade_kernel_type,
+            self._compiled_op_kernel_types,
+            tuple(tensor_metadata),
+        )
+        if self._runtime_session is not None and runtime_signature != self._runtime_signature:
+            raise RuntimeError("prepared decentralized session graph/device/kernel changed; rebuild the builder")
+        if self._runtime_session is None:
+            dep_gap = program.tile_dependency_gap()
+            if dep_gap:
+                if self._memory_policy == "planned" or os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
+                    raise RuntimeError(dep_gap)
+                _LOGGER.warning("%s", dep_gap)
+            opgraph = (program._graph.export() if isinstance(program._graph, LogicalGraph)
+                       else build_opgraph_from_graph(program._graph))
+            tilegraph = program._tilegraph()
+            if self._memory_policy == "planned":
+                resolve_ptr = lambda tid: int(self.device_ptr(tid))
+                memory = self._prepared_memory
+                owners = memory.owners
+                tensor_names = {t.name: int(t.id) for t in opgraph.tensors if t.name}
+            else:
+                ext_addrs = {int(t.id): int(t.desc.external_addr) for t in opgraph.tensors}
+                resolve_ptr = lambda tid: ext_addrs[int(tid)]
+                memory = None
+                owners = self._session_owners()
+                tensor_names = {t.name: int(t.id) for t in opgraph.tensors if t.name}
+            tasks, tid_to_ios = lower_tilegraph_to_tasks(
+                program, opgraph, tilegraph, catalog, resolve_ptr,
+                num_core_groups=num_core_groups,
+            )
+            schedule = build_static_schedule(
+                tasks, catalog.ops,
+                num_core_groups=num_core_groups,
+                launch_mode=catalog.launch_mode,
+                completion_mode="per_role",
+                slot_stride=compiled_kernel.slot_stride,
+                device=f"npu:{device_id}",
+                include_debug=False,
+            )
+            validate_static_schedule_invariants(schedule, tasks, catalog.ops)
+            self._runtime_session = DecentralizedSession(
+                compiled=compiled_kernel,
+                schedule=schedule,
+                device_id=device_id,
+                prepared_memory=memory,
+                tid_to_ios_positions=tid_to_ios,
+                owners=owners,
+                tensor_names=tensor_names,
+            )
+            self._runtime_signature = runtime_signature
+            self._runtime_tensor_ids = self._build_runtime_tensor_ids()
+            self._runtime_bound_addrs = dict(self._runtime_tensor_ids["addresses"])
+        self._prepared_run = (
+            "decentralized", None,
+            (device_id, num_core_groups, self._blade_kernel_type))
 
     def _build_runtime_tensor_ids(self):
         """Map captured external tensors to native OpGraph tensor ids.
@@ -6651,6 +6809,16 @@ class ModelBuilder:
     def _check_prepared_launch(self, callback_path, block_dim, aicpu_block_dim, device_id,
                                num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
         """Check launch options without walking the frozen graph or its tensors."""
+        if self._execution_backend == "decentralized":
+            _, _, launch = self._prepared_run
+            requested_launch = (
+                device_id,
+                self._compiled_intended_block_dim if block_dim is None else int(block_dim),
+                self._blade_kernel_type,
+            )
+            if requested_launch != launch:
+                raise RuntimeError("prepared decentralized session launch configuration changed; rebuild the builder")
+            return
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
         request, callback, launch = self._prepared_run
