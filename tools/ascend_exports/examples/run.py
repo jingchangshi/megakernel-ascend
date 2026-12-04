@@ -68,13 +68,14 @@ def main():
     a = (0.1 * torch.randn(65, 16, 16)).half()
     b = (0.1 * torch.randn_like(a)).half()
     c = torch.empty((65, 16, 16), device="npu")
-    mixed_caller[(65,)](a.npu(), b.npu(), c, mixed)
+    mixed_caller[(65,)](a.npu(), b.npu(), c, mixed, disable_auto_inject_block_sync=True)
     torch.testing.assert_close(c.cpu(), torch.exp(a.float() @ b.float()), rtol=1e-3, atol=1e-4)
     x, y = torch.randn(256, device="npu"), torch.randn(256, device="npu")
     z = torch.empty_like(x)
     for bind in (-1, 0, 1):
         z.fill_(float("nan"))
-        combined_caller[(1,)](a.npu(), b.npu(), c, x, y, z, mixed, add, bind)
+        combined_caller[(1,)](a.npu(), b.npu(), c, x, y, z, mixed, add, bind,
+                              disable_auto_inject_block_sync=True)
         torch.testing.assert_close(c[0].cpu(), torch.exp(a[0].float() @ b[0].float()), rtol=1e-3, atol=1e-4)
         torch.testing.assert_close(z.cpu(), (x + y).cpu(), rtol=0, atol=0)
     print("PASS: custom calls, vector tails, MIX, subblocks -1/0/1", flush=True)
