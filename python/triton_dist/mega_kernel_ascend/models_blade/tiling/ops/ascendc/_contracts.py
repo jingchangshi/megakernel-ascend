@@ -138,10 +138,9 @@ def ascendc_scatter_update_contract() -> TilingContract:
 def ascendc_swiglu_forward_2d_contract() -> TilingContract:
     """swiglu_forward_impl ABI: SwiGluForwardTilingData (28 B, u16 tail).
 
-    The vendor tiling leaves rowLenPerTile = 0 on purpose (the row split
-    moved into the kernel): one tile covers the whole tensor via the
-    device's "last core" branch, so TILE_ROWS packs the struct field but
-    the geometry pin is the full row count.
+    TILE_ROWS is the vendor's rowLenPerTile. The 2D registration assigns
+    one row per tile; dispatch, the kernel row offset, and footprints
+    must all use that same split.
     """
     return TilingContract(
         packed_layout=PackedLayout(
@@ -557,10 +556,10 @@ def ascendc_equal_contract() -> TilingContract:
 def ascendc_zeros_like_contract() -> TilingContract:
     """zeros_like_impl ABI: ZerosLikeTilingData (20 B).
 
-    The kernel is INT32-only (GlobalTensor<int32_t> and sizeof(int32_t)
-    byte math; the tiling struct carries no dtype field), so the make_*
-    layer rejects other dtypes instead of letting the kernel overrun the
-    output buffer.
+    The kernel clears INT32 words without a dtype field. For BF16, the
+    vendor tiler halves the logical row width in inner/numElement while
+    retaining rows/blockRows for logical row scheduling; each row must
+    contain an even number of BF16 elements.
     """
     return TilingContract(
         packed_layout=PackedLayout(

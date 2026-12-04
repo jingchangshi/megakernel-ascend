@@ -30,7 +30,7 @@ class MatmulMxfp8Spec(RowTilingSpec):
     """Row/whole-tensor scheduling for matmul_mxfp8."""
 
     key = "ascendc_matmul_mxfp8.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = V1
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -71,9 +71,29 @@ class MatmulMxfp8Spec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Matmul tiles read whole operands (swizzled); conservative."""
-        del resolved, tile_id, role, index
-        return TileFootprint.whole(tensor)
+        """Direct TM/TN dispatch, including NZ weights and row scales."""
+        a = resolved.runtime.args
+        m, n, k, tm, tn = (int(a[name]) for name in ("M", "N", "K", "TM", "TN"))
+        mi, ni = divmod(int(tile_id), cdiv(n, tn))
+        row, col = mi * tm, ni * tn
+        nr, nc = min(tm, m - row), min(tn, n - col)
+        shape = tuple(int(v) for v in tensor.shape)
+        if role == "output" and index == 0 and shape == (m, n):
+            return TileFootprint((row, col), (nr, nc))
+        if role == "input":
+            if index == 0 and shape == (m, k):
+                return TileFootprint((row, 0), (nr, k))
+            if index == 1 and len(shape) == 4 and shape[0] * shape[3] == n:
+                # The NZ tensor is [N/32,K/16,16,32]. Include partial
+                # outer N blocks rather than treating it as an ND matrix.
+                first, last = col // shape[3], cdiv(col + nc, shape[3])
+                return TileFootprint((first, 0, 0, 0),
+                                     (last - first,) + shape[1:])
+            if index in (2, 3) and shape and shape[0] == (m if index == 2 else n):
+                start, count = (row, nr) if index == 2 else (col, nc)
+                return TileFootprint((start,) + (0,) * (len(shape) - 1),
+                                     (count,) + shape[1:])
+        return None
 
 
 ROWS = MatmulMxfp8Spec()

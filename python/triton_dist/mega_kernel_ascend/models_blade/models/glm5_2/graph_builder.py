@@ -485,9 +485,9 @@ class ReferenceModelBuilder(ModelBuilder):
 
     def make_grouped_matmul_w4a8(self, x, weight, group_list, xs, ws, *,
                                  active_experts, expert_depend, expert_tile_count=None):
-        # Keep one lane contract across prefill and later one-token MTP steps.
-        # The callback dispatches only min(active_count, lanes) leading lanes.
-        lanes = expert_tile_count or min(int(weight.shape[0]), 32)
+        # Match Golden: active experts cannot outnumber routed rows.
+        lanes = (min(int(x.shape[0]), int(weight.shape[0]), 32)
+                 if expert_tile_count is None else expert_tile_count)
         y = tensor((x.shape[0], weight.shape[2] * 16), torch.bfloat16)
         ready = tensor((int(weight.shape[0]),), torch.int64)
         super().make_ascendc_grouped_matmul_down(x, weight, group_list, xs, ws,
@@ -503,7 +503,7 @@ class ReferenceModelBuilder(ModelBuilder):
         scale = tensor((x.shape[0], (width // 2 + 63) // 64, 2), torch.uint8)
         origin = tensor(y.shape, torch.bfloat16)
         ready = tensor((int(weight.shape[0]),), torch.int64)
-        lanes = min(int(weight.shape[0]), 32)
+        lanes = min(int(x.shape[0]), int(weight.shape[0]), 32)
         super().make_ascendc_grouped_matmul_gateup_swiglu_quant(
             x, weight, group_list, xs, ws, active_experts, expert_depend,
             gate_up, y, scale, origin, ready, expert_tile_count=lanes)
@@ -519,7 +519,7 @@ class ReferenceModelBuilder(ModelBuilder):
         ready = tensor((group_list.shape[0],), torch.int64)
         super().make_ascendc_swiglu_group_quant(
             x, group_list, expert_depend, y, scale, origin, ready,
-            expert_tile_count=min(int(group_list.shape[0]), 32))
+            expert_tile_count=min(int(x.shape[0]), int(group_list.shape[0]), 32))
         return y, scale, origin, ready
 
     def make_moe_finalize_routing_v2(self, x, rows, ids, scales, *, skip1=None, **kwargs):
@@ -619,25 +619,9 @@ class ReferenceModelBuilder(ModelBuilder):
             raise NotImplementedError("MTP equal requires INT32 positions; the native kernel cannot read INT64")
         super().make_ascendc_equal(x, scalar_value, output.view(torch.uint8))
 
-    @staticmethod
-    def _zero_word_views(x, output):
-        """Zero BF16 as raw INT32 words without a numerical dtype conversion."""
-        if x.shape != output.shape or x.dtype != output.dtype:
-            raise ValueError("zeros_like must preserve shape and dtype")
-        if x.dtype not in (torch.int32, torch.bfloat16) or x.nbytes % 4:
-            raise NotImplementedError("native zeros_like requires INT32 or an even number of BF16 elements")
-
-        def words(value):
-            raw = (value.reinterpret(torch.int32) if isinstance(value, ShapeTensor)
-                   else value.reshape(-1).view(torch.int32))
-            return raw.reshape(1, -1)
-
-        return words(x), words(output)
-
     def make_zeros_like(self, x, output=None):
         output = output if output is not None else tensor(x.shape, x.dtype)
-        source, target = self._zero_word_views(x, output)
-        super().make_ascendc_zeros_like(source, target)
+        super().make_ascendc_zeros_like(x, output)
         return output
 
     def make_select_v2(self, cond, first, second, output):

@@ -52,7 +52,7 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
     """
 
     key = "grouped_matmul_w4a8_swiglu_quant.workers"
-    policy_version = "v22-k32-k64"
+    policy_version = "v22-k32-k64-row-capped"
     engine = "aic"
     contract = TilingContract(
         packed_layout=_GroupedArgsLayout(("M", "N", "K", "numGroups")),
@@ -234,7 +234,7 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
         m, n, k, groups = self._shape(problem)
         return RuntimeTiling(
             args={"M": m, "N": n, "K": k, "numGroups": groups},
-            tilecnt=min(groups, 32),
+            tilecnt=min(m, groups, 32),
         )
 
     def estimate_resources(self, problem, inner_block):

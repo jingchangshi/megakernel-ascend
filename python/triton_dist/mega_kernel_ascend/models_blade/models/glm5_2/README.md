@@ -251,8 +251,12 @@ full-tile dispatch. An explicit skip callback always uses the complete skip
 context, including for graphs with zero experts.
 Skip dispatch supports native AscendC expert-lane chains and the TD fused
 `grouped_matmul_w4a8_swiglu_quant`, with either AscendC or TD grouped W4A8 down.
-The TD fused kernel uses `min(num_experts, 32)` lanes; each lane owns complete
-experts at compact active ordinals `lane_id + k * lane_count`, matching down.
+Native AscendC and TD fused/down projections use
+`min(routed_rows, num_experts, 32)` lanes, matching Golden; each lane owns
+complete experts at compact active ordinals `lane_id + k * lane_count`.
+The skip callback requires one lane count across its registered expert chains;
+a multi-step graph with different lane counts is rejected rather than padding
+its tiling to 32 lanes.
 Other TD chains still require the ordinary callback. Static launch-plan fusion
 remains unsupported; fused gate/up+SwiGLU compute is a separate feature.
 Driver source and callback
@@ -264,9 +268,9 @@ scatter through their typed builder APIs. TD index_3d selects the leading axis
 with the one-index kernel; AscendC index_3d remains the reference provider.
 Argmax does not receive the model facade's scratch pointer. BF16 index returns
 the written output for row selection; only INT32 index has the distinct
-selected and incremented outputs. The AscendC BF16 zeros_like entry uses an
-INT32 view of the same bytes (an even element count is required), with no
-numerical conversion; this raw-word entry is not advertised as a direct TD path.
+selected and incremented outputs. AscendC BF16 zeros_like preserves the logical
+2-D shape and row tiling. Its native tiler counts INT32 words internally (an
+even BF16 row width is required), with no view flattening or numerical conversion.
 Equal requires INT32 positions and index data must be BF16 or INT32; INT64
 positions/data are rejected rather than silently narrowed or reinterpreted.
 
