@@ -336,35 +336,86 @@ class DecentralizedSession:
         self.device_id = int(device_id)
         self._prepared_memory = prepared_memory
         self._tid_to_ios_positions = {int(k): tuple(v) for k, v in tid_to_ios_positions.items()}
-        self._owners = owners
+        self._base_owners: tuple = tuple(owners)
+        self._external_owners: Dict[int, object] = {}
+        self._pending_owners: tuple = ()
         self._tensor_names = dict(tensor_names or {})
         self._ios_words_cpu = schedule.ios_blob.detach().cpu().contiguous()
         self._ext_addrs_snapshot = dict(external_addrs or {})
         self._expected_gen = 0
         self._launch_count = 0
         self._last_stream_address = int(torch.npu.current_stream(self.device_id).npu_stream)
+        self._launch_event = None
+        self._consumer_events: Dict[int, object] = {}
         self.quarantined = False
         self._closed = False
 
-    def run(self, stream_address: int, *, profile_metadata: dict | None = None) -> None:
+    @property
+    def _owners(self) -> tuple:
+        return (*self._base_owners, *self._external_owners.values(), *self._pending_owners)
+
+    def _ensure_usable(self) -> None:
         if self._closed:
             raise RuntimeError("decentralized session is closed")
         if self.quarantined:
             raise RuntimeError("decentralized session completion unknown; restart this process")
+
+    def _stream_for(self, stream_address: int):
         current = torch.npu.current_stream(self.device_id)
+        if int(current.npu_stream) == int(stream_address):
+            return current, True
+        return torch.npu.ExternalStream(int(stream_address)), False
+
+    def _wait_launch_and_consumers(self) -> None:
+        try:
+            if self._launch_event is not None:
+                self._launch_event.synchronize()
+                self._launch_event = None
+            for ev in list(self._consumer_events.values()):
+                ev.synchronize()
+            self._consumer_events.clear()
+        except Exception:
+            self.quarantined = True
+            raise
+
+    def run(self, stream_address: int, *, profile_metadata: dict | None = None) -> None:
+        self._ensure_usable()
+        stream_addr = int(stream_address)
+        target_stream, is_current = self._stream_for(stream_addr)
+
         if self._expected_gen >= self._MAX_GEN:
-            self.synchronize()
-            self.schedule.completion_buf.zero_()
+            self._wait_launch_and_consumers()
+            try:
+                if is_current:
+                    self.schedule.completion_buf.zero_()
+                else:
+                    with torch.npu.stream(target_stream):
+                        self.schedule.completion_buf.zero_()
+            except Exception:
+                self.quarantined = True
+                raise
             self._expected_gen = 1
         else:
+            if self._launch_event is not None and self._last_stream_address != stream_addr:
+                target_stream.wait_event(self._launch_event)
+            for c_stream, c_ev in list(self._consumer_events.items()):
+                if c_stream != stream_addr:
+                    target_stream.wait_event(c_ev)
             self._expected_gen += 1
-        if int(current.npu_stream) == int(stream_address):
-            self.compiled.launch(self.schedule, expected_gen=self._expected_gen)
-        else:
-            ext_stream = torch.npu.ExternalStream(int(stream_address))
-            with torch.npu.stream(ext_stream):
+
+        try:
+            if is_current:
                 self.compiled.launch(self.schedule, expected_gen=self._expected_gen)
-        self._last_stream_address = int(stream_address)
+            else:
+                with torch.npu.stream(target_stream):
+                    self.compiled.launch(self.schedule, expected_gen=self._expected_gen)
+            launch_ev = torch.npu.Event()
+            launch_ev.record(target_stream)
+            self._launch_event = launch_ev
+        except Exception:
+            self.quarantined = True
+            raise
+        self._last_stream_address = stream_addr
         self._launch_count += 1
         if profile_metadata is not None:
             profile_metadata.update({
@@ -377,77 +428,129 @@ class DecentralizedSession:
     def synchronize(self) -> None:
         if self._closed or self.quarantined:
             return
-        try:
-            current = torch.npu.current_stream(self.device_id)
-            if int(current.npu_stream) == self._last_stream_address:
-                current.synchronize()
-            else:
-                torch.npu.ExternalStream(self._last_stream_address).synchronize()
-        except Exception:
-            self.quarantined = True
-            raise
+        self._wait_launch_and_consumers()
 
     def copy_to(self, key, data: bytes) -> None:
+        self._ensure_usable()
         if self._prepared_memory is None:
             raise RuntimeError("copy_to requires planned memory")
-        self.synchronize()
+        self._wait_launch_and_consumers()
         self._prepared_memory.native.copy_to(key, data)
 
     def copy_from(self, key) -> bytes:
+        self._ensure_usable()
         if self._prepared_memory is None:
             raise RuntimeError("copy_from requires planned memory")
-        self.synchronize()
+        self._wait_launch_and_consumers()
         return self._prepared_memory.native.copy_from(key)
 
-    def _patch_ios_for_addresses(self, addresses: Mapping[object, int]) -> None:
+    def _resolve_tid(self, key: object) -> int:
+        if isinstance(key, str):
+            if key not in self._tensor_names:
+                raise ValueError(f"unknown tensor name {key!r}")
+            return int(self._tensor_names[key])
+        if isinstance(key, bool) or not isinstance(key, int):
+            raise TypeError(f"tensor key must be int or str, got {type(key).__name__}")
+        return int(key)
+
+    def _patch_ios_for_addresses(self, addresses: Mapping[object, int]) -> list[tuple[int, int]]:
+        updates: list[tuple[int, int]] = []
+        word_writes: list[tuple[int, int]] = []
         task_offsets = self.schedule.task_ios_offsets or {}
-        patched = False
-        for key, new_addr in addresses.items():
-            if isinstance(key, str):
-                if key not in self._tensor_names:
-                    raise ValueError(f"unknown tensor name {key!r}")
-                tid = self._tensor_names[key]
-            else:
-                tid = int(key)
+        for key, raw_addr in addresses.items():
+            tid = self._resolve_tid(key)
+            new_addr = int(raw_addr)
+            if new_addr <= 0:
+                raise ValueError(f"external address for tensor {key!r} must be non-null, got {new_addr}")
             positions = self._tid_to_ios_positions.get(tid, ())
             for task_id, io_slot in positions:
                 word_off = task_offsets.get(task_id, -1)
                 if word_off < 0:
                     raise RuntimeError(f"missing ios word offset for task {task_id}")
-                self._ios_words_cpu[word_off + io_slot] = int(new_addr)
-                patched = True
-            self._ext_addrs_snapshot[tid] = int(new_addr)
-        if patched:
-            self.schedule.ios_blob.copy_(self._ios_words_cpu)
-            self.synchronize()
+                word_writes.append((word_off + io_slot, new_addr))
+            updates.append((tid, new_addr))
+
+        for pos, new_addr in word_writes:
+            self._ios_words_cpu[pos] = new_addr
+        for tid, new_addr in updates:
+            self._ext_addrs_snapshot[tid] = new_addr
+
+        if word_writes:
+            try:
+                upload_stream, is_current = self._stream_for(self._last_stream_address)
+                if is_current:
+                    self.schedule.ios_blob.copy_(self._ios_words_cpu)
+                else:
+                    with torch.npu.stream(upload_stream):
+                        self.schedule.ios_blob.copy_(self._ios_words_cpu)
+                upload_ev = torch.npu.Event()
+                upload_ev.record(upload_stream)
+                upload_ev.synchronize()
+            except Exception:
+                self.quarantined = True
+                raise
+        return updates
 
     def rebind_external(self, addresses: Mapping[object, int], owners: tuple) -> None:
-        if self._closed:
-            raise RuntimeError("decentralized session is closed")
-        self.synchronize()
+        self._ensure_usable()
+        validated: dict[int, int] = {}
+        for key, raw_addr in addresses.items():
+            tid = self._resolve_tid(key)
+            addr = int(raw_addr)
+            if addr <= 0:
+                raise ValueError(f"external address for tensor {key!r} must be non-null, got {addr}")
+            validated[tid] = addr
+        next_owners = tuple(owners)
+
+        self._wait_launch_and_consumers()
+        self._pending_owners = next_owners
         try:
             if self._prepared_memory is not None:
-                self._prepared_memory.native.rebind_external(addresses, owners)
-            self._patch_ios_for_addresses(addresses)
-            self._owners = owners
+                self._prepared_memory.native.rebind_external(validated, next_owners)
+            self._patch_ios_for_addresses(validated)
+            self._base_owners = next_owners
+            self._pending_owners = ()
         except Exception:
             self.quarantined = True
             raise
 
     def update_external_addrs(self, changed: Mapping[object, int], owners: Mapping[object, object]) -> None:
-        if self._closed:
-            raise RuntimeError("decentralized session is closed")
-        self.synchronize()
+        self._ensure_usable()
+        if set(changed.keys()) != set(owners.keys()):
+            raise ValueError("changed addresses and owners keys must match")
+        resolved_addrs: dict[int, int] = {}
+        resolved_owners: dict[int, object] = {}
+        for key, raw_addr in changed.items():
+            tid = self._resolve_tid(key)
+            addr = int(raw_addr)
+            if addr <= 0:
+                raise ValueError(f"external address for tensor {key!r} must be non-null, got {addr}")
+            owner = owners[key]
+            if hasattr(owner, "data_ptr") and int(owner.data_ptr()) != addr:
+                raise ValueError(
+                    f"owner tensor data_ptr ({int(owner.data_ptr())}) does not match "
+                    f"address ({addr}) for tensor {key!r}"
+                )
+            resolved_addrs[tid] = addr
+            resolved_owners[tid] = owner
+
+        self._wait_launch_and_consumers()
+        self._pending_owners = tuple(resolved_owners.values())
         try:
-            self._patch_ios_for_addresses(changed)
-            self._owners = (*self._owners, *owners.values())
+            self._patch_ios_for_addresses(resolved_addrs)
+            self._external_owners.update(resolved_owners)
+            self._pending_owners = ()
         except Exception:
             self.quarantined = True
             raise
 
     def record_consumer(self, stream_address: int) -> None:
-        del stream_address
-        self.synchronize()
+        self._ensure_usable()
+        stream_addr = int(stream_address)
+        consumer_stream, _ = self._stream_for(stream_addr)
+        ev = torch.npu.Event()
+        ev.record(consumer_stream)
+        self._consumer_events[stream_addr] = ev
 
     def runtime_report(self) -> dict:
         return {
@@ -471,11 +574,14 @@ class DecentralizedSession:
     def close(self) -> None:
         if self._closed:
             return
+        if self.quarantined:
+            raise RuntimeError("decentralized session completion unknown; storage retained, restart this process")
         try:
-            self.synchronize()
+            self._wait_launch_and_consumers()
         except Exception:
             self.quarantined = True
             raise
-        finally:
-            self._closed = True
-            self._owners = ()
+        self._closed = True
+        self._base_owners = ()
+        self._external_owners.clear()
+        self._pending_owners = ()

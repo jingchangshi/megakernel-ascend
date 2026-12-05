@@ -6938,8 +6938,10 @@ class ModelBuilder:
         target = self._runtime_session or self._prepared_memory.native
         try:
             target.rebind_external(staged.addresses, staged.owners)
-        except RuntimeError:
+        except Exception:
             # Native rebinding invalidates/quarantines a partially updated graph.
+            if self._runtime_session is not None and getattr(self._runtime_session, "quarantined", False):
+                self._session_quarantined = True
             self._memory_closed = True
             raise
         try:
