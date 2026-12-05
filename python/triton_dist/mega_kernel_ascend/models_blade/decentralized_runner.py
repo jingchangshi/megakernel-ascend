@@ -28,6 +28,7 @@ CompletionMode = Literal["per_role", "mix_leader"]
 _TASK_STRIDE_U64 = 8
 _DEBUG_STRIDE_U64 = 4
 _TRACE_STRIDE_I64 = 10
+_PROFILE_METRICS_BYTES = 640064
 
 _ASCENDC_PLACEMENT_TO_MODE: Dict[str, CoreMode] = {
     "cube": "aic",
@@ -580,6 +581,7 @@ def generate_decentralized_kernel_src(
     launch_mode: LaunchMode = "mix",
     emit_mix_sync: bool = True,
     enable_instrumentation: bool = False,
+    enable_device_profile: bool = False,
 ) -> str:
     """Generate the self-contained AICPU-free static-queue caller source."""
     if not ops:
@@ -693,6 +695,28 @@ def generate_decentralized_kernel_src(
         debug_load = ""
         pre_dispatch_hook = ""
 
+    if enable_device_profile:
+        extra_params = f"{extra_params}    profile_buf_addr,\n"
+        profile_init = f"\n    profile_metrics = profile_buf_addr.to(tl.uint64) + worker_id.to(tl.uint64) * {_PROFILE_METRICS_BYTES}"
+        profile_wait_begin = (
+            "\n        _prof_wait_idx = i * 2"
+            "\n        ascendc_device.profile_begin(profile_metrics, _prof_wait_idx, op_id, tl.cast(-1, tl.int32))"
+        )
+        profile_wait_end = "\n        ascendc_device.profile_end(profile_metrics, _prof_wait_idx)"
+        profile_exec_begin = (
+            "\n        _prof_exec_idx = i * 2 + 1"
+            "\n        ascendc_device.profile_begin(profile_metrics, _prof_exec_idx, op_id, tileid)"
+        )
+        profile_exec_end = "\n        ascendc_device.profile_end(profile_metrics, _prof_exec_idx)"
+        profile_finish_stmt = "\n    ascendc_device.profile_finish(profile_metrics, q_count * 2)"
+    else:
+        profile_init = ""
+        profile_wait_begin = ""
+        profile_wait_end = ""
+        profile_exec_begin = ""
+        profile_exec_end = ""
+        profile_finish_stmt = ""
+
     header = textwrap.dedent("""
         import triton
         import triton_dist
@@ -715,7 +739,7 @@ def decentralized_worker_kernel(
     SLOT_STRIDE: tl.constexpr,
     USE_DCCI: tl.constexpr,
 ):
-    worker_id = {worker_expr}{sub_vec_guard_line}
+    worker_id = {worker_expr}{sub_vec_guard_line}{profile_init}
     q_start = tl.load(worker_queue_offsets_ptr + worker_id)
     q_count = tl.load(worker_queue_counts_ptr + worker_id)
 
@@ -730,7 +754,7 @@ def decentralized_worker_kernel(
         dep_start = tl.load(entry_base + 5).to(tl.int32)
         dep_end = tl.load(entry_base + 6).to(tl.int32)
         pub_slot = tl.load(entry_base + 7).to(tl.int32)
-{debug_load}
+{debug_load}{profile_wait_begin}
         d = dep_start
         while d < dep_end:
             slot_idx = tl.load(dep_slots_ptr + d)
@@ -743,8 +767,8 @@ def decentralized_worker_kernel(
         tl.debug_barrier()
         if USE_DCCI:
             al.dcci(completion_ptr, 1, 0)
-            tl.debug_barrier()
-{pre_dispatch_hook}
+            tl.debug_barrier(){profile_wait_end}
+{pre_dispatch_hook}{profile_exec_begin}
 {dispatch_block}
 
         tl.debug_barrier()
@@ -753,9 +777,9 @@ def decentralized_worker_kernel(
             tl.debug_barrier()
         if pub_slot >= 0:
             pub_addr = completion_addr.to(tl.uint64) + pub_slot.to(tl.uint64) * (SLOT_STRIDE * 4)
-            ascendc_device.call("dtile_st_dev_u32", [pub_addr, expected_gen])
+            ascendc_device.call("dtile_st_dev_u32", [pub_addr, expected_gen]){profile_exec_end}
 
-        i = i + 1
+        i = i + 1{profile_finish_stmt}
 """
     return kernel_body
 
@@ -799,8 +823,15 @@ class CompiledDecentralizedKernel:
     dispatch_cache_hit: bool
     npubin_path: str | None
     mix_mode: str = "mix"
+    enable_device_profile: bool = False
 
-    def launch(self, schedule: StaticSchedule, *, expected_gen: int = 1) -> None:
+    def launch(
+        self,
+        schedule: StaticSchedule,
+        *,
+        expected_gen: int = 1,
+        profile_buf: torch.Tensor | None = None,
+    ) -> None:
         if schedule.launch_mode != self.launch_mode:
             raise ValueError(
                 f"schedule launch_mode={schedule.launch_mode!r} != compiled {self.launch_mode!r}"
@@ -811,32 +842,39 @@ class CompiledDecentralizedKernel:
             )
         grid = (schedule.num_core_groups, 1, 1)
         completion_addr = int(schedule.completion_buf.data_ptr())
+        extra_args: list[object] = []
         if self.enable_instrumentation:
             if schedule.debug_table is None or schedule.trace_buf is None:
                 raise ValueError("instrumented kernel requires include_debug=True on StaticSchedule")
-            trace_buf_addr = int(schedule.trace_buf.data_ptr())
-            self.compiled_kernel[grid](
-                schedule.worker_queue_offsets,
-                schedule.worker_queue_counts,
-                schedule.task_table,
-                schedule.dep_slots,
-                schedule.completion_buf,
-                completion_addr,
+            extra_args.extend([
                 schedule.debug_table,
                 schedule.trace_buf,
-                trace_buf_addr,
-                int(expected_gen),
-            )
-        else:
-            self.compiled_kernel[grid](
-                schedule.worker_queue_offsets,
-                schedule.worker_queue_counts,
-                schedule.task_table,
-                schedule.dep_slots,
-                schedule.completion_buf,
-                completion_addr,
-                int(expected_gen),
-            )
+                int(schedule.trace_buf.data_ptr()),
+            ])
+        if self.enable_device_profile:
+            if profile_buf is None:
+                raise ValueError("device-profiled kernel requires profile_buf")
+            if profile_buf.dtype != torch.uint8 or not profile_buf.is_contiguous():
+                raise ValueError("profile_buf must be a contiguous uint8 tensor")
+            required_bytes = schedule.num_workers * _PROFILE_METRICS_BYTES
+            if profile_buf.numel() < required_bytes:
+                raise ValueError(
+                    f"profile_buf has {profile_buf.numel()} bytes, need >= {required_bytes}"
+                )
+            extra_args.append(int(profile_buf.data_ptr()))
+        elif profile_buf is not None:
+            raise ValueError("profile_buf requires enable_device_profile=True")
+
+        self.compiled_kernel[grid](
+            schedule.worker_queue_offsets,
+            schedule.worker_queue_counts,
+            schedule.task_table,
+            schedule.dep_slots,
+            schedule.completion_buf,
+            completion_addr,
+            *extra_args,
+            int(expected_gen),
+        )
 
 
 def compile_decentralized_kernel(
@@ -847,6 +885,7 @@ def compile_decentralized_kernel(
     use_dcci: bool = True,
     emit_mix_sync: bool = True,
     enable_instrumentation: bool = False,
+    enable_device_profile: bool = False,
     target=None,
     require_cached: bool = False,
 ) -> CompiledDecentralizedKernel:
@@ -859,6 +898,7 @@ def compile_decentralized_kernel(
         launch_mode=launch_mode,
         emit_mix_sync=emit_mix_sync,
         enable_instrumentation=enable_instrumentation,
+        enable_device_profile=enable_device_profile,
     )
     libraries = tuple(
         {op.device_fn.symbol: op.device_fn for op in ops if op.device_fn is not None}.values()
@@ -876,6 +916,8 @@ def compile_decentralized_kernel(
         signature["debug_table_ptr"] = "*i64"
         signature["trace_buf_ptr"] = "*i64"
         signature["trace_buf_addr"] = "i64"
+    if enable_device_profile:
+        signature["profile_buf_addr"] = "i64"
     signature["expected_gen"] = "i32"
 
     constants = {
@@ -928,4 +970,5 @@ def compile_decentralized_kernel(
         dispatch_cache_hit=cache_hit or not observation["compiled"],
         npubin_path=npubin_path,
         mix_mode=compiled_mix_mode,
+        enable_device_profile=enable_device_profile,
     )
