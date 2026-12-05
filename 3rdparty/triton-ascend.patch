@@ -521,10 +521,10 @@ index e2bf769..40b046a 100644
 
 diff --git a/third_party/ascend/backend/device_export.py b/third_party/ascend/backend/device_export.py
 new file mode 100644
-index 0000000..2622761
+index 0000000..67c2551
 --- /dev/null
 +++ b/third_party/ascend/backend/device_export.py
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,128 @@
 +"""Export callable Ascend device functions as relocatable objects."""
 +
 +import fcntl
@@ -546,8 +546,13 @@ index 0000000..2622761
 +
 +def _toolchain_key(module):
 +    driver = Path(_get_npucompiler_path()[0]).resolve()
-+    files = [_get_triton_opt_path(), _get_triton_adapter_opt_path(), driver,
-+             *device_object.native_tools()]
++    files = [_get_triton_opt_path(), driver, *device_object.native_tools()]
++    # This revision of triton-ascend neither builds nor ships
++    # triton-adapter-opt, so it must not be a hard requirement of the key.
++    # Hash it when a revision does ship it, so that still invalidates exports.
++    adapter_opt = Path(_get_triton_adapter_opt_path())
++    if adapter_opt.exists():
++        files.append(adapter_opt)
 +    # NPUIR selects the core and template optimization level during lowering.
 +    files.extend(sorted((driver.parent.parent / "lib").glob("meta_op.*.c310.*.bc")))
 +
