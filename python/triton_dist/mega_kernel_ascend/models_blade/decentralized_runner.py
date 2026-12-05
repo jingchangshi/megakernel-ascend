@@ -305,6 +305,7 @@ def build_static_schedule(
     slot_stride: int = 1,
     device: str | torch.device = "cpu",
     include_debug: bool = False,
+    prune_redundant_deps: bool = True,
 ) -> StaticSchedule:
     """Validate tasks and pack static per-worker queues into GM tensors."""
     if slot_stride < 1:
@@ -373,17 +374,56 @@ def build_static_schedule(
     task_rows: list[list[int]] = []
     debug_rows: list[list[int]] = []
     dep_list: list[int] = []
+    dep_cache: Dict[tuple[int, ...], tuple[int, int]] = {}
     max_trace_slot = -1
 
-    for w_list in worker_entries:
+    slot_producer: Dict[int, tuple[int, int]] = {}
+    for w_idx, w_list in enumerate(worker_entries):
+        for p_q, (_task, pub_slot, _role_idx) in enumerate(w_list):
+            if pub_slot >= 0:
+                slot_producer[int(pub_slot)] = (w_idx, p_q)
+
+    for w_idx, w_list in enumerate(worker_entries):
         worker_offsets.append(len(task_rows))
         worker_counts.append(len(w_list))
+        observed_frontier: Dict[int, int] = {}
         for task, pub_slot, role_idx in w_list:
             op = ops_by_name[task.op_name]
-            dep_start = len(dep_list)
-            for dep_tid in task.deps:
-                dep_list.extend(task_slots[dep_tid])
-            dep_end = len(dep_list)
+            if prune_redundant_deps:
+                # Only elide slots already guaranteed completed by this consumer
+                # worker's own FIFO or by an earlier wait on the same remote
+                # physical producer worker (preserving cross-role S3 waits).
+                best_by_worker: Dict[int, tuple[int, int]] = {}
+                for dep_tid in task.deps:
+                    for raw_s in task_slots[dep_tid]:
+                        s = int(raw_s)
+                        p_w, p_q = slot_producer[s]
+                        if p_w == w_idx:
+                            continue
+                        if p_q <= observed_frontier.get(p_w, -1):
+                            continue
+                        cur = best_by_worker.get(p_w)
+                        if cur is None or p_q > cur[0]:
+                            best_by_worker[p_w] = (p_q, s)
+                kept_slots = tuple(sorted(slot for _, slot in best_by_worker.values()))
+                for p_w, (p_q, _) in best_by_worker.items():
+                    if p_q > observed_frontier.get(p_w, -1):
+                        observed_frontier[p_w] = p_q
+            else:
+                kept_slots = tuple(int(s) for dep_tid in task.deps for s in task_slots[dep_tid])
+
+            if not kept_slots:
+                dep_start = 0
+                dep_end = 0
+            else:
+                cached_dep = dep_cache.get(kept_slots)
+                if cached_dep is None:
+                    dep_start = len(dep_list)
+                    dep_list.extend(kept_slots)
+                    dep_end = len(dep_list)
+                    dep_cache[kept_slots] = (dep_start, dep_end)
+                else:
+                    dep_start, dep_end = cached_dep
 
             ios_off = task_ios_offset[task.task_id]
             ios_ptr = ios_base_addr + ios_off * 8 if ios_off >= 0 else 0
@@ -575,6 +615,22 @@ def _format_op_dispatch_call(
     ])
 
 
+def _emit_dispatch_tree(entries: list[tuple[int, str]]) -> str:
+    """Emit balanced binary-search op dispatch when >4 distinct op_ids exist."""
+    if len(entries) > 4:
+        mid = len(entries) // 2
+        bound = entries[mid][0]
+        left = textwrap.indent(_emit_dispatch_tree(entries[:mid]), "    ")
+        right = textwrap.indent(_emit_dispatch_tree(entries[mid:]), "    ")
+        return f"if op_id < {bound}:\n{left}\nelse:\n{right}"
+    lines: list[str] = []
+    for idx, (op_id, body) in enumerate(entries):
+        kw = "if" if idx == 0 else "elif"
+        lines.append(f"{kw} op_id == {op_id}:")
+        lines.append(textwrap.indent(body, "    "))
+    return "\n".join(lines)
+
+
 def generate_decentralized_kernel_src(
     ops: Sequence[OpSpec],
     *,
@@ -592,16 +648,15 @@ def generate_decentralized_kernel_src(
     if launch_mode == "pure_aiv" and has_mix:
         raise ValueError("pure_aiv launch_mode cannot include mix ops")
 
-    branches: list[str] = []
-    for idx, op in enumerate(sorted_ops):
-        kw = "if" if idx == 0 else "elif"
+    entries: list[tuple[int, str]] = []
+    for op in sorted_ops:
         body = _format_op_dispatch_call(
             op,
             emit_mix_sync=emit_mix_sync and launch_mode == "mix",
             launch_mode=launch_mode,
         )
-        branches.append(f"{kw} op_id == {op.op_id}:\n{textwrap.indent(body, '    ')}")
-    dispatch_block = textwrap.indent("\n".join(branches), "        ")
+        entries.append((op.op_id, body))
+    dispatch_block = textwrap.indent(_emit_dispatch_tree(entries), "        ")
 
     mix_sync_helpers = ""
     if launch_mode == "mix" and (has_mix or emit_mix_sync):

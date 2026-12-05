@@ -28,6 +28,7 @@ from triton_dist.mega_kernel_ascend.models_blade.decentralized_runner import (
     build_static_schedule,
     compile_decentralized_kernel,
     generate_decentralized_kernel_src,
+    validate_static_schedule_invariants,
 )
 
 
@@ -281,6 +282,87 @@ def test_generated_caller_contains_no_aicpu_scheduling():
     assert "dtile_ld_dev_u32" in src
     assert "dtile_st_dev_u32" in src
     assert "al.dcci(" in src
+
+
+def test_binary_tree_op_dispatch_generation():
+    import ast
+
+    small_ops = [
+        OpSpec(op_id=i, name=f"add_{i}", core_mode="aiv", ascendc_symbol="dtile_ascendc_add")
+        for i in range(4)
+    ]
+    small_src = generate_decentralized_kernel_src(small_ops, launch_mode="pure_aiv", emit_mix_sync=False)
+    ast.parse(small_src)
+    assert "if op_id <" not in small_src
+    for i in range(4):
+        assert f"op_id == {i}:" in small_src
+
+    many_ops = [
+        OpSpec(op_id=i * 2, name=f"add_{i}", core_mode="aiv", ascendc_symbol="dtile_ascendc_add")
+        for i in range(11)
+    ]
+    tree_src = generate_decentralized_kernel_src(many_ops, launch_mode="pure_aiv", emit_mix_sync=False)
+    ast.parse(tree_src)
+    assert "if op_id <" in tree_src
+    for op in many_ops:
+        assert f"op_id == {op.op_id}:" in tree_src
+
+
+def test_fifo_frontier_dep_pruning_and_dedup_preserve_cross_role_s3():
+    ops = _sample_ops()
+    # Producer group 0 (MIX under S3 produces 3 distinct physical slots: AIC, AIV0, AIV1)
+    # and pure AIV0 on group 1 (two sequential tasks p0=task 2, p1=task 3 -> collapse + frontier).
+    tasks = [
+        TaskSpec(task_id=0, op_name="mix_rope", core_group=0, role="mix"),
+        TaskSpec(task_id=1, op_name="vec_add", core_group=0, role="aiv0", deps=(0,)),
+        TaskSpec(task_id=2, op_name="vec_add", core_group=1, role="aiv0"),
+        TaskSpec(task_id=3, op_name="vec_add", core_group=1, role="aiv0", deps=(2,)),
+        # Consumer A on group 2 aiv0 waits on MIX task 0 and both AIV0 tasks on group 1 (2, 3).
+        # FIFO on group 1 collapses (2, 3) -> only task 3's slot, while keeping all 3 MIX slots (3 roles + slot of 3 = 4).
+        TaskSpec(task_id=4, op_name="vec_add", core_group=2, role="aiv0", deps=(0, 2, 3)),
+        # Consumer B on group 2 aiv0 later references task 2 (already covered by observed_frontier from waiting on task 3!).
+        TaskSpec(task_id=5, op_name="vec_add", core_group=2, role="aiv0", deps=(2,)),
+        # Consumer C on group 2 aiv1 has identical kept dep set as Consumer A -> shares (dep_start, dep_end) in dep_slots!
+        TaskSpec(task_id=6, op_name="vec_add", core_group=2, role="aiv1", deps=(0, 2, 3)),
+    ]
+    sched_pruned = build_static_schedule(
+        tasks, ops, num_core_groups=3, launch_mode="mix", completion_mode="per_role", slot_stride=16
+    )
+    validate_static_schedule_invariants(sched_pruned, tasks, ops)
+    sched_raw = build_static_schedule(
+        tasks, ops, num_core_groups=3, launch_mode="mix", completion_mode="per_role",
+        slot_stride=16, prune_redundant_deps=False,
+    )
+
+    rows = sched_pruned.task_table.tolist()
+    offsets = sched_pruned.worker_queue_offsets.tolist()
+    queues = sched_pruned.worker_queues
+    dep_list = sched_pruned.dep_slots.tolist()
+
+    def deps_for(tid: int, role_match: str | None = None) -> tuple[int, int, list[int]]:
+        for w_idx, q in enumerate(queues):
+            if tid in q:
+                if role_match == "aiv0" and (w_idx < 3 or (w_idx - 3) % 2 != 0):
+                    continue
+                pos = q.index(tid)
+                r = rows[offsets[w_idx] + pos]
+                return r[5], r[6], dep_list[r[5]:r[6]]
+        raise AssertionError(f"missing {tid}")
+
+    # Task 1 (group 0 aiv0) depends on MIX task 0 -> self-AIV0 slot dropped, AIC & AIV1 cross-role slots preserved (2 slots, not 3).
+    assert deps_for(1, "aiv0")[2] == sorted([sched_pruned.task_slots[0][0], sched_pruned.task_slots[0][2]])
+    # Task 3 on group 1 aiv0 depends only on Task 2 (same physical worker) -> self-FIFO pruned to empty!
+    assert deps_for(3, "aiv0")[2] == []
+    # Task 4 on group 2 aiv0 keeps 3 MIX slots of Task 0 + only Task 3's slot from group 1 aiv0 (4 slots vs 5 raw).
+    ds4, de4, slots4 = deps_for(4)
+    assert slots4 == sorted([*sched_pruned.task_slots[0], *sched_pruned.task_slots[3]])
+    # Task 5 on group 2 aiv0 references Task 2 which was already covered by frontier Task 3 -> empty!
+    assert deps_for(5)[2] == []
+    # Task 6 on group 2 aiv1 has identical dep tuple as Task 4 -> exact same (dep_start, dep_end) slice!
+    ds6, de6, _ = deps_for(6)
+    assert (ds6, de6) == (ds4, de4)
+    assert sched_pruned.dep_slots.numel() < sched_raw.dep_slots.numel()
+
 
 
 def _extract_section_sync_and_poll_audit(disasm: str) -> dict:
