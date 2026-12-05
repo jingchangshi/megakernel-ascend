@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 import heapq
@@ -539,22 +539,51 @@ def lower_tilegraph_to_tasks(
         idx: frozenset(preds) for idx, preds in real_preds_mut.items()
     }
 
-    # Deterministic topological sort guarantees every edge goes from lower to higher task_id.
-    heap: list[tuple[int, int, int]] = []
+    # Iterative reverse-topological longest-path height avoids Python recursion
+    # limits on 32L graphs while keeping cross-rank task order deterministic.
+    role_weight = {"mix": 4, "aic": 2, "aiv": 1}
+    topo_indeg = dict(indeg)
+    topo_q = deque(idx for idx in real_node_indices if topo_indeg[idx] == 0)
+    topo_seq: list[int] = []
+    while topo_q:
+        cur_idx = topo_q.popleft()
+        topo_seq.append(cur_idx)
+        for nxt in real_succs[cur_idx]:
+            topo_indeg[nxt] -= 1
+            if topo_indeg[nxt] == 0:
+                topo_q.append(nxt)
+    if len(topo_seq) != len(real_node_indices):
+        raise ValueError("Cycle detected in Blade TileGraph real task dependencies")
+
+    crit_height: Dict[int, int] = {}
+    for cur_idx in reversed(topo_seq):
+        cur_mode = catalog.model_op_to_core_mode[int(nodes[cur_idx].op_id)]
+        max_child = 0
+        for nxt in real_succs[cur_idx]:
+            ch = crit_height[nxt]
+            if ch > max_child:
+                max_child = ch
+        crit_height[cur_idx] = role_weight[cur_mode] + max_child
+
+    # Deterministic critical-path topological sort guarantees every edge goes from lower to higher task_id.
+    heap: list[tuple[int, int, int, int]] = []
     for idx in real_node_indices:
         if indeg[idx] == 0:
             node = nodes[idx]
-            heapq.heappush(heap, (int(node.op_id), int(node.tile_id), idx))
+            heapq.heappush(heap, (-crit_height[idx], int(node.op_id), int(node.tile_id), idx))
 
     ordered_nodes: list[int] = []
     while heap:
-        _, _, cur = heapq.heappop(heap)
+        _, _, _, cur = heapq.heappop(heap)
         ordered_nodes.append(cur)
         for nxt in real_succs[cur]:
             indeg[nxt] -= 1
             if indeg[nxt] == 0:
                 nxt_node = nodes[nxt]
-                heapq.heappush(heap, (int(nxt_node.op_id), int(nxt_node.tile_id), nxt))
+                heapq.heappush(
+                    heap,
+                    (-crit_height[nxt], int(nxt_node.op_id), int(nxt_node.tile_id), nxt),
+                )
 
     if len(ordered_nodes) != len(real_node_indices):
         raise ValueError("Cycle detected in Blade TileGraph real task dependencies")
@@ -602,10 +631,12 @@ def lower_tilegraph_to_tasks(
                 f"collective op_id={mop} must preserve all {expected_cnt} tiles 0..{expected_cnt - 1}, got {sorted(tids)}"
             )
 
-    next_aic = 0
-    next_aiv = 0
-    next_mix = 0
+    rr_aic = 0
+    rr_aiv = 0
+    rr_mix = 0
     aiv_slots = 2 * num_core_groups
+    num_phys_workers = num_core_groups if catalog.launch_mode == "pure_aiv" else 3 * num_core_groups
+    worker_load = [0] * num_phys_workers
     collective_used_workers: Dict[int, set[int]] = defaultdict(set)
 
     tasks: list[TaskSpec] = []
@@ -622,47 +653,64 @@ def lower_tilegraph_to_tasks(
                 )
             if model_op_id in collective_ops:
                 used = collective_used_workers[model_op_id]
-                for step in range(num_core_groups):
-                    cand = (next_aiv + step) % num_core_groups
-                    if cand not in used:
-                        core_group = cand
-                        used.add(cand)
-                        next_aiv = (cand + 1) % num_core_groups
-                        break
-                else:
+                candidates = [c for c in range(num_core_groups) if c not in used]
+                if not candidates:
                     raise ValueError(
                         f"collective op_id={model_op_id} exhausted distinct pure_aiv workers"
                     )
+                core_group = min(candidates, key=lambda c: (worker_load[c], (c - rr_aiv) % num_core_groups))
+                used.add(core_group)
             else:
-                core_group = next_aiv % num_core_groups
-                next_aiv = (next_aiv + 1) % num_core_groups
+                core_group = min(
+                    range(num_core_groups),
+                    key=lambda c: (worker_load[c], (c - rr_aiv) % num_core_groups),
+                )
+            worker_load[core_group] += 1
+            rr_aiv = (core_group + 1) % num_core_groups
             role: CoreRole = "pure_aiv"
         elif core_mode == "aic":
-            core_group = next_aic % num_core_groups
-            next_aic += 1
+            core_group = min(
+                range(num_core_groups),
+                key=lambda c: (worker_load[c], (c - rr_aic) % num_core_groups),
+            )
+            worker_load[core_group] += 2
+            rr_aic = (core_group + 1) % num_core_groups
             role = "aic"
         elif core_mode == "aiv":
             if model_op_id in collective_ops:
                 used = collective_used_workers[model_op_id]
-                for step in range(aiv_slots):
-                    cand = (next_aiv + step) % aiv_slots
-                    if cand not in used:
-                        aiv_idx = cand
-                        used.add(cand)
-                        next_aiv = (cand + 1) % aiv_slots
-                        break
-                else:
+                candidates = [c for c in range(aiv_slots) if c not in used]
+                if not candidates:
                     raise ValueError(
                         f"collective op_id={model_op_id} exhausted distinct MIX AIV workers"
                     )
+                aiv_idx = min(candidates, key=lambda c: (worker_load[num_core_groups + c], (c - rr_aiv) % aiv_slots))
+                used.add(aiv_idx)
             else:
-                aiv_idx = next_aiv % aiv_slots
-                next_aiv = (next_aiv + 1) % aiv_slots
+                aiv_idx = min(
+                    range(aiv_slots),
+                    key=lambda c: (worker_load[num_core_groups + c], (c - rr_aiv) % aiv_slots),
+                )
+            worker_load[num_core_groups + aiv_idx] += 1
+            rr_aiv = (aiv_idx + 1) % aiv_slots
             core_group = aiv_idx // 2
             role = "aiv0" if (aiv_idx & 1) == 0 else "aiv1"
         else:
-            core_group = next_mix % num_core_groups
-            next_mix += 1
+            core_group = min(
+                range(num_core_groups),
+                key=lambda c: (
+                    max(
+                        worker_load[c],
+                        worker_load[num_core_groups + 2 * c],
+                        worker_load[num_core_groups + 2 * c + 1],
+                    ),
+                    (c - rr_mix) % num_core_groups,
+                ),
+            )
+            worker_load[core_group] += 4
+            worker_load[num_core_groups + 2 * core_group] += 4
+            worker_load[num_core_groups + 2 * core_group + 1] += 4
+            rr_mix = (core_group + 1) % num_core_groups
             role = "mix"
 
         deps = tuple(sorted(node_to_task_id[p] for p in real_preds[node_idx]))

@@ -831,6 +831,81 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
         self.assertEqual(descs_list[1]["stage_offset"], 0)
         self.assertEqual(descs_list[1]["flags_offset"], 1024)
 
+    def test_critical_path_ordering_and_load_aware_placement(self):
+        op_table = {
+            0: NS(op_type="ascendc_abs", fusion=None),                   # AIV (short root leaf)
+            1: NS(op_type="ascendc_matmulA5", fusion=None),              # AIC (chain start, crit_height > op 0)
+            2: NS(op_type="ascendc_grouped_matmul_down", fusion=None),   # MIX
+            3: NS(op_type="ascendc_abs", fusion=None),                   # AIV (chain tail)
+        }
+        tiling = {
+            0: NS(tilecnt=1, packed_args=b"\x01" * 8),
+            1: NS(tilecnt=1, packed_args=b"\x02" * 8),
+            2: NS(tilecnt=5, packed_args=b"\x03" * 8),
+            3: NS(tilecnt=1, packed_args=b"\x04" * 8),
+        }
+        nodes_graph = [
+            NS(input_ids=[0], output_ids=[1]),
+            NS(input_ids=[2], output_ids=[3]),
+            NS(input_ids=[3], output_ids=[4]),
+            NS(input_ids=[4], output_ids=[5]),
+        ]
+        program = NS(_op_table=op_table, _tiling=tiling, _graph=NS(_nodes=nodes_graph))
+        catalog = collect_decentralized_ops(program, {})
+        # Build TileGraph where op 0 (short leaf) and op 1 (root of chain 1->2->3) are both ready at t=0.
+        tg_nodes = [
+            TileNode(0, 0, 0, 0),  # op 0 (short AIV leaf)
+            TileNode(1, 1, 0, 0),  # op 1 (AIC) -> feeds op 2 (5 MIX tiles) -> op 3 (AIV)
+            TileNode(2, 2, 0, 0),
+            TileNode(3, 2, 1, 0),
+            TileNode(4, 2, 2, 0),
+            TileNode(5, 2, 3, 0),
+            TileNode(6, 2, 4, 0),
+            TileNode(7, 3, 0, 0),
+        ]
+        tg_edges = [
+            TileEdge(src=1, dst=n, origin=EdgeOrigin.Exact) for n in (2, 3, 4, 5, 6)
+        ] + [
+            TileEdge(src=n, dst=7, origin=EdgeOrigin.Exact) for n in (2, 3, 4, 5, 6)
+        ]
+        tg = TileGraph(nodes=tg_nodes, edges=tg_edges)
+        tasks_a, _ = lower_tilegraph_to_tasks(
+            program, NS(ops=[]), tg, catalog, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4,
+        )
+        tasks_b, _ = lower_tilegraph_to_tasks(
+            program, NS(ops=[]), tg, catalog, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4,
+        )
+        self.assertEqual(tasks_a, tasks_b)
+        # Longer critical path op 1 schedules before short leaf op 0 despite higher model_op_id.
+        self.assertEqual(tasks_a[0].model_op_id, 1)
+
+        # Uneven MIX wave (5 tiles on 4 core groups) leaves group 0 at load +8 (after op 1 +2 and 2 MIX +8),
+        # while groups 1,2,3 have +4; subsequent AIC tasks must land on groups 1,2,3 before hitting 0 again!
+        mix_prog = NS(
+            _op_table={
+                0: NS(op_type="ascendc_grouped_matmul_down", fusion=None),
+                1: NS(op_type="ascendc_matmulA5", fusion=None),
+            },
+            _tiling={
+                0: NS(tilecnt=5, packed_args=b"\x01" * 8),
+                1: NS(tilecnt=3, packed_args=b"\x02" * 8),
+            },
+            _graph=NS(_nodes=[NS(input_ids=[0], output_ids=[1]), NS(input_ids=[1], output_ids=[2])]),
+        )
+        mix_cat = collect_decentralized_ops(mix_prog, {})
+        mix_tg = TileGraph(
+            nodes=[TileNode(i, 0, i, 0) for i in range(5)] + [TileNode(5 + j, 1, j, 0) for j in range(3)],
+            edges=[TileEdge(src=i, dst=5 + j, origin=EdgeOrigin.Exact) for i in range(5) for j in range(3)],
+        )
+        mix_tasks, _ = lower_tilegraph_to_tasks(
+            mix_prog, NS(ops=[]), mix_tg, mix_cat, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4,
+        )
+        aic_cgs = [t.core_group for t in mix_tasks if t.model_op_id == 1]
+        self.assertEqual(sorted(aic_cgs), [1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()
