@@ -15,9 +15,11 @@ import torch
 from triton_dist.language.extra.ascend.device_export import DeviceFunction
 from triton_dist.mega_kernel_ascend.models_blade.decentralized_graph import (
     DecentralizedSession,
+    build_collective_descriptors,
     collect_decentralized_ops,
     extract_collective_order,
     lower_tilegraph_to_tasks,
+    verify_cross_rank_collective_descriptors,
 )
 from triton_dist.mega_kernel_ascend.models_blade.decentralized_runner import (
     OpSpec,
@@ -667,6 +669,118 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
         self.assertIn('with al.scope(core_mode="vector"):\n                ascendc_device.call(\'td_mk_all_reduce_v4\'', src)
         self.assertIn('with al.scope(core_mode="vector"):\n                ascendc_device.call(\'td_mk_all_gather_v4\'', src)
         self.assertIn('with al.scope(core_mode="cube"):\n                ascendc_device.call(\'dtile_ascendc_matmulA5\'', src)
+
+    def test_shared_shmem_stage_reuse_ordering_and_descriptors(self):
+        op_table = {
+            0: NS(op_type="planned_ascendc_all_reduce", fusion=None, extra_params={"planned_collective": True}),
+            1: NS(op_type="planned_ascendc_all_gather", fusion=None, extra_params={"planned_collective": True}),
+        }
+        tiling = {
+            0: NS(tilecnt=2, packed_args=b"\x01" * 16),
+            1: NS(tilecnt=2, packed_args=b"\x02" * 16),
+        }
+        nodes_graph = [
+            NS(input_ids=[0], output_ids=[1, 2, 3]),  # stage=2, flags=3
+            NS(input_ids=[4], output_ids=[5, 6, 7]),  # stage=6, flags=7
+        ]
+        # 1) Independent planned collectives sharing ShmemRecyclable offset 0 get serialized prev.tile0 -> next.all_tiles
+        planned_mem_report = {
+            "tensors": {
+                2: {"id": 2, "pool": 3, "offset": 0, "bytes": 4096},
+                3: {"id": 3, "pool": 4, "offset": 0, "bytes": 1024},
+                6: {"id": 6, "pool": 3, "offset": 0, "bytes": 4096},
+                7: {"id": 7, "pool": 4, "offset": 1024, "bytes": 1024},
+            }
+        }
+        program = NS(_op_table=op_table, _tiling=tiling, _graph=NS(_nodes=nodes_graph))
+        catalog = collect_decentralized_ops(program, {})
+        tg = TileGraph(
+            nodes=[
+                TileNode(0, 0, 0, 0),
+                TileNode(1, 0, 1, 0),
+                TileNode(2, 1, 0, 0),
+                TileNode(3, 1, 1, 0),
+            ],
+            edges=[],
+        )
+        tasks, _ = lower_tilegraph_to_tasks(
+            program, NS(ops=[]), tg, catalog, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4, memory_report=planned_mem_report,
+        )
+        by_op_tile = {(t.model_op_id, t.tile_id): t for t in tasks}
+        op0_t0 = by_op_tile[(0, 0)].task_id
+        self.assertIn(op0_t0, by_op_tile[(1, 0)].deps)
+        self.assertIn(op0_t0, by_op_tile[(1, 1)].deps)
+        descs = build_collective_descriptors(
+            program, NS(ops=[]), tasks, catalog, world_size=2, memory_report=planned_mem_report,
+        )
+        self.assertEqual([d["model_op_id"] for d in descs], [0, 1])
+        self.assertEqual(descs[0]["stage_offset"], 0)
+        self.assertEqual(descs[1]["stage_offset"], 0)
+        self.assertEqual(descs[0]["flags_offset"], 0)
+        self.assertEqual(descs[1]["flags_offset"], 1024)
+        verify_cross_rank_collective_descriptors([descs, descs])
+
+        bad_offset = [dict(descs[0]), {**descs[1], "stage_offset": 4096}]
+        with self.assertRaisesRegex(RuntimeError, "stage_offset"):
+            verify_cross_rank_collective_descriptors([descs, bad_offset])
+        bad_flags = [dict(descs[0]), {**descs[1], "flags_offset": 2048}]
+        with self.assertRaisesRegex(RuntimeError, "flags_offset"):
+            verify_cross_rank_collective_descriptors([descs, bad_flags])
+
+        # 2) Partial-tile consumer path (op0 tile 1 -> op2 -> op1 all tiles) still enforces op0 tile 0 -> op1 all tiles
+        op_table_p = {
+            0: op_table[0],
+            1: op_table[1],
+            2: NS(op_type="ascendc_abs", fusion=None),
+        }
+        tiling_p = {**tiling, 2: NS(tilecnt=1, packed_args=b"\x03" * 8)}
+        nodes_p = [*nodes_graph, NS(input_ids=[1], output_ids=[8])]
+        prog_p = NS(_op_table=op_table_p, _tiling=tiling_p, _graph=NS(_nodes=nodes_p))
+        cat_p = collect_decentralized_ops(prog_p, {})
+        tg_p = TileGraph(
+            nodes=[
+                TileNode(0, 0, 0, 0),
+                TileNode(1, 0, 1, 0),
+                TileNode(2, 2, 0, 0),
+                TileNode(3, 1, 0, 0),
+                TileNode(4, 1, 1, 0),
+            ],
+            edges=[
+                TileEdge(src=1, dst=2, origin=EdgeOrigin.Exact),
+                TileEdge(src=2, dst=3, origin=EdgeOrigin.Exact),
+                TileEdge(src=2, dst=4, origin=EdgeOrigin.Exact),
+            ],
+        )
+        tasks_p, _ = lower_tilegraph_to_tasks(
+            prog_p, NS(ops=[]), tg_p, cat_p, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4, memory_report=planned_mem_report,
+        )
+        by_op_tile_p = {(t.model_op_id, t.tile_id): t for t in tasks_p}
+        op0_t0_p = by_op_tile_p[(0, 0)].task_id
+        self.assertIn(op0_t0_p, by_op_tile_p[(1, 0)].deps)
+        self.assertIn(op0_t0_p, by_op_tile_p[(1, 1)].deps)
+
+        # 3) Disjoint ShmemRecyclable offsets (e.g., source mode) inject NO artificial ordering edges
+        src_op_table = {
+            0: NS(op_type="ascendc_all_reduce", fusion=None, extra_params={}),
+            1: NS(op_type="ascendc_all_gather", fusion=None, extra_params={}),
+        }
+        src_mem_report = {
+            "tensors": {
+                2: {"id": 2, "pool": 3, "offset": 0, "bytes": 4096},
+                3: {"id": 3, "pool": 4, "offset": 0, "bytes": 1024},
+                6: {"id": 6, "pool": 3, "offset": 4096, "bytes": 104857600},
+            }
+        }
+        src_prog = NS(_op_table=src_op_table, _tiling=tiling, _graph=NS(_nodes=nodes_graph))
+        src_cat = collect_decentralized_ops(src_prog, {})
+        src_tasks, _ = lower_tilegraph_to_tasks(
+            src_prog, NS(ops=[]), tg, src_cat, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4, memory_report=src_mem_report,
+        )
+        for t in src_tasks:
+            self.assertEqual(t.deps, ())
 
 
 if __name__ == "__main__":

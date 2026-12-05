@@ -70,6 +70,65 @@ def _is_collective_task(task) -> bool:
     return isinstance(extra, Mapping) and bool(extra.get("planned_collective"))
 
 
+def _is_planned_collective(op_type: str, task=None) -> bool:
+    if op_type.startswith("planned_"):
+        return True
+    extra = getattr(task, "extra_params", None)
+    return isinstance(extra, Mapping) and bool(extra.get("planned_collective"))
+
+
+def _collective_stage_flag_tids(
+    program,
+    opgraph,
+    model_op_id: int,
+    op_type: str,
+) -> tuple[int | None, int | None]:
+    """Return (stage_tid, flags_tid) for a logical collective op_id."""
+    node = getattr(getattr(program, "_graph", None), "_nodes", None)
+    if isinstance(node, (list, tuple)) and 0 <= model_op_id < len(node):
+        cur = node[model_op_id]
+        inputs = tuple(int(tid) for tid in getattr(cur, "input_ids", ()))
+        outputs = tuple(int(tid) for tid in getattr(cur, "output_ids", ()))
+    elif hasattr(opgraph, "ops") and 0 <= model_op_id < len(opgraph.ops):
+        cur = opgraph.ops[model_op_id]
+        inputs = tuple(int(tid) for tid in getattr(cur, "inputs", ()))
+        outputs = tuple(int(tid) for tid in getattr(cur, "outputs", ()))
+    else:
+        return None, None
+
+    if op_type in (
+        "planned_ascendc_all_reduce",
+        "ascendc_all_reduce",
+        "planned_ascendc_all_gather",
+        "planned_all_gather",
+    ):
+        stage_tid = outputs[1] if len(outputs) >= 2 else None
+        flags_tid = outputs[2] if len(outputs) >= 3 else None
+        return stage_tid, flags_tid
+    if op_type == "planned_allreduce":
+        stage_tid = inputs[1] if len(inputs) >= 2 else None
+        flags_tid = inputs[2] if len(inputs) >= 3 else None
+        return stage_tid, flags_tid
+    if op_type == "ascendc_all_gather":
+        stage_tid = outputs[1] if len(outputs) >= 2 else None
+        return stage_tid, None
+    return (outputs[1] if len(outputs) >= 2 else None), (outputs[2] if len(outputs) >= 3 else None)
+
+
+def _lookup_tensor_mem(memory_report: Mapping | None, tid: int | None) -> tuple[int | None, int | None, int | None]:
+    if memory_report is None or tid is None:
+        return None, None, None
+    tensors = memory_report.get("tensors")
+    if not isinstance(tensors, Mapping):
+        return None, None, None
+    entry = tensors.get(tid)
+    if entry is None:
+        entry = tensors.get(str(tid))
+    if not isinstance(entry, Mapping):
+        return None, None, None
+    return int(entry["pool"]), int(entry["offset"]), int(entry["bytes"])
+
+
 def extract_collective_order(
     program,
     tasks: Sequence[TaskSpec],
@@ -93,14 +152,116 @@ def extract_collective_order(
     for task in tasks:
         if task.tile_id != 0:
             continue
-        cand = candidates_by_key.get((task.op_name, int(task.tile_count)))
-        if not cand:
-            continue
-        mop, op_type = cand.pop(0)
-        if mop not in seen:
-            seen.add(mop)
-            order.append((op_type, int(task.tile_count), int(world_size)))
+        mop = int(getattr(task, "model_op_id", -1))
+        if mop >= 0:
+            if mop not in coll_ops or mop in seen:
+                continue
+            op_type = op_types.get(mop, task.op_name)
+        else:
+            cand = candidates_by_key.get((task.op_name, int(task.tile_count)))
+            if not cand:
+                continue
+            mop, op_type = cand.pop(0)
+            if mop in seen:
+                continue
+        seen.add(mop)
+        order.append((op_type, int(task.tile_count), int(world_size)))
     return tuple(order)
+
+
+def build_collective_descriptors(
+    program,
+    opgraph,
+    tasks: Sequence[TaskSpec],
+    catalog: DecentralizedOpCatalog,
+    *,
+    world_size: int = 1,
+    memory_report: Mapping | None = None,
+) -> tuple[dict, ...]:
+    """Build rank-invariant logical collective descriptors in lowered execution order."""
+    coll_ops = getattr(catalog, "collective_model_ops", frozenset())
+    if not coll_ops:
+        return ()
+    if memory_report is None:
+        memory_report = getattr(program, "_memory_report", None)
+    op_types = getattr(catalog, "model_op_to_op_type", None) or {}
+
+    tiles_by_op: Dict[int, list[tuple[int, int, str, int]]] = defaultdict(list)
+    tile0_order: list[int] = []
+    seen_tile0: set[int] = set()
+    for task in tasks:
+        mop = int(getattr(task, "model_op_id", -1))
+        if mop < 0 or mop not in coll_ops:
+            continue
+        tiles_by_op[mop].append((int(task.tile_id), int(task.core_group), str(task.role), int(task.task_id)))
+        if int(task.tile_id) == 0 and mop not in seen_tile0:
+            seen_tile0.add(mop)
+            tile0_order.append(mop)
+
+    descriptors: list[dict] = []
+    for mop in tile0_order:
+        op_type = str(op_types.get(mop, catalog.model_op_to_spec_name.get(mop, "")))
+        spec_name = str(catalog.model_op_to_spec_name[mop])
+        task_obj = program._op_table[mop]
+        planned = _is_planned_collective(op_type, task_obj)
+        stage_tid, flags_tid = _collective_stage_flag_tids(program, opgraph, mop, op_type)
+        stage_pool, stage_offset, stage_bytes = _lookup_tensor_mem(memory_report, stage_tid)
+        flags_pool, flags_offset, flags_bytes = _lookup_tensor_mem(memory_report, flags_tid)
+        workers = tuple(
+            [tid, cg, role]
+            for tid, cg, role, _ in sorted(tiles_by_op[mop], key=lambda item: item[0])
+        )
+        descriptors.append({
+            "model_op_id": int(mop),
+            "op_type": op_type,
+            "spec_name": spec_name,
+            "tile_count": int(program._tiling[mop].tilecnt),
+            "world_size": int(world_size),
+            "planned_collective": bool(planned),
+            "workers": [list(w) for w in workers],
+            "stage_pool": stage_pool,
+            "stage_offset": stage_offset,
+            "stage_bytes": stage_bytes,
+            "flags_pool": flags_pool,
+            "flags_offset": flags_offset,
+            "flags_bytes": flags_bytes,
+        })
+    return tuple(descriptors)
+
+
+def verify_cross_rank_collective_descriptors(peer_descriptors: Sequence[Sequence[Mapping]]) -> None:
+    """Verify relative collective identity, order, tiles, workers, and SHMEM offsets across ranks."""
+    if not peer_descriptors:
+        return
+    ref = list(peer_descriptors[0])
+    keys = (
+        "model_op_id",
+        "op_type",
+        "spec_name",
+        "tile_count",
+        "world_size",
+        "planned_collective",
+        "workers",
+        "stage_pool",
+        "stage_offset",
+        "stage_bytes",
+        "flags_pool",
+        "flags_offset",
+        "flags_bytes",
+    )
+    for rank, cand in enumerate(peer_descriptors[1:], start=1):
+        cand_list = list(cand)
+        if len(cand_list) != len(ref):
+            raise RuntimeError(
+                f"TP collective count mismatch across ranks: rank0={len(ref)} vs rank{rank}={len(cand_list)}"
+            )
+        for idx, (lhs, rhs) in enumerate(zip(ref, cand_list)):
+            for field in keys:
+                if lhs.get(field) != rhs.get(field):
+                    raise RuntimeError(
+                        f"TP collective[{idx}] field {field!r} differs across ranks: "
+                        f"rank0={lhs.get(field)!r} vs rank{rank}={rhs.get(field)!r}"
+                    )
 
 
 def collect_decentralized_ops(
@@ -210,6 +371,7 @@ def lower_tilegraph_to_tasks(
     resolve_ptr: Callable[[int], int],
     *,
     num_core_groups: int,
+    memory_report: Mapping | None = None,
 ) -> tuple[tuple[TaskSpec, ...], Dict[int, list[tuple[int, int]]]]:
     """Convert Blade OpGraph + TileGraph into acyclic static-queue TaskSpecs.
 
@@ -326,17 +488,40 @@ def lower_tilegraph_to_tasks(
         resolved_preds_memo[node_idx] = frozen
         return frozen
 
-    real_preds: Dict[int, frozenset[int]] = {}
+    real_preds_mut: Dict[int, set[int]] = {}
     real_succs: Dict[int, list[int]] = defaultdict(list)
     indeg: Dict[int, int] = {}
     for idx in real_node_indices:
         preds = resolve_real_preds(idx)
         if idx in preds:
             raise ValueError(f"Cycle detected through virtual/empty hub onto TileNode {idx}")
-        real_preds[idx] = preds
+        real_preds_mut[idx] = set(preds)
         indeg[idx] = len(preds)
         for p in preds:
             real_succs[p].append(idx)
+
+    if memory_report is None:
+        memory_report = getattr(program, "_memory_report", None)
+    collective_ops = set(getattr(catalog, "collective_model_ops", ()))
+    if not collective_ops and getattr(program, "_op_table", None):
+        collective_ops = {
+            int(mop) for mop, t in program._op_table.items() if _is_collective_task(t)
+        }
+    _inject_shared_shmem_stage_edges(
+        program=program,
+        opgraph=opgraph,
+        nodes=nodes,
+        real_node_indices=real_node_indices,
+        real_preds_mut=real_preds_mut,
+        real_succs=real_succs,
+        indeg=indeg,
+        catalog=catalog,
+        collective_ops=collective_ops,
+        memory_report=memory_report,
+    )
+    real_preds: Dict[int, frozenset[int]] = {
+        idx: frozenset(preds) for idx, preds in real_preds_mut.items()
+    }
 
     # Deterministic topological sort guarantees every edge goes from lower to higher task_id.
     heap: list[tuple[int, int, int]] = []
@@ -374,11 +559,6 @@ def lower_tilegraph_to_tasks(
     # construction. Multi-tile collectives require distinct concurrent AIV workers
     # so internal inter-tile SHMEM barriers never serialize on one worker FIFO.
     avail_aiv = num_core_groups if catalog.launch_mode == "pure_aiv" else 2 * num_core_groups
-    collective_ops = set(getattr(catalog, "collective_model_ops", ()))
-    if not collective_ops and getattr(program, "_op_table", None):
-        collective_ops = {
-            int(mop) for mop, t in program._op_table.items() if _is_collective_task(t)
-        }
     collective_tiles_seen: Dict[int, list[int]] = defaultdict(list)
     for node_idx in ordered_nodes:
         node = nodes[node_idx]
@@ -481,6 +661,7 @@ def lower_tilegraph_to_tasks(
                 tile_id=int(node.tile_id),
                 tile_count=node_tile_counts[node_idx],
                 deps=deps,
+                model_op_id=model_op_id,
             )
         )
         for io_slot, graph_tid in enumerate(op_io_tids[model_op_id]):
@@ -490,6 +671,163 @@ def lower_tilegraph_to_tasks(
         _verify_collective_co_schedulable(tasks, ordered_nodes, nodes, collective_ops)
 
     return tuple(tasks), dict(tid_to_ios_positions)
+
+
+def _inject_shared_shmem_stage_edges(
+    *,
+    program,
+    opgraph,
+    nodes: Sequence[object],
+    real_node_indices: Sequence[int],
+    real_preds_mut: Dict[int, set[int]],
+    real_succs: Dict[int, list[int]],
+    indeg: Dict[int, int],
+    catalog: DecentralizedOpCatalog,
+    collective_ops: set[int],
+    memory_report: Mapping | None,
+) -> None:
+    """Serialize overlapping planned ShmemRecyclable stages via prev_op tile 0 -> next_op."""
+    if len(collective_ops) < 2 or memory_report is None:
+        return
+    tensors_map = memory_report.get("tensors")
+    if not isinstance(tensors_map, Mapping):
+        return
+
+    op_types = getattr(catalog, "model_op_to_op_type", None) or {}
+    op_table = getattr(program, "_op_table", {})
+    planned_stages: Dict[int, tuple[int, int]] = {}
+    for mop in sorted(collective_ops):
+        op_type = str(op_types.get(mop, ""))
+        task_obj = op_table.get(mop)
+        if not _is_planned_collective(op_type, task_obj):
+            continue
+        stage_tid, flags_tid = _collective_stage_flag_tids(program, opgraph, mop, op_type)
+        stage_pool, stage_offset, stage_bytes = _lookup_tensor_mem(memory_report, stage_tid)
+        flags_pool, flags_offset, flags_bytes = _lookup_tensor_mem(memory_report, flags_tid)
+        if stage_pool is None or stage_offset is None or stage_bytes is None:
+            raise ValueError(
+                f"planned collective op_id={mop} ({op_type}) missing ShmemRecyclable stage "
+                "entry in memory_report"
+            )
+        if flags_pool is None or flags_offset is None or flags_bytes is None:
+            raise ValueError(
+                f"planned collective op_id={mop} ({op_type}) missing ShmemPersistent flags "
+                "entry in memory_report"
+            )
+        if stage_pool == 3 and stage_bytes > 0:
+            planned_stages[mop] = (stage_offset, stage_offset + stage_bytes)
+
+    if len(planned_stages) < 2:
+        return
+
+    coll_nodes: Dict[int, list[int]] = defaultdict(list)
+    coll_tile0: Dict[int, int] = {}
+    for idx in real_node_indices:
+        mop = int(nodes[idx].op_id)
+        if mop in collective_ops:
+            coll_nodes[mop].append(idx)
+            if int(nodes[idx].tile_id) == 0:
+                coll_tile0[mop] = idx
+
+    sorted_planned = sorted(planned_stages)
+    planned_bit = {mop: bit for bit, mop in enumerate(sorted_planned)}
+
+    # Propagate reachability bitmasks between planned collectives in current TileGraph order.
+    tmp_indeg = dict(indeg)
+    q = [idx for idx in real_node_indices if tmp_indeg[idx] == 0]
+    qi = 0
+    node_anc: Dict[int, int] = defaultdict(int)
+    coll_anc: Dict[int, int] = defaultdict(int)
+    while qi < len(q):
+        cur = q[qi]
+        qi += 1
+        mask = node_anc[cur]
+        cur_mop = int(nodes[cur].op_id)
+        if cur_mop in planned_bit:
+            coll_anc[cur_mop] |= mask
+            mask |= 1 << planned_bit[cur_mop]
+        for nxt in real_succs[cur]:
+            node_anc[nxt] |= mask
+            tmp_indeg[nxt] -= 1
+            if tmp_indeg[nxt] == 0:
+                q.append(nxt)
+    if qi != len(real_node_indices):
+        raise ValueError("Cycle detected in Blade TileGraph before SHMEM stage ordering")
+
+    for u in sorted_planned:
+        for v in sorted_planned:
+            if u < v:
+                uv = bool((coll_anc[v] >> planned_bit[u]) & 1)
+                vu = bool((coll_anc[u] >> planned_bit[v]) & 1)
+                if uv and vu:
+                    raise ValueError(
+                        f"Existing TileGraph contains mutual reachability between collectives {u} and {v}"
+                    )
+
+    # Order overlapping-stage planned collectives topologically, tie-breaking by logical op_id.
+    overlap_succs: Dict[int, list[int]] = defaultdict(list)
+    overlap_indeg: Dict[int, int] = {mop: 0 for mop in sorted_planned}
+    for i, u in enumerate(sorted_planned):
+        u_start, u_end = planned_stages[u]
+        for v in sorted_planned[i + 1:]:
+            v_start, v_end = planned_stages[v]
+            if max(u_start, v_start) >= min(u_end, v_end):
+                continue
+            if (coll_anc[v] >> planned_bit[u]) & 1:
+                overlap_succs[u].append(v)
+                overlap_indeg[v] += 1
+            elif (coll_anc[u] >> planned_bit[v]) & 1:
+                overlap_succs[v].append(u)
+                overlap_indeg[u] += 1
+
+    order_heap = [mop for mop in sorted_planned if overlap_indeg[mop] == 0]
+    heapq.heapify(order_heap)
+    stage_order: list[int] = []
+    while order_heap:
+        cur_mop = heapq.heappop(order_heap)
+        stage_order.append(cur_mop)
+        for nxt_mop in overlap_succs[cur_mop]:
+            overlap_indeg[nxt_mop] -= 1
+            if overlap_indeg[nxt_mop] == 0:
+                heapq.heappush(order_heap, nxt_mop)
+    if len(stage_order) != len(sorted_planned):
+        raise ValueError("Cycle detected while ordering overlapping ShmemRecyclable stages")
+
+    # For each planned collective, chain prev_op tile 0 (global read-done join in tdCommEnd)
+    # -> all tiles of next_op across every uncovered overlapping byte range.
+    for j in range(1, len(stage_order)):
+        nxt_mop = stage_order[j]
+        nxt_start, nxt_end = planned_stages[nxt_mop]
+        uncovered = [(nxt_start, nxt_end)]
+        for i in range(j - 1, -1, -1):
+            if not uncovered:
+                break
+            prev_mop = stage_order[i]
+            p_start, p_end = planned_stages[prev_mop]
+            new_uncovered: list[tuple[int, int]] = []
+            overlapped = False
+            for s, e in uncovered:
+                if max(s, p_start) >= min(e, p_end):
+                    new_uncovered.append((s, e))
+                else:
+                    overlapped = True
+                    if s < p_start:
+                        new_uncovered.append((s, p_start))
+                    if p_end < e:
+                        new_uncovered.append((p_end, e))
+            uncovered = new_uncovered
+            if not overlapped:
+                continue
+            tile0 = coll_tile0.get(prev_mop)
+            if tile0 is None:
+                raise ValueError(
+                    f"planned collective op_id={prev_mop} is missing tile_id=0 for shared stage sync"
+                )
+            for dst_node in coll_nodes[nxt_mop]:
+                if tile0 not in real_preds_mut[dst_node]:
+                    real_preds_mut[dst_node].add(tile0)
+                    real_succs[tile0].append(dst_node)
+                    indeg[dst_node] += 1
 
 
 def _verify_collective_co_schedulable(
@@ -592,6 +930,7 @@ class DecentralizedSession:
         tensor_names: Mapping[str, int] | None = None,
         external_addrs: Mapping[int, int] | None = None,
         collective_order: Sequence[tuple[str, int, int]] = (),
+        collective_descriptors: Sequence[Mapping[str, object]] = (),
     ) -> None:
         self.compiled = compiled
         self.schedule = schedule
@@ -607,6 +946,7 @@ class DecentralizedSession:
         self._collective_order = tuple(
             (str(op), int(tiles), int(ws)) for op, tiles, ws in collective_order
         )
+        self._collective_descriptors = tuple(dict(desc) for desc in collective_descriptors)
         self._expected_gen = 0
         self._launch_count = 0
         self._last_stream_address = int(torch.npu.current_stream(self.device_id).npu_stream)
@@ -841,6 +1181,7 @@ class DecentralizedSession:
             "launch_count": self._launch_count,
             "expected_gen": self._expected_gen,
             "collective_order": self._collective_order,
+            "collective_descriptors": self._collective_descriptors,
         }
 
     def close(self) -> None:

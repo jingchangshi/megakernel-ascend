@@ -94,6 +94,7 @@ class TaskSpec:
     delay_iters: int = 0
     role_delays: tuple[int, int, int] = (0, 0, 0)
     trace_slot: int = -1
+    model_op_id: int = -1
 
 
 @dataclass(frozen=True)

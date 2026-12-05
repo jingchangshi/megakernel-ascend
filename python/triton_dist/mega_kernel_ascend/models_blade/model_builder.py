@@ -6586,7 +6586,12 @@ class ModelBuilder:
     def _prepare_decentralized_runtime(self, program, block_dim, device_id):
         """Build static per-worker queues and attach DecentralizedSession without AICPU."""
         from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
-        from .decentralized_graph import DecentralizedSession, extract_collective_order, lower_tilegraph_to_tasks
+        from .decentralized_graph import (
+            DecentralizedSession,
+            build_collective_descriptors,
+            extract_collective_order,
+            lower_tilegraph_to_tasks,
+        )
         from .decentralized_runner import build_static_schedule, validate_static_schedule_invariants
 
         catalog = self._decentralized_catalog
@@ -6653,6 +6658,7 @@ class ModelBuilder:
             tasks, tid_to_ios = lower_tilegraph_to_tasks(
                 program, opgraph, tilegraph, catalog, resolve_ptr,
                 num_core_groups=num_core_groups,
+                memory_report=self._memory_report if self._memory_policy == "planned" else None,
             )
             schedule = build_static_schedule(
                 tasks, catalog.ops,
@@ -6667,6 +6673,11 @@ class ModelBuilder:
             coll_order = extract_collective_order(
                 program, tasks, catalog, world_size=self._world_size,
             )
+            coll_descriptors = build_collective_descriptors(
+                program, opgraph, tasks, catalog,
+                world_size=self._world_size,
+                memory_report=self._memory_report if self._memory_policy == "planned" else None,
+            )
             self._runtime_session = DecentralizedSession(
                 compiled=compiled_kernel,
                 schedule=schedule,
@@ -6676,6 +6687,7 @@ class ModelBuilder:
                 owners=owners,
                 tensor_names=tensor_names,
                 collective_order=coll_order,
+                collective_descriptors=coll_descriptors,
             )
             self._runtime_signature = runtime_signature
             self._runtime_tensor_ids = self._build_runtime_tensor_ids()
