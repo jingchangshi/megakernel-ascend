@@ -16,6 +16,7 @@ from triton_dist.language.extra.ascend.device_export import DeviceFunction
 from triton_dist.mega_kernel_ascend.models_blade.decentralized_graph import (
     DecentralizedSession,
     collect_decentralized_ops,
+    extract_collective_order,
     lower_tilegraph_to_tasks,
 )
 from triton_dist.mega_kernel_ascend.models_blade.decentralized_runner import (
@@ -522,6 +523,128 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
                 self.assertIsNotNone(ref3())
             finally:
                 _FakeEvent.fail_sync = False
+
+    def test_planned_ascendc_collectives_and_coscheduling_invariants(self):
+        # 1) planned_ascendc_all_reduce & planned_ascendc_all_gather lower cleanly onto distinct AIV workers
+        op_table = {
+            0: NS(op_type="planned_ascendc_all_reduce", fusion=None, extra_params={"planned_collective": True}),
+            1: NS(op_type="ascendc_abs", fusion=None),
+            2: NS(op_type="planned_ascendc_all_gather", fusion=None, extra_params={"planned_collective": True}),
+        }
+        tiling = {
+            0: NS(tilecnt=2, packed_args=b"\x01" * 16),
+            1: NS(tilecnt=2, packed_args=b"\x02" * 8),
+            2: NS(tilecnt=2, packed_args=b"\x03" * 16),
+        }
+        nodes_graph = [
+            NS(input_ids=[0], output_ids=[1, 2, 3]),
+            NS(input_ids=[1], output_ids=[4]),
+            NS(input_ids=[4, 5], output_ids=[6, 7, 8]),
+        ]
+        program = NS(_op_table=op_table, _tiling=tiling, _graph=NS(_nodes=nodes_graph))
+        catalog = collect_decentralized_ops(program, {})
+        self.assertEqual(catalog.launch_mode, "pure_aiv")
+        self.assertEqual(catalog.collective_model_ops, frozenset({0, 2}))
+        spec_names = {s.name for s in catalog.ops}
+        self.assertTrue(any("td_mk_all_reduce_v4" in n for n in spec_names))
+        self.assertTrue(any("td_mk_all_gather_v4" in n for n in spec_names))
+
+        tile_nodes = [
+            TileNode(0, 0, 0, 0),
+            TileNode(1, 0, 1, 0),
+            TileNode(2, 1, 0, 0),
+            TileNode(3, 1, 1, 0),
+            TileNode(4, 2, 0, 0),
+            TileNode(5, 2, 1, 0),
+        ]
+        tile_edges = [
+            TileEdge(src=0, dst=2, origin=EdgeOrigin.Exact),
+            TileEdge(src=1, dst=3, origin=EdgeOrigin.Exact),
+            TileEdge(src=2, dst=4, origin=EdgeOrigin.Exact),
+            TileEdge(src=3, dst=5, origin=EdgeOrigin.Exact),
+        ]
+        tg = TileGraph(nodes=tile_nodes, edges=tile_edges)
+        opgraph = NS(ops=[])
+        tasks, tid_pos = lower_tilegraph_to_tasks(
+            program, opgraph, tg, catalog, lambda tid: 0x10000 + tid * 64, num_core_groups=4
+        )
+        # Check distinct workers for every collective
+        ar_workers = {(t.core_group, t.role) for t in tasks if "all_reduce" in t.op_name}
+        ag_workers = {(t.core_group, t.role) for t in tasks if "all_gather" in t.op_name}
+        self.assertEqual(len(ar_workers), 2)
+        self.assertEqual(len(ag_workers), 2)
+        coll_order = extract_collective_order(program, tasks, catalog, world_size=2)
+        self.assertEqual(
+            coll_order,
+            (("planned_ascendc_all_reduce", 2, 2), ("planned_ascendc_all_gather", 2, 2)),
+        )
+
+        # 2) Reject tilecnt > avail_aiv in pure_aiv mode
+        with self.assertRaisesRegex(ValueError, "concurrent AIV workers"):
+            lower_tilegraph_to_tasks(
+                program, opgraph, tg, catalog, lambda tid: 0x10000 + tid * 64, num_core_groups=1
+            )
+
+        # 3) Reject partial collective tiles
+        bad_tg = TileGraph(nodes=[TileNode(0, 0, 0, 0)], edges=[])
+        with self.assertRaisesRegex(ValueError, "must preserve all"):
+            lower_tilegraph_to_tasks(
+                program, opgraph, bad_tg, catalog, lambda tid: 0x10000 + tid * 64, num_core_groups=2
+            )
+
+        # 4) Reject intra-collective dependency between tiles
+        dep_cycle_tg = TileGraph(
+            nodes=[
+                TileNode(0, 0, 0, 0),
+                TileNode(1, 0, 1, 0),
+            ],
+            edges=[TileEdge(src=0, dst=1, origin=EdgeOrigin.Exact)],
+        )
+        with self.assertRaisesRegex(ValueError, "intra-collective tile dependency"):
+            lower_tilegraph_to_tasks(
+                program, opgraph, dep_cycle_tg, catalog, lambda tid: 0x10000 + tid * 64, num_core_groups=2
+            )
+
+        # 5) Reject worker FIFO co-scheduling deadlock around a collective
+        from triton_dist.mega_kernel_ascend.models_blade.decentralized_graph import _verify_collective_co_schedulable
+        synth_nodes = [
+            TileNode(0, 0, 0, 0),
+            TileNode(1, 1, 0, 0),
+            TileNode(2, 0, 1, 0),
+        ]
+        synth_tasks = (
+            TaskSpec(task_id=0, op_name="op_0", core_group=0, role="pure_aiv", ios_ptrs=(0x1000,), args_bytes=b"", tile_id=0, tile_count=2, deps=()),
+            TaskSpec(task_id=1, op_name="op_1", core_group=0, role="pure_aiv", ios_ptrs=(0x1000,), args_bytes=b"", tile_id=0, tile_count=1, deps=()),
+            TaskSpec(task_id=2, op_name="op_0", core_group=1, role="pure_aiv", ios_ptrs=(0x1000,), args_bytes=b"", tile_id=1, tile_count=2, deps=(1,)),
+        )
+        with self.assertRaisesRegex(ValueError, "deadlock"):
+            _verify_collective_co_schedulable(synth_tasks, [0, 1, 2], synth_nodes, {0})
+
+        # 6) DecentralizedSession.runtime_report includes collective_order
+        with patch.object(torch, "npu", NS(current_stream=lambda dev=0: NS(npu_stream=100)), create=True):
+            sess = DecentralizedSession(
+                compiled=NS(launch=lambda *a, **k: None),
+                schedule=NS(
+                    task_table=NS(data_ptr=lambda: 0x1000),
+                    num_core_groups=2,
+                    num_workers=6,
+                    task_slots=(0,),
+                    num_completion_slots=4,
+                    ios_blob=torch.zeros(4, dtype=torch.int64),
+                    task_ios_offsets={0: 0},
+                    completion_buf=torch.zeros(4, dtype=torch.int32),
+                ),
+                device_id=0,
+                prepared_memory=None,
+                tid_to_ios_positions={0: ((0, 0),)},
+                owners=(),
+                collective_order=coll_order,
+            )
+            rep = sess.runtime_report()
+            self.assertEqual(
+                rep["collective_order"],
+                (("planned_ascendc_all_reduce", 2, 2), ("planned_ascendc_all_gather", 2, 2)),
+            )
 
 
 if __name__ == "__main__":

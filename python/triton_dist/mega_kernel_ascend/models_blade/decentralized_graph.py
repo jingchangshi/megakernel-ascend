@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
 import heapq
 import re
@@ -45,6 +46,61 @@ class DecentralizedOpCatalog:
     model_op_to_spec_name: Dict[int, str]
     model_op_to_core_mode: Dict[int, CoreMode]
     launch_mode: LaunchMode
+    model_op_to_op_type: Dict[int, str] | None = None
+    collective_model_ops: frozenset[int] = frozenset()
+
+
+_COLLECTIVE_OP_TYPES = frozenset({
+    "ascendc_all_reduce",
+    "ascendc_all_gather",
+    "planned_ascendc_all_reduce",
+    "planned_ascendc_all_gather",
+    "planned_allreduce",
+    "planned_all_gather",
+    "allreduce",
+    "all_gather",
+})
+
+
+def _is_collective_task(task) -> bool:
+    op_type = str(getattr(task, "op_type", ""))
+    if op_type in _COLLECTIVE_OP_TYPES:
+        return True
+    extra = getattr(task, "extra_params", None)
+    return isinstance(extra, Mapping) and bool(extra.get("planned_collective"))
+
+
+def extract_collective_order(
+    program,
+    tasks: Sequence[TaskSpec],
+    catalog: DecentralizedOpCatalog,
+    world_size: int = 1,
+) -> tuple[tuple[str, int, int], ...]:
+    """Return ordered (op_type, tile_count, world_size) descriptors in task_id order."""
+    coll_ops = getattr(catalog, "collective_model_ops", frozenset())
+    if not coll_ops:
+        return ()
+    op_types = getattr(catalog, "model_op_to_op_type", None) or {}
+    candidates_by_key: Dict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
+    for mop in sorted(coll_ops):
+        spec_name = catalog.model_op_to_spec_name.get(mop)
+        if spec_name is None:
+            continue
+        tcnt = int(program._tiling[mop].tilecnt)
+        candidates_by_key[(spec_name, tcnt)].append((mop, op_types.get(mop, spec_name)))
+    seen: set[int] = set()
+    order: list[tuple[str, int, int]] = []
+    for task in tasks:
+        if task.tile_id != 0:
+            continue
+        cand = candidates_by_key.get((task.op_name, int(task.tile_count)))
+        if not cand:
+            continue
+        mop, op_type = cand.pop(0)
+        if mop not in seen:
+            seen.add(mop)
+            order.append((op_type, int(task.tile_count), int(world_size)))
+    return tuple(order)
 
 
 def collect_decentralized_ops(
@@ -60,6 +116,8 @@ def collect_decentralized_ops(
     ops: list[OpSpec] = []
     model_op_to_spec_name: Dict[int, str] = {}
     model_op_to_core_mode: Dict[int, CoreMode] = {}
+    model_op_to_op_type: Dict[int, str] = {}
+    collective_model_ops: set[int] = set()
 
     for model_op_id, task in sorted(program._op_table.items()):
         if getattr(task, "fusion", None) is not None:
@@ -67,6 +125,8 @@ def collect_decentralized_ops(
                 f"Static fusion group at op_id={model_op_id} is not supported by the "
                 "decentralized graph backend yet"
             )
+        if _is_collective_task(task):
+            collective_model_ops.add(int(model_op_id))
         if model_op_id in exported:
             call = exported[model_op_id]
             fn = call.function
@@ -83,7 +143,7 @@ def collect_decentralized_ops(
                 )
                 spec_by_key[key] = spec
                 ops.append(spec)
-        elif str(task.op_type).startswith("ascendc_"):
+        elif str(task.op_type).startswith(("ascendc_", "planned_ascendc_")):
             mapping = registry.get_op_mapping(task.op_type)
             symbol = mapping.native_fusion_symbol
             if not symbol:
@@ -117,6 +177,7 @@ def collect_decentralized_ops(
 
         model_op_to_spec_name[int(model_op_id)] = spec.name
         model_op_to_core_mode[int(model_op_id)] = spec.core_mode
+        model_op_to_op_type[int(model_op_id)] = str(task.op_type)
 
     launch_mode: LaunchMode = (
         "mix"
@@ -128,6 +189,8 @@ def collect_decentralized_ops(
         model_op_to_spec_name=model_op_to_spec_name,
         model_op_to_core_mode=model_op_to_core_mode,
         launch_mode=launch_mode,
+        model_op_to_op_type=model_op_to_op_type,
+        collective_model_ops=frozenset(collective_model_ops),
     )
 
 
@@ -308,11 +371,46 @@ def lower_tilegraph_to_tasks(
 
     # Assigning workers in topological order makes intra-worker FIFO order monotonic
     # in task_id, which prevents cycles and cross-role MIX rendezvous deadlocks by
-    # construction.
+    # construction. Multi-tile collectives require distinct concurrent AIV workers
+    # so internal inter-tile SHMEM barriers never serialize on one worker FIFO.
+    avail_aiv = num_core_groups if catalog.launch_mode == "pure_aiv" else 2 * num_core_groups
+    collective_ops = set(getattr(catalog, "collective_model_ops", ()))
+    if not collective_ops and getattr(program, "_op_table", None):
+        collective_ops = {
+            int(mop) for mop, t in program._op_table.items() if _is_collective_task(t)
+        }
+    collective_tiles_seen: Dict[int, list[int]] = defaultdict(list)
+    for node_idx in ordered_nodes:
+        node = nodes[node_idx]
+        mop = int(node.op_id)
+        if mop in collective_ops:
+            c_mode = catalog.model_op_to_core_mode[mop]
+            if c_mode != "aiv":
+                raise ValueError(
+                    f"collective op_id={mop} must execute on AIV/vector cores, got {c_mode!r}"
+                )
+            tcnt = node_tile_counts[node_idx]
+            if tcnt > avail_aiv:
+                raise ValueError(
+                    f"collective op_id={mop} requires {tcnt} concurrent AIV workers, "
+                    f"exceeding avail_aiv={avail_aiv} (launch_mode={catalog.launch_mode!r}, "
+                    f"num_core_groups={num_core_groups})"
+                )
+            collective_tiles_seen[mop].append(int(node.tile_id))
+    for mop, tids in collective_tiles_seen.items():
+        expected_cnt = node_tile_counts[
+            next(idx for idx in ordered_nodes if int(nodes[idx].op_id) == mop)
+        ]
+        if len(tids) != expected_cnt or sorted(tids) != list(range(expected_cnt)):
+            raise ValueError(
+                f"collective op_id={mop} must preserve all {expected_cnt} tiles 0..{expected_cnt - 1}, got {sorted(tids)}"
+            )
+
     next_aic = 0
     next_aiv = 0
     next_mix = 0
     aiv_slots = 2 * num_core_groups
+    collective_used_workers: Dict[int, set[int]] = defaultdict(set)
 
     tasks: list[TaskSpec] = []
     tid_to_ios_positions: Dict[int, list[tuple[int, int]]] = defaultdict(list)
@@ -326,16 +424,44 @@ def lower_tilegraph_to_tasks(
                 raise ValueError(
                     f"pure_aiv graph encountered non-aiv op_id={model_op_id} ({core_mode})"
                 )
-            core_group = next_aiv % num_core_groups
-            next_aiv += 1
+            if model_op_id in collective_ops:
+                used = collective_used_workers[model_op_id]
+                for step in range(num_core_groups):
+                    cand = (next_aiv + step) % num_core_groups
+                    if cand not in used:
+                        core_group = cand
+                        used.add(cand)
+                        next_aiv = (cand + 1) % num_core_groups
+                        break
+                else:
+                    raise ValueError(
+                        f"collective op_id={model_op_id} exhausted distinct pure_aiv workers"
+                    )
+            else:
+                core_group = next_aiv % num_core_groups
+                next_aiv = (next_aiv + 1) % num_core_groups
             role: CoreRole = "pure_aiv"
         elif core_mode == "aic":
             core_group = next_aic % num_core_groups
             next_aic += 1
             role = "aic"
         elif core_mode == "aiv":
-            aiv_idx = next_aiv % aiv_slots
-            next_aiv += 1
+            if model_op_id in collective_ops:
+                used = collective_used_workers[model_op_id]
+                for step in range(aiv_slots):
+                    cand = (next_aiv + step) % aiv_slots
+                    if cand not in used:
+                        aiv_idx = cand
+                        used.add(cand)
+                        next_aiv = (cand + 1) % aiv_slots
+                        break
+                else:
+                    raise ValueError(
+                        f"collective op_id={model_op_id} exhausted distinct MIX AIV workers"
+                    )
+            else:
+                aiv_idx = next_aiv % aiv_slots
+                next_aiv = (next_aiv + 1) % aiv_slots
             core_group = aiv_idx // 2
             role = "aiv0" if (aiv_idx & 1) == 0 else "aiv1"
         else:
@@ -360,7 +486,93 @@ def lower_tilegraph_to_tasks(
         for io_slot, graph_tid in enumerate(op_io_tids[model_op_id]):
             tid_to_ios_positions[graph_tid].append((task_id, io_slot))
 
+    if collective_ops:
+        _verify_collective_co_schedulable(tasks, ordered_nodes, nodes, collective_ops)
+
     return tuple(tasks), dict(tid_to_ios_positions)
+
+
+def _verify_collective_co_schedulable(
+    tasks: Sequence[TaskSpec],
+    ordered_nodes: Sequence[int],
+    nodes: Sequence[object],
+    collective_ops: set[int],
+) -> None:
+    """Contract multi-tile collectives into supernodes and verify DAG + FIFO acyclicity."""
+    num_tasks = len(tasks)
+    task_group: list[int] = [0] * num_tasks
+    coll_group_id: Dict[int, int] = {}
+    next_group = 0
+    for task_id, node_idx in enumerate(ordered_nodes):
+        mop = int(nodes[node_idx].op_id)
+        if mop in collective_ops:
+            gid = coll_group_id.get(mop)
+            if gid is None:
+                gid = next_group
+                coll_group_id[mop] = gid
+                next_group += 1
+            task_group[task_id] = gid
+        else:
+            task_group[task_id] = next_group
+            next_group += 1
+
+    for task in tasks:
+        sg = task_group[task.task_id]
+        mop = int(nodes[ordered_nodes[task.task_id]].op_id)
+        if mop not in collective_ops:
+            continue
+        for dep_tid in task.deps:
+            if task_group[dep_tid] == sg:
+                raise ValueError(
+                    f"Collective op_id={mop} has intra-collective tile dependency "
+                    f"(task {dep_tid} -> {task.task_id})"
+                )
+
+    succs: list[set[int]] = [set() for _ in range(next_group)]
+    indeg: list[int] = [0] * next_group
+
+    def add_edge(u: int, v: int) -> None:
+        if u == v or v in succs[u]:
+            return
+        succs[u].add(v)
+        indeg[v] += 1
+
+    for task in tasks:
+        vg = task_group[task.task_id]
+        for dep_tid in task.deps:
+            add_edge(task_group[dep_tid], vg)
+
+    last_on_queue: Dict[tuple[str, int], int] = {}
+    for task in tasks:
+        if task.role == "mix":
+            qkeys = (("aic", task.core_group), ("aiv0", task.core_group), ("aiv1", task.core_group))
+        elif task.role == "pure_aiv":
+            qkeys = (("pure_aiv", task.core_group),)
+        else:
+            qkeys = ((task.role, task.core_group),)
+        cur_g = task_group[task.task_id]
+        for qk in qkeys:
+            prev_tid = last_on_queue.get(qk)
+            if prev_tid is not None:
+                prev_g = task_group[prev_tid]
+                if prev_g == cur_g:
+                    raise ValueError(
+                        f"Collective placed two tiles onto the same worker queue {qk}"
+                    )
+                add_edge(prev_g, cur_g)
+            last_on_queue[qk] = task.task_id
+
+    q = [g for g in range(next_group) if indeg[g] == 0]
+    qi = 0
+    while qi < len(q):
+        cur = q[qi]
+        qi += 1
+        for nxt in succs[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+    if qi != next_group:
+        raise ValueError("Collective co-scheduling deadlock detected in static worker queues")
 
 
 class DecentralizedSession:
@@ -379,6 +591,7 @@ class DecentralizedSession:
         owners: tuple,
         tensor_names: Mapping[str, int] | None = None,
         external_addrs: Mapping[int, int] | None = None,
+        collective_order: Sequence[tuple[str, int, int]] = (),
     ) -> None:
         self.compiled = compiled
         self.schedule = schedule
@@ -391,6 +604,9 @@ class DecentralizedSession:
         self._tensor_names = dict(tensor_names or {})
         self._ios_words_cpu = schedule.ios_blob.detach().cpu().contiguous()
         self._ext_addrs_snapshot = dict(external_addrs or {})
+        self._collective_order = tuple(
+            (str(op), int(tiles), int(ws)) for op, tiles, ws in collective_order
+        )
         self._expected_gen = 0
         self._launch_count = 0
         self._last_stream_address = int(torch.npu.current_stream(self.device_id).npu_stream)
@@ -427,6 +643,10 @@ class DecentralizedSession:
             self.quarantined = True
             raise
 
+    def _device_ctx(self):
+        dev_fn = getattr(torch.npu, "device", None)
+        return dev_fn(self.device_id) if callable(dev_fn) else nullcontext()
+
     def run(self, stream_address: int, *, profile_metadata: dict | None = None) -> None:
         self._ensure_usable()
         stream_addr = int(stream_address)
@@ -435,11 +655,12 @@ class DecentralizedSession:
         if self._expected_gen >= self._MAX_GEN:
             self._wait_launch_and_consumers()
             try:
-                if is_current:
-                    self.schedule.completion_buf.zero_()
-                else:
-                    with torch.npu.stream(target_stream):
+                with self._device_ctx():
+                    if is_current:
                         self.schedule.completion_buf.zero_()
+                    else:
+                        with torch.npu.stream(target_stream):
+                            self.schedule.completion_buf.zero_()
             except Exception:
                 self.quarantined = True
                 raise
@@ -453,14 +674,15 @@ class DecentralizedSession:
             self._expected_gen += 1
 
         try:
-            if is_current:
-                self.compiled.launch(self.schedule, expected_gen=self._expected_gen)
-            else:
-                with torch.npu.stream(target_stream):
+            with self._device_ctx():
+                if is_current:
                     self.compiled.launch(self.schedule, expected_gen=self._expected_gen)
-            launch_ev = torch.npu.Event()
-            launch_ev.record(target_stream)
-            self._launch_event = launch_ev
+                else:
+                    with torch.npu.stream(target_stream):
+                        self.compiled.launch(self.schedule, expected_gen=self._expected_gen)
+                launch_ev = torch.npu.Event()
+                launch_ev.record(target_stream)
+                self._launch_event = launch_ev
         except Exception:
             self.quarantined = True
             raise
@@ -618,6 +840,7 @@ class DecentralizedSession:
             "num_completion_slots": self.schedule.num_completion_slots,
             "launch_count": self._launch_count,
             "expected_gen": self._expected_gen,
+            "collective_order": self._collective_order,
         }
 
     def close(self) -> None:
