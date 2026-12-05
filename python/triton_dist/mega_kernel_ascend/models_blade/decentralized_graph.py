@@ -85,10 +85,15 @@ def _collective_stage_flag_tids(
 ) -> tuple[int | None, int | None]:
     """Return (stage_tid, flags_tid) for a logical collective op_id."""
     node = getattr(getattr(program, "_graph", None), "_nodes", None)
-    if isinstance(node, (list, tuple)) and 0 <= model_op_id < len(node):
+    if (
+        isinstance(node, (list, tuple))
+        and 0 <= model_op_id < len(node)
+        and hasattr(node[model_op_id], "input_ids")
+        and hasattr(node[model_op_id], "output_ids")
+    ):
         cur = node[model_op_id]
-        inputs = tuple(int(tid) for tid in getattr(cur, "input_ids", ()))
-        outputs = tuple(int(tid) for tid in getattr(cur, "output_ids", ()))
+        inputs = tuple(int(tid) for tid in cur.input_ids)
+        outputs = tuple(int(tid) for tid in cur.output_ids)
     elif hasattr(opgraph, "ops") and 0 <= model_op_id < len(opgraph.ops):
         cur = opgraph.ops[model_op_id]
         inputs = tuple(int(tid) for tid in getattr(cur, "inputs", ()))
@@ -119,11 +124,22 @@ def _lookup_tensor_mem(memory_report: Mapping | None, tid: int | None) -> tuple[
     if memory_report is None or tid is None:
         return None, None, None
     tensors = memory_report.get("tensors")
-    if not isinstance(tensors, Mapping):
-        return None, None, None
-    entry = tensors.get(tid)
-    if entry is None:
-        entry = tensors.get(str(tid))
+    entry = None
+    if isinstance(tensors, Mapping):
+        entry = tensors.get(tid)
+        if entry is None:
+            entry = tensors.get(str(tid))
+    elif isinstance(tensors, Sequence) and not isinstance(tensors, (str, bytes)):
+        idx = int(tid)
+        if 0 <= idx < len(tensors):
+            cand = tensors[idx]
+            if isinstance(cand, Mapping) and int(cand.get("id", idx)) == idx:
+                entry = cand
+            else:
+                for item in tensors:
+                    if isinstance(item, Mapping) and item.get("id") == idx:
+                        entry = item
+                        break
     if not isinstance(entry, Mapping):
         return None, None, None
     return int(entry["pool"]), int(entry["offset"]), int(entry["bytes"])
@@ -690,7 +706,7 @@ def _inject_shared_shmem_stage_edges(
     if len(collective_ops) < 2 or memory_report is None:
         return
     tensors_map = memory_report.get("tensors")
-    if not isinstance(tensors_map, Mapping):
+    if not isinstance(tensors_map, (Mapping, Sequence)) or isinstance(tensors_map, (str, bytes)):
         return
 
     op_types = getattr(catalog, "model_op_to_op_type", None) or {}
@@ -931,6 +947,7 @@ class DecentralizedSession:
         external_addrs: Mapping[int, int] | None = None,
         collective_order: Sequence[tuple[str, int, int]] = (),
         collective_descriptors: Sequence[Mapping[str, object]] = (),
+        tasks: Sequence[TaskSpec] = (),
     ) -> None:
         self.compiled = compiled
         self.schedule = schedule
@@ -947,6 +964,7 @@ class DecentralizedSession:
             (str(op), int(tiles), int(ws)) for op, tiles, ws in collective_order
         )
         self._collective_descriptors = tuple(dict(desc) for desc in collective_descriptors)
+        self._tasks: tuple[TaskSpec, ...] = tuple(tasks)
         self._expected_gen = 0
         self._launch_count = 0
         self._last_stream_address = int(torch.npu.current_stream(self.device_id).npu_stream)

@@ -782,6 +782,55 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
         for t in src_tasks:
             self.assertEqual(t.deps, ())
 
+        # 4) Real OpGraph-backed nodes (without synthetic input_ids/output_ids on _graph._nodes)
+        opgraph_only_prog = NS(_op_table=op_table, _tiling=tiling, _graph=NS(_nodes=[NS(), NS()]))
+        opgraph_obj = NS(ops=[
+            NS(inputs=[0], outputs=[1, 2, 3]),
+            NS(inputs=[4], outputs=[5, 6, 7]),
+        ])
+        tasks_og, _ = lower_tilegraph_to_tasks(
+            opgraph_only_prog, opgraph_obj, tg, catalog, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4, memory_report=planned_mem_report,
+        )
+        by_og = {(t.model_op_id, t.tile_id): t for t in tasks_og}
+        self.assertIn(by_og[(0, 0)].task_id, by_og[(1, 0)].deps)
+        self.assertIn(by_og[(0, 0)].task_id, by_og[(1, 1)].deps)
+        descs_og = build_collective_descriptors(
+            opgraph_only_prog, opgraph_obj, tasks_og, catalog,
+            world_size=2, memory_report=planned_mem_report,
+        )
+        self.assertEqual(descs_og[0]["stage_offset"], 0)
+        self.assertEqual(descs_og[1]["stage_offset"], 0)
+        self.assertEqual(descs_og[1]["flags_offset"], 1024)
+
+        # 5) Real plan_memory() list-of-dicts tensors layout also resolves offsets & injects stage sync
+        list_mem_report = {
+            "tensors": [
+                {"id": 0, "pool": 1, "offset": 0, "bytes": 4096},
+                {"id": 1, "pool": 1, "offset": 4096, "bytes": 4096},
+                {"id": 2, "pool": 3, "offset": 0, "bytes": 4096},
+                {"id": 3, "pool": 4, "offset": 0, "bytes": 1024},
+                {"id": 4, "pool": 1, "offset": 8192, "bytes": 4096},
+                {"id": 5, "pool": 1, "offset": 12288, "bytes": 8192},
+                {"id": 6, "pool": 3, "offset": 0, "bytes": 4096},
+                {"id": 7, "pool": 4, "offset": 1024, "bytes": 1024},
+            ]
+        }
+        tasks_list, _ = lower_tilegraph_to_tasks(
+            opgraph_only_prog, opgraph_obj, tg, catalog, lambda tid: 0x1000 + tid * 64,
+            num_core_groups=4, memory_report=list_mem_report,
+        )
+        by_list = {(t.model_op_id, t.tile_id): t for t in tasks_list}
+        self.assertIn(by_list[(0, 0)].task_id, by_list[(1, 0)].deps)
+        self.assertIn(by_list[(0, 0)].task_id, by_list[(1, 1)].deps)
+        descs_list = build_collective_descriptors(
+            opgraph_only_prog, opgraph_obj, tasks_list, catalog,
+            world_size=2, memory_report=list_mem_report,
+        )
+        self.assertEqual(descs_list[0]["stage_offset"], 0)
+        self.assertEqual(descs_list[1]["stage_offset"], 0)
+        self.assertEqual(descs_list[1]["flags_offset"], 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

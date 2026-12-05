@@ -6688,6 +6688,7 @@ class ModelBuilder:
                 tensor_names=tensor_names,
                 collective_order=coll_order,
                 collective_descriptors=coll_descriptors,
+                tasks=tasks,
             )
             self._runtime_signature = runtime_signature
             self._runtime_tensor_ids = self._build_runtime_tensor_ids()
