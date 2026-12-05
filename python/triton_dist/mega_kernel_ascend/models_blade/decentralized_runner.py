@@ -167,7 +167,11 @@ def _validate_and_project(
             )
         if task.delay_iters < 0:
             raise ValueError(f"task {task.task_id} delay_iters must be >= 0")
-        if task.tile_id < 0 or task.tile_count < 0 or (task.tile_count > 0 and task.tile_id >= task.tile_count):
+        if (
+            task.tile_count < 0
+            or (task.tile_count == 0 and task.tile_id != 0)
+            or (task.tile_count > 0 and not (0 <= task.tile_id < task.tile_count))
+        ):
             raise ValueError(
                 f"task {task.task_id} has invalid tile bounds tile_id={task.tile_id}, "
                 f"tile_count={task.tile_count}"

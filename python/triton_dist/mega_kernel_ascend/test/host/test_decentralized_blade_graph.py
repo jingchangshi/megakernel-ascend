@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
+import weakref
 
 import torch
 
 from triton_dist.language.extra.ascend.device_export import DeviceFunction
 from triton_dist.mega_kernel_ascend.models_blade.decentralized_graph import (
+    DecentralizedSession,
     collect_decentralized_ops,
     lower_tilegraph_to_tasks,
 )
@@ -283,6 +287,241 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
             slot_stride=16, device="cpu",
         )
         validate_static_schedule_invariants(sched, tasks, catalog.ops)
+
+    def test_hidden_edges_preserve_uncovered_and_drop_covered(self):
+        program, ta_calls = _fake_program(num_layers=1)
+        for op_id in range(5):
+            program._tiling[op_id] = NS(tilecnt=1, packed_args=b"\x01\x00\x00\x00")
+        catalog = collect_decentralized_ops(program, ta_calls)
+        nodes = [TileNode(i, i, 0, 0) for i in range(5)]
+        # Exact path 0 -> 1 -> 2 covers Hidden(0 -> 2); Hidden(1 -> 4) has NO path and must stay.
+        edges = [
+            TileEdge(0, 1, EdgeOrigin.Exact),
+            TileEdge(1, 2, EdgeOrigin.Conservative),
+            TileEdge(0, 2, EdgeOrigin.Hidden),
+            TileEdge(1, 4, EdgeOrigin.Hidden),
+        ]
+        tasks, _ = lower_tilegraph_to_tasks(
+            program, None, TileGraph(nodes=nodes, edges=edges), catalog,
+            resolve_ptr=lambda tid: 0x1000 + tid * 64, num_core_groups=2,
+        )
+        by_op = {t.op_name: t for t in tasks}
+        op0 = by_op[catalog.model_op_to_spec_name[0]]
+        op1 = by_op[catalog.model_op_to_spec_name[1]]
+        op2 = by_op[catalog.model_op_to_spec_name[2]]
+        op4 = by_op[catalog.model_op_to_spec_name[4]]
+        # Transitively covered Hidden(0 -> 2) is dropped; only direct pred op1 remains.
+        self.assertEqual(op2.deps, (op1.task_id,))
+        self.assertNotIn(op0.task_id, op2.deps)
+        # Uncovered barrier Hidden(1 -> 4) is preserved.
+        self.assertEqual(op4.deps, (op1.task_id,))
+
+    def test_invalid_tile_and_virtual_nodes_rejected(self):
+        program, ta_calls = _fake_program(num_layers=1)
+        catalog = collect_decentralized_ops(program, ta_calls)
+
+        with self.assertRaisesRegex(ValueError, "out of range"):
+            lower_tilegraph_to_tasks(
+                program, None,
+                TileGraph(nodes=[TileNode(0, 0, 99, 0)], edges=[]),
+                catalog, resolve_ptr=lambda tid: 0x1000 + tid * 64, num_core_groups=1,
+            )
+
+        with self.assertRaisesRegex(ValueError, "duplicates"):
+            lower_tilegraph_to_tasks(
+                program, None,
+                TileGraph(nodes=[TileNode(0, 0, 0, 0), TileNode(1, 0, 0, 0)], edges=[]),
+                catalog, resolve_ptr=lambda tid: 0x1000 + tid * 64, num_core_groups=1,
+            )
+
+        with self.assertRaisesRegex(ValueError, "invalid VIRTUAL_OP_ID"):
+            lower_tilegraph_to_tasks(
+                program, None,
+                TileGraph(nodes=[TileNode(0, VIRTUAL_OP_ID, 2, 0)], edges=[]),
+                catalog, resolve_ptr=lambda tid: 0x1000 + tid * 64, num_core_groups=1,
+            )
+
+        program._tiling[3] = NS(tilecnt=0, packed_args=b"\x01\x00\x00\x00")
+        with self.assertRaisesRegex(ValueError, "empty op_id=3 has out-of-range tile_id=1"):
+            lower_tilegraph_to_tasks(
+                program, None,
+                TileGraph(nodes=[TileNode(0, 3, 1, 0)], edges=[]),
+                catalog, resolve_ptr=lambda tid: 0x1000 + tid * 64, num_core_groups=1,
+            )
+
+        ops = [OpSpec(op_id=0, name="vec", core_mode="aiv", ascendc_symbol="dtile_ascendc_add")]
+        with self.assertRaisesRegex(ValueError, "invalid tile bounds"):
+            build_static_schedule(
+                [TaskSpec(task_id=0, op_name="vec", core_group=0, role="aiv0", tile_id=1, tile_count=0)],
+                ops, num_core_groups=1, launch_mode="mix",
+            )
+
+    def test_decentralized_session_lifecycle_ownership_and_quarantine(self):
+        stream_log: list[tuple] = []
+
+        class _FakeStream:
+            def __init__(self, addr: int):
+                self.npu_stream = addr
+                self.waited_events: list = []
+
+            def wait_event(self, ev):
+                self.waited_events.append(ev)
+                stream_log.append(("wait_event", self.npu_stream, ev.stream_addr))
+
+        class _FakeStreamCtx:
+            def __init__(self, st):
+                self.st = st
+
+            def __enter__(self):
+                _FakeNpu.current = self.st
+                return self.st
+
+            def __exit__(self, *exc):
+                _FakeNpu.current = _FakeNpu.default_stream
+
+        class _FakeEvent:
+            fail_sync = False
+
+            def __init__(self):
+                self.stream_addr = None
+                self.synced = False
+
+            def record(self, stream):
+                self.stream_addr = int(stream.npu_stream)
+                stream_log.append(("record_event", self.stream_addr))
+
+            def synchronize(self):
+                if _FakeEvent.fail_sync:
+                    raise RuntimeError("simulated device sync failure")
+                self.synced = True
+                stream_log.append(("sync_event", self.stream_addr))
+
+        class _FakeNpu:
+            default_stream = _FakeStream(100)
+            current = default_stream
+
+            @staticmethod
+            def current_stream(device_id=0):
+                del device_id
+                return _FakeNpu.current
+
+            @staticmethod
+            def ExternalStream(addr: int):
+                return _FakeStream(addr)
+
+            @staticmethod
+            def stream(st):
+                return _FakeStreamCtx(st)
+
+            @staticmethod
+            def Event():
+                return _FakeEvent()
+
+        class _OwnerObj:
+            def __init__(self, ptr: int):
+                self._ptr = ptr
+
+            def data_ptr(self) -> int:
+                return self._ptr
+
+        class _FakeCompiled:
+            def __init__(self):
+                self.launches: list[tuple[int, int]] = []
+
+            def launch(self, sched, expected_gen: int):
+                del sched
+                self.launches.append((int(_FakeNpu.current.npu_stream), int(expected_gen)))
+
+        zero_streams: list[int] = []
+
+        class _ZeroTrackingTensor:
+            def __init__(self, data):
+                self._t = torch.tensor(data, dtype=torch.int64)
+
+            def detach(self):
+                return self._t
+
+            def copy_(self, src):
+                self._t.copy_(src)
+                stream_log.append(("ios_copy", int(_FakeNpu.current.npu_stream)))
+
+            def zero_(self):
+                zero_streams.append(int(_FakeNpu.current.npu_stream))
+                self._t.zero_()
+
+        sched = NS(
+            ios_blob=_ZeroTrackingTensor([0, 0, 0]),
+            completion_buf=_ZeroTrackingTensor([0, 0]),
+            task_table=NS(data_ptr=lambda: 0x9000),
+            task_ios_offsets={0: 0},
+            task_slots=(0,),
+            num_core_groups=1,
+            num_workers=3,
+            num_completion_slots=16,
+        )
+        compiled = _FakeCompiled()
+
+        with patch.object(torch, "npu", _FakeNpu, create=True):
+            base_owner = _OwnerObj(0x1000)
+            sess = DecentralizedSession(
+                compiled=compiled,
+                schedule=sched,
+                device_id=0,
+                prepared_memory=None,
+                tid_to_ios_positions={0: ((0, 1),)},
+                owners=(base_owner,),
+                tensor_names={"x": 0},
+            )
+            # 1) Cross-stream consumer recorded on stream 200 (no full-device sync).
+            sess.run(100)
+            sess.record_consumer(200)
+            self.assertEqual(len(sess._consumer_events), 1)
+            self.assertEqual([e for e in stream_log if e[0] == "sync_event"], [])
+
+            # 2) Per-tid update_external_addrs awaits launch(100) + consumer(200) and frees old owner.
+            ext1 = _OwnerObj(0x2000)
+            ext2 = _OwnerObj(0x3000)
+            ref1 = weakref.ref(ext1)
+            sess.update_external_addrs({0: 0x2000}, {0: ext1})
+            sync_streams = [e[1] for e in stream_log if e[0] == "sync_event"]
+            self.assertIn(100, sync_streams)
+            self.assertIn(200, sync_streams)
+            del ext1
+            sess.update_external_addrs({0: 0x3000}, {0: ext2})
+            gc.collect()
+            self.assertIsNone(ref1())
+            self.assertIn(ext2, sess._owners)
+            self.assertIn(base_owner, sess._owners)
+
+            # 3) Wrap-around on external stream 300 zeroes completion_buf on stream 300 before launch.
+            sess._expected_gen = sess._MAX_GEN
+            sess.run(300)
+            self.assertEqual(zero_streams, [300])
+            self.assertEqual(compiled.launches[-1], (300, 1))
+
+            # 4) Quarantine preserves owners across failed close() and subsequent mutation attempts.
+            ext3 = _OwnerObj(0x4000)
+            ref2 = weakref.ref(ext2)
+            ref3 = weakref.ref(ext3)
+            sess.update_external_addrs({0: 0x4000}, {0: ext3})
+            del ext2
+            del ext3
+            gc.collect()
+            self.assertIsNone(ref2())
+            self.assertIsNotNone(ref3())
+            sess.run(300)
+            _FakeEvent.fail_sync = True
+            try:
+                with self.assertRaisesRegex(RuntimeError, "simulated device sync failure"):
+                    sess.close()
+                self.assertTrue(sess.quarantined)
+                self.assertFalse(sess._closed)
+                self.assertIsNotNone(ref3())
+                with self.assertRaisesRegex(RuntimeError, "completion unknown"):
+                    sess.update_external_addrs({0: 0x5000}, {0: _OwnerObj(0x5000)})
+                self.assertIsNotNone(ref3())
+            finally:
+                _FakeEvent.fail_sync = False
 
 
 if __name__ == "__main__":

@@ -162,35 +162,84 @@ def lower_tilegraph_to_tasks(
     real_node_indices: list[int] = []
     pass_through_nodes: set[int] = set()
     node_tile_counts: Dict[int, int] = {}
+    seen_op_tiles: set[tuple[int, int]] = set()
 
     for idx, node in enumerate(nodes):
         op_id = int(node.op_id)
+        tile_id = int(node.tile_id)
         if op_id == VIRTUAL_OP_ID:
+            if tile_id not in (0, 1) or int(getattr(node, "output_index", 0)) != 0:
+                raise ValueError(
+                    f"TileNode[{idx}] invalid VIRTUAL_OP_ID node (tile_id={tile_id}, "
+                    f"output_index={getattr(node, 'output_index', 0)})"
+                )
             pass_through_nodes.add(idx)
             continue
         if op_id not in catalog.model_op_to_spec_name:
             raise ValueError(f"TileNode[{idx}] references unknown model op_id={op_id}")
         tile_count = int(program._tiling[op_id].tilecnt)
-        tile_id = int(node.tile_id)
-        # Filter host-known side-effect-free empty/out-of-range tiles while keeping
-        # transitive dependencies intact through pass-through nodes.
-        if tile_count <= 0 or tile_id < 0 or tile_id >= tile_count:
+        if tile_count < 0:
+            raise ValueError(f"TileNode[{idx}] op_id={op_id} has negative tile_count={tile_count}")
+        if tile_count == 0:
+            if tile_id != 0:
+                raise ValueError(
+                    f"TileNode[{idx}] empty op_id={op_id} has out-of-range tile_id={tile_id}"
+                )
+            # Only side-effect-free host empty ops (tilecnt=0, tile_id=0) fold into
+            # pass-throughs so transitive dependencies stay intact.
             pass_through_nodes.add(idx)
             continue
+        if not (0 <= tile_id < tile_count):
+            raise ValueError(
+                f"TileNode[{idx}] op_id={op_id} tile_id={tile_id} out of range [0, {tile_count})"
+            )
+        op_tile = (op_id, tile_id)
+        if op_tile in seen_op_tiles:
+            raise ValueError(f"TileNode[{idx}] duplicates (op_id={op_id}, tile_id={tile_id})")
+        seen_op_tiles.add(op_tile)
         real_node_indices.append(idx)
         node_tile_counts[idx] = tile_count
 
     incoming_raw: list[list[int]] = [[] for _ in range(num_nodes)]
+    hidden_edges: list[tuple[int, int]] = []
     for edge in tilegraph.edges:
-        if int(edge.origin) == int(EdgeOrigin.Hidden):
-            continue
         src = int(edge.src)
         dst = int(edge.dst)
         if not (0 <= src < num_nodes and 0 <= dst < num_nodes):
             raise ValueError(f"TileEdge ({src} -> {dst}) out of bounds [0, {num_nodes})")
         if src == dst:
             raise ValueError(f"Self-loop detected on TileNode {src}")
+        if int(edge.origin) == int(EdgeOrigin.Hidden):
+            hidden_edges.append((src, dst))
+            continue
         incoming_raw[dst].append(src)
+
+    if hidden_edges:
+        # Preserve any Hidden barrier edge not already implied by retained
+        # Exact/Conservative paths; drop only transitively redundant ones.
+        outgoing_raw: list[list[int]] = [[] for _ in range(num_nodes)]
+        indeg_raw = [0] * num_nodes
+        for dst, preds in enumerate(incoming_raw):
+            indeg_raw[dst] = len(preds)
+            for src in preds:
+                outgoing_raw[src].append(dst)
+        ancestors = [0] * num_nodes
+        queue = [i for i in range(num_nodes) if indeg_raw[i] == 0]
+        q_idx = 0
+        while q_idx < len(queue):
+            cur = queue[q_idx]
+            q_idx += 1
+            cur_bits = ancestors[cur] | (1 << cur)
+            for nxt in outgoing_raw[cur]:
+                ancestors[nxt] |= cur_bits
+                indeg_raw[nxt] -= 1
+                if indeg_raw[nxt] == 0:
+                    queue.append(nxt)
+        if q_idx != num_nodes:
+            raise ValueError("Cycle detected in non-Hidden TileGraph edges")
+        for src, dst in hidden_edges:
+            if not ((ancestors[dst] >> src) & 1):
+                incoming_raw[dst].append(src)
 
     # Collapse virtual star-hub nodes and filtered empty nodes into direct real predecessors.
     resolved_preds_memo: Dict[int, frozenset[int]] = {}
