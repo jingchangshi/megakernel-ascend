@@ -132,6 +132,7 @@ _MEMORY_IO_POLICIES = {
     "ascendc_scatter_update_scalar": OpIOPolicy(external=True, alias_input_indices={0}),
     "ascendc_rms_norm_rope_scatter": OpIOPolicy(external=True, alias_input_indices={4}),
     "ascendc_moe_gating_topk": OpIOPolicy(external=True, workspace_input_indices={2}),
+    "ascendc_moe_finalize_routing_v2": OpIOPolicy(external=True, workspace_input_indices={7}),
     "ascendc_all_reduce": OpIOPolicy(external=True, workspace_output_indices={1, 2},
                                     borrowed_workspace_outputs={1, 2}),
     "ascendc_all_gather": OpIOPolicy(external=True, workspace_input_indices={1},

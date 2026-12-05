@@ -934,6 +934,98 @@ class Glm52Runtime:
                     tuple(value.shape) != (input_ids.numel(), self.args.hidden_size)):
                 raise ValueError(f"{name} must be device-local BF16 [tokens,hidden_size]")
 
+    def _validate_kv_batch_bounds(self, positions, info):
+        """Reject out-of-range KV lengths, block tables, slots, or positions before launch."""
+        if info is None or not getattr(info, "k_cache", None):
+            return
+        k_caches = (info.k_cache,) if isinstance(info.k_cache, torch.Tensor) else info.k_cache
+        ref_kv = next((t for t in k_caches if t is not None), None)
+        if ref_kv is None:
+            return
+        if ref_kv.ndim < 2 or ref_kv.shape[0] <= 0 or ref_kv.shape[1] <= 0:
+            raise ValueError(f"invalid KV cache shape {tuple(ref_kv.shape)}")
+        num_blocks_alloc = int(ref_kv.shape[0])
+        block_size = int(ref_kv.shape[1])
+        total_slots = num_blocks_alloc * block_size
+
+        for label, seq in (
+            ("k_cache", k_caches),
+            ("v_cache", (info.v_cache,) if isinstance(info.v_cache, torch.Tensor) else (info.v_cache or ())),
+        ):
+            for idx, tensor in enumerate(seq):
+                if tensor is None:
+                    continue
+                if int(tensor.shape[0]) * int(tensor.shape[1]) < total_slots:
+                    raise ValueError(
+                        f"{label}[{idx}] capacity {int(tensor.shape[0]) * int(tensor.shape[1])} "
+                        f"is smaller than expected total_slots={total_slots}"
+                    )
+
+        for label, seq in (
+            ("index_k_buffer", info.index_k_buffer),
+            ("index_k_scale_buffer", info.index_k_scale_buffer),
+        ):
+            if seq is None:
+                continue
+            tensors = (seq,) if isinstance(seq, torch.Tensor) else seq
+            for idx, tensor in enumerate(tensors):
+                if tensor is not None and int(tensor.shape[0]) < total_slots:
+                    raise ValueError(
+                        f"{label}[{idx}] capacity {int(tensor.shape[0])} < total_slots={total_slots}"
+                    )
+
+        max_table_slots = total_slots
+        if getattr(info, "block_tables", None) is not None:
+            bt_tensor = info.block_tables
+            num_blocks = int(getattr(info, "num_blocks", 0) or 0)
+            if num_blocks > 0:
+                if num_blocks > num_blocks_alloc:
+                    raise ValueError(
+                        f"info.num_blocks={num_blocks} exceeds allocated KV blocks {num_blocks_alloc}; "
+                        "create a new session with larger max_seq capacity"
+                    )
+                if bt_tensor.ndim >= 2 and int(bt_tensor.shape[1]) < num_blocks:
+                    raise ValueError(
+                        f"block_tables width {int(bt_tensor.shape[1])} < info.num_blocks={num_blocks}"
+                    )
+            max_table_slots = (
+                int(bt_tensor.shape[1]) if bt_tensor.ndim >= 2 else int(bt_tensor.numel())
+            ) * block_size
+            bt_cpu = bt_tensor.detach().to("cpu", dtype=torch.int64).reshape(-1)
+            if bt_cpu.numel() > 0:
+                min_b, max_b = int(bt_cpu.min().item()), int(bt_cpu.max().item())
+                if min_b < 0 or max_b >= num_blocks_alloc:
+                    raise ValueError(
+                        f"block_tables index out of range [0, {num_blocks_alloc}): [{min_b}, {max_b}]"
+                    )
+
+        if getattr(info, "kv_seq_len", None) is not None:
+            kv_cpu = info.kv_seq_len.detach().to("cpu", dtype=torch.int64).reshape(-1)
+            if kv_cpu.numel() > 0:
+                min_kv, max_kv = int(kv_cpu.min().item()), int(kv_cpu.max().item())
+                if min_kv <= 0 or max_kv > total_slots or max_kv > max_table_slots:
+                    raise ValueError(
+                        f"kv_seq_len out of valid range (1..{min(total_slots, max_table_slots)}): "
+                        f"[{min_kv}, {max_kv}]"
+                    )
+
+        if getattr(info, "slot_mapping", None) is not None:
+            sm_cpu = info.slot_mapping.detach().to("cpu", dtype=torch.int64).reshape(-1)
+            if sm_cpu.numel() > 0:
+                min_s, max_s = int(sm_cpu.min().item()), int(sm_cpu.max().item())
+                if min_s < 0 or max_s >= total_slots:
+                    raise ValueError(
+                        f"slot_mapping out of range [0, {total_slots}): [{min_s}, {max_s}]"
+                    )
+
+        pos_cpu = positions.detach().to("cpu", dtype=torch.int64).reshape(-1)
+        if pos_cpu.numel() > 0:
+            min_p, max_p = int(pos_cpu.min().item()), int(pos_cpu.max().item())
+            if min_p < 0 or max_p >= total_slots:
+                raise ValueError(
+                    f"positions out of range [0, {total_slots}): [{min_p}, {max_p}]"
+                )
+
     def _graph_cache_key(self, ids, info):
         return graph_cache_key(ids, info)
 
@@ -958,6 +1050,7 @@ class Glm52Runtime:
         self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
         automatic = info is None
         info = self.state.batch(positions) if automatic else info
+        self._validate_kv_batch_bounds(positions, info)
         dump_enabled = bool(dump or dump_dir)
         local_key = self._graph_cache_key(input_ids, info)
         collective_lookup_key = (local_key, dump_enabled)

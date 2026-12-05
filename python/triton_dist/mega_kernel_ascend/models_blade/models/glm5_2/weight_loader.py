@@ -138,6 +138,10 @@ class WeightLoader:
         result = dict(raw) if self.include_mtp else selected
         if fuse_moe:
             self._fuse_moe(result, raw, device="cpu")
+        if not self.include_mtp:
+            raw.clear()
+        del raw
+        selected.clear()
         normalize_projection_keys(result, self.model_args, include_mtp=self.include_mtp)
         if tp_size > 1:
             import torch
@@ -164,7 +168,11 @@ class WeightLoader:
                     subset = {prefix + name: result[prefix + name]
                               for name in names if prefix + name in result}
                     result.update(shard_weights(subset, self.model_args))
-        return {key: self._to_device(value, device) for key, value in result.items()}
+        moved: dict[str, Any] = {}
+        while result:
+            key, value = result.popitem()
+            moved[key] = self._to_device(value, device)
+        return moved
 
     @staticmethod
     def _to_device(value: Any, device: str) -> Any:
@@ -220,6 +228,10 @@ class WeightLoader:
             for key in list(result):
                 if any(key.startswith(stale) for stale in stale_prefixes):
                     del result[key]
+            if isinstance(raw, dict):
+                for key in list(raw):
+                    if any(key.startswith(stale) for stale in stale_prefixes):
+                        del raw[key]
 
             # Shared-expert tensors remain in ``result`` exactly as stored;
             # their operator adapter owns any later layout conversion.
