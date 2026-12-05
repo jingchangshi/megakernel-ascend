@@ -47,6 +47,7 @@ class RuntimePlan:
     moe_experts_per_tile: int = 1
     fusion_groups: tuple = ()
     execution_backend: str = "aicpu"
+    matmul_max_tiles: int | None = None
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
@@ -55,6 +56,12 @@ class RuntimePlan:
             raise ValueError(
                 f"execution_backend must be 'aicpu' or 'decentralized', got {self.execution_backend!r}"
             )
+        if self.matmul_max_tiles is not None:
+            from ...tiling.ops.ascendc._matmul_budget import validate_matmul_tile_budget
+            val = validate_matmul_tile_budget(
+                self.matmul_max_tiles, name="RuntimePlan.matmul_max_tiles"
+            )
+            object.__setattr__(self, "matmul_max_tiles", val)
 
     def cache_key(self):
         return (
@@ -65,6 +72,7 @@ class RuntimePlan:
             int(self.moe_experts_per_tile),
             tuple(self.fusion_groups),
             self.execution_backend,
+            self.matmul_max_tiles,
         )
 
     def for_graph(self, *, has_moe):
@@ -136,7 +144,8 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
                          enable_static_fusion=self.runtime_plan.static_fusion,
-                         execution_backend=self.runtime_plan.execution_backend)
+                         execution_backend=self.runtime_plan.execution_backend,
+                         matmul_max_tiles=self.runtime_plan.matmul_max_tiles)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None

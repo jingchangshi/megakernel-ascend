@@ -23,6 +23,9 @@
 //
 ////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
+#include <optional>
+#include <stdexcept>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -1322,7 +1325,59 @@ void td_register_matmul_mxfp8(pybind11::module_& m) {
 #undef MAX_CORE_NUMBER
 #undef UB_RESERVED_BUFF
 #undef RMS_UB_SIZE
+#include "common/matmul_dispatch_tiling.h"
+
+namespace mk::operators::detail {
+
+inline thread_local std::optional<uint64_t> g_td_matmul_dispatch_tile_limit;
+
+struct ScopedMatmulDispatchTileLimit {
+    std::optional<uint64_t> prev;
+    explicit ScopedMatmulDispatchTileLimit(uint64_t limit)
+        : prev(g_td_matmul_dispatch_tile_limit) {
+        if (limit > 65535) {
+            throw std::invalid_argument("max_tiles must be an integer in [0, 65535]");
+        }
+        g_td_matmul_dispatch_tile_limit = limit;
+    }
+    ~ScopedMatmulDispatchTileLimit() {
+        g_td_matmul_dispatch_tile_limit = prev;
+    }
+    ScopedMatmulDispatchTileLimit(const ScopedMatmulDispatchTileLimit &) = delete;
+    ScopedMatmulDispatchTileLimit &operator=(const ScopedMatmulDispatchTileLimit &) = delete;
+};
+
+inline uint64_t td_matmul_dispatch_tiles(
+    uint64_t originalTiles,
+    const char *op,
+    uint64_t m,
+    uint64_t n,
+    uint64_t k) {
+    if (g_td_matmul_dispatch_tile_limit.has_value()) {
+        const uint64_t limit = *g_td_matmul_dispatch_tile_limit;
+        return limit == 0 ? originalTiles : std::min(originalTiles, limit);
+    }
+    return matmulDispatchTiles(originalTiles, op, m, n, k);
+}
+
+inline std::optional<uint64_t> td_read_max_tiles_attr(
+    const triton_dist::OpTilingContext &ctx) {
+    auto it = ctx.attrs.items.find("max_tiles");
+    if (it == ctx.attrs.items.end()) {
+        return std::nullopt;
+    }
+    const auto *val = std::get_if<int64_t>(&it->second);
+    if (val == nullptr || *val < 0 || *val > 65535) {
+        throw std::invalid_argument("max_tiles must be an integer in [0, 65535]");
+    }
+    return static_cast<uint64_t>(*val);
+}
+
+}  // namespace mk::operators::detail
+
+#define matmulDispatchTiles td_matmul_dispatch_tiles
 #include "matmulA5/register/register_matmulA5.cpp"
+#undef matmulDispatchTiles
 #undef __dso_handle
 // Embedded register TU (static tiling funcs, see
 // _glue_matmul_mxfp8.cpp). Binds mk::operators::MatmulOpArgs for the
@@ -1347,10 +1402,20 @@ void td_register_matmulA5(pybind11::module_& m) {
           py::arg("ctx"), py::arg("tiling_data") = py::none());
 }
 
+static std::vector<triton_dist::TileSize> td_matmul_lmheadA5_tiling_with_budget(
+    const triton_dist::OpTilingContext &ctx,
+    ::mk::operators::MatmulOpArgs &tilingData) {
+    auto limit = ::mk::operators::detail::td_read_max_tiles_attr(ctx);
+    if (limit.has_value()) {
+        ::mk::operators::detail::ScopedMatmulDispatchTileLimit scope(*limit);
+        return ::mk::operators::MatmulLmHeadTilingFunc(ctx, tilingData);
+    }
+    return ::mk::operators::MatmulLmHeadTilingFunc(ctx, tilingData);
+}
+
 void td_register_matmul_lmheadA5(pybind11::module_& m) {
     m.def("matmul_lmheadA5_tiling",
-          triton_dist::wrap_tiling_func(
-              &::mk::operators::MatmulLmHeadTilingFunc),
+          triton_dist::wrap_tiling_func(&td_matmul_lmheadA5_tiling_with_budget),
           py::arg("ctx"), py::arg("tiling_data") = py::none());
 }
 
@@ -1382,7 +1447,9 @@ void td_register_matmulA5_f32_bf16(pybind11::module_& m) {
 #undef MAX_CORE_NUMBER
 #undef UB_RESERVED_BUFF
 #undef RMS_UB_SIZE
+#define matmulDispatchTiles td_matmul_dispatch_tiles
 #include "matmulA5_fp8_2d/register/register_matmulA5_fp8_2d.cpp"
+#undef matmulDispatchTiles
 #undef MatmulOpArgs
 #undef TritonOperator
 #undef __dso_handle
@@ -1390,6 +1457,17 @@ void td_register_matmulA5_f32_bf16(pybind11::module_& m) {
 // MatmulOpArgs has the same layout as matmulA5's and is bound ONCE in
 // _glue_matmulA5.cpp; this TU only adds the tiling entry.
 using triton_dist::td_field;
+
+static std::vector<triton_dist::TileSize> td_matmulA5_fp8_transB_tiling_with_budget(
+    const triton_dist::OpTilingContext &ctx,
+    ::mk::operators::MatmulOpArgsFp8_2d &tilingData) {
+    auto limit = ::mk::operators::detail::td_read_max_tiles_attr(ctx);
+    if (limit.has_value()) {
+        ::mk::operators::detail::ScopedMatmulDispatchTileLimit scope(*limit);
+        return ::mk::operators::MatmulFP8TransBTilingFunc(ctx, tilingData);
+    }
+    return ::mk::operators::MatmulFP8TransBTilingFunc(ctx, tilingData);
+}
 
 void td_register_matmulA5_fp8_transB(pybind11::module_& m) {
     TRITON_DIST_BIND_TILING_DATA(m, ::mk::operators::MatmulOpArgsFp8_2d,
@@ -1400,8 +1478,7 @@ void td_register_matmulA5_fp8_transB(pybind11::module_& m) {
     td_field(tiling_data_cls, "TM", &::mk::operators::MatmulOpArgsFp8_2d::TM);
     td_field(tiling_data_cls, "TN", &::mk::operators::MatmulOpArgsFp8_2d::TN);
     m.def("matmulA5_fp8_transB_tiling",
-          triton_dist::wrap_tiling_func(
-              &::mk::operators::MatmulFP8TransBTilingFunc),
+          triton_dist::wrap_tiling_func(&td_matmulA5_fp8_transB_tiling_with_budget),
           py::arg("ctx"), py::arg("tiling_data") = py::none());
 }
 

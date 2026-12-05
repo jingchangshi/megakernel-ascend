@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_matmul_lmheadA5_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._matmul_budget import matmul_tile_budget_attrs
 
 V1 = ascendc_matmul_lmheadA5_contract()
 
@@ -48,7 +49,8 @@ class MatmulLmheadA5Spec(RowTilingSpec):
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
         ctx = make_ctx("matmul_lmheadA5", list(problem.inputs),
-                           list(problem.outputs))
+                           list(problem.outputs),
+                           attrs=matmul_tile_budget_attrs(problem))
         ext = load_op_tiling_ext("matmul_lmheadA5")
         td, tiles = ext.matmul_lmheadA5_tiling(ctx)
         return RuntimeTiling(
