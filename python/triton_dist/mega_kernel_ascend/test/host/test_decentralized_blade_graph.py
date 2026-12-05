@@ -646,6 +646,28 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
                 (("planned_ascendc_all_reduce", 2, 2), ("planned_ascendc_all_gather", 2, 2)),
             )
 
+    def test_mix_decentralized_kernel_src_disables_auto_subblock_and_scopes_extern_calls(self):
+        from triton_dist.mega_kernel_ascend.models_blade.decentralized_runner import (
+            OpSpec,
+            generate_decentralized_kernel_src,
+        )
+
+        ops = [
+            OpSpec(op_id=0, name="matmul", core_mode="aic", ascendc_symbol="dtile_ascendc_matmulA5", device_fn=None),
+            OpSpec(op_id=1, name="td_planned_ascendc_all_reduce", core_mode="aiv", ascendc_symbol="td_mk_all_reduce_v4", device_fn=None),
+            OpSpec(op_id=2, name="td_planned_ascendc_all_gather", core_mode="aiv", ascendc_symbol="td_mk_all_gather_v4", device_fn=None),
+        ]
+        src = generate_decentralized_kernel_src(
+            ops,
+            launch_mode="mix",
+            emit_mix_sync=True,
+            enable_instrumentation=False,
+        )
+        self.assertIn("al.sub_vec_id()", src)
+        self.assertIn('with al.scope(core_mode="vector"):\n                ascendc_device.call(\'td_mk_all_reduce_v4\'', src)
+        self.assertIn('with al.scope(core_mode="vector"):\n                ascendc_device.call(\'td_mk_all_gather_v4\'', src)
+        self.assertIn('with al.scope(core_mode="cube"):\n                ascendc_device.call(\'dtile_ascendc_matmulA5\'', src)
+
 
 if __name__ == "__main__":
     unittest.main()

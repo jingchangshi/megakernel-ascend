@@ -534,23 +534,28 @@ def validate_static_schedule_invariants(
         )
 
 
-def _format_op_dispatch_call(op: OpSpec, *, emit_mix_sync: bool) -> str:
+def _format_op_dispatch_call(
+    op: OpSpec,
+    *,
+    emit_mix_sync: bool,
+    launch_mode: LaunchMode = "mix",
+) -> str:
     if op.device_fn is not None:
-        if op.core_mode == "mix":
-            call_line = (
-                f"dl.ascend.mk_dispatch_arm_call(_export_{op.device_fn.symbol}, "
-                f"[ios, args, tileid, tilecnt], bind_sub_block=-1)"
-            )
-        else:
-            call_line = (
-                f"dl.ascend.mk_dispatch_arm_call(_export_{op.device_fn.symbol}, "
-                f"[ios, args, tileid, tilecnt], bind_sub_block=-1)"
-            )
-    else:
         call_line = (
+            f"dl.ascend.mk_dispatch_arm_call(_export_{op.device_fn.symbol}, "
+            f"[ios, args, tileid, tilecnt], bind_sub_block=-1)"
+        )
+    else:
+        raw_call = (
             f"ascendc_device.call({op.ascendc_symbol!r}, "
             f"[ios, args, tileid, tilecnt])"
         )
+        if launch_mode == "mix" and op.core_mode == "aiv":
+            call_line = f'with al.scope(core_mode="vector"):\n    {raw_call}'
+        elif launch_mode == "mix" and op.core_mode == "aic":
+            call_line = f'with al.scope(core_mode="cube"):\n    {raw_call}'
+        else:
+            call_line = raw_call
 
     if op.core_mode != "mix" or not emit_mix_sync:
         return call_line
@@ -587,7 +592,11 @@ def generate_decentralized_kernel_src(
     branches: list[str] = []
     for idx, op in enumerate(sorted_ops):
         kw = "if" if idx == 0 else "elif"
-        body = _format_op_dispatch_call(op, emit_mix_sync=emit_mix_sync and launch_mode == "mix")
+        body = _format_op_dispatch_call(
+            op,
+            emit_mix_sync=emit_mix_sync and launch_mode == "mix",
+            launch_mode=launch_mode,
+        )
         branches.append(f"{kw} op_id == {op.op_id}:\n{textwrap.indent(body, '    ')}")
     dispatch_block = textwrap.indent("\n".join(branches), "        ")
 
@@ -618,6 +627,14 @@ def generate_decentralized_kernel_src(
         if launch_mode == "mix"
         else "tl.program_id(0)"
     )
+    if launch_mode == "mix":
+        sub_vec_guard_line = (
+            '\n    with al.scope(core_mode="vector"):'
+            "\n        _sub_vec_guard = al.sub_vec_id().to(tl.int32)"
+            '\n        al.compile_hint(_sub_vec_guard, "DO_NOT_DCE")'
+        )
+    else:
+        sub_vec_guard_line = ""
 
     if enable_instrumentation:
         extra_params = (
@@ -697,7 +714,7 @@ def decentralized_worker_kernel(
     SLOT_STRIDE: tl.constexpr,
     USE_DCCI: tl.constexpr,
 ):
-    worker_id = {worker_expr}
+    worker_id = {worker_expr}{sub_vec_guard_line}
     q_start = tl.load(worker_queue_offsets_ptr + worker_id)
     q_count = tl.load(worker_queue_counts_ptr + worker_id)
 
