@@ -13,7 +13,12 @@ from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import
     ForwardBatchInfo,
     ModelArgsGLM5,
 )
-from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import Glm52Runtime
+from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
+    Glm52Runtime,
+    RuntimeModelBuilder,
+    RuntimePlan,
+)
+from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.symmetric_memory import SymmetricMemory
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.weight_loader import WeightLoader
 import triton_dist.mega_kernel_ascend.models_blade.tasks.ascendc  # noqa: F401
 
@@ -145,6 +150,135 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
             self.assertIn("model.layers.0.mlp.down_proj.weight", loaded)
             self.assertEqual(loaded["model.layers.0.mlp.gate_up_proj.weight"].shape, (128, 64))
             self.assertNotIn("model.layers.1.mlp.gate_proj.weight", loaded)
+
+    def test_cross_rank_preparation_runs_before_rendezvous_and_verifies_descriptors(self):
+        events: list[str] = []
+
+        class _FakeComm:
+            def __init__(self, fail_mismatch: bool = False):
+                self.fail_mismatch = fail_mismatch
+                self.barrier_calls = 0
+
+            def verify_ready_descriptors(self, descriptors=()):
+                self.barrier_calls += 1
+                events.append(f"verify_ready:{len(descriptors)}")
+                if self.fail_mismatch:
+                    raise RuntimeError("TP collective[0] field 'stage_offset' differs across ranks")
+
+        class _FakeBuilder(RuntimeModelBuilder):
+            def __init__(self, fail_prepare: bool = False, fail_mismatch: bool = False):
+                self._session_closed = False
+                self._memory_closed = False
+                self._session_quarantined = False
+                self._compiled = True
+                self._runtime_frozen = False
+                self._prepared_launch = None
+                self._prepared_memory = object()
+                self._runtime_session = None
+                self._world_size = 2
+                self._rank = 0
+                self._callback_metadata = {}
+                self.runtime_plan = RuntimePlan(execution_backend="decentralized")
+                self.communication = _FakeComm(fail_mismatch=fail_mismatch)
+                self.fail_prepare = fail_prepare
+                self.run_calls = 0
+                self.run_prepared_calls = 0
+
+            def prepare_runtime(self, **_kwargs):
+                events.append("prepare_runtime")
+                if self.fail_prepare:
+                    raise ValueError("simulated graph preparation failure")
+                self._runtime_session = NS(
+                    runtime_report=lambda: {
+                        "collective_descriptors": (
+                            {
+                                "model_op_id": 0,
+                                "op_type": "planned_ascendc_all_reduce",
+                                "spec_name": "ar",
+                                "tile_count": 2,
+                                "world_size": 2,
+                                "planned_collective": True,
+                                "workers": [[0, 0, "aiv0"], [1, 0, "aiv1"]],
+                                "stage_pool": 3,
+                                "stage_offset": 0,
+                                "stage_bytes": 4096,
+                                "flags_pool": 4,
+                                "flags_offset": 0,
+                                "flags_bytes": 1024,
+                            },
+                        )
+                    }
+                )
+
+            def run(self, **_kwargs):
+                events.append("run")
+                self.run_calls += 1
+
+            def run_prepared(self, **_kwargs):
+                events.append("run_prepared")
+                self.run_prepared_calls += 1
+
+            def _freeze_runtime(self):
+                self._runtime_frozen = True
+
+        # 1) Normal first run: prepare_runtime -> verify_ready -> run -> freeze; replay skips barrier
+        b = _FakeBuilder()
+        b.run_pipeline(device_id=0)
+        self.assertEqual(events, ["prepare_runtime", "verify_ready:1", "run"])
+        b.run_pipeline(device_id=0)
+        self.assertEqual(events, ["prepare_runtime", "verify_ready:1", "run", "run_prepared"])
+        self.assertEqual(b.communication.barrier_calls, 1)
+
+        # 2) Preparation failure stops BEFORE rendezvous and device launch
+        events.clear()
+        b_fail = _FakeBuilder(fail_prepare=True)
+        with self.assertRaisesRegex(ValueError, "simulated graph preparation failure"):
+            b_fail.run_pipeline(device_id=0)
+        self.assertEqual(events, ["prepare_runtime"])
+        self.assertEqual(b_fail.communication.barrier_calls, 0)
+        self.assertEqual(b_fail.run_calls, 0)
+
+        # 3) Cross-rank descriptor mismatch fails cleanly BEFORE device launch
+        events.clear()
+        b_mis = _FakeBuilder(fail_mismatch=True)
+        with self.assertRaisesRegex(RuntimeError, "stage_offset"):
+            b_mis.run_pipeline(device_id=0)
+        self.assertEqual(events, ["prepare_runtime", "verify_ready:1"])
+        self.assertEqual(b_mis.run_calls, 0)
+
+        # 4) SymmetricMemory.verify_ready_descriptors catches rank divergence on stage_offset
+        class _MemStore:
+            def __init__(self):
+                self.data = {}
+            def set(self, k, v):
+                self.data[k] = v
+            def wait(self, keys):
+                assert all(k in self.data for k in keys)
+            def get(self, k):
+                return self.data[k]
+            def add(self, k, inc):
+                self.data[k] = self.data.get(k, 0) + inc
+                return self.data[k]
+            def delete_key(self, k):
+                self.data.pop(k, None)
+        shared_store = _MemStore()
+        s0 = SymmetricMemory.__new__(SymmetricMemory)
+        s0.rank, s0.world_size, s0._store, s0._host_sequence = 0, 2, shared_store, 0
+        s1 = SymmetricMemory.__new__(SymmetricMemory)
+        s1.rank, s1.world_size, s1._store, s1._host_sequence = 1, 2, shared_store, 0
+        d0 = [{
+            "model_op_id": 0, "op_type": "planned_ascendc_all_reduce", "spec_name": "ar",
+            "tile_count": 2, "world_size": 2, "planned_collective": True,
+            "workers": [[0, 0, "aiv0"], [1, 0, "aiv1"]],
+            "stage_pool": 3, "stage_offset": 0, "stage_bytes": 4096,
+            "flags_pool": 4, "flags_offset": 0, "flags_bytes": 1024,
+        }]
+        # Rank 0 posts first, Rank 1 posts mismatched stage_offset and catches error
+        shared_store.set("host/0/0", __import__("json").dumps(("ready", d0)).encode("utf-8"))
+        s0._host_sequence = 1
+        d1_bad = [{**d0[0], "stage_offset": 8192}]
+        with self.assertRaisesRegex(RuntimeError, "stage_offset"):
+            s1.verify_ready_descriptors(d1_bad)
 
 
 if __name__ == "__main__":

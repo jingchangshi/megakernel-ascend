@@ -6849,6 +6849,19 @@ class ModelBuilder:
         if requested_launch != launch:
             raise RuntimeError("prepared session launch configuration changed; rebuild the builder")
 
+    def prepare_runtime(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
+                        *, num_experts=0, skip_steps=0, moe_experts_per_tile=1,
+                        inactive_expert_groups=()):
+        """Validate the graph and build its native runtime Session without launching."""
+        if self._session_closed or self._memory_closed:
+            raise RuntimeError("builder is closed")
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
+        if not self._runtime_frozen:
+            self._prepare_runtime(
+                callback_path, block_dim, aicpu_block_dim, device_id,
+                num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
+
     def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
             *, stream=None, synchronize=False, num_experts=0, skip_steps=0,
             moe_experts_per_tile=1, inactive_expert_groups=()):

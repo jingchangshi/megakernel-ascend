@@ -281,10 +281,22 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             from ...driver import MegaKernelDriver
             if self._runtime_session is None:
                 MegaKernelDriver()
-        if self._runtime_session is None and self._world_size > 1:
-            # Compilation may finish at different times on each rank. Do not
-            # start device-side collectives while a peer is still compiling.
-            self.communication.barrier()
+        if self._runtime_session is None:
+            # Finish all local graph lowering, invariant checks, and GM schedule
+            # preparation before entering cross-rank rendezvous so a local error
+            # never strands peers inside device-side collectives.
+            self.prepare_runtime(
+                device_id=device_id,
+                callback_path=callback_path,
+                **self._callback_metadata,
+            )
+            if self._world_size > 1:
+                descriptors = ()
+                if self.runtime_plan.execution_backend == "decentralized":
+                    descriptors = tuple(
+                        self._runtime_session.runtime_report().get("collective_descriptors", ())
+                    )
+                self.communication.verify_ready_descriptors(descriptors)
         trace = os.environ.get("GLM52_TRACE_REPLAY") == "1"
         if trace:
             print(f"[rank{self._rank}] [TD_REPLAY_BEGIN]", flush=True)
