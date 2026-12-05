@@ -85,5 +85,6 @@ class Glm52TDGroupedMatmulW4A8Spec(TDGroupedMatmulW4A8Spec):
 
     def resolve(self, problem, selection):
         runtime = super().resolve(problem, selection)
-        lanes = min(runtime.args["numGroups"], 32)
+        explicit = problem.semantic_attrs.get("expert_tile_count")
+        lanes = min(runtime.args["numGroups"], 32) if explicit is None else int(explicit)
         return replace(runtime, args={**runtime.args, "expertTileCount": lanes}, tilecnt=lanes)

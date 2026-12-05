@@ -21,7 +21,7 @@ from .weight_loader import load_glm5_2_weights, infer_mlp_quantization, shard_we
 from .mtp_weights import prepare_mtp_weights
 from ...graph_cache import GraphCache
 from ...memory import ALIGNMENT, SHMEM_PREFIX_BYTES, canonical_tensor, storage_offset, storage_key
-from .graph_builder import ShapeTensor
+from .graph_builder import ShapeTensor, validate_moe_expert_lanes
 from ...tiling import HardwareProfile, TilingOptions
 
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
@@ -48,6 +48,7 @@ class RuntimePlan:
     fusion_groups: tuple = ()
     execution_backend: str = "aicpu"
     matmul_max_tiles: int | None = None
+    moe_expert_lanes: int | None = None
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
@@ -62,6 +63,11 @@ class RuntimePlan:
                 self.matmul_max_tiles, name="RuntimePlan.matmul_max_tiles"
             )
             object.__setattr__(self, "matmul_max_tiles", val)
+        if self.moe_expert_lanes is not None:
+            lanes = validate_moe_expert_lanes(
+                self.moe_expert_lanes, name="RuntimePlan.moe_expert_lanes"
+            )
+            object.__setattr__(self, "moe_expert_lanes", lanes)
 
     def cache_key(self):
         return (
@@ -73,6 +79,7 @@ class RuntimePlan:
             tuple(self.fusion_groups),
             self.execution_backend,
             self.matmul_max_tiles,
+            self.moe_expert_lanes,
         )
 
     def for_graph(self, *, has_moe):
@@ -145,7 +152,8 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
                          enable_static_fusion=self.runtime_plan.static_fusion,
                          execution_backend=self.runtime_plan.execution_backend,
-                         matmul_max_tiles=self.runtime_plan.matmul_max_tiles)
+                         matmul_max_tiles=self.runtime_plan.matmul_max_tiles,
+                         moe_expert_lanes=self.runtime_plan.moe_expert_lanes)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None

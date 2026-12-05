@@ -2238,6 +2238,7 @@ class ModelBuilder:
         output: torch.Tensor,
         expert: torch.Tensor,
         *,
+        expert_tile_count: Optional[int] = None,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
@@ -2276,6 +2277,11 @@ class ModelBuilder:
             ],
             tiling=tiling,
             tiling_options=tiling_options, configs=configs,
+            extra_params=(
+                {"expert_tile_count": int(expert_tile_count)}
+                if expert_tile_count is not None
+                else None
+            ),
         )
 
     def make_quant_lightning_indexer(
@@ -4279,6 +4285,7 @@ class ModelBuilder:
         expert: torch.Tensor,
         *,
         weight_layout: str = "k32",
+        expert_tile_count: Optional[int] = None,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
@@ -4334,7 +4341,11 @@ class ModelBuilder:
             tiling=tiling,
             tiling_options=tiling_options,
             configs=configs,
-            extra_params={"weight_layout": weight_layout},
+            extra_params=(
+                {"weight_layout": weight_layout, "expert_tile_count": int(expert_tile_count)}
+                if expert_tile_count is not None
+                else {"weight_layout": weight_layout}
+            ),
         )
 
     def make_swiglu_group_quant(

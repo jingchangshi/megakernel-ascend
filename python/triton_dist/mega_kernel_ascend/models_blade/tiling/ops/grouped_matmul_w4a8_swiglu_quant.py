@@ -75,8 +75,12 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
                 f"{_OP} expects X, weight, group_list, scale_a, scale_b, "
                 "active_experts, expert_depend and outputs gate_up, Y, "
                 "Y_scale, y_origin, expert")
-        if set(problem.semantic_attrs) - {"weight_layout"}:
-            raise ValueError(f"{_OP} only accepts the weight_layout attribute")
+        if set(problem.semantic_attrs) - {"weight_layout", "expert_tile_count"}:
+            raise ValueError(f"{_OP} only accepts weight_layout and expert_tile_count attributes")
+        if "expert_tile_count" in problem.semantic_attrs:
+            lanes = problem.semantic_attrs["expert_tile_count"]
+            if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes <= 0:
+                raise ValueError(f"{_OP} expert_tile_count must be a positive integer")
         weight_layout = problem.semantic_attrs.get("weight_layout", "k32")
         if weight_layout not in ("k32", "k64"):
             raise ValueError(f"{_OP} weight_layout must be 'k32' or 'k64'")
@@ -214,9 +218,11 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
     def resolve(self, problem, selection):
         del selection
         m, n, k, groups = self._shape(problem)
+        explicit = problem.semantic_attrs.get("expert_tile_count")
+        tilecnt = min(groups, 32) if explicit is None else int(explicit)
         return RuntimeTiling(
             args={"M": m, "N": n, "K": k, "numGroups": groups},
-            tilecnt=min(groups, 32),
+            tilecnt=tilecnt,
         )
 
     def estimate_resources(self, problem, inner_block):
