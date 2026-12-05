@@ -16,6 +16,9 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 
 from triton_dist.mega_kernel_ascend.models_blade.compile_utils import compile_exported
+from triton_dist.mega_kernel_ascend.models_blade.decentralized_graph import (
+    verify_cross_rank_collective_descriptors,
+)
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.symmetric_memory import (
     SymmetricMemory,
@@ -72,6 +75,7 @@ def _build_and_run_collective_graph(
     *,
     collective_impl: str,
     execution_backend: str,
+    dist_backend: str,
     rank: int,
     world_size: int,
     device: str,
@@ -103,20 +107,20 @@ def _build_and_run_collective_graph(
         x_a = torch.empty((rows, width_ar), dtype=torch.bfloat16, device=device)
         x_b = torch.empty((rows, width_ar), dtype=torch.bfloat16, device=device)
         ar_bias = torch.empty((rows, width_ar), dtype=torch.bfloat16, device=device)
+        h_post = torch.empty((rows, width_ar), dtype=torch.bfloat16, device=device)
         ag_slice = torch.empty((rows, width_ag), dtype=torch.bfloat16, device=device)
         out_bias = torch.empty((rows, width_ag * world_size), dtype=torch.bfloat16, device=device)
         out_final = torch.empty((rows, width_ag * world_size), dtype=torch.bfloat16, device=device)
 
         h0 = builder.intermediate("h0", like=x_a)
         h_ar = builder.intermediate("h_ar", like=x_a)
-        h_post = builder.intermediate("h_post", like=x_a)
         y_ag = builder.intermediate("y_ag", shape=(rows, width_ag * world_size), dtype=torch.bfloat16, device=device)
 
+        # Keep two completely independent collective branches in one graph and materialize both
+        # outputs externally so compiler pruning cannot eliminate Branch A (AllReduce).
         builder.make_ascendc_add(x_a, x_b, h0)
         builder.make_ascendc_all_reduce(h0, h_ar)
         builder.make_ascendc_add(h_ar, ar_bias, h_post)
-        # Slice [:, :width_ag] semantics modeled cleanly by consuming first 128 cols via copy/add slice or feeding ag_slice
-        # Also include ar result in final bias check on CPU reference via direct second add:
         builder.make_ascendc_all_gather(ag_slice, y_ag)
         builder.make_ascendc_add(y_ag, out_bias, out_final)
 
@@ -130,24 +134,26 @@ def _build_and_run_collective_graph(
         assert mem_report["pools"]["ShmemRecyclable"] > 0
 
         coll_orders = None
+        coll_descriptors = None
         npubin_audit = None
         max_ar_err = 0.0
         max_ag_err = 0.0
         rebound_addrs = 0
 
-        for step in range(rounds):
+        def _run_graph1_step(step: int, phase: str) -> None:
+            nonlocal coll_orders, coll_descriptors, npubin_audit, max_ar_err, max_ag_err, rebound_addrs
             # Asymmetric per-rank valid inputs; include round offset to detect any stale comm buffer reuse
             torch.manual_seed(1000 + step * 17 + rank * 101)
             new_xa = (torch.randn((rows, width_ar), dtype=torch.float32, device=device) * 0.25 + (rank + 1) * 0.5).bfloat16()
             new_xb = torch.full((rows, width_ar), float(step + 1) * 0.125, dtype=torch.bfloat16, device=device)
-            new_ar_bias = torch.zeros((rows, width_ar), dtype=torch.bfloat16, device=device)
+            new_ar_bias = torch.full((rows, width_ar), 0.25 * (step % 3 + 1), dtype=torch.bfloat16, device=device)
+            new_h_post = torch.empty_like(h_post)
             new_ag_slice = ((torch.arange(rows * width_ag, device=device, dtype=torch.float32).reshape(rows, width_ag) * 0.01)
                             + (rank + 1) * 10.0 + step * 0.5).bfloat16()
             new_out_bias = torch.full((rows, width_ag * world_size), 1.0, dtype=torch.bfloat16, device=device)
             new_out_final = torch.empty_like(out_final)
 
-            # First round runs bound pointers; subsequent rounds rebind external tensors cleanly!
-            if step == 0:
+            if step == 0 and phase == "main":
                 x_a.copy_(new_xa)
                 x_b.copy_(new_xb)
                 ar_bias.copy_(new_ar_bias)
@@ -158,6 +164,7 @@ def _build_and_run_collective_graph(
                     (x_a, new_xa),
                     (x_b, new_xb),
                     (ar_bias, new_ar_bias),
+                    (h_post, new_h_post),
                     (ag_slice, new_ag_slice),
                     (out_bias, new_out_bias),
                     (out_final, new_out_final),
@@ -165,47 +172,94 @@ def _build_and_run_collective_graph(
                 builder.update_external_addrs(changed)
                 rebound_addrs += len(changed)
 
-            # Verify post-AR output via separate second AllReduce? No, add h_post into ag_slice test in graph 2!
-            # Keep single graph self-contained and compare out_final + gather correctness + ar check below.
-            cur_xa = x_a if step == 0 else new_xa
-            cur_xb = x_b if step == 0 else new_xb
-            cur_ag = ag_slice if step == 0 else new_ag_slice
-            cur_ob = out_bias if step == 0 else new_out_bias
-            cur_out = out_final if step == 0 else new_out_final
+            cur_xa = x_a if (step == 0 and phase == "main") else new_xa
+            cur_xb = x_b if (step == 0 and phase == "main") else new_xb
+            cur_ar_bias = ar_bias if (step == 0 and phase == "main") else new_ar_bias
+            cur_h_post = h_post if (step == 0 and phase == "main") else new_h_post
+            cur_ag = ag_slice if (step == 0 and phase == "main") else new_ag_slice
+            cur_ob = out_bias if (step == 0 and phase == "main") else new_out_bias
+            cur_out = out_final if (step == 0 and phase == "main") else new_out_final
 
-            if step == 0:
-                sym.barrier()
+            if step == 0 and phase == "main":
+                builder.prepare_runtime(device_id=device_id)
+                descs = builder.runtime_report().get("collective_descriptors", ())
+                sym.verify_ready_descriptors(descs)
             builder.run(device_id=device_id, synchronize=True)
 
-            # Also check reference using dist.all_gather + dist.all_reduce on CPU/HCCL
-            gathered = [torch.empty_like(cur_ag) for _ in range(world_size)]
-            dist.all_gather(gathered, cur_ag)
-            expected_ag = torch.cat(gathered, dim=1)
-            expected_final = (expected_ag.float() + cur_ob.float()).bfloat16()
-            err = float((cur_out.float() - expected_final.float()).abs().max().item())
-            max_ag_err = max(max_ag_err, err)
-            assert err == 0.0, f"[{collective_impl} step={step}] AllGather+Add mismatch: max_err={err}"
+            # Verify BOTH branches against distributed reference preserving exact BF16 semantics.
+            local_ar_in = (cur_xa.float() + cur_xb.float()).bfloat16()
+            if dist_backend == "gloo":
+                ar_cpu = local_ar_in.detach().cpu().contiguous()
+                gathered_ar = [torch.empty_like(ar_cpu) for _ in range(world_size)]
+                dist.all_gather(gathered_ar, ar_cpu)
+                expected_ar = torch.stack(gathered_ar, dim=0).float().sum(dim=0).bfloat16()
+                expected_h_post = (expected_ar.float() + cur_ar_bias.detach().cpu().float()).bfloat16()
+                gathered_ag = [torch.empty_like(cur_ag.detach().cpu()) for _ in range(world_size)]
+                dist.all_gather(gathered_ag, cur_ag.detach().cpu().contiguous())
+                expected_ag = torch.cat(gathered_ag, dim=1)
+                expected_final = (expected_ag.float() + cur_ob.detach().cpu().float()).bfloat16()
+                ar_branch_err = float((cur_h_post.detach().cpu().float() - expected_h_post.float()).abs().max().item())
+                ag_branch_err = float((cur_out.detach().cpu().float() - expected_final.float()).abs().max().item())
+            else:
+                ar_buf = local_ar_in.clone()
+                dist.all_reduce(ar_buf, op=dist.ReduceOp.SUM)
+                expected_h_post = (ar_buf.float() + cur_ar_bias.float()).bfloat16()
+                gathered = [torch.empty_like(cur_ag) for _ in range(world_size)]
+                dist.all_gather(gathered, cur_ag)
+                expected_ag = torch.cat(gathered, dim=1)
+                expected_final = (expected_ag.float() + cur_ob.float()).bfloat16()
+                ar_branch_err = float((cur_h_post.float() - expected_h_post.float()).abs().max().item())
+                ag_branch_err = float((cur_out.float() - expected_final.float()).abs().max().item())
 
-            # Check rank consistency of collective_order on step 0
+            max_ar_err = max(max_ar_err, ar_branch_err)
+            max_ag_err = max(max_ag_err, ag_branch_err)
+            assert ar_branch_err == 0.0, f"[{collective_impl} {phase} step={step}] AllReduce branch mismatch: max_err={ar_branch_err}"
+            assert ag_branch_err == 0.0, f"[{collective_impl} {phase} step={step}] AllGather branch mismatch: max_err={ag_branch_err}"
+
             rep = builder.runtime_report()
             if execution_backend == "decentralized":
                 assert rep["callback_uploads"] == 0
                 assert rep["device_graphs"] == 0
                 assert rep["host_staging"] == 0
-                assert rep["launch_count"] == step + 1
-                assert rep["expected_gen"] == step + 1
                 coll_orders = rep["collective_order"]
+                coll_descriptors = rep["collective_descriptors"]
+                assert len(coll_descriptors) == 2
+                if collective_impl == "planned":
+                    assert coll_descriptors[0]["stage_pool"] == 3
+                    assert coll_descriptors[1]["stage_pool"] == 3
+                    assert coll_descriptors[0]["stage_offset"] == 0
+                    assert coll_descriptors[1]["stage_offset"] == 0
+                    assert coll_descriptors[0]["flags_offset"] != coll_descriptors[1]["flags_offset"]
+                    # Shared stage ordering ensures second collective waits for first collective's tile 0.
+                    session_tasks = builder._runtime_session._tasks
+                    coll0_tids = [
+                        t.task_id for t in session_tasks
+                        if t.model_op_id == coll_descriptors[0]["model_op_id"] and t.tile_id == 0
+                    ]
+                    assert len(coll0_tids) == 1
+                    coll0_t0 = coll0_tids[0]
+                    for t in session_tasks:
+                        if t.model_op_id == coll_descriptors[1]["model_op_id"]:
+                            assert coll0_t0 in t.deps, (
+                                f"Missing shared stage sync {coll0_t0} -> task {t.task_id} (tile {t.tile_id})"
+                            )
+                else:
+                    assert coll_descriptors[0]["stage_offset"] != coll_descriptors[1]["stage_offset"], (
+                        f"Expected disjoint source stage offsets, got {coll_descriptors}"
+                    )
                 if npubin_audit is None:
                     npubin_path = Path(builder._decentralized_kernel.npubin_path)
                     npubin_audit = _audit_npubin_collective_isa(npubin_path)
                     assert not npubin_audit["has_world_syncall"], "Unexpected SyncAll barrier in collective worker"
                     assert not npubin_audit["auto_sync_0x10_0x11"], npubin_audit
 
-            # Keep references alive cleanly until next iteration rebinds
-            _hold = (cur_xa, cur_xb, cur_ag, cur_ob, cur_out)
+            _hold = (cur_xa, cur_xb, cur_ar_bias, cur_h_post, cur_ag, cur_ob, cur_out)
             del _hold
 
-        # Now also explicitly verify AllReduce chain output value by capturing a chained AR->consumer graph!
+        for step in range(rounds):
+            _run_graph1_step(step, "main")
+
+        # Graph 2 (standalone AR->Add) interleaved with Graph 1 for A/B/A graph switching on the same ShmemHeap.
         ar_in = torch.empty((rows, width_ar), dtype=torch.bfloat16, device=device)
         ar_out = torch.empty((rows, width_ar), dtype=torch.bfloat16, device=device)
         b_ar = ModelBuilder(
@@ -226,30 +280,35 @@ def _build_and_run_collective_graph(
             sym.bind(b_ar)
             b_ar.prepare(device_id=device_id, reuse=True)
             for step in range(rounds):
-                # Symmetric deterministic test for rank 0 and rank 1
                 src_val = torch.full((rows, width_ar), float(rank + 1) + step * 0.25, dtype=torch.bfloat16, device=device)
                 ar_in.copy_(src_val)
                 if step == 0:
-                    sym.barrier()
+                    b_ar.prepare_runtime(device_id=device_id)
+                    sym.verify_ready_descriptors(b_ar.runtime_report().get("collective_descriptors", ()))
                 b_ar.run(device_id=device_id, synchronize=True)
-                # Rank0 + Rank1 = 1 + 2 + 2*(step*0.25) = 3.0 + 0.5*step; + 0.5 bias = 3.5 + 0.5*step
                 expected_val = (3.0 + 0.5 * step) + 0.5
                 ar_err = float((ar_out.float() - expected_val).abs().max().item())
                 max_ar_err = max(max_ar_err, ar_err)
                 assert ar_err == 0.0, f"[{collective_impl} step={step}] AllReduce+Add mismatch: max_err={ar_err}"
+
+            # Switch back A <- B (Graph 1 replay after Graph 2) across 4 rounds with rebinding
+            for aba_step in range(4):
+                _run_graph1_step(rounds + aba_step, "aba")
         finally:
             b_ar.finalize()
 
         return {
             "collective_impl": collective_impl,
             "execution_backend": execution_backend,
+            "dist_backend": dist_backend,
             "rank": rank,
             "device_id": device_id,
-            "rounds": rounds,
+            "rounds": rounds + 4,
             "rebound_addrs": rebound_addrs,
             "max_allreduce_err": max_ar_err,
             "max_allgather_err": max_ag_err,
             "collective_order": coll_orders,
+            "collective_descriptors": coll_descriptors,
             "npubin_audit": npubin_audit,
         }
     finally:
@@ -260,6 +319,8 @@ def _build_and_run_collective_graph(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--dist-backend", choices=("gloo", "hccl"), default="gloo")
+    parser.add_argument("--device-base", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     args, _ = parser.parse_known_args()
 
     if "RANK" not in os.environ or "WORLD_SIZE" not in os.environ:
@@ -267,6 +328,8 @@ def main() -> None:
             sys.executable, "-u", "-B", "-m", "torch.distributed.run",
             "--standalone", "--nnodes=1", "--nproc-per-node=2", "--max-restarts=0",
             __file__,
+            "--dist-backend", args.dist_backend,
+            "--device-base", str(args.device_base),
         ]
         if args.out is not None:
             cmd.extend(["--out", str(args.out)])
@@ -277,10 +340,10 @@ def main() -> None:
     world_size = int(os.environ["WORLD_SIZE"])
     assert world_size == 2, f"Expected world_size=2, got {world_size}"
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
-    device_id = local_rank
+    device_id = args.device_base + local_rank
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
-    dist.init_process_group("hccl", init_method="env://", rank=rank, world_size=world_size)
+    dist.init_process_group(args.dist_backend, init_method="env://", rank=rank, world_size=world_size)
 
     try:
         results = {}
@@ -288,6 +351,7 @@ def main() -> None:
             dec = _build_and_run_collective_graph(
                 collective_impl=mode,
                 execution_backend="decentralized",
+                dist_backend=args.dist_backend,
                 rank=rank,
                 world_size=world_size,
                 device=device,
@@ -296,7 +360,7 @@ def main() -> None:
             )
             results[mode] = dec
 
-        # Verify collective_order matches identically across both ranks
+        # Verify collective_order and relative collective_descriptors match identically across both ranks
         gathered = [None, None]
         dist.all_gather_object(gathered, results)
         if rank == 0:
@@ -305,6 +369,10 @@ def main() -> None:
                     f"Rank collective_order mismatch for {mode}: {gathered[0][mode]['collective_order']} "
                     f"vs {gathered[1][mode]['collective_order']}"
                 )
+                verify_cross_rank_collective_descriptors([
+                    gathered[0][mode]["collective_descriptors"],
+                    gathered[1][mode]["collective_descriptors"],
+                ])
         forbidden = _assert_clean_process_maps()
         if rank == 0:
             payload = {

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import timedelta
 import gc
 import json
 import os
@@ -32,8 +33,6 @@ from triton_dist.mega_kernel_ascend.test.ops.test_standalone_caller_sync_audit i
 )
 
 
-_DEFAULT_RUNTIME_HOME = Path("/home/s00653124/workspace/megakernel-npu-work-p01/megakernel-p01")
-_DEFAULT_WORK_ROOT = Path("/home/s00653124/workspace/megakernel-npu-work-p4")
 _FORBIDDEN_LIBS = (
     "libaicpu_manager",
     "libmega",
@@ -47,27 +46,36 @@ def _resolve_td_source() -> Path:
     return Path(triton_dist.__file__).resolve().parents[2]
 
 
-def _resolve_runtime_home() -> Path:
-    for var in ("MEGA_RUNTIME_HOME", "MEGAKERNEL_NPU_RUNTIME_HOME"):
+def _resolve_runtime_home(explicit: str = "") -> Path:
+    if explicit.strip():
+        p = Path(explicit).expanduser().resolve()
+        candidate = p.parent if p.name == "output" else p
+        if not candidate.is_dir():
+            raise RuntimeError(f"Configured BlockRT reference runtime home does not exist: {candidate}")
+        return candidate
+    for var in ("MEGA_RUNTIME_HOME", "MEGAKERNEL_NPU_RUNTIME_HOME", "MEGA_KERNEL_HOME"):
         val = os.environ.get(var, "").strip()
         if val:
             p = Path(val).expanduser().resolve()
-            return p.parent if p.name == "output" else p
-    if _DEFAULT_RUNTIME_HOME.is_dir():
-        return _DEFAULT_RUNTIME_HOME
-    raise FileNotFoundError("Unable to locate BlockRT reference runtime home")
+            candidate = p.parent if p.name == "output" else p
+            if candidate.is_dir():
+                return candidate
+    raise RuntimeError(
+        "BlockRT reference runtime home not configured; set MEGA_RUNTIME_HOME or "
+        "MEGAKERNEL_NPU_RUNTIME_HOME (or pass --runtime-home)"
+    )
 
 
-def _resolve_golden_root(tmp_fallback: Path) -> Path:
+def _resolve_golden_root(tmp_fallback: Path, explicit: str = "") -> Path:
+    if explicit.strip():
+        p = Path(explicit).expanduser().resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
     env_root = os.environ.get("GLM52_GOLDEN_ROOT", "").strip()
     if env_root:
         p = Path(env_root).expanduser().resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
-    default_golden = _DEFAULT_WORK_ROOT / "glm52-golden"
-    if _DEFAULT_WORK_ROOT.is_dir() and os.access(_DEFAULT_WORK_ROOT, os.W_OK):
-        default_golden.mkdir(parents=True, exist_ok=True)
-        return default_golden
     return tmp_fallback / "golden"
 
 
@@ -196,9 +204,6 @@ def _worker_subprocess_env(
     env["MEGA_KERNEL_DIR"] = str(runtime_home)
     env["ENABLE_PLATFORM_A5"] = "ON"
     env["MK_ASCENDC_COLLECTIVE_IMPL"] = "planned"
-    shmem_home = "/home/s00653124/workspace/MegaKernel/shmem/install"
-    if Path(shmem_home).is_dir():
-        env.setdefault("SHMEM_HOME_PATH", shmem_home)
     if include_runtime_paths or execution_backend == "aicpu":
         ld_parts = [str(runtime_home / "output"), str(runtime_home / "output" / "lib")]
         if env.get("LD_LIBRARY_PATH"):
@@ -567,7 +572,12 @@ def _run_ar_and_kv_bounds_worker(args: argparse.Namespace) -> None:
     device = f"npu:{device_id}"
     torch.npu.set_device(device_id)
     ensure_mega_backend_registered()
-    dist.init_process_group(backend="hccl", rank=rank, world_size=world_size)
+    dist.init_process_group(
+        backend="gloo",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(minutes=15),
+    )
 
     try:
         cfg = json.loads((Path(args.ckpt_dir) / "config.json").read_text(encoding="utf-8"))
@@ -783,13 +793,18 @@ def _run_ar_and_kv_bounds_tp2(
     }
 
 
-def test_glm5_2_tp2_decode_1l_4l_and_bounds(base_device_id: int) -> dict:
-    runtime_home = _resolve_runtime_home()
+def test_glm5_2_tp2_decode_1l_4l_and_bounds(
+    base_device_id: int,
+    runtime_home_arg: str = "",
+    golden_root_arg: str = "",
+    artifact_dir_arg: str = "",
+) -> dict:
+    runtime_home = _resolve_runtime_home(runtime_home_arg)
     td_source = _resolve_td_source()
     objdump_bin = _resolve_objdump_bin()
     with tempfile.TemporaryDirectory(prefix="glm52_tp2_decode_") as tmpdir:
         tmp = Path(tmpdir)
-        golden_root = _resolve_golden_root(tmp)
+        golden_root = _resolve_golden_root(tmp, golden_root_arg)
         pipeline_script = _build_overlay(td_source, runtime_home, tmp / "overlay")
         l1 = _run_golden_tp2_decode_case(
             pipeline_script=pipeline_script,
@@ -821,13 +836,8 @@ def test_glm5_2_tp2_decode_1l_4l_and_bounds(base_device_id: int) -> dict:
             "layers_4": l4,
             "autoregressive_and_bounds": ar,
         }
-        artifact_dir = os.environ.get("DECENTRALIZED_ARTIFACT_DIR", "").strip()
-        if artifact_dir:
-            out_dir = Path(artifact_dir)
-        elif (_DEFAULT_WORK_ROOT / "artifacts").is_dir() and os.access(_DEFAULT_WORK_ROOT / "artifacts", os.W_OK):
-            out_dir = _DEFAULT_WORK_ROOT / "artifacts"
-        else:
-            out_dir = Path(tempfile.gettempdir())
+        artifact_dir = artifact_dir_arg.strip() or os.environ.get("DECENTRALIZED_ARTIFACT_DIR", "").strip()
+        out_dir = Path(artifact_dir).expanduser().resolve() if artifact_dir else (Path(tempfile.gettempdir()) / "decentralized_artifacts")
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "glm5_2_tp2_1l_4l_decode_summary.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8",
@@ -844,12 +854,19 @@ def main() -> int:
     parser.add_argument("--new-session-only", action="store_true")
     parser.add_argument("--ckpt-dir", default="")
     parser.add_argument("--runtime-home", default="")
+    parser.add_argument("--golden-root", default="")
+    parser.add_argument("--artifact-dir", default="")
     parser.add_argument("--out-dir", default="")
     args = parser.parse_args()
     if args.ar_worker:
         _run_ar_and_kv_bounds_worker(args)
         return 0
-    test_glm5_2_tp2_decode_1l_4l_and_bounds(args.device)
+    test_glm5_2_tp2_decode_1l_4l_and_bounds(
+        args.device,
+        runtime_home_arg=args.runtime_home,
+        golden_root_arg=args.golden_root,
+        artifact_dir_arg=args.artifact_dir,
+    )
     return 0
 
 
