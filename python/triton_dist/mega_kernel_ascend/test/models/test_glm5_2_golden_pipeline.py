@@ -1657,6 +1657,7 @@ def _worker(args):
         replay_inputs = _ReplayInputs()
         mtp_replay = _ReplayInputs()
         history = _LaunchHistory(kind, rank, output)
+        session_trace = []
         # Keep TD reference requests in memory so disk I/O does not occur in
         # the decode/MTP hot loop. Requests are persisted after inference.
         reference_decode = {}
@@ -1707,7 +1708,7 @@ def _worker(args):
             target_forward = lambda: (
                 model.forward(info, ids, positions, None, None)
                 if kind == "blockrt"
-                else model.forward(ids, positions, info=info, dump_dir=graph_dump)
+                else model.forward(ids, positions, info=info, dump=retain_storage)
             )
             if step == 0 and args.performance:
                 # Golden needs one unmeasured launch to finish graph/session
@@ -1733,6 +1734,8 @@ def _worker(args):
                            model.last_builder if kind == "td" else model._last_graph)
             performance.record(elapsed_s,
                                "prefill" if step == 0 else "decode", step, history.events[-1])
+            if kind == "td" and graph_dump is not None and step <= 1:
+                model.last_builder.write_dump_artifacts(graph_dump)
             hidden = model.last_hidden_states if kind == "blockrt" else model.last_outputs["final_hidden"]
             outputs[prefix + "logits"] = logits.detach().cpu().clone()
             outputs[prefix + "final_hidden"] = hidden.detach().cpu().clone()
@@ -1746,6 +1749,35 @@ def _worker(args):
                 graph = model.last_builder if kind == "td" else model._last_graph
                 outputs.update({prefix + name: value.detach().cpu().clone()
                                 for name, value in _normalization_boundaries(kind, graph).items()})
+            if conditions["decode_steps"] > 0:
+                kv_len = int(info.kv_seq_len[0].item())
+                for layer_idx, k_cache in enumerate(info.k_cache):
+                    if k_cache is None:
+                        continue
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.kv_cache_valid_bytes"] = (
+                        k_cache.view(torch.uint8).reshape(-1, k_cache.shape[-1])[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_valid_bytes"] = (
+                        info.index_k_buffer[layer_idx].view(torch.uint8)[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_scale_valid"] = (
+                        info.index_k_scale_buffer[layer_idx][:kv_len].detach().cpu().clone()
+                    )
+            if kind == "td" and args.execution_backend == "decentralized":
+                active_experts_by_layer = {}
+                for layer_idx in range(conditions["layers"]):
+                    counts_key = prefix + f"model.layers.{layer_idx}.mlp.experts.counts"
+                    if counts_key in outputs:
+                        cum = outputs[counts_key].to(torch.int64).flatten()
+                        diffs = cum - torch.cat([torch.zeros((1,), dtype=torch.int64), cum[:-1]])
+                        active_experts_by_layer[str(layer_idx)] = int((diffs > 0).sum().item())
+                session_trace.append({
+                    "step": step,
+                    "phase": "prefill" if step == 0 else "decode",
+                    "kv_len": int(info.kv_seq_len[0].item()),
+                    "runtime_report": model.last_builder.runtime_report(),
+                    "active_experts_by_layer": active_experts_by_layer,
+                })
             if conditions["mtp_steps"]:
                 _, _, request_name = _mtp_names(step)
                 mtp_request = (_mtp_request(ids, positions, hidden, logits)
@@ -1763,6 +1795,8 @@ def _worker(args):
         for name, payload in pending_requests.items():
             torch.save(payload, output / name)
         history.finish(conditions)
+        if kind == "td" and args.execution_backend == "decentralized":
+            _json(output / "decentralized_session_trace.json", session_trace)
         _save_outputs(output, key, rank, outputs, requests)
         if kind == "td" and args.execution_backend == "decentralized":
             forbidden = (
