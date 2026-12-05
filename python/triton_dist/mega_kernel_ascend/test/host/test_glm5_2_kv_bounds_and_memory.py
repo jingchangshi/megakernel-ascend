@@ -111,6 +111,41 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
             self.assertNotIn(".experts.0.", k)
             self.assertNotIn(".experts.1.", k)
 
+    def test_weight_loader_load_preserves_dense_and_moe_weights_without_mtp(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from safetensors.torch import save_file
+
+        args = ModelArgsGLM5(
+            num_hidden_layers=1,
+            first_k_dense_replace=1,
+            intermediate_size=64,
+            hidden_size=64,
+            tp_size=1,
+            tp_rank=0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp)
+            tensors = {
+                "model.layers.0.mlp.gate_proj.weight": torch.ones((64, 64), dtype=torch.bfloat16),
+                "model.layers.0.mlp.up_proj.weight": torch.full((64, 64), 2.0, dtype=torch.bfloat16),
+                "model.layers.0.mlp.down_proj.weight": torch.full((64, 64), 3.0, dtype=torch.bfloat16),
+                "model.layers.1.mlp.gate_proj.weight": torch.ones((64, 64), dtype=torch.bfloat16),
+            }
+            save_file(tensors, str(model_dir / "model.safetensors"))
+            (model_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {k: "model.safetensors" for k in tensors}}),
+                encoding="utf-8",
+            )
+            loaded = WeightLoader(args, model_dir, include_mtp=False).load(
+                device="cpu", fuse_moe=True, tp_size=1, tp_rank=0
+            )
+            self.assertIn("model.layers.0.mlp.gate_up_proj.weight", loaded)
+            self.assertIn("model.layers.0.mlp.down_proj.weight", loaded)
+            self.assertEqual(loaded["model.layers.0.mlp.gate_up_proj.weight"].shape, (128, 64))
+            self.assertNotIn("model.layers.1.mlp.gate_proj.weight", loaded)
+
 
 if __name__ == "__main__":
     unittest.main()

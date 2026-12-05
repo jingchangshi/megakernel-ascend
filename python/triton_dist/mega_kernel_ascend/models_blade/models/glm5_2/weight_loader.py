@@ -128,20 +128,18 @@ class WeightLoader:
                                     ".mlp.shared_experts." in key) else ordinary
                 target[key] = value
             raw = {**sliced, **shard_weights(ordinary, self.model_args)}
-        selected = {
+        result = dict(raw) if self.include_mtp else {
             key: value for key, value in raw.items()
             if not key.startswith("model.layers.") or any(
                 key.startswith(f"model.layers.{layer_id}.")
                 for layer_id in range(self.model_args.num_hidden_layers)
             )
         }
-        result = dict(raw) if self.include_mtp else selected
         if fuse_moe:
             self._fuse_moe(result, raw, device="cpu")
         if not self.include_mtp:
             raw.clear()
         del raw
-        selected.clear()
         normalize_projection_keys(result, self.model_args, include_mtp=self.include_mtp)
         if tp_size > 1:
             import torch
