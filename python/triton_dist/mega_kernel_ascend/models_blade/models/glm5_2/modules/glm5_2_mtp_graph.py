@@ -240,7 +240,7 @@ class Glm52MTPGraphRunner:
         if not _prepare_only:
             try:
                 entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
-            except Exception:
+            except BaseException:
                 self.graph_cache.discard(key)
                 self._collective_keys = {
                     local: collective for local, collective in self._collective_keys.items()

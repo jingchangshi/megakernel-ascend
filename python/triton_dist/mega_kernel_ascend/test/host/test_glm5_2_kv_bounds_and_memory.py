@@ -158,12 +158,16 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
             def __init__(self, fail_mismatch: bool = False):
                 self.fail_mismatch = fail_mismatch
                 self.barrier_calls = 0
+                self.quarantine_calls = 0
 
             def verify_ready_descriptors(self, descriptors=()):
                 self.barrier_calls += 1
                 events.append(f"verify_ready:{len(descriptors)}")
                 if self.fail_mismatch:
                     raise RuntimeError("TP collective[0] field 'stage_offset' differs across ranks")
+
+            def quarantine(self):
+                self.quarantine_calls += 1
 
         class _FakeBuilder(RuntimeModelBuilder):
             def __init__(self, fail_prepare: bool = False, fail_mismatch: bool = False):
@@ -173,7 +177,9 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
                 self._compiled = True
                 self._runtime_frozen = False
                 self._prepared_launch = None
-                self._prepared_memory = object()
+                self._prepared_run = None
+                self._dump_dir = None
+                self._prepared_memory = NS(close=lambda: events.append("memory_close"))
                 self._runtime_session = None
                 self._world_size = 2
                 self._rank = 0
@@ -188,7 +194,9 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
                 events.append("prepare_runtime")
                 if self.fail_prepare:
                     raise ValueError("simulated graph preparation failure")
+                self._prepared_run = object()
                 self._runtime_session = NS(
+                    close=lambda: events.append("session_close"),
                     runtime_report=lambda: {
                         "collective_descriptors": (
                             {
@@ -207,7 +215,7 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
                                 "flags_bytes": 1024,
                             },
                         )
-                    }
+                    },
                 )
 
             def run(self, **_kwargs):
@@ -229,22 +237,34 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
         self.assertEqual(events, ["prepare_runtime", "verify_ready:1", "run", "run_prepared"])
         self.assertEqual(b.communication.barrier_calls, 1)
 
-        # 2) Preparation failure stops BEFORE rendezvous and device launch
+        # 2) Preparation failure stops BEFORE rendezvous and closes partial builder state
         events.clear()
         b_fail = _FakeBuilder(fail_prepare=True)
         with self.assertRaisesRegex(ValueError, "simulated graph preparation failure"):
             b_fail.run_pipeline(device_id=0)
-        self.assertEqual(events, ["prepare_runtime"])
+        self.assertEqual(events, ["prepare_runtime", "memory_close"])
         self.assertEqual(b_fail.communication.barrier_calls, 0)
         self.assertEqual(b_fail.run_calls, 0)
+        self.assertTrue(b_fail._session_closed)
 
-        # 3) Cross-rank descriptor mismatch fails cleanly BEFORE device launch
+        # 3) Cross-rank descriptor mismatch fails cleanly BEFORE device launch and cannot be retried
         events.clear()
         b_mis = _FakeBuilder(fail_mismatch=True)
         with self.assertRaisesRegex(RuntimeError, "stage_offset"):
             b_mis.run_pipeline(device_id=0)
-        self.assertEqual(events, ["prepare_runtime", "verify_ready:1"])
+        self.assertEqual(events, ["prepare_runtime", "verify_ready:1", "session_close", "memory_close"])
         self.assertEqual(b_mis.run_calls, 0)
+        self.assertTrue(b_mis._session_closed)
+        self.assertIsNone(b_mis._runtime_session)
+        self.assertIsNone(b_mis._prepared_run)
+        with self.assertRaisesRegex(RuntimeError, "builder is closed"):
+            b_mis.run_pipeline(device_id=0)
+        with self.assertRaisesRegex(RuntimeError, "builder is closed"):
+            RuntimeModelBuilder.run_prepared(b_mis, device_id=0)
+        with self.assertRaisesRegex(RuntimeError, "builder is closed"):
+            RuntimeModelBuilder.run(b_mis, device_id=0)
+        self.assertEqual(b_mis.run_calls, 0)
+        self.assertEqual(b_mis.run_prepared_calls, 0)
 
         # 4) SymmetricMemory.verify_ready_descriptors catches rank divergence on stage_offset
         class _MemStore:

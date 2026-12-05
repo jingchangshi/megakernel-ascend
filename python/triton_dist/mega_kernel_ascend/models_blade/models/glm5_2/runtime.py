@@ -285,18 +285,22 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             # Finish all local graph lowering, invariant checks, and GM schedule
             # preparation before entering cross-rank rendezvous so a local error
             # never strands peers inside device-side collectives.
-            self.prepare_runtime(
-                device_id=device_id,
-                callback_path=callback_path,
-                **self._callback_metadata,
-            )
-            if self._world_size > 1:
-                descriptors = ()
-                if self.runtime_plan.execution_backend == "decentralized":
-                    descriptors = tuple(
-                        self._runtime_session.runtime_report().get("collective_descriptors", ())
-                    )
-                self.communication.verify_ready_descriptors(descriptors)
+            try:
+                self.prepare_runtime(
+                    device_id=device_id,
+                    callback_path=callback_path,
+                    **self._callback_metadata,
+                )
+                if self._world_size > 1:
+                    descriptors = ()
+                    if self.runtime_plan.execution_backend == "decentralized":
+                        descriptors = tuple(
+                            self._runtime_session.runtime_report().get("collective_descriptors", ())
+                        )
+                    self.communication.verify_ready_descriptors(descriptors)
+            except BaseException:
+                self.close()
+                raise
         trace = os.environ.get("GLM52_TRACE_REPLAY") == "1"
         if trace:
             print(f"[rank{self._rank}] [TD_REPLAY_BEGIN]", flush=True)
@@ -329,6 +333,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             self._session_quarantined = True
             raise
         self._compiled = False
+        self._prepared_launch = None
 
 
 def _tensor_signature(value):
@@ -1140,7 +1145,7 @@ class Glm52Runtime:
                     device_id=self.context.device.index or 0,
                     callback_path=callback_path,
                 )
-            except Exception:
+            except BaseException:
                 self.cache.discard(key)
                 self._collective_keys = {
                     local: collective for local, collective in self._collective_keys.items()

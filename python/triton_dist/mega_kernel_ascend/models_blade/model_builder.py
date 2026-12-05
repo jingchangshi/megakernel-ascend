@@ -7169,6 +7169,7 @@ class ModelBuilder:
                 self._session_quarantined = True
                 raise
             self._runtime_session = None
+        self._prepared_run = None
         if self._prepared_memory is not None:
             self._prepared_memory.close()
             self._prepared_memory = None
