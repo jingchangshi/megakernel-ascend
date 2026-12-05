@@ -76,16 +76,26 @@ class MoeExpertLanesTests(unittest.TestCase):
                 RuntimePlan(moe_expert_lanes=bad)
 
     def test_reference_builder_lane_resolution_across_providers_and_dense_w4a8(self):
-        hw = HardwareProfile.pinned("950")
-        for configured_lanes, expected in (
-            (None, 32),
-            (28, 28),
-            (16, 16),
+        hw950 = HardwareProfile.pinned("950")
+        hw910 = HardwareProfile.pinned("910B")
+        for hw, intended, configured_lanes, expected in (
+            (hw950, None, None, 28),
+            (hw950, 16, None, 16),
+            (hw910, None, None, 24),
+            (None, None, None, 32),
+            (hw950, None, 32, 32),
+            (hw950, None, 28, 28),
+            (hw950, None, 16, 16),
         ):
-            with self.subTest(configured_lanes=configured_lanes, num_experts=256):
+            with self.subTest(
+                hw=getattr(hw, "name", None),
+                intended=intended,
+                configured_lanes=configured_lanes,
+            ):
                 for unfused in (False, True):
                     builder = ReferenceModelBuilder(
                         hardware=hw,
+                        intended_block_dim=intended,
                         tiling_options=TilingOptions(prune=False),
                         moe_expert_lanes=configured_lanes,
                     )
@@ -108,7 +118,7 @@ class MoeExpertLanesTests(unittest.TestCase):
 
         # Fewer experts than configured lanes clamps to min(num_experts, configured_lanes).
         small_builder = ReferenceModelBuilder(
-            hardware=hw,
+            hardware=hw950,
             tiling_options=TilingOptions(prune=False),
             moe_expert_lanes=28,
         )
@@ -136,7 +146,7 @@ class MoeExpertLanesTests(unittest.TestCase):
 
         # Dense W4A8 always fixes explicit expert_tile_count=1 regardless of moe_expert_lanes.
         dense_builder = ReferenceModelBuilder(
-            hardware=hw,
+            hardware=hw950,
             tiling_options=TilingOptions(prune=False),
             moe_expert_lanes=28,
         )
@@ -151,76 +161,77 @@ class MoeExpertLanesTests(unittest.TestCase):
 
     def test_runtime_model_builder_forwards_lanes_to_native_and_td_paths(self):
         for use_td in (False, True):
-            with self.subTest(use_td=use_td):
-                context = RuntimeContext({}, device="cpu")
-                backend_name = "td" if use_td else "ascendc"
-                op_backends = {
-                    "grouped_matmul_gateup_swiglu_quant": backend_name,
-                    "grouped_matmul_w4a8": backend_name,
-                    "moe_sort_expertidx_and_token_count": backend_name,
-                    "moe_init_routing_v3": backend_name,
-                }
-                builder = RuntimeModelBuilder(
-                    context=context,
-                    communication=Mock(),
-                    prune=False,
-                    world_size=1,
-                    runtime_plan=RuntimePlan(
-                        static_fusion=False,
-                        moe_expert_lanes=28,
-                    ),
-                    op_backends=op_backends,
-                )
-                self.addCleanup(builder.close)
-                with patch(
-                    "triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"
-                ), context.capture(builder):
-                    x = context.tensor((8, 128), torch.bfloat16)
-                    ids = context.tensor((8, 8), torch.int32)
-                    expanded, _, ends, xs, active, depend = MoeInitRouting(builder)(x, ids)
-                    init_op = len(builder._graph._nodes) - 1
-                    w_up = context.tensor((256, 2, 16, 16, 32), torch.uint8)
-                    ws_up = context.tensor((256, 256, 2, 2), torch.uint8)
-                    _, y, scale, _, ready = builder.make_grouped_matmul_gateup_swiglu_quant(
-                        expanded, w_up, ends, xs, ws_up, active, depend,
+            for plan_lanes in (None, 28):
+                with self.subTest(use_td=use_td, plan_lanes=plan_lanes):
+                    context = RuntimeContext({}, device="cpu")
+                    backend_name = "td" if use_td else "ascendc"
+                    op_backends = {
+                        "grouped_matmul_gateup_swiglu_quant": backend_name,
+                        "grouped_matmul_w4a8": backend_name,
+                        "moe_sort_expertidx_and_token_count": backend_name,
+                        "moe_init_routing_v3": backend_name,
+                    }
+                    builder = RuntimeModelBuilder(
+                        context=context,
+                        communication=Mock(),
+                        prune=False,
+                        world_size=1,
+                        runtime_plan=RuntimePlan(
+                            static_fusion=False,
+                            moe_expert_lanes=plan_lanes,
+                        ),
+                        op_backends=op_backends,
                     )
-                    up_op = len(builder._graph._nodes) - 1
-                    w_dn = context.tensor((256, 2, 8, 16, 32), torch.uint8)
-                    ws_dn = context.tensor((256, 128, 2, 2), torch.uint8)
-                    down, _ = builder.make_grouped_matmul_w4a8(
-                        y, w_dn, ends, scale, ws_dn,
-                        active_experts=active, expert_depend=ready,
-                    )
-                    down_op = len(builder._graph._nodes) - 1
-                    builder.register_inactive_expert_group(init_op, up_op, down_op)
+                    self.addCleanup(builder.close)
+                    with patch(
+                        "triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"
+                    ), context.capture(builder):
+                        x = context.tensor((8, 128), torch.bfloat16)
+                        ids = context.tensor((8, 8), torch.int32)
+                        expanded, _, ends, xs, active, depend = MoeInitRouting(builder)(x, ids)
+                        init_op = len(builder._graph._nodes) - 1
+                        w_up = context.tensor((256, 2, 16, 16, 32), torch.uint8)
+                        ws_up = context.tensor((256, 256, 2, 2), torch.uint8)
+                        _, y, scale, _, ready = builder.make_grouped_matmul_gateup_swiglu_quant(
+                            expanded, w_up, ends, xs, ws_up, active, depend,
+                        )
+                        up_op = len(builder._graph._nodes) - 1
+                        w_dn = context.tensor((256, 2, 8, 16, 32), torch.uint8)
+                        ws_dn = context.tensor((256, 128, 2, 2), torch.uint8)
+                        down, _ = builder.make_grouped_matmul_w4a8(
+                            y, w_dn, ends, scale, ws_dn,
+                            active_experts=active, expert_depend=ready,
+                        )
+                        down_op = len(builder._graph._nodes) - 1
+                        builder.register_inactive_expert_group(init_op, up_op, down_op)
 
-                logical_prepare = builder.prepare
+                    logical_prepare = builder.prepare
 
-                def prepare(*, plan_only=False, **kwargs):
-                    if plan_only:
-                        return logical_prepare(plan_only=True)
-                    return builder.memory_report()
+                    def prepare(*, plan_only=False, **kwargs):
+                        if plan_only:
+                            return logical_prepare(plan_only=True)
+                        return builder.memory_report()
 
-                with patch.object(builder, "_compile_exported"), \
-                     patch.object(builder, "prepare", side_effect=prepare):
-                    builder.compile_pipeline(outputs=(down,))
+                    with patch.object(builder, "_compile_exported"), \
+                         patch.object(builder, "prepare", side_effect=prepare):
+                        builder.compile_pipeline(outputs=(down,))
 
-                self.assertEqual(int(builder._tiling[up_op].tilecnt), 28)
-                self.assertEqual(int(builder._tiling[down_op].tilecnt), 28)
-                if not use_td:
-                    self.assertEqual(int(builder._tiling[up_op].runtime.args["expertTileCount"]), 28)
-                self.assertEqual(int(builder._tiling[down_op].runtime.args["expertTileCount"]), 28)
+                    self.assertEqual(int(builder._tiling[up_op].tilecnt), 28)
+                    self.assertEqual(int(builder._tiling[down_op].tilecnt), 28)
+                    if not use_td:
+                        self.assertEqual(int(builder._tiling[up_op].runtime.args["expertTileCount"]), 28)
+                    self.assertEqual(int(builder._tiling[down_op].runtime.args["expertTileCount"]), 28)
 
-                meta = callback_metadata(builder)
-                self.assertEqual(meta["moe_experts_per_tile"], 28)
-                graph = builder._tilegraph()
-                chain_edges = {
-                    (graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
-                    for e in graph.edges
-                    if graph.nodes[e.src].op_id == up_op
-                    and graph.nodes[e.dst].op_id == down_op
-                }
-                self.assertEqual(chain_edges, {(lane, lane) for lane in range(28)})
+                    meta = callback_metadata(builder)
+                    self.assertEqual(meta["moe_experts_per_tile"], 28)
+                    graph = builder._tilegraph()
+                    chain_edges = {
+                        (graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
+                        for e in graph.edges
+                        if graph.nodes[e.src].op_id == up_op
+                        and graph.nodes[e.dst].op_id == down_op
+                    }
+                    self.assertEqual(chain_edges, {(lane, lane) for lane in range(28)})
 
     def test_td_adapter_direct_explicit_override(self):
         builder = RuntimeProviderBuilder(

@@ -284,13 +284,23 @@ class ReferenceModelBuilder(ModelBuilder):
             "ascendc_grouped_matmul_gateup_swiglu", Glm52GroupedMatmulGateupSwigluW4a8Spec(),
         )
 
+    def _default_moe_expert_lanes(self) -> int:
+        hw = getattr(self, "_hardware", None)
+        aic_count = getattr(hw, "aic_count", None) if hw is not None else None
+        if aic_count is not None and int(aic_count) > 0:
+            intended = getattr(self, "_intended_block_dim", None)
+            if intended is not None and int(intended) > 0:
+                return min(int(intended), int(aic_count))
+            return int(aic_count)
+        return DEFAULT_MOE_EXPERT_LANES
+
     def _resolve_moe_expert_lanes(self, num_experts: int, explicit: int | None = None) -> int:
         n_exp = int(num_experts)
         if n_exp <= 0:
             raise ValueError(f"num_experts must be positive, got {n_exp}")
         if explicit is not None:
             return validate_moe_expert_lanes(explicit, name="expert_tile_count")
-        limit = DEFAULT_MOE_EXPERT_LANES if self._moe_expert_lanes is None else self._moe_expert_lanes
+        limit = self._default_moe_expert_lanes() if self._moe_expert_lanes is None else self._moe_expert_lanes
         return min(n_exp, limit)
 
     def _ascendc_tiling(self, op, inputs, outputs, attrs=None, *, input_shape_overrides=None):
