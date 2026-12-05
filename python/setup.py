@@ -200,6 +200,41 @@ def apply_upstream_ascend_patches(TA_dir):
             raise RuntimeError(f"Failed to apply upstream patch {patch_name}: {e}")
 
 
+def patch_created_paths(patch_path):
+    """Files that `git apply` would create for this patch, relative to the repo.
+
+    Needed because `git reset --hard` only restores tracked files: the new
+    files a patch adds stay behind as untracked, and the next `git apply` then
+    fails with "already exists in working directory". `git diff-index` does not
+    see untracked files either, so the tree still looks clean and the patch is
+    retried against the leftovers.
+    """
+    created = []
+    pending = False
+    try:
+        text = Path(patch_path).read_text(errors="replace")
+    except OSError:
+        return created
+    for line in text.splitlines():
+        if line.startswith("new file mode"):
+            pending = True
+        elif pending and line.startswith("+++ b/"):
+            created.append(line[len("+++ b/") :])
+            pending = False
+        elif line.startswith("diff --git "):
+            pending = False
+    return created
+
+
+def remove_patch_created_files(TA_dir, patch_path):
+    """Delete leftovers from an earlier (failed) apply of `patch_path`."""
+    for rel_path in patch_created_paths(patch_path):
+        target = Path(TA_dir) / rel_path
+        if target.is_file():
+            print(f"Removing stale patch output {rel_path}...")
+            target.unlink()
+
+
 @dataclass
 class Backend:
     name: str
@@ -250,6 +285,9 @@ class BackendInstaller:
                 )
                 if not TA_dirty:
                     print("triton-ascend is clean, applying patch...")
+                    # Untracked files from an interrupted earlier apply do not
+                    # make the tree dirty but do break `git apply`.
+                    remove_patch_created_files(TA_dir, TA_patch)
                     try:
                         # triton-ascend ships its own patches under
                         # third_party/ascend/patch which its own setup.py would
@@ -280,10 +318,13 @@ class BackendInstaller:
                         # the two patch applies must restore the tree too.
                         # Leaving that dirt makes the next install take the
                         # TA_dirty path and never retry the patch stack.
-                        # reset --hard drops the applied patch files;
-                        # submodule update alone does not, because those
-                        # files belong to triton-ascend, not the submodule.
+                        # reset --hard restores the tracked files the patch
+                        # edited; the files it created are untracked, so they
+                        # must be deleted explicitly or every retry fails with
+                        # "already exists in working directory".
                         try:
+                            for rel_path in patch_created_paths(TA_patch):
+                                (TA_dir / rel_path).unlink(missing_ok=True)
                             subprocess.check_call(
                                 ["git", "reset", "--hard", "HEAD"],
                                 cwd=TA_dir,
