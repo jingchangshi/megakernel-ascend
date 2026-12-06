@@ -34,10 +34,20 @@ class MoeDownNTilesTests(unittest.TestCase):
         self.assertEqual(default_plan.moe_down_work_domain, "whole_expert")
         self.assertIsNone(default_plan.moe_down_block_n)
 
+        dec_default_plan = RuntimePlan(execution_backend="decentralized")
+        self.assertEqual(dec_default_plan.moe_down_work_domain, "expert_n_tiles")
+        dec_whole_override = RuntimePlan(
+            execution_backend="decentralized",
+            moe_down_work_domain="whole_expert",
+        )
+        self.assertEqual(dec_whole_override.moe_down_work_domain, "whole_expert")
+        self.assertNotEqual(dec_default_plan.cache_key(), dec_whole_override.cache_key())
+
         n_tiles_default = RuntimePlan(
             execution_backend="decentralized",
             moe_down_work_domain="expert_n_tiles",
         )
+        self.assertEqual(dec_default_plan.cache_key(), n_tiles_default.cache_key())
         n_tiles_256 = RuntimePlan(
             execution_backend="decentralized",
             moe_down_work_domain="expert_n_tiles",

@@ -56,9 +56,9 @@ class RuntimePlan:
     execution_backend: str = "aicpu"
     matmul_max_tiles: int | None = None
     moe_expert_lanes: int | None = None
-    moe_down_work_domain: str = "whole_expert"
+    moe_down_work_domain: str | None = None
     moe_down_block_n: int | None = None
-    moe_gateup_work_domain: str = "whole_expert"
+    moe_gateup_work_domain: str | None = None
     moe_gateup_block_n: int | None = None
 
     def __post_init__(self):
@@ -79,8 +79,18 @@ class RuntimePlan:
                 self.moe_expert_lanes, name="RuntimePlan.moe_expert_lanes"
             )
             object.__setattr__(self, "moe_expert_lanes", lanes)
+        uses_skip_inactive = (
+            self.callback is not None
+            and Path(self.callback).name == "libskip_inactive_callback.so"
+        )
+        auto_domain = (
+            "expert_n_tiles"
+            if (self.execution_backend == "decentralized" and not uses_skip_inactive)
+            else "whole_expert"
+        )
         domain = validate_moe_down_work_domain(
-            self.moe_down_work_domain, name="RuntimePlan.moe_down_work_domain"
+            auto_domain if self.moe_down_work_domain is None else self.moe_down_work_domain,
+            name="RuntimePlan.moe_down_work_domain",
         )
         object.__setattr__(self, "moe_down_work_domain", domain)
         if self.moe_down_block_n is not None:
@@ -93,7 +103,8 @@ class RuntimePlan:
             )
             object.__setattr__(self, "moe_down_block_n", bn)
         gu_domain = validate_moe_gateup_work_domain(
-            self.moe_gateup_work_domain, name="RuntimePlan.moe_gateup_work_domain"
+            auto_domain if self.moe_gateup_work_domain is None else self.moe_gateup_work_domain,
+            name="RuntimePlan.moe_gateup_work_domain",
         )
         object.__setattr__(self, "moe_gateup_work_domain", gu_domain)
         if self.moe_gateup_block_n is not None:

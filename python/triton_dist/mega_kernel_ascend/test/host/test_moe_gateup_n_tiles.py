@@ -34,6 +34,16 @@ class MoeGateupNTilesTests(unittest.TestCase):
         self.assertEqual(default_plan.moe_gateup_work_domain, "whole_expert")
         self.assertIsNone(default_plan.moe_gateup_block_n)
 
+        dec_default_plan = RuntimePlan(execution_backend="decentralized")
+        self.assertEqual(dec_default_plan.moe_gateup_work_domain, "expert_n_tiles")
+        self.assertEqual(dec_default_plan.moe_down_work_domain, "expert_n_tiles")
+        dec_whole_override = RuntimePlan(
+            execution_backend="decentralized",
+            moe_gateup_work_domain="whole_expert",
+        )
+        self.assertEqual(dec_whole_override.moe_gateup_work_domain, "whole_expert")
+        self.assertNotEqual(dec_default_plan.cache_key(), dec_whole_override.cache_key())
+
         gu_default = RuntimePlan(
             execution_backend="decentralized",
             moe_gateup_work_domain="expert_n_tiles",
@@ -114,6 +124,30 @@ class MoeGateupNTilesTests(unittest.TestCase):
                 struct.unpack("<6Q", builder._tiling[0].packed_args[:48]),
                 (8, 2048, 6144, 8, expected, 128),
             )
+
+    def test_hardware_aware_default_gateup_block_n(self):
+        hw = HardwareProfile.pinned("950")
+        for inter_dim, expected_bn in ((1024, 128), (2048, 256)):
+            builder = ReferenceModelBuilder(
+                hardware=hw,
+                tiling_options=TilingOptions(prune=False),
+                execution_backend="decentralized",
+                moe_gateup_work_domain="expert_n_tiles",
+            )
+            self.addCleanup(builder.finalize)
+            n_gu = 2 * inter_dim
+            x = ShapeTensor((8, 6144), torch.float8_e4m3fn)
+            w = ShapeTensor((256, 96, n_gu // 16, 16, 32), torch.uint8)
+            ends = ShapeTensor((256,), torch.int64)
+            xs = ShapeTensor((8, 96, 2), torch.uint8)
+            ws = ShapeTensor((256, n_gu, 96, 2), torch.uint8)
+            act = ShapeTensor((257,), torch.int32)
+            dep = ShapeTensor((256,), torch.int64)
+            builder.make_grouped_matmul_gateup_swiglu_quant(
+                x, w, ends, xs, ws, act, dep, token_count=1,
+            )
+            self.assertEqual(int(builder._tiling[0].runtime.args["blockN"]), expected_bn)
+            self.assertEqual(builder._moe_gateup_selected_domains[-1]["block_n"], expected_bn)
 
     def test_routed_gateup_t1_vs_prefill(self):
         hw = HardwareProfile.pinned("950")

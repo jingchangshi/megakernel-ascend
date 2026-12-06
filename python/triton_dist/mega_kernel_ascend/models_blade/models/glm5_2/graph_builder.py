@@ -697,14 +697,9 @@ class ReferenceModelBuilder(ModelBuilder):
 
         reason = "configured_whole_expert"
         if effective_domain == "expert_n_tiles":
-            effective_block_n = (
-                DEFAULT_MOE_GATEUP_BLOCK_N
-                if (block_n is None and self._moe_gateup_block_n is None)
-                else validate_moe_gateup_block_n(
-                    block_n if block_n is not None else self._moe_gateup_block_n,
-                    name="block_n",
-                )
-            )
+            explicit_block_n = block_n if block_n is not None else self._moe_gateup_block_n
+            if explicit_block_n is not None:
+                effective_block_n = validate_moe_gateup_block_n(explicit_block_n, name="block_n")
             if token_count != 1:
                 reason = f"token_count={token_count}"
                 if strict:
@@ -712,6 +707,20 @@ class ReferenceModelBuilder(ModelBuilder):
                         f"expert_n_tiles requires single-token Decode (token_count=1), got {token_count}"
                     )
             else:
+                workers = (
+                    validate_moe_expert_lanes(expert_tile_count, name="expert_tile_count")
+                    if expert_tile_count is not None
+                    else self._resolve_moe_dispatch_workers()
+                )
+                if explicit_block_n is None:
+                    half_n = width // 2
+                    active_est = max(1, min(int(x.shape[0]), int(weight.shape[0])))
+                    if active_est * (half_n // 256) >= 2 * workers and (half_n % 256) == 0:
+                        effective_block_n = 256
+                    elif half_n >= 128 and (half_n % 128) == 0:
+                        effective_block_n = 128
+                    else:
+                        effective_block_n = DEFAULT_MOE_GATEUP_BLOCK_N
                 supported, reason = self._supports_gateup_expert_n_tiles(
                     x, weight, xs, ws, effective_block_n
                 )
@@ -723,11 +732,6 @@ class ReferenceModelBuilder(ModelBuilder):
                         raise ValueError(
                             "expert_n_tiles is incompatible with libskip_inactive_callback.so"
                         )
-                    workers = (
-                        validate_moe_expert_lanes(expert_tile_count, name="expert_tile_count")
-                        if expert_tile_count is not None
-                        else self._resolve_moe_dispatch_workers()
-                    )
                     super().make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
                         x, weight, group_list, xs, ws, active_experts, expert_depend,
                         gate_up, y, scale, origin, ready,
