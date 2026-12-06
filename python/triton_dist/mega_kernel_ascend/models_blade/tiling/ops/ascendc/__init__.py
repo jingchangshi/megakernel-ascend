@@ -46,6 +46,7 @@ from . import ascendc_matmul_transpose
 from . import ascendc_grouped_matmul_w4a8
 from . import ascendc_grouped_matmul_w4a8_n_tiles
 from . import ascendc_grouped_matmul_gateup_swiglu_w4a8
+from . import ascendc_grouped_matmul_gateup_swiglu_w4a8_n_tiles
 from . import ascendc_matmul_rope
 from . import ascendc_kv_quant_sparse_flash_attention as ascendc_kvfa
 from . import ascendc_quant_lightning_indexer
@@ -93,6 +94,7 @@ TILING_SPECS = (
     + ascendc_grouped_matmul_w4a8.TILING_SPECS
     + ascendc_grouped_matmul_w4a8_n_tiles.TILING_SPECS
     + ascendc_grouped_matmul_gateup_swiglu_w4a8.TILING_SPECS
+    + ascendc_grouped_matmul_gateup_swiglu_w4a8_n_tiles.TILING_SPECS
     + ascendc_matmul_rope.TILING_SPECS
     + ascendc_kvfa.TILING_SPECS
     + ascendc_quant_lightning_indexer.TILING_SPECS

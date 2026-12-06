@@ -471,7 +471,14 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
     @routed("grouped_matmul_gateup_swiglu_quant")
     def make_grouped_matmul_gateup_swiglu_quant(
             self, x, weight, group_list, xs, ws, active_experts, expert_depend,
-            expert_tile_count=None):
+            expert_tile_count=None, token_count=None,
+            work_domain=None, block_n=None, strict=False):
+        effective_domain = self._moe_gateup_work_domain if work_domain is None else work_domain
+        if effective_domain == "expert_n_tiles" and token_count == 1:
+            raise NotImplementedError(
+                "TD grouped_matmul_gateup_swiglu_quant does not support expert_n_tiles work domain"
+            )
+        del block_n, strict
         width = int(weight.shape[2]) * 16
         gate_up = tensor((x.shape[0], width), torch.bfloat16)
         y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)

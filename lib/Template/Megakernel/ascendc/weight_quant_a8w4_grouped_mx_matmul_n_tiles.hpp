@@ -247,6 +247,9 @@ public:
         return blockCount;
     }
 
+    template <int32_t CORE_TYPE = g_coreType>
+    CATLASS_DEVICE void RunPairedGateUp(Params const& params);
+
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const& params)
     {
@@ -311,6 +314,81 @@ public:
                     continue;
                 }
                 RunAivBlocksWindowed(params, blockPrologue, prologueParams, groupList, groupIdx, nBegin, nEnd - nBegin);
+            }
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    template <>
+    CATLASS_DEVICE void RunPairedGateUp<AscendC::AIC>(Params const& params)
+    {
+        BlockMmad blockMmad(resource);
+        AscendC::GlobalTensor<ElementC> gmC;
+        gmC.SetGlobalBuffer((__gm__ ElementC*)params.ptrC);
+        auto tensorC = tla::MakeTensor(gmC, params.layoutC, Arch::PositionGM{});
+        AscendC::GlobalTensor<ElementGroupList> groupList;
+        groupList.SetGlobalBuffer((__gm__ ElementGroupList*)params.ptrGroupList);
+        AscendC::GlobalTensor<int32_t> activeExperts;
+        activeExperts.SetGlobalBuffer((__gm__ int32_t*)params.ptrActiveExperts);
+
+        const uint32_t dispatchWorkers = params.tileN;
+        const uint32_t halfN = params.problemShape.n() / 2;
+        if (dispatchWorkers > 0 && params.blockN > 0 && halfN > 0) {
+            const uint32_t nPairs = CeilDiv(halfN, params.blockN);
+            const uint32_t activeCount = Min(
+                static_cast<uint32_t>(activeExperts.GetValue(0)), params.problemCount);
+            const uint32_t totalWork = activeCount * nPairs;
+            for (uint32_t q = params.tileId; q < totalWork; q += dispatchWorkers) {
+                const uint32_t ordinal = q / nPairs;
+                const uint32_t pairIdx = q % nPairs;
+                const uint32_t groupIdx = static_cast<uint32_t>(activeExperts.GetValue(ordinal + 1));
+                const uint32_t j0 = pairIdx * params.blockN;
+                const uint32_t jEnd = Min(j0 + params.blockN, halfN);
+                if (j0 >= jEnd) {
+                    continue;
+                }
+                const uint32_t jLen = jEnd - j0;
+                RunAicBlocksWindowed(params, blockMmad, tensorC, groupList, groupIdx, j0, jLen);
+                RunAicBlocksWindowed(params, blockMmad, tensorC, groupList, groupIdx, halfN + j0, jLen);
+            }
+        }
+
+        if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
+            blockMmad.template SynchronizeBlock<decltype(tensorC)>();
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    template <>
+    CATLASS_DEVICE void RunPairedGateUp<AscendC::AIV>(Params const& params)
+    {
+        using PrologueParams = typename BlockPrologue::Params;
+        PrologueParams prologueParams{L1TileShape{}, params.layoutPrologueB, false, resource};
+        BlockPrologue blockPrologue(prologueParams);
+        AscendC::GlobalTensor<ElementGroupList> groupList;
+        groupList.SetGlobalBuffer((__gm__ ElementGroupList*)params.ptrGroupList);
+        AscendC::GlobalTensor<int32_t> activeExperts;
+        activeExperts.SetGlobalBuffer((__gm__ int32_t*)params.ptrActiveExperts);
+
+        const uint32_t dispatchWorkers = params.tileN;
+        const uint32_t halfN = params.problemShape.n() / 2;
+        if (dispatchWorkers > 0 && params.blockN > 0 && halfN > 0) {
+            const uint32_t nPairs = CeilDiv(halfN, params.blockN);
+            const uint32_t activeCount = Min(
+                static_cast<uint32_t>(activeExperts.GetValue(0)), params.problemCount);
+            const uint32_t totalWork = activeCount * nPairs;
+            for (uint32_t q = params.tileId; q < totalWork; q += dispatchWorkers) {
+                const uint32_t ordinal = q / nPairs;
+                const uint32_t pairIdx = q % nPairs;
+                const uint32_t groupIdx = static_cast<uint32_t>(activeExperts.GetValue(ordinal + 1));
+                const uint32_t j0 = pairIdx * params.blockN;
+                const uint32_t jEnd = Min(j0 + params.blockN, halfN);
+                if (j0 >= jEnd) {
+                    continue;
+                }
+                const uint32_t jLen = jEnd - j0;
+                RunAivBlocksWindowed(params, blockPrologue, prologueParams, groupList, groupIdx, j0, jLen);
+                RunAivBlocksWindowed(params, blockPrologue, prologueParams, groupList, groupIdx, halfN + j0, jLen);
             }
         }
         AscendC::PipeBarrier<PIPE_ALL>();

@@ -14,6 +14,7 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 
 from .tiling import (
     GROUPED_W4A8_OPS,
+    Glm52GroupedMatmulGateupSwigluW4a8NTilesSpec,
     Glm52GroupedMatmulGateupSwigluW4a8Spec,
     Glm52GroupedMatmulW4a8NTilesSpec,
     Glm52GroupedMatmulW4a8Spec,
@@ -244,6 +245,8 @@ MOE_FINALIZE_WORKSPACE_BYTES = 64 * 1024 * 1024 * 2
 DEFAULT_MOE_EXPERT_LANES = 32
 DEFAULT_MOE_DOWN_BLOCK_N = 256
 VALID_MOE_DOWN_WORK_DOMAINS = frozenset({"whole_expert", "expert_n_tiles"})
+DEFAULT_MOE_GATEUP_BLOCK_N = 256
+VALID_MOE_GATEUP_WORK_DOMAINS = VALID_MOE_DOWN_WORK_DOMAINS
 
 
 def validate_moe_expert_lanes(value: Any, *, name: str = "moe_expert_lanes") -> int:
@@ -273,6 +276,24 @@ def validate_moe_down_block_n(value: Any, *, name: str = "moe_down_block_n") -> 
     return int(value)
 
 
+def validate_moe_gateup_work_domain(value: Any, *, name: str = "moe_gateup_work_domain") -> str:
+    """Validate an explicit MoE GateUp+SwiGLU execution work domain."""
+    if not isinstance(value, str) or value not in VALID_MOE_GATEUP_WORK_DOMAINS:
+        raise ValueError(
+            f"{name} must be one of {sorted(VALID_MOE_GATEUP_WORK_DOMAINS)}, got {value!r}"
+        )
+    return value
+
+
+def validate_moe_gateup_block_n(value: Any, *, name: str = "moe_gateup_block_n") -> int:
+    """Validate paired GateUp N-block width aligned to 64-element scale pairs (>= 128)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value < 128 or (value % 64) != 0:
+        raise ValueError(f"{name} must be a multiple of 64 >= 128, got {value}")
+    return int(value)
+
+
 class ReferenceModelBuilder(ModelBuilder):
     """Reference operator contracts implemented through native AscendC entries."""
 
@@ -286,12 +307,14 @@ class ReferenceModelBuilder(ModelBuilder):
         "ascendc_grouped_matmul_down_n_tiles",
         "grouped_matmul_w4a8_swiglu_quant",
         "ascendc_grouped_matmul_gateup_swiglu",
+        "ascendc_grouped_matmul_gateup_swiglu_n_tiles",
         "swiglu_group_quant", "ascendc_swiglu_group_quant",
         "moe_finalize_routing_v2", "ascendc_moe_finalize_routing_v2",
     })
 
     def __init__(self, *args, moe_expert_lanes=None,
                  moe_down_work_domain="whole_expert", moe_down_block_n=None,
+                 moe_gateup_work_domain="whole_expert", moe_gateup_block_n=None,
                  **kwargs):
         # Hidden operator workspaces must follow the same ShapeTensor/context
         # policy as ordinary model outputs.  Callers can pass
@@ -309,6 +332,13 @@ class ReferenceModelBuilder(ModelBuilder):
             else validate_moe_down_block_n(moe_down_block_n)
         )
         self._moe_down_selected_domains = []
+        self._moe_gateup_work_domain = validate_moe_gateup_work_domain(moe_gateup_work_domain)
+        self._moe_gateup_block_n = (
+            None
+            if moe_gateup_block_n is None
+            else validate_moe_gateup_block_n(moe_gateup_block_n)
+        )
+        self._moe_gateup_selected_domains = []
         super().__init__(*args, **kwargs)
         self.set_tiling_spec("ascendc_grouped_matmul_down", Glm52GroupedMatmulW4a8Spec())
         self.set_tiling_spec(
@@ -316,6 +346,10 @@ class ReferenceModelBuilder(ModelBuilder):
         )
         self.set_tiling_spec(
             "ascendc_grouped_matmul_gateup_swiglu", Glm52GroupedMatmulGateupSwigluW4a8Spec(),
+        )
+        self.set_tiling_spec(
+            "ascendc_grouped_matmul_gateup_swiglu_n_tiles",
+            Glm52GroupedMatmulGateupSwigluW4a8NTilesSpec(),
         )
 
     def _resolve_moe_dispatch_workers(self) -> int:
@@ -625,19 +659,103 @@ class ReferenceModelBuilder(ModelBuilder):
             })
         return y, ready
 
+    def _supports_gateup_expert_n_tiles(self, x, weight, xs, ws, block_n: int) -> tuple[bool, str | None]:
+        if int(weight.shape[0]) <= 1:
+            return False, "single_group_dense"
+        if x.ndim != 2 or int(x.shape[0]) <= 0 or int(x.shape[0]) > 64:
+            return False, f"unsupported_M={x.shape[0] if x.ndim >= 1 else None}"
+        if x.dtype != torch.float8_e4m3fn:
+            return False, f"unsupported_x_dtype={x.dtype}"
+        if weight.ndim != 5 or list(weight.shape[-2:]) != [16, 32] or weight.dtype != torch.uint8:
+            return False, "unsupported_weight_layout"
+        if xs.dtype != torch.uint8 or ws.dtype != torch.uint8:
+            return False, "unsupported_scale_dtype"
+        n_dim = int(weight.shape[2]) * 16
+        k_dim = int(weight.shape[1]) * 64
+        if n_dim <= 0 or (n_dim % 2) != 0 or ((n_dim // 2) % 64) != 0 or k_dim <= 0 or (k_dim % 32) != 0:
+            return False, f"unaligned_shape(N={n_dim},K={k_dim})"
+        if block_n < 128 or (block_n % 64) != 0:
+            return False, f"invalid_block_n={block_n}"
+        return True, None
+
     def make_grouped_matmul_gateup_swiglu_quant(self, x, weight, group_list, xs, ws,
-                                               active_experts, expert_depend,
-                                               expert_tile_count=None):
+                                                active_experts, expert_depend,
+                                                expert_tile_count=None,
+                                                token_count=None, work_domain=None,
+                                                block_n=None, strict=False):
+        effective_domain = (
+            self._moe_gateup_work_domain
+            if work_domain is None
+            else validate_moe_gateup_work_domain(work_domain, name="work_domain")
+        )
         width = int(weight.shape[2]) * 16
         gate_up = tensor((x.shape[0], width), torch.bfloat16)
         y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)
         scale = tensor((x.shape[0], (width // 2 + 63) // 64, 2), torch.uint8)
         origin = tensor(y.shape, torch.bfloat16)
         ready = tensor((int(weight.shape[0]),), torch.int64)
+
+        reason = "configured_whole_expert"
+        if effective_domain == "expert_n_tiles":
+            effective_block_n = (
+                DEFAULT_MOE_GATEUP_BLOCK_N
+                if (block_n is None and self._moe_gateup_block_n is None)
+                else validate_moe_gateup_block_n(
+                    block_n if block_n is not None else self._moe_gateup_block_n,
+                    name="block_n",
+                )
+            )
+            if token_count != 1:
+                reason = f"token_count={token_count}"
+                if strict:
+                    raise ValueError(
+                        f"expert_n_tiles requires single-token Decode (token_count=1), got {token_count}"
+                    )
+            else:
+                supported, reason = self._supports_gateup_expert_n_tiles(
+                    x, weight, xs, ws, effective_block_n
+                )
+                if not supported:
+                    if strict or work_domain is not None:
+                        raise ValueError(f"expert_n_tiles unsupported: {reason}")
+                else:
+                    if getattr(self, "_inactive_experts_enabled", False):
+                        raise ValueError(
+                            "expert_n_tiles is incompatible with libskip_inactive_callback.so"
+                        )
+                    workers = (
+                        validate_moe_expert_lanes(expert_tile_count, name="expert_tile_count")
+                        if expert_tile_count is not None
+                        else self._resolve_moe_dispatch_workers()
+                    )
+                    super().make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+                        x, weight, group_list, xs, ws, active_experts, expert_depend,
+                        gate_up, y, scale, origin, ready,
+                        dispatch_workers=workers, block_n=effective_block_n)
+                    self._moe_gateup_selected_domains.append({
+                        "domain": "expert_n_tiles",
+                        "token_count": token_count,
+                        "dispatch_workers": workers,
+                        "block_n": effective_block_n,
+                        "n": width,
+                        "k": int(weight.shape[1]) * 64,
+                        "entry": "tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
+                    })
+                    return gate_up, y, scale, origin, ready
+
         lanes = self._resolve_moe_expert_lanes(int(weight.shape[0]), explicit=expert_tile_count)
         super().make_ascendc_grouped_matmul_gateup_swiglu_quant(
             x, weight, group_list, xs, ws, active_experts, expert_depend,
             gate_up, y, scale, origin, ready, expert_tile_count=lanes)
+        self._moe_gateup_selected_domains.append({
+            "domain": "whole_expert",
+            "token_count": token_count,
+            "expert_tile_count": lanes,
+            "reason": reason,
+            "n": width,
+            "k": int(weight.shape[1]) * 64,
+            "entry": "tiled_grouped_matmul_gateup_swiglu_w4a8",
+        })
         return gate_up, y, scale, origin, ready
 
     def make_swiglu_group_quant(self, x, group_list=None, expert_depend=None,

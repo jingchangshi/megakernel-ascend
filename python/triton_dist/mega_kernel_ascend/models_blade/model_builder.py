@@ -3677,6 +3677,33 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": int(td.M)},
             extra_params=attrs, **kw)
 
+    def make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+        self, x, w, group_list, scale_a, scale_b, active_experts,
+        expert_depend, gate_up, y, y_scale, y_origin, expert,
+        dispatch_workers, block_n=256, **kw,
+    ):
+        """AscendC fused W4A8 grouped gate/up + SwiGLU + MX quant over active experts x paired N tiles."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [gate_up, y, y_scale, y_origin, expert])
+        assert all(t.is_contiguous() for t in (
+            x, w, group_list, scale_a, scale_b, active_experts,
+            expert_depend, gate_up, y, y_scale, y_origin, expert))
+        attrs = {
+            "work_domain": "expert_n_tiles",
+            "dispatch_workers": int(dispatch_workers),
+            "block_n": int(block_n),
+        }
+        td = self._ascendc_tiling("tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
+        return self._register_op(
+            "ascendc_grouped_matmul_gateup_swiglu_n_tiles", [list(ios[0]),
+                                                             list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
     def make_ascendc_matmul_rope(self, x, w, sin, cos, y, workspace,
                                  layer_id=0, op_name="ascendc_matmul_rope",
                                  tiling=None, tiling_options=None,

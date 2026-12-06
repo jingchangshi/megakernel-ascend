@@ -1537,6 +1537,11 @@ void td_register_matmul_transpose(pybind11::module_& m) {
 #undef UB_RESERVED_BUFF
 #undef RMS_UB_SIZE
 #include "grouped_matmul_w4a8/register/register_grouped_matmul_w4a8.h"
+
+SwigluGroupQuantTilingData DoOpTiling(
+    int64_t row, int64_t col, int64_t hasWeight, float clampLimit,
+    int64_t ubSize, int64_t quantMode, int64_t coreNum, int64_t numGroups);
+
 // Tiling entries redeclared directly (non-static in the register TU).
 namespace mk::operators {
 
@@ -1598,6 +1603,75 @@ static std::vector<mk::TileSize> GroupedMatmulNTilesTilingFunc(
     }
     return {
         mk::repeatedTile("Y", {totalM, n}, dispatchWorkers),
+        mk::TileSize{"expert", std::vector<std::vector<int64_t>>{expertSplits}},
+    };
+}
+
+struct GroupedMatmulSwigluNTilesOpArgs {
+    GroupedMatmulNTilesOpArgs matmul;
+    SwigluGroupQuantTilingData swiglu;
+};
+
+static std::vector<mk::TileSize> GroupedMatmulGateUpSwigluNTilesTilingFunc(
+    const OpTilingContext &ctx,
+    GroupedMatmulSwigluNTilesOpArgs &opArgs) {
+    static_assert(
+        offsetof(GroupedMatmulSwigluNTilesOpArgs, swiglu) == sizeof(GroupedMatmulNTilesOpArgs),
+        "fused N-tiles kernel tiling ABI must keep GroupedMatmulNTilesOpArgs first");
+    if (ctx.inputs.size() < 2 || ctx.inputs[0].shape.size() < 2 || ctx.inputs[1].shape.size() != 5) {
+        throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles requires 2D X and 5D Weight4BitnZ weight");
+    }
+    const auto &xShape = ctx.inputs[0].shape;
+    const auto &wShape = ctx.inputs[1].shape;
+    if (wShape[3] != 16 || wShape[4] != 32) {
+        throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles weight tail dims must be [16, 32]");
+    }
+    int64_t totalM = xShape[0];
+    int64_t numGroups = wShape[0];
+    int64_t k = wShape[1] * wShape[4];
+    int64_t gateUpN = wShape[2] * wShape[3];
+    if (totalM <= 0 || totalM > 64) {
+        throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles supports small-M decode routing (0 < M <= 64)");
+    }
+    if (numGroups <= 0 || k <= 0 || (k % 32) != 0 || gateUpN <= 0 || (gateUpN % 2) != 0) {
+        throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles requires positive numGroups, K % 32 == 0, even N");
+    }
+    int64_t outputN = gateUpN / 2;
+    if ((outputN % 64) != 0) {
+        throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles requires (N / 2) % 64 == 0");
+    }
+    int64_t dispatchWorkers = ctx.attrs.get<int64_t>("dispatch_workers", 0);
+    int64_t blockN = ctx.attrs.get<int64_t>("block_n", 256);
+    if (dispatchWorkers <= 0 || dispatchWorkers > 65535) {
+        throw std::invalid_argument("dispatch_workers must be in [1, 65535]");
+    }
+    if (blockN < 128 || (blockN % 64) != 0 || blockN > 65535) {
+        throw std::invalid_argument("block_n must be a multiple of 64 in [128, 65535]");
+    }
+    opArgs.matmul.M = static_cast<uint64_t>(totalM);
+    opArgs.matmul.N = static_cast<uint64_t>(gateUpN);
+    opArgs.matmul.K = static_cast<uint64_t>(k);
+    opArgs.matmul.numGroups = static_cast<uint64_t>(numGroups);
+    opArgs.matmul.dispatchWorkers = static_cast<uint64_t>(dispatchWorkers);
+    opArgs.matmul.blockN = static_cast<uint64_t>(blockN);
+
+    constexpr int64_t ubSize = 253952;
+    constexpr int64_t mxQuantMode = 1;
+    opArgs.swiglu = ::DoOpTiling(
+        totalM, gateUpN, 0, 0.0f,
+        ubSize, mxQuantMode, dispatchWorkers, numGroups);
+    opArgs.swiglu.expertTileCount = dispatchWorkers;
+
+    std::vector<int64_t> expertSplits(
+        static_cast<size_t>(dispatchWorkers), numGroups / dispatchWorkers);
+    for (int64_t i = 0; i < numGroups % dispatchWorkers; ++i) {
+        ++expertSplits[static_cast<size_t>(i)];
+    }
+    return {
+        mk::repeatedTile("gateUp", {totalM, gateUpN}, dispatchWorkers),
+        mk::repeatedTile("Y", {totalM, outputN}, dispatchWorkers),
+        mk::repeatedTile("YScale", {totalM, outputN / 64, 2}, dispatchWorkers),
+        mk::repeatedTile("YOrigin", {totalM, outputN}, dispatchWorkers),
         mk::TileSize{"expert", std::vector<std::vector<int64_t>>{expertSplits}},
     };
 }
@@ -1706,6 +1780,46 @@ void td_register_grouped_matmul_gateup_swiglu_w4a8(pybind11::module_& m) {
     m.def("tiled_grouped_matmul_gateup_swiglu_w4a8_tiling",
           triton_dist::wrap_tiling_func(
               &::mk::operators::GroupedMatmulGateUpSwigluTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+    {
+        py::class_<::mk::operators::GroupedMatmulSwigluNTilesOpArgs> snt_cls(
+            m, "GroupedMatmulSwigluNTilesOpArgs");
+        snt_cls.def(py::init<>());
+        snt_cls.def_property_readonly("M", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.matmul.M; });
+        snt_cls.def_property_readonly("N", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.matmul.N; });
+        snt_cls.def_property_readonly("K", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.matmul.K; });
+        snt_cls.def_property_readonly("numGroups", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.matmul.numGroups; });
+        snt_cls.def_property_readonly("dispatchWorkers", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.matmul.dispatchWorkers; });
+        snt_cls.def_property_readonly("blockN", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.matmul.blockN; });
+        snt_cls.def_property_readonly("bs", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.bs; });
+        snt_cls.def_property_readonly("d", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.d; });
+        snt_cls.def_property_readonly("splitD", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.splitD; });
+        snt_cls.def_property_readonly("scaleCol", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.scaleCol; });
+        snt_cls.def_property_readonly("rowOfFormerBlock", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.rowOfFormerBlock; });
+        snt_cls.def_property_readonly("rowOfTailBlock", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.rowOfTailBlock; });
+        snt_cls.def_property_readonly("rowLoopOfFormerBlock", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.rowLoopOfFormerBlock; });
+        snt_cls.def_property_readonly("rowLoopOfTailBlock", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.rowLoopOfTailBlock; });
+        snt_cls.def_property_readonly("rowFactor", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.rowFactor; });
+        snt_cls.def_property_readonly("tailRowFactorOfFormerBlock", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.tailRowFactorOfFormerBlock; });
+        snt_cls.def_property_readonly("tailRowFactorOfTailBlock", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.tailRowFactorOfTailBlock; });
+        snt_cls.def_property_readonly("dLoop", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.dLoop; });
+        snt_cls.def_property_readonly("dFactor", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.dFactor; });
+        snt_cls.def_property_readonly("tailDFactor", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.tailDFactor; });
+        snt_cls.def_property_readonly("roundScale", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.roundScale; });
+        snt_cls.def_property_readonly("outputOrigin", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.outputOrigin; });
+        snt_cls.def_property_readonly("clampLimit", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return static_cast<double>(td.swiglu.clampLimit); });
+        snt_cls.def_property_readonly("hasClampLimit", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.hasClampLimit; });
+        snt_cls.def_property_readonly("g", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.g; });
+        snt_cls.def_property_readonly("ubSize", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.ubSize; });
+        snt_cls.def_property_readonly("gLoop", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.gLoop; });
+        snt_cls.def_property_readonly("gFactor", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.gFactor; });
+        snt_cls.def_property_readonly("tailGFactor", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.tailGFactor; });
+        snt_cls.def_property_readonly("coreNum", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.coreNum; });
+        snt_cls.def_property_readonly("expertTileCount", [](const ::mk::operators::GroupedMatmulSwigluNTilesOpArgs &td) { return (int64_t)td.swiglu.expertTileCount; });
+    }
+    m.def("tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles_tiling",
+          triton_dist::wrap_tiling_func(
+              &::mk::operators::GroupedMatmulGateUpSwigluNTilesTilingFunc),
           py::arg("ctx"), py::arg("tiling_data") = py::none());
 }
 

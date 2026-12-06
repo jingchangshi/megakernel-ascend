@@ -156,7 +156,8 @@ class Glm52MoEExpert:
         if self.fuse_gateup_swiglu:
             gate_up, quantized, quant_scale, origin, ready = (
                 self.builder.make_grouped_matmul_gateup_swiglu_quant(
-                    expanded, self.up_proj, group_list, scale, self.up_scale, active, depend))
+                    expanded, self.up_proj, group_list, scale, self.up_scale, active, depend,
+                    token_count=int(x.shape[0])))
             up_op = len(self.builder._graph._nodes) - 1
         else:
             gate_up, ready = self.builder.make_grouped_matmul_w4a8(
