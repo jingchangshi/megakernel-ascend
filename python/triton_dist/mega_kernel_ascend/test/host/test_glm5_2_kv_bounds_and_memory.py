@@ -9,6 +9,12 @@ import unittest
 import torch
 
 from triton_dist.mega_kernel_ascend.core.registry import registry
+from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import (
+    MOE_FINALIZE_WORKSPACE_PLACEHOLDER_BYTES,
+    ReferenceModelBuilder,
+    ShapeTensor,
+    moe_finalize_routing_v2_workspace_bytes,
+)
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import (
     ForwardBatchInfo,
     ModelArgsGLM5,
@@ -20,6 +26,7 @@ from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
 )
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.symmetric_memory import SymmetricMemory
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.weight_loader import WeightLoader
+from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 import triton_dist.mega_kernel_ascend.models_blade.tasks.ascendc  # noqa: F401
 
 
@@ -85,6 +92,25 @@ class Glm52KvBoundsAndMemoryTests(unittest.TestCase):
     def test_moe_finalize_routing_workspace_recyclable_policy(self):
         mapping = registry.get_op_mapping("ascendc_moe_finalize_routing_v2")
         self.assertEqual(mapping.io_policy.workspace_input_indices, frozenset({7}))
+        self.assertEqual(moe_finalize_routing_v2_workspace_bytes(), 0)
+        self.assertEqual(MOE_FINALIZE_WORKSPACE_PLACEHOLDER_BYTES, 64)
+
+        builder = ReferenceModelBuilder(
+            hardware=HardwareProfile.pinned("950"),
+            tiling_options=TilingOptions(prune=False),
+            execution_backend="decentralized",
+        )
+        self.addCleanup(builder.finalize)
+        x = ShapeTensor((8, 6144), torch.bfloat16)
+        rows = ShapeTensor((8,), torch.int32)
+        ids = ShapeTensor((1, 8), torch.int32)
+        scales = ShapeTensor((1, 8), torch.float32)
+        builder.make_moe_finalize_routing_v2(x, rows, ids, scales)
+        node = builder._graph._nodes[0]
+        ws_arg = node.io_tensors[0][7]
+        self.assertEqual(tuple(ws_arg.shape), (32,))
+        self.assertEqual(ws_arg.dtype, torch.bfloat16)
+        self.assertEqual(int(ws_arg.numel()) * int(ws_arg.dtype.itemsize), 64)
 
     def test_weight_loader_fuse_moe_frees_raw_and_preserves_tensors(self):
         args = ModelArgsGLM5(

@@ -239,9 +239,16 @@ def workspace(name, size):
     return tensor((size,), torch.uint8, name=name)
 
 
-# Golden declares 64M BF16 elements for finalize routing.  The TD workspace
-# is an untyped byte allocation, so the equivalent capacity is 128 MiB.
-MOE_FINALIZE_WORKSPACE_BYTES = 64 * 1024 * 1024 * 2
+# Audited dtile_ascendc_moe_finalize_routing_v2.c310.o never loads or touches
+# ios_ptr[7] (userWS) across any tilingKey branch; keep a 64-byte-aligned
+# placeholder slot to preserve the ABI while reporting a 0-byte true need.
+MOE_FINALIZE_WORKSPACE_BYTES = 0
+MOE_FINALIZE_WORKSPACE_PLACEHOLDER_BYTES = 64
+
+
+def moe_finalize_routing_v2_workspace_bytes() -> int:
+    """Return true runtime workspace bytes needed by moe_finalize_routing_v2."""
+    return MOE_FINALIZE_WORKSPACE_BYTES
 DEFAULT_MOE_EXPERT_LANES = 32
 DEFAULT_MOE_DOWN_BLOCK_N = 256
 VALID_MOE_DOWN_WORK_DOMAINS = frozenset({"whole_expert", "expert_n_tiles"})
@@ -783,7 +790,10 @@ class ReferenceModelBuilder(ModelBuilder):
         if skip1 is None:
             skip1 = tensor(y.shape, y.dtype, value=0)
         empty = tensor((0, x.shape[1]), x.dtype)
-        scratch = workspace("moe_finalize", MOE_FINALIZE_WORKSPACE_BYTES)
+        scratch = workspace(
+            "moe_finalize",
+            max(moe_finalize_routing_v2_workspace_bytes(), MOE_FINALIZE_WORKSPACE_PLACEHOLDER_BYTES),
+        )
         # Vendor ABI is an activation-typed scratch, with the same byte size.
         scratch = scratch.reinterpret(x.dtype) if isinstance(scratch, ShapeTensor) else scratch.view(x.dtype)
         kwargs.pop("moe_scale", None)
