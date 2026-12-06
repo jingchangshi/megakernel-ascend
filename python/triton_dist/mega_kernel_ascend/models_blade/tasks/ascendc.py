@@ -175,6 +175,7 @@ from ...kernels.ascendc import (  # noqa: E402
     ascendc_matmulA5_fp8_transB_compute,
     ascendc_matmul_transpose_compute,
     ascendc_grouped_matmul_w4a8_compute,
+    ascendc_grouped_matmul_w4a8_n_tiles_compute,
     ascendc_grouped_matmul_w4a8_swiglu_compute,
     ascendc_matmul_rope_compute,
     ascendc_kv_quant_sparse_flash_attention_compute,
@@ -236,6 +237,14 @@ _register_op(
     device_core="mix",
     wire_op_name="tiled_grouped_matmul_down_w4a8",
     tiling_spec_key="tiled_grouped_matmul_down_w4a8.rows",
+    io_policy=OpIOPolicy(external=True))
+_register_op(
+    op_type="ascendc_grouped_matmul_down_n_tiles",
+    compute=ascendc_grouped_matmul_w4a8_n_tiles_compute,
+    codegen_func=_codegen(ascendc_grouped_matmul_w4a8_n_tiles_compute),
+    device_core="mix",
+    wire_op_name="tiled_grouped_matmul_down_w4a8_n_tiles",
+    tiling_spec_key="tiled_grouped_matmul_down_w4a8_n_tiles.rows",
     io_policy=OpIOPolicy(external=True))
 _register_op(
     op_type="ascendc_grouped_matmul_gateup_swiglu",

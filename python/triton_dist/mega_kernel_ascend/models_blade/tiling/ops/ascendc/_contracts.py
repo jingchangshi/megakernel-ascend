@@ -384,6 +384,15 @@ def ascendc_grouped_matmul_w4a8_contract() -> TilingContract:
         tile_geometry_fields=frozenset({"TILE_ROWS"}))
 
 
+def ascendc_grouped_matmul_w4a8_n_tiles_contract() -> TilingContract:
+    """tiled_grouped_matmul_down_w4a8_n_tiles ABI: GroupedMatmulNTilesOpArgs (6 x u64, 48 B)."""
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("M:i64", "N:i64", "K:i64", "numGroups:i64",
+                    "dispatchWorkers:i64", "blockN:i64")),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}))
+
+
 def ascendc_grouped_matmul_gateup_swiglu_w4a8_contract() -> TilingContract:
     """tiled_grouped_matmul_w4a8_swiglu ABI: GroupedMatmulSwigluOpArgs
     (40 B matmul head + the 200 B swiglu tail at offset 40)."""

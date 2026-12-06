@@ -3629,6 +3629,31 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": int(td.M)},
             extra_params=attrs, **kw)
 
+    def make_ascendc_grouped_matmul_down_n_tiles(self, x, w, group_list, scale_a,
+                                                 scale_b, active_experts,
+                                                 expert_depend, y, expert,
+                                                 dispatch_workers, block_n=256, **kw):
+        """AscendC W4A8 grouped matmul down projection over active experts x N tiles."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [y, expert])
+        assert all(t.is_contiguous() for t in (
+            x, w, group_list, scale_a, scale_b, active_experts,
+            expert_depend, y, expert))
+        attrs = {
+            "work_domain": "expert_n_tiles",
+            "dispatch_workers": int(dispatch_workers),
+            "block_n": int(block_n),
+        }
+        td = self._ascendc_tiling("tiled_grouped_matmul_down_w4a8_n_tiles",
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
+        return self._register_op(
+            "ascendc_grouped_matmul_down_n_tiles", [list(ios[0]), list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_down_w4a8_n_tiles",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
     def make_ascendc_grouped_matmul_gateup_swiglu_quant(
         self, x, w, group_list, scale_a, scale_b, active_experts,
         expert_depend, gate_up, y, y_scale, y_origin, expert,

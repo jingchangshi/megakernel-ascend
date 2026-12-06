@@ -96,7 +96,11 @@ def _kv_sparse_td_compatible(
 
 def _grouped_matmul_w4a8_td_compatible(
         x, weight, group_list, xs, ws, *, active_experts, expert_depend,
-        expert_tile_count=None):
+        expert_tile_count=None, is_routed_moe_down=False, token_count=None,
+        work_domain=None, block_n=None, strict=False):
+    del block_n, strict
+    if work_domain == "expert_n_tiles" and is_routed_moe_down and token_count == 1:
+        return False
     valid_lanes = (
         expert_tile_count is None
         or (
@@ -423,10 +427,20 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     @routed("grouped_matmul_w4a8", compatible=_grouped_matmul_w4a8_td_compatible)
     def make_grouped_matmul_w4a8(self, x, weight, group_list, xs, ws, *,
-                                 active_experts, expert_depend, expert_tile_count=None):
+                                 active_experts, expert_depend, expert_tile_count=None,
+                                 is_routed_moe_down=False, token_count=None,
+                                 work_domain=None, block_n=None, strict=False):
+        effective_domain = self._moe_down_work_domain if work_domain is None else work_domain
+        if effective_domain == "expert_n_tiles" and is_routed_moe_down and token_count == 1:
+            raise NotImplementedError(
+                "TD grouped_matmul_w4a8 does not support expert_n_tiles work domain"
+            )
+        del block_n, strict
         if not _grouped_matmul_w4a8_td_compatible(
                 x, weight, group_list, xs, ws, active_experts=active_experts,
-                expert_depend=expert_depend, expert_tile_count=expert_tile_count):
+                expert_depend=expert_depend, expert_tile_count=expert_tile_count,
+                is_routed_moe_down=is_routed_moe_down, token_count=token_count,
+                work_domain=effective_domain):
             raise NotImplementedError(
                 "TD grouped_matmul_w4a8 requires 2D X, 5D packed weights, "
                 "INT64 [experts] producer dependencies and valid expert lane count; "

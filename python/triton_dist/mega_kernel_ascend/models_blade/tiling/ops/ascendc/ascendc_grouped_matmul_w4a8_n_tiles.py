@@ -1,0 +1,86 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Tiling plugin for AscendC grouped_matmul_w4a8 with output N-block partitioning."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from ...types import (
+    ResourceEstimate,
+    RuntimeTiling,
+    TileFootprint,
+    TilingProblem,
+    TilingSelection,
+)
+from .._base import RowTilingSpec
+from ._contracts import ascendc_grouped_matmul_w4a8_n_tiles_contract
+from ._ext_loader import load_op_tiling_ext, make_ctx
+
+V1 = ascendc_grouped_matmul_w4a8_n_tiles_contract()
+
+
+@dataclass(frozen=True)
+class GroupedMatmulW4a8NTilesSpec(RowTilingSpec):
+    """Fixed-worker active-expert x output-N-tile scheduling for W4A8 Down."""
+
+    key = "tiled_grouped_matmul_down_w4a8_n_tiles.rows"
+    policy_version = "v1.expert-n-tiles-v1"
+    contract = V1
+    engine = "aic"
+    buffer_depths = MappingProxyType({"ub": 2})
+    default_configs = ()
+    fixed_inner_block = MappingProxyType({})
+    _row_tiles = (1, 2, 4, 8, 16, 32, 64)
+
+    def resolve(
+        self, problem: TilingProblem, selection: TilingSelection
+    ) -> RuntimeTiling:
+        del selection
+        dispatch_workers = problem.semantic_attrs.get("dispatch_workers")
+        if dispatch_workers is None:
+            raise ValueError(
+                "tiled_grouped_matmul_down_w4a8_n_tiles requires explicit dispatch_workers"
+            )
+        block_n = int(problem.semantic_attrs.get("block_n", 256))
+        attrs = {
+            "dispatch_workers": int(dispatch_workers),
+            "block_n": block_n,
+        }
+        ctx = make_ctx(
+            "tiled_grouped_matmul_down_w4a8_n_tiles",
+            list(problem.inputs),
+            list(problem.outputs),
+            attrs=attrs,
+        )
+        ext = load_op_tiling_ext("tiled_grouped_matmul_down_w4a8_n_tiles")
+        td, tiles = ext.tiled_grouped_matmul_down_w4a8_n_tiles_tiling(ctx)
+        return RuntimeTiling(
+            args={
+                "M": int(td.M),
+                "N": int(td.N),
+                "K": int(td.K),
+                "numGroups": int(td.numGroups),
+                "dispatchWorkers": int(td.dispatchWorkers),
+                "blockN": int(td.blockN),
+            },
+            tilecnt=int(tiles[0]["repeat"]),
+        )
+
+    def estimate_resources(self, problem, inner_block):
+        del inner_block, problem
+        return ResourceEstimate(
+            engine=self.engine,
+            ub_bytes=192 * 1024,
+            aiv_parallelism_limit=None,
+        )
+
+    def tile_footprint(
+        self, resolved, tile_id, tensor, *, role="input", index=0
+    ):
+        """Preserve full coarse Up -> Down -> Finalize barriers across workers."""
+        del resolved, tile_id, role, index
+        return TileFootprint.whole(tensor)
+
+
+ROWS = GroupedMatmulW4a8NTilesSpec()
+TILING_SPECS = (ROWS,)

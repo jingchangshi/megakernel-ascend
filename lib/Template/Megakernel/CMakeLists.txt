@@ -28,8 +28,7 @@ file(COPY "${CMAKE_BINARY_DIR}/lib/megakernel_op.mix.aiv.c310.bc" DESTINATION "$
 
 # Each native helper exports only its scalar device-call ABI. Vendor sources can
 # share internal function names and globals, including across the two MIX halves.
-function(add_ascendc_object name core bundle implementation)
-    set(source "${PROJECT_SOURCE_DIR}/3rdparty/ascendc-ops/${bundle}/register/op_kernel/${bundle}.cpp")
+function(add_ascendc_source_object name core source implementation)
     if(NOT EXISTS "${source}")
         message(FATAL_ERROR "Missing AscendC implementation for ${name}: ${source}")
     endif()
@@ -66,6 +65,18 @@ function(add_ascendc_object name core bundle implementation)
         COMMAND "${ASCEND_LLD}" -m aicorelinux -r --gc-sections ${roots} ${inputs} -o "${output}"
         DEPENDS ${inputs} VERBATIM)
     set_property(GLOBAL APPEND PROPERTY TD_ASCENDC_OBJECTS "${output}")
+endfunction()
+
+function(add_ascendc_object name core bundle implementation)
+    add_ascendc_source_object("${name}" "${core}"
+        "${PROJECT_SOURCE_DIR}/3rdparty/ascendc-ops/${bundle}/register/op_kernel/${bundle}.cpp"
+        "${implementation}")
+endfunction()
+
+function(add_td_ascendc_object name core source_rel implementation)
+    add_ascendc_source_object("${name}" "${core}"
+        "${PROJECT_SOURCE_DIR}/${source_rel}"
+        "${implementation}")
 endfunction()
 
 if(TRITON_ENABLE_ASCENDC_OPS)
@@ -108,6 +119,7 @@ if(TRITON_ENABLE_ASCENDC_OPS)
     add_ascendc_object(matmulA5_fp8_transB aic matmulA5_fp8_2d tiled_matmulA5_fp8_transB_matmul_impl)
     add_ascendc_object(matmul_transpose aic matmul_transpose tiled_matmul_transpose_impl)
     add_ascendc_object(grouped_matmul_w4a8 mix grouped_matmul_w4a8 tiled_grouped_matmul_w4a8_impl)
+    add_td_ascendc_object(grouped_matmul_w4a8_n_tiles mix lib/Template/Megakernel/ascendc/grouped_matmul_w4a8_n_tiles.cpp tiled_grouped_matmul_w4a8_n_tiles_impl)
     add_ascendc_object(grouped_matmul_w4a8_swiglu mix grouped_matmul_w4a8 tiled_grouped_matmul_w4a8_swiglu_impl)
     add_ascendc_object(matmul_rope mix matmul_rope matmul_rope_impl)
     add_ascendc_object(kv_quant_sparse_flash_attention mix kv_quant_sparse_flash_attention kv_quant_sparse_flash_attention_impl)

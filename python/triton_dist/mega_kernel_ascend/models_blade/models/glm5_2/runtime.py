@@ -21,7 +21,12 @@ from .weight_loader import load_glm5_2_weights, infer_mlp_quantization, shard_we
 from .mtp_weights import prepare_mtp_weights
 from ...graph_cache import GraphCache
 from ...memory import ALIGNMENT, SHMEM_PREFIX_BYTES, canonical_tensor, storage_offset, storage_key
-from .graph_builder import ShapeTensor, validate_moe_expert_lanes
+from .graph_builder import (
+    ShapeTensor,
+    validate_moe_down_block_n,
+    validate_moe_down_work_domain,
+    validate_moe_expert_lanes,
+)
 from ...tiling import HardwareProfile, TilingOptions
 
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
@@ -49,6 +54,8 @@ class RuntimePlan:
     execution_backend: str = "aicpu"
     matmul_max_tiles: int | None = None
     moe_expert_lanes: int | None = None
+    moe_down_work_domain: str = "whole_expert"
+    moe_down_block_n: int | None = None
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
@@ -68,6 +75,19 @@ class RuntimePlan:
                 self.moe_expert_lanes, name="RuntimePlan.moe_expert_lanes"
             )
             object.__setattr__(self, "moe_expert_lanes", lanes)
+        domain = validate_moe_down_work_domain(
+            self.moe_down_work_domain, name="RuntimePlan.moe_down_work_domain"
+        )
+        object.__setattr__(self, "moe_down_work_domain", domain)
+        if self.moe_down_block_n is not None:
+            if domain != "expert_n_tiles":
+                raise ValueError(
+                    "RuntimePlan.moe_down_block_n requires moe_down_work_domain='expert_n_tiles'"
+                )
+            bn = validate_moe_down_block_n(
+                self.moe_down_block_n, name="RuntimePlan.moe_down_block_n"
+            )
+            object.__setattr__(self, "moe_down_block_n", bn)
 
     def cache_key(self):
         return (
@@ -80,12 +100,22 @@ class RuntimePlan:
             self.execution_backend,
             self.matmul_max_tiles,
             self.moe_expert_lanes,
+            self.moe_down_work_domain,
+            self.moe_down_block_n,
         )
 
     def for_graph(self, *, has_moe):
         """Fix the callback ABI before configuring graph dependencies/storage."""
         if self.callback is not None:
+            if (self.moe_down_work_domain == "expert_n_tiles"
+                    and Path(self.callback).name == "libskip_inactive_callback.so"):
+                raise ValueError("expert_n_tiles work domain is incompatible with libskip_inactive_callback.so")
             return self
+        if self.moe_down_work_domain == "expert_n_tiles" and has_moe:
+            raise ValueError(
+                "expert_n_tiles work domain cannot use libskip_inactive_callback.so; "
+                "use execution_backend='decentralized' or an explicit non-skip callback"
+            )
         callback = ("libskip_inactive_callback.so" if has_moe
                     else "libdefault_callback.so")
         return replace(self, callback=callback)
@@ -153,7 +183,9 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                          enable_static_fusion=self.runtime_plan.static_fusion,
                          execution_backend=self.runtime_plan.execution_backend,
                          matmul_max_tiles=self.runtime_plan.matmul_max_tiles,
-                         moe_expert_lanes=self.runtime_plan.moe_expert_lanes)
+                         moe_expert_lanes=self.runtime_plan.moe_expert_lanes,
+                         moe_down_work_domain=self.runtime_plan.moe_down_work_domain,
+                         moe_down_block_n=self.runtime_plan.moe_down_block_n)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
@@ -202,6 +234,8 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             has_moe=bool(self._inactive_expert_groups))
         self._callback_metadata = self.configure_inactive_expert_dispatch(
             Path(self.runtime_plan.callback).name == "libskip_inactive_callback.so")
+        if self._inactive_experts_enabled and self.runtime_plan.moe_down_work_domain == "expert_n_tiles":
+            raise ValueError("expert_n_tiles work domain is incompatible with libskip_inactive_callback.so")
         if self._inactive_experts_enabled:
             from .inactive_experts import validate_inactive_expert_ops
             validate_inactive_expert_ops(self, self._callback_metadata)

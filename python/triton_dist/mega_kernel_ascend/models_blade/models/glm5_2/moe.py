@@ -168,7 +168,8 @@ class Glm52MoEExpert:
         record(f"{self.prefix}.swiglu", origin)
         down, _ = self.builder.make_grouped_matmul_w4a8(
             quantized, self.down_proj, group_list, quant_scale, self.down_scale,
-            active_experts=active, expert_depend=ready)
+            active_experts=active, expert_depend=ready,
+            is_routed_moe_down=True, token_count=int(x.shape[0]))
         self.builder.register_inactive_expert_group(
             routing_op, up_op, len(self.builder._graph._nodes) - 1)
         record(f"{self.prefix}.down", down)

@@ -1546,6 +1546,62 @@ std::vector<mk::TileSize> GroupedMatmulTilingFunc(
 std::vector<mk::TileSize> GroupedMatmulGateUpSwigluTilingFunc(
     const OpTilingContext &ctx, GroupedMatmulSwigluOpArgs &opArgs);
 
+struct GroupedMatmulNTilesOpArgs {
+    uint64_t M = 0;
+    uint64_t N = 0;
+    uint64_t K = 0;
+    uint64_t numGroups = 0;
+    uint64_t dispatchWorkers = 0;
+    uint64_t blockN = 256;
+};
+
+static std::vector<mk::TileSize> GroupedMatmulNTilesTilingFunc(
+    const OpTilingContext &ctx,
+    GroupedMatmulNTilesOpArgs &opArgs) {
+    if (ctx.inputs.size() < 2 || ctx.inputs[0].shape.size() < 2 || ctx.inputs[1].shape.size() != 5) {
+        throw std::invalid_argument("grouped_matmul_w4a8_n_tiles requires 2D X and 5D Weight4BitnZ weight");
+    }
+    const auto &xShape = ctx.inputs[0].shape;
+    const auto &wShape = ctx.inputs[1].shape;
+    if (wShape[3] != 16 || wShape[4] != 32) {
+        throw std::invalid_argument("grouped_matmul_w4a8_n_tiles weight tail dims must be [16, 32]");
+    }
+    int64_t totalM = xShape[0];
+    int64_t numGroups = wShape[0];
+    int64_t k = wShape[1] * wShape[4];
+    int64_t n = wShape[2] * wShape[3];
+    if (totalM <= 0 || totalM > 64) {
+        throw std::invalid_argument("grouped_matmul_w4a8_n_tiles supports small-M decode routing (0 < M <= 64)");
+    }
+    if (numGroups <= 0 || k <= 0 || (k % 32) != 0 || n <= 0 || (n % 16) != 0) {
+        throw std::invalid_argument("grouped_matmul_w4a8_n_tiles requires positive numGroups, K % 32 == 0, N % 16 == 0");
+    }
+    int64_t dispatchWorkers = ctx.attrs.get<int64_t>("dispatch_workers", 0);
+    int64_t blockN = ctx.attrs.get<int64_t>("block_n", 256);
+    if (dispatchWorkers <= 0 || dispatchWorkers > 65535) {
+        throw std::invalid_argument("dispatch_workers must be in [1, 65535]");
+    }
+    if (blockN <= 0 || (blockN % 16) != 0 || blockN > 65535) {
+        throw std::invalid_argument("block_n must be a positive multiple of 16 in [16, 65535]");
+    }
+    opArgs.M = static_cast<uint64_t>(totalM);
+    opArgs.N = static_cast<uint64_t>(n);
+    opArgs.K = static_cast<uint64_t>(k);
+    opArgs.numGroups = static_cast<uint64_t>(numGroups);
+    opArgs.dispatchWorkers = static_cast<uint64_t>(dispatchWorkers);
+    opArgs.blockN = static_cast<uint64_t>(blockN);
+
+    std::vector<int64_t> expertSplits(
+        static_cast<size_t>(dispatchWorkers), numGroups / dispatchWorkers);
+    for (int64_t i = 0; i < numGroups % dispatchWorkers; ++i) {
+        ++expertSplits[static_cast<size_t>(i)];
+    }
+    return {
+        mk::repeatedTile("Y", {totalM, n}, dispatchWorkers),
+        mk::TileSize{"expert", std::vector<std::vector<int64_t>>{expertSplits}},
+    };
+}
+
 }  // namespace mk::operators
 
 using triton_dist::td_field;
@@ -1565,6 +1621,21 @@ void td_register_grouped_matmul_w4a8(pybind11::module_& m) {
     m.def("tiled_grouped_matmul_down_w4a8_tiling",
           triton_dist::wrap_tiling_func(
               &::mk::operators::GroupedMatmulTilingFunc),
+          py::arg("ctx"), py::arg("tiling_data") = py::none());
+    {
+        py::class_<::mk::operators::GroupedMatmulNTilesOpArgs> nt_cls(
+            m, "GroupedMatmulNTilesOpArgs");
+        nt_cls.def(py::init<>());
+        td_field(nt_cls, "M", &::mk::operators::GroupedMatmulNTilesOpArgs::M);
+        td_field(nt_cls, "N", &::mk::operators::GroupedMatmulNTilesOpArgs::N);
+        td_field(nt_cls, "K", &::mk::operators::GroupedMatmulNTilesOpArgs::K);
+        td_field(nt_cls, "numGroups", &::mk::operators::GroupedMatmulNTilesOpArgs::numGroups);
+        td_field(nt_cls, "dispatchWorkers", &::mk::operators::GroupedMatmulNTilesOpArgs::dispatchWorkers);
+        td_field(nt_cls, "blockN", &::mk::operators::GroupedMatmulNTilesOpArgs::blockN);
+    }
+    m.def("tiled_grouped_matmul_down_w4a8_n_tiles_tiling",
+          triton_dist::wrap_tiling_func(
+              &::mk::operators::GroupedMatmulNTilesTilingFunc),
           py::arg("ctx"), py::arg("tiling_data") = py::none());
 }
 
