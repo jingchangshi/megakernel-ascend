@@ -37,7 +37,17 @@ static std::vector<triton_dist::TileSize> td_matmulA5_fp8_transB_tiling_with_bud
             adapted.attrs.items["tile_count"] = tc;
         }
         ::mk::operators::detail::ScopedMatmulDispatchTileLimit scope(*limit);
-        return ::mk::operators::MatmulFP8TransBTilingFunc(adapted, tilingData);
+        auto tiles = ::mk::operators::MatmulFP8TransBTilingFunc(adapted, tilingData);
+        if (*limit > 0 && tiles.size() == 1 &&
+            std::holds_alternative<triton_dist::RepeatedTile>(tiles[0].sizes)) {
+            const auto &rep = std::get<triton_dist::RepeatedTile>(tiles[0].sizes);
+            if (rep.repeat > static_cast<std::int64_t>(*limit)) {
+                return {::mk::repeatedTile(
+                    tiles[0].outputName, rep.tileSizes,
+                    static_cast<std::int64_t>(*limit))};
+            }
+        }
+        return tiles;
     }
     return ::mk::operators::MatmulFP8TransBTilingFunc(ctx, tilingData);
 }

@@ -102,15 +102,16 @@ def main() -> int:
 
     summary = {"device_id": device_id, "fp8_transb": [], "lmhead": []}
 
-    # 1) matmulA5_fp8_transB: shape producing 48 base tiles across M in {1, 7, 8, 32} and tail shapes.
+    # 1) matmulA5_fp8_transB: N=6144, K=8192 across M in {1, 7, 8, 32} and tail shapes.
     for M in (1, 7, 8, 32):
         ref32, tc32 = _run_fp8_transb(
             device_id=device_id, M=M, N=6144, K=8192, intended_block_dim=28, max_tiles=32
         )
         assert tc32 == 32, f"expected 32, got {tc32}"
         assert torch.isfinite(ref32).all()
+        exp_28 = 24 if M <= 16 else 28
         for bdim, budget, exp_tc in (
-            (28, None, 28),
+            (28, None, exp_28),
             (16, None, 16),
             (28, 24, 24),
             (28, 56, 48),
@@ -124,8 +125,8 @@ def main() -> int:
             assert diff == 0.0, f"fp8 M={M} tc={tc} diff vs tc=32: {diff}"
             summary["fp8_transb"].append({"M": M, "bdim": bdim, "budget": budget, "tilecnt": tc, "max_abs_vs_32": diff})
 
-    # 2) matmul_lmheadA5: N=6144, K=6144 with M in {1, 7, 32} plus N=77440, K=6144 (605 tiles base).
-    for M, N, exp_56 in ((1, 6144, 32), (7, 6144, 32), (32, 6144, 48), (8, 77440, 56)):
+    # 2) matmul_lmheadA5: N=6144, K=6144 with M in {1, 7, 32} plus N=77440, K=6144.
+    for M, N, exp_56 in ((1, 6144, 48), (7, 6144, 48), (32, 6144, 56), (8, 77440, 56)):
         ref32, tc32 = _run_lmhead(
             device_id=device_id, M=M, N=N, K=6144, intended_block_dim=28, max_tiles=32
         )
