@@ -6851,11 +6851,11 @@ class ModelBuilder:
     def _prepare_runtime(self, callback_path, block_dim, aicpu_block_dim, device_id,
                          num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
         """Validate the graph and prepare its address-bound native Session."""
-        self._check_pre_dispatch_mode()
         program = self._execution_program()
         program._check_compiled_tiling_is_current()
         if self._execution_backend == "decentralized":
             return self._prepare_decentralized_runtime(program, block_dim, device_id)
+        self._check_pre_dispatch_mode()
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
         callback = resolve_callback(callback_path)
@@ -7233,6 +7233,8 @@ class ModelBuilder:
             raise RuntimeError("prepared session launch configuration changed; rebuild the builder")
 
     def _check_pre_dispatch_mode(self):
+        if getattr(self, "_execution_backend", "aicpu") == "decentralized":
+            return
         from ..core.code_generator import pre_dispatch_enabled
         if getattr(self, "_compiled_pre_dispatch", False) != pre_dispatch_enabled():
             raise RuntimeError("ENABLE_PRE_DISPATCH changed after compile(); restart the process")

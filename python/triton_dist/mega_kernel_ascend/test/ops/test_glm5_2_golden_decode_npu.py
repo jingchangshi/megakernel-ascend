@@ -27,13 +27,11 @@ def _resolve_td_source() -> Path:
 
 
 def _resolve_runtime_home() -> Path:
-    explicit = os.environ.get("MEGA_RUNTIME_HOME", "").strip()
-    if explicit:
-        return Path(explicit).expanduser().resolve()
-    rt_home = os.environ.get("MEGAKERNEL_NPU_RUNTIME_HOME", "").strip()
-    if rt_home:
-        p = Path(rt_home).expanduser().resolve()
-        return p.parent if p.name == "output" else p
+    for env_name in ("MEGA_RUNTIME_HOME", "MEGAKERNEL_NPU_RUNTIME_HOME", "MEGA_KERNEL_HOME"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            p = Path(val).expanduser().resolve()
+            return p.parent if p.name == "output" else p
     if _DEFAULT_RUNTIME_HOME.is_dir():
         return _DEFAULT_RUNTIME_HOME
     raise FileNotFoundError("Unable to locate BlockRT reference runtime home")

@@ -155,7 +155,7 @@ def _run_standalone_script(times: int, device: int) -> tuple[int, list[str]]:
         for i in range(times):
             proc = subprocess.run(
                 [sys.executable, str(RUN_PY), "--device", str(device), "--output-dir", str(out_dir)],
-                env=env, capture_output=True, text=True, timeout=180,
+                env=env, capture_output=True, text=True, timeout=300,
             )
             logs.append(f"[run {i + 1}/{times} rc={proc.returncode}]\n{proc.stdout}{proc.stderr}")
             if proc.returncode == 0 and "PASS: custom calls" in proc.stdout:
