@@ -837,6 +837,38 @@ def test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts():
         runner.clear()
 
 
+def test_static_graph_cache_fails_closed():
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
+        ModelCache, StaticGraphReplayError,
+    )
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.symmetric_memory import SymmetricMemory
+
+    cache = ModelCache()
+    entry = Mock()
+    cache.put("graph", entry)
+    assert cache.static_graph_key("binding") is None
+    communication = Mock()
+    ready = {"phase": "mtp", "expected": 1, "keys": ["graph"]}
+    communication._exchange.return_value = [ready, {**ready, "keys": None}]
+    seal = SymmetricMemory.seal_graph_cache
+    _assert_raises(RuntimeError, "incomplete", lambda: seal(
+        communication, cache, {"binding": "graph"}, expected_count=1, phase="mtp"))
+    assert cache.static_keys is None
+
+    communication._exchange.return_value = [ready, ready]
+    seal(communication, cache, {"binding": "graph"}, expected_count=1, phase="mtp")
+    communication._exchange.reset_mock()
+    assert cache.static_graph_key("binding") == "graph"
+    _assert_raises(StaticGraphReplayError, "binding changed", lambda: cache.static_graph_key("new binding"))
+    _assert_raises(StaticGraphReplayError, "restart all TP workers", cache.clear)
+    entry.close.assert_not_called()
+    cache.close()
+    entry.close.assert_called_once()
+    assert cache.static_keys is None
+    _assert_raises(StaticGraphReplayError, "restart all TP workers", lambda: cache.static_graph_key("binding"))
+    communication._exchange.assert_not_called()
+
+
 def test_model_close_keeps_storage_when_session_completion_is_unknown():
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
@@ -891,6 +923,7 @@ def main():
         test_target_forward_reuses_graph_and_rebuilds_for_layout_only,
         test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts,
         test_model_close_keeps_storage_when_session_completion_is_unknown,
+        test_static_graph_cache_fails_closed,
     )
     for test in tests:
         test()
