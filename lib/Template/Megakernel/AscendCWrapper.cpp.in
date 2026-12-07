@@ -1,9 +1,15 @@
 #include <stdint.h>
+#include "mk_sync.h"
 #include "@source@"
 
+// Vendored ascendc-ops are not uniform: the extern "C" _impl entry takes either
+// four args (ios, args, tid, tcnt) or a fifth dead MkSyncCtx parameter.  The
+// arity is detected in CMake from the source and substituted here so this one
+// template links against both.
 extern "C" __aicore__ void @entry@(uint64_t ios, uint64_t args, int32_t tileId,
                                     int32_t tileCount) {
+    MkSyncCtx noSync{};
     @implementation@(reinterpret_cast<__gm__ uint8_t *>(ios),
                      reinterpret_cast<__gm__ uint8_t *>(args),
-                     static_cast<uint16_t>(tileId), static_cast<uint16_t>(tileCount));
+                     static_cast<uint16_t>(tileId), static_cast<uint16_t>(tileCount)@extra_arg@);
 }

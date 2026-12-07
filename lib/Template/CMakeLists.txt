@@ -145,6 +145,15 @@ function(compile_device_source cpp_with_path core_type platform_type)
     list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/shmem/include/)
     list(APPEND bisheng_args -I ${PROJECT_SOURCE_DIR}/3rdparty/shmem/src/device/)
 
+    # Megakernel blade headers: ops under 3rdparty/ascendc-ops include
+    # mk_sync.h (blade/runtime/include) and logger.h
+    # (blade/builder/include) exactly as the vendor examples build does
+    # (-I$MK_SOURCE_DIR/blade/...). They are vendored under
+    # models_blade/include (resynced on megakernel upgrades) so the
+    # compile does not depend on the vendored tree's internal layout.
+    list(APPEND bisheng_args
+        -I ${PROJECT_SOURCE_DIR}/python/triton_dist/mega_kernel_ascend/models_blade/include)
+
     # catlass headers for ascendC op_kernel sources. 910D is the A5
     # platform: -DENABLE_PLATFORM_A5 is used in ascendC megakernel.
     if (${platform_type} STREQUAL "Ascend910D")

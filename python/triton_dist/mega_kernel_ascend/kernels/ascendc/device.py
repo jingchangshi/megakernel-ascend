@@ -8,6 +8,10 @@ from triton.language import core as tlc
 from triton.language.core import builtin
 
 CORE_TYPE = {
+    # Pre-dispatch protocol runs on every worker half.
+    "dtile_mk_sync_wait": "cube_or_vector",
+    "dtile_notify_downstream": "cube_or_vector",
+    "dtile_dc_preload": "cube_or_vector",
     # Per-worker diagnostics must execute on both halves of a mixed kernel.
     "dtile_profile_begin": "cube_or_vector",
     "dtile_profile_end": "cube_or_vector",
@@ -28,6 +32,9 @@ CORE_TYPE = {
     "dtile_ascendc_add_rms_norm": "vector",
     "dtile_ascendc_all_gather": "vector",
     "dtile_ascendc_all_reduce": "vector",
+    "dtile_ascendc_moe_dispatch": "vector",
+    "dtile_ascendc_moe_combine": "vector",
+    "dtile_ascendc_moe_metadata_exchange": "vector",
     "dtile_ascendc_dynamic_mx_quant": "vector",
     "dtile_ascendc_dynamic_quant_v2": "vector",
     "dtile_ascendc_gather_v2": "vector",
@@ -117,6 +124,20 @@ def call(symbol, args, ret_dtype=None, is_pure=False, core_type=None, _semantic=
     if ret_dtype is None:
         return None
     return tlc.tensor(call_op.get_result(0), ret_dtype)
+
+
+@builtin
+def mk_sync_wait(counters, info, sync_meta, _semantic=None):
+    """Wait until all dependency counters for this tile reach zero."""
+    return call("dtile_mk_sync_wait", [counters, info, sync_meta],
+                _semantic=_semantic)
+
+
+@builtin
+def notify_downstream(info, dep_count, counters, _semantic=None):
+    """Decrement downstream dependency counters after this tile finishes."""
+    return call("dtile_notify_downstream", [info, dep_count, counters],
+                _semantic=_semantic)
 
 
 @builtin
@@ -230,6 +251,9 @@ rms_norm_rope_scatter = _extern_op("dtile_ascendc_rms_norm_rope_scatter")
 moe_finalize_routing_v2 = _extern_op("dtile_ascendc_moe_finalize_routing_v2")
 all_gather = _extern_op("dtile_ascendc_all_gather")
 all_reduce = _extern_op("dtile_ascendc_all_reduce")
+moe_dispatch = _extern_op("dtile_ascendc_moe_dispatch")
+moe_combine = _extern_op("dtile_ascendc_moe_combine")
+moe_metadata_exchange = _extern_op("dtile_ascendc_moe_metadata_exchange")
 
 equal = _extern_op("dtile_ascendc_equal")
 zeros_like = _extern_op("dtile_ascendc_zeros_like")

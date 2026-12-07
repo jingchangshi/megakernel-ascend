@@ -1393,6 +1393,7 @@ def get_packages():
             "triton_dist/mega_kernel_ascend",
             "triton_dist/mega_kernel_ascend/core",
             "triton_dist/mega_kernel_ascend/dev_tools",
+            "triton_dist/mega_kernel_ascend/tools",
             "triton_dist/mega_kernel_ascend/kernels",
             "triton_dist/mega_kernel_ascend/kernels/ascendc",
             "triton_dist/mega_kernel_ascend/models",

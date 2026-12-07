@@ -54,7 +54,7 @@ class MatmulMxfp8Spec(RowTilingSpec):
         return RuntimeTiling(
             args={
 "M": int(td.M), "N": int(td.N), "K": int(td.K), "TM": int(td.TM),
-                "TN": int(td.TN),
+                "TN": int(td.TN), "baseN": int(td.baseN),
             },
             tilecnt=cdiv(int(td.M), int(td.TM)) * cdiv(int(td.N), int(td.TN)),
         )

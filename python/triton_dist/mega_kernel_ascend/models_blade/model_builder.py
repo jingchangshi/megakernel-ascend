@@ -792,6 +792,7 @@ class ModelBuilder:
             extra_params=node_extra_params,
             inner_block=resolved.inner_block,
             dispatch_type=dispatch_type,
+            is_mix=(spec.device_core == "mix"),
         )
         self._tiling[op_id] = resolved
         self._tiling_specs[op_id] = tiling_spec
@@ -2787,6 +2788,235 @@ class ModelBuilder:
             tiling_options=tiling_options, configs=configs,
             extra_params=attrs)
 
+    def make_ascendc_moe_metadata_exchange(
+        self,
+        local_expert_cumsum: torch.Tensor,
+        expert_cumsum_matrix: torch.Tensor,
+        comm_shmem: torch.Tensor,
+        rank: Optional[int] = None,
+        rank_size: Optional[int] = None,
+        global_expert_num: Optional[int] = None,
+        layer_id: int = 0,
+        op_name: str = "ascendc_moe_metadata_exchange",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route EP cumsum all-to-all (moe_metadata_exchange_impl
+        bitcode entry): gathers every rank's local expert cumsum into the
+        [global_expert_num, rank_size] matrix.
+
+        comm_shmem is the symmetric U8 workspace (>= vendor kSyncBytes =
+        4 * 8 * 16 int32 words; EP ops share one stage slot and must not
+        overlap any other collective's workspace).
+        """
+        del layer_id
+        if rank is None:
+            rank = self._rank
+        if rank_size is None:
+            rank_size = self._world_size
+        if global_expert_num is None:
+            global_expert_num = int(local_expert_cumsum.numel())
+        assert local_expert_cumsum.ndim == 1
+        assert local_expert_cumsum.dtype == torch.int64
+        assert expert_cumsum_matrix.dtype == torch.int64
+        assert tuple(expert_cumsum_matrix.shape) == (
+            int(global_expert_num), int(rank_size)), (
+            f"expert_cumsum_matrix must be [{global_expert_num}, "
+            f"{rank_size}], got {tuple(expert_cumsum_matrix.shape)}")
+        assert comm_shmem.dtype == torch.uint8
+        assert 1 <= rank_size <= 8, (
+            "moe_metadata_exchange rank_size must be in [1, 8]: the sync "
+            "flag layout is sized for the vendor kMaxRankSize=8")
+        assert 0 <= rank < rank_size
+        assert global_expert_num % rank_size == 0, (
+            "global_expert_num must be divisible by rank_size")
+        assert local_expert_cumsum.numel() == global_expert_num, (
+            "local_expert_cumsum length must equal global_expert_num "
+            "(the vendor single-tile exchange fills the whole matrix)")
+        assert comm_shmem.numel() >= 2048, (
+            "comm_shmem needs >= vendor kSyncBytes = 4 * 8 * 16 int32 "
+            "words = 2048 bytes")
+        assert all(t.is_contiguous() for t in (
+            local_expert_cumsum, expert_cumsum_matrix, comm_shmem))
+        _assert_same_npu("ascendc_moe_metadata_exchange",
+                        [local_expert_cumsum, expert_cumsum_matrix,
+                         comm_shmem])
+        # No _claim_comm_workspace: the vendor EP protocol aliases ALL EP
+        # ops onto one shared stage slot (moe_ep_workspace.h), carrying
+        # epochs across ops/layers; claiming would reject the shared slot.
+        attrs = {"rank": int(rank), "rank_size": int(rank_size),
+                 "global_expert_num": int(global_expert_num)}
+        self._ascendc_tiling("moe_metadata_exchange",
+                             [local_expert_cumsum],
+                             [expert_cumsum_matrix, comm_shmem], attrs=attrs)
+        return self._register_op(
+            "ascendc_moe_metadata_exchange",
+            [[local_expert_cumsum], [expert_cumsum_matrix, comm_shmem]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
+
+    def make_ascendc_moe_dispatch(
+        self,
+        expanded_x: torch.Tensor,
+        expanded_scale: torch.Tensor,
+        expert_cumsum_matrix: torch.Tensor,
+        recv_x: torch.Tensor,
+        recv_scale: torch.Tensor,
+        local_expert_cumsum: torch.Tensor,
+        local_active_experts: torch.Tensor,
+        comm_shmem: torch.Tensor,
+        rank: Optional[int] = None,
+        rank_size: Optional[int] = None,
+        global_expert_num: Optional[int] = None,
+        layer_id: int = 0,
+        op_name: str = "ascendc_moe_dispatch",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route EP dispatch (moe_dispatch_impl bitcode entry):
+        exchanges this rank's expanded activations with every peer and
+        rewrites them into local-expert row order.
+
+        recv_x/recv_scale are sized for the conservative receive capacity
+        (sendRows * rankSize); local_expert_cumsum (I64,
+        global_expert_num/rank_size) and local_active_experts (I32, +1)
+        mirror the moe_sort outputs for the local expert window.
+        comm_shmem is the symmetric U8 workspace: >= kSyncBytes + the
+        64-byte-aligned X payload + the scale payload.
+        """
+        del layer_id
+        if rank is None:
+            rank = self._rank
+        if rank_size is None:
+            rank_size = self._world_size
+        if global_expert_num is None:
+            global_expert_num = int(expert_cumsum_matrix.shape[0])
+        send_rows, hidden = int(expanded_x.shape[0]), int(expanded_x.shape[1])
+        assert expanded_x.ndim == 2 and expanded_scale.ndim == 3
+        assert expanded_x.dtype == torch.float8_e4m3fn
+        assert expanded_scale.dtype == torch.float8_e8m0fnu
+        assert expert_cumsum_matrix.dtype == torch.int64
+        assert tuple(expert_cumsum_matrix.shape) == (
+            int(global_expert_num), int(rank_size))
+        assert tuple(expanded_scale.shape) == (
+            send_rows, hidden // 64, 2), (
+            f"expanded_scale must be [{send_rows}, {hidden // 64}, 2], "
+            f"got {tuple(expanded_scale.shape)}")
+        assert recv_x.dtype == torch.float8_e4m3fn
+        assert recv_scale.dtype == torch.float8_e8m0fnu
+        assert local_expert_cumsum.dtype == torch.int64
+        assert local_active_experts.dtype == torch.int32
+        local_experts = int(global_expert_num) // int(rank_size)
+        assert recv_x.shape[0] >= send_rows * int(rank_size)
+        assert local_expert_cumsum.numel() == local_experts
+        assert local_active_experts.numel() == local_experts + 1
+        assert comm_shmem.dtype == torch.uint8
+        assert 1 <= rank_size <= 8 and 0 <= rank < rank_size
+        assert global_expert_num % rank_size == 0
+        x_bytes = send_rows * hidden
+        aligned_x = (x_bytes + 63) // 64 * 64
+        scale_bytes = send_rows * (hidden // 64) * 2
+        assert comm_shmem.numel() >= 2048 + aligned_x + scale_bytes, (
+            f"comm_shmem needs >= 2048 + {aligned_x} + {scale_bytes} bytes")
+        assert all(t.is_contiguous() for t in (
+            expanded_x, expanded_scale, expert_cumsum_matrix, recv_x,
+            recv_scale, local_expert_cumsum, local_active_experts,
+            comm_shmem))
+        _assert_same_npu("ascendc_moe_dispatch",
+                        [expanded_x, expanded_scale,
+                         expert_cumsum_matrix, recv_x, recv_scale,
+                         local_expert_cumsum, local_active_experts,
+                         comm_shmem])
+        # No _claim_comm_workspace: the vendor EP protocol aliases ALL EP
+        # ops onto one shared stage slot (moe_ep_workspace.h).
+        attrs = {"rank": int(rank), "rank_size": int(rank_size),
+                 "global_expert_num": int(global_expert_num)}
+        self._ascendc_tiling(
+            "moe_dispatch",
+            [expanded_x, expanded_scale, expert_cumsum_matrix],
+            [recv_x, recv_scale, local_expert_cumsum, local_active_experts,
+             comm_shmem], attrs=attrs)
+        return self._register_op(
+            "ascendc_moe_dispatch",
+            [[expanded_x, expanded_scale, expert_cumsum_matrix],
+             [recv_x, recv_scale, local_expert_cumsum, local_active_experts,
+              comm_shmem]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
+
+    def make_ascendc_moe_combine(
+        self,
+        local_expert_output: torch.Tensor,
+        expert_cumsum_matrix: torch.Tensor,
+        returned_output: torch.Tensor,
+        comm_shmem: torch.Tensor,
+        rank: Optional[int] = None,
+        rank_size: Optional[int] = None,
+        global_expert_num: Optional[int] = None,
+        layer_id: int = 0,
+        op_name: str = "ascendc_moe_combine",
+        tiling: Optional[TilingRequest] = None,
+        tiling_options: Optional[TilingOptions] = None,
+        configs: Optional[Sequence] = None,
+    ) -> int:
+        """AscendC-route EP combine (moe_combine_impl bitcode entry):
+        returns every rank's local-expert output rows to their home rank
+        and rewrites them into token order.
+
+        local_expert_output is the [recvCapacityRows, H] BF16 window the
+        dispatch filled; returned_output is [sendRows, H] BF16. One tile
+        per peer rank.
+        """
+        del layer_id
+        if rank is None:
+            rank = self._rank
+        if rank_size is None:
+            rank_size = self._world_size
+        if global_expert_num is None:
+            global_expert_num = int(expert_cumsum_matrix.shape[0])
+        capacity_rows, hidden = (int(local_expert_output.shape[0]),
+                                 int(local_expert_output.shape[1]))
+        assert local_expert_output.ndim == 2
+        assert local_expert_output.dtype == torch.bfloat16
+        assert expert_cumsum_matrix.dtype == torch.int64
+        assert tuple(expert_cumsum_matrix.shape) == (
+            int(global_expert_num), int(rank_size))
+        assert returned_output.dtype == torch.bfloat16
+        assert returned_output.shape[1] == hidden
+        assert returned_output.shape[0] * int(rank_size) == capacity_rows, (
+            "local_expert_output rows must be sendRows * rank_size")
+        assert comm_shmem.dtype == torch.uint8
+        assert 1 <= rank_size <= 8 and 0 <= rank < rank_size
+        assert global_expert_num % rank_size == 0
+        send_rows = capacity_rows // int(rank_size)
+        assert comm_shmem.numel() >= 2048 + send_rows * hidden * 2, (
+            "comm_shmem needs >= 2048 + sendRows * hidden * sizeof(bf16) "
+            "bytes (vendor schema)")
+        assert all(t.is_contiguous() for t in (
+            local_expert_output, expert_cumsum_matrix, returned_output,
+            comm_shmem))
+        _assert_same_npu("ascendc_moe_combine",
+                        [local_expert_output, expert_cumsum_matrix,
+                         returned_output, comm_shmem])
+        # No _claim_comm_workspace: the vendor EP protocol aliases ALL EP
+        # ops onto one shared stage slot (moe_ep_workspace.h).
+        attrs = {"rank": int(rank), "rank_size": int(rank_size),
+                 "global_expert_num": int(global_expert_num)}
+        self._ascendc_tiling(
+            "moe_combine", [local_expert_output, expert_cumsum_matrix],
+            [returned_output, comm_shmem], attrs=attrs)
+        return self._register_op(
+            "ascendc_moe_combine",
+            [[local_expert_output, expert_cumsum_matrix],
+             [returned_output, comm_shmem]],
+            wire_op_name=op_name, tiling=tiling,
+            tiling_options=tiling_options, configs=configs,
+            extra_params=attrs)
+
     def make_ascendc_layer_norm_v4_a5(
         self,
         x: torch.Tensor,
@@ -3049,6 +3279,7 @@ class ModelBuilder:
         expanded_row_idx: torch.Tensor,
         expert_tokens_count_or_cumsum: torch.Tensor,
         active_experts: torch.Tensor,
+        num_experts: Optional[int] = None,
         layer_id: int = 0,
         op_name: str = "ascendc_moe_sort_expertidx_and_token_count",
         tiling: Optional[TilingRequest] = None,
@@ -3059,10 +3290,14 @@ class ModelBuilder:
         del layer_id
         assert expert_idx.ndim == 2
         assert expanded_row_idx.numel() == expert_idx.numel()
+        if num_experts is None:
+            num_experts = active_experts.numel() - 1
+        extra = {"num_experts": int(num_experts)}
         tiling_data = self._ascendc_tiling(
             "moe_sort_expertidx_and_token_count", [expert_idx],
             [sort_expert_and_token_count, expanded_row_idx,
-             expert_tokens_count_or_cumsum, active_experts])
+             expert_tokens_count_or_cumsum, active_experts],
+            attrs=dict(extra))
         assert all(t.is_contiguous() for t in (expert_idx, sort_expert_and_token_count, expanded_row_idx, expert_tokens_count_or_cumsum, active_experts))
         return self._register_op(
             "ascendc_moe_sort_expertidx_and_token_count",
@@ -3070,7 +3305,8 @@ class ModelBuilder:
                             expert_tokens_count_or_cumsum, active_experts]],
             wire_op_name=op_name, tiling=tiling,
             tiling_fields={"TILE_ROWS": int(tiling_data.activeNum)},
-            tiling_options=tiling_options, configs=configs)
+            tiling_options=tiling_options, configs=configs,
+            extra_params=extra)
 
     def make_ascendc_moe_init_routing_v3(
         self,
@@ -3080,6 +3316,7 @@ class ModelBuilder:
         sort_expert_and_token_count: torch.Tensor,
         expanded_x: torch.Tensor,
         expanded_scale: torch.Tensor,
+        num_experts: Optional[int] = None,
         layer_id: int = 0,
         op_name: str = "ascendc_moe_init_routing_v3",
         tiling: Optional[TilingRequest] = None,
@@ -3091,10 +3328,16 @@ class ModelBuilder:
         del layer_id
         assert x.ndim == 2 and expert_idx.ndim == 2
         assert expanded_x.shape == (expert_idx.numel(), x.shape[1])
+        if num_experts is None:
+            aligned_rows = ((expert_idx.numel() + 7) // 8) * 8
+            inferred = int(sort_expert_and_token_count.numel()) - aligned_rows * 2 - 1
+            num_experts = max(1, min(256, inferred)) if inferred > 0 else 256
+        extra = {"num_experts": int(num_experts)}
         tiling_data = self._ascendc_tiling(
             "moe_init_routing_v3",
             [x, expert_idx, expanded_row_idx, sort_expert_and_token_count],
-            [expanded_x, expanded_scale])
+            [expanded_x, expanded_scale],
+            attrs=dict(extra))
         assert all(t.is_contiguous() for t in (x, expert_idx, expanded_row_idx, sort_expert_and_token_count, expanded_x, expanded_scale))
         return self._register_op(
             "ascendc_moe_init_routing_v3",
@@ -3104,7 +3347,8 @@ class ModelBuilder:
             tiling_fields={
                 "TILE_ROWS": int(
                     tiling_data.gor_perCoreIndicesElements)},
-            tiling_options=tiling_options, configs=configs)
+            tiling_options=tiling_options, configs=configs,
+            extra_params=extra)
 
     def make_ascendc_rms_norm_dynamic_mxfp8(
         self,
@@ -6372,6 +6616,8 @@ class ModelBuilder:
             )
             return self._dsl_src
 
+        from ..core.code_generator import pre_dispatch_enabled
+        self._compiled_pre_dispatch = pre_dispatch_enabled()
         self._compiled_aicore_profile = aicore_profile_enabled()
         isolate_cube_events = program._needs_cube_event_isolation()
         compile_options = {'disable_auto_inject_block_sync': True,
@@ -6580,6 +6826,7 @@ class ModelBuilder:
     def _prepare_runtime(self, callback_path, block_dim, aicpu_block_dim, device_id,
                          num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
         """Validate the graph and prepare its address-bound native Session."""
+        self._check_pre_dispatch_mode()
         program = self._execution_program()
         program._check_compiled_tiling_is_current()
         if self._execution_backend == "decentralized":
@@ -6947,6 +7194,7 @@ class ModelBuilder:
             return
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
+        self._check_pre_dispatch_mode()
         request, callback, launch = self._prepared_run
         requested = None if callback_path is None else os.fspath(callback_path)
         if requested not in (request, callback.path):
@@ -6959,7 +7207,12 @@ class ModelBuilder:
         if requested_launch != launch:
             raise RuntimeError("prepared session launch configuration changed; rebuild the builder")
 
-    def prepare_runtime(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
+    def _check_pre_dispatch_mode(self):
+        from ..core.code_generator import pre_dispatch_enabled
+        if getattr(self, "_compiled_pre_dispatch", False) != pre_dispatch_enabled():
+            raise RuntimeError("ENABLE_PRE_DISPATCH changed after compile(); restart the process")
+
+    def prepare_runtime(self, callback_path=None, block_dim=None, aicpu_block_dim=2, device_id=0,
                         *, num_experts=0, skip_steps=0, moe_experts_per_tile=1,
                         inactive_expert_groups=()):
         """Validate the graph and build its native runtime Session without launching."""
@@ -6972,7 +7225,7 @@ class ModelBuilder:
                 callback_path, block_dim, aicpu_block_dim, device_id,
                 num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
 
-    def run(self, callback_path=None, block_dim=None, aicpu_block_dim=1, device_id=0,
+    def run(self, callback_path=None, block_dim=None, aicpu_block_dim=2, device_id=0,
             *, stream=None, synchronize=False, num_experts=0, skip_steps=0,
             moe_experts_per_tile=1, inactive_expert_groups=()):
         """Submit on the caller stream after preparation or frozen-launch checks.
@@ -7016,8 +7269,8 @@ class ModelBuilder:
         if stream.device != torch.device(f"npu:{device_id}"):
             raise ValueError("run stream must belong to device_id")
         self._check_prepared_launch(
-            callback_path, None, 1, device_id, num_experts, skip_steps,
-            moe_experts_per_tile, inactive_expert_groups)
+            callback_path, None, self._prepared_run[2][2], device_id, num_experts,
+            skip_steps, moe_experts_per_tile, inactive_expert_groups)
         run_profiled_session(self._runtime_session, int(stream.npu_stream))
 
     def _runtime_tensor_metadata(self, device_id):

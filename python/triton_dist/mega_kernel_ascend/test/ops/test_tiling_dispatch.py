@@ -175,7 +175,7 @@ def test_builder_reuses_session_and_rejects_changed_bindings():
                         assert events[count:] == [("run", 123)]
                 builder._compiled_aicore_profile = False
                 _assert_raises(RuntimeError, "launch configuration changed",
-                               lambda: builder.run(callback, stream=stream, aicpu_block_dim=2))
+                               lambda: builder.run(callback, stream=stream, aicpu_block_dim=1))
                 _assert_raises(RuntimeError, "launch configuration changed",
                                lambda: builder.run(callback, stream=stream, num_experts=8))
                 _assert_raises(ValueError, "stream must belong",

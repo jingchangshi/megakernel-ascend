@@ -7,6 +7,7 @@ from pathlib import Path
 
 from triton.backends.driver import DriverBase
 from .memory import check_tensor_dump_support
+from ..core.code_generator import pre_dispatch_enabled
 from .runtime_artifacts import resolve_callback, driver_include_paths
 
 _dir = Path(__file__).parent
@@ -83,6 +84,8 @@ class MegaKernelUtils:
 
     def __init__(self):
         if hasattr(self, 'create_session'):
+            if pre_dispatch_enabled() != self.pre_dispatch_enabled:
+                raise RuntimeError("ENABLE_PRE_DISPATCH changed after loading the driver; restart the process")
             if (os.environ.get("BLADE_TENSOR_DUMP") == "1") != self.tensor_dump_enabled:
                 raise RuntimeError("BLADE_TENSOR_DUMP changed after loading the driver; restart the process")
             check_tensor_dump_support(self.module)
@@ -97,7 +100,8 @@ class MegaKernelUtils:
             from triton.runtime.driver import driver
             arch = driver.active.get_current_target().arch
 
-        defines = []
+        self.pre_dispatch_enabled = pre_dispatch_enabled()
+        defines = ["ENABLE_PRE_DISPATCH"] if self.pre_dispatch_enabled else []
         if os.environ.get("BLADE_TENSOR_DUMP") == "1":
             defines.append("ENABLE_TENSOR_DUMP")
         if "Ascend950" in arch or "958" in arch or "910D" in arch:

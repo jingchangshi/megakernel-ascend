@@ -31,6 +31,9 @@ from .device import (
     moe_gating_topk,
     moe_init_routing_v3,
     moe_sort_expertidx_and_token_count,
+    moe_dispatch,
+    moe_combine,
+    moe_metadata_exchange,
     rms_norm,
     rms_norm_dynamic_mxfp8,
     rms_norm_rope_scatter,
@@ -205,6 +208,28 @@ def ascendc_all_reduce_compute(ios, args, tileid, tilecnt):
     """Dispatch chunk tileid's oneshot reduce to the AscendC allreduce_kernel_impl."""
     with al.scope(core_mode="vector"):
         all_reduce(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_moe_dispatch_compute(ios, args, tileid, tilecnt):
+    """Dispatch peer-rank tileid's send/recv to the AscendC moe_dispatch_impl."""
+    with al.scope(core_mode="vector"):
+        moe_dispatch(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_moe_combine_compute(ios, args, tileid, tilecnt):
+    """Dispatch peer-rank tileid's return to the AscendC moe_combine_impl."""
+    with al.scope(core_mode="vector"):
+        moe_combine(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_moe_metadata_exchange_compute(ios, args, tileid, tilecnt):
+    """Dispatch the cumsum all-to-all to the AscendC moe_metadata_exchange_impl."""
+    with al.scope(core_mode="vector"):
+        moe_metadata_exchange(ios.to(tl.uint64), args.to(tl.uint64),
+                              tileid, tilecnt)
 
 
 @triton.jit

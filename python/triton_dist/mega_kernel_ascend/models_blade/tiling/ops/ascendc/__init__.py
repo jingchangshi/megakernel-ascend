@@ -52,6 +52,9 @@ from . import ascendc_kv_quant_sparse_flash_attention as ascendc_kvfa
 from . import ascendc_quant_lightning_indexer
 from . import ascendc_all_gather
 from . import ascendc_all_reduce
+from . import ascendc_moe_dispatch
+from . import ascendc_moe_combine
+from . import ascendc_moe_metadata_exchange
 from . import ascendc_equal
 from . import ascendc_zeros_like
 from . import ascendc_select_v2
@@ -100,6 +103,9 @@ TILING_SPECS = (
     + ascendc_quant_lightning_indexer.TILING_SPECS
     + ascendc_all_gather.TILING_SPECS
     + ascendc_all_reduce.TILING_SPECS
+    + ascendc_moe_dispatch.TILING_SPECS
+    + ascendc_moe_combine.TILING_SPECS
+    + ascendc_moe_metadata_exchange.TILING_SPECS
     + ascendc_equal.TILING_SPECS
     + ascendc_zeros_like.TILING_SPECS
     + ascendc_select_v2.TILING_SPECS

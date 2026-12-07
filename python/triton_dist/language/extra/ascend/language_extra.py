@@ -73,6 +73,40 @@ def ld_dev(ptr, _semantic=None):
     result = _semantic.builder.create_ld_dev(ptr.handle)
     return tlc.tensor(result, ptr.type.element_ty)
 
+
+@builtin
+def atomic_add_s32(addr, val, _semantic=None):
+    """Native scalar atomicAdd on GM int32 (dtile_atomic_add_s32 wrapper).
+
+    The vendor MK_ATOMIC_ADD_S32 A5 branch: no set_flag pipe-event sync, so
+    it cannot collide with the HardEvent IDs the AscendC bitcode ops use
+    internally. addr is the raw GM address (uint64 scalar).
+    """
+    addr = _semantic.to_tensor(addr)
+    val = _semantic.to_tensor(val)
+    call_op = _semantic.builder.create_extern_call(
+        "megakernel_op", "", "dtile_atomic_add_s32",
+        [addr.handle, val.handle], [], False)
+    # cube_or_vector defers to the pass's existDot inference -- the same
+    # rule the dtile control ops get: VECTOR in pure-vector kernels,
+    # CUBE_AND_VECTOR in mix kernels where the loop also runs on cube
+    # cores. The symbol deliberately avoids the dtile_ascendc_ prefix so
+    # it cannot promote a pure-vector kernel to a mix kernel by itself.
+    call_op.set_attr("distributed.core_type",
+                     _semantic.builder.get_string_attr("cube_or_vector"))
+
+
+@builtin
+def dc_preload(addr, offset=0, _semantic=None):
+    """Guarded GM data-cache preload (dtile_dc_preload wrapper)."""
+    addr = _semantic.cast(_semantic.to_tensor(addr), tlc.uint64)
+    offset = _semantic.cast(_semantic.to_tensor(offset), tlc.int64)
+    call_op = _semantic.builder.create_extern_call(
+        "megakernel_op", "", "dtile_dc_preload",
+        [addr.handle, offset.handle], [], False)
+    call_op.set_attr("distributed.core_type",
+                     _semantic.builder.get_string_attr("cube_or_vector"))
+
 __all__ = [
     "wait_deps",
     "notify_tile_done",
@@ -82,4 +116,6 @@ __all__ = [
     "set_status",
     "st_dev",
     "ld_dev",
+    "atomic_add_s32",
+    "dc_preload",
 ]

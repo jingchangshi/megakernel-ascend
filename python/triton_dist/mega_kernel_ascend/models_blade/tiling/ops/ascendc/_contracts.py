@@ -352,10 +352,10 @@ def ascendc_moe_finalize_routing_v2_contract() -> TilingContract:
 
 
 def ascendc_matmul_mxfp8_contract() -> TilingContract:
-    """matmul_mxfp8_impl ABI: MatmulQuantOpArgs (5 x uint64, 40 B)."""
+    """matmul_mxfp8_impl ABI: MatmulQuantOpArgs (6 x uint64, 48 B)."""
     return TilingContract(
         packed_layout=PackedLayout(
-            fields=("M:i64", "N:i64", "K:i64", "TM:i64", "TN:i64")),
+            fields=("M:i64", "N:i64", "K:i64", "TM:i64", "TN:i64", "baseN:i64")),
         tile_geometry_fields=frozenset({"TILE_ROWS"}))
 
 
@@ -530,6 +530,46 @@ def ascendc_all_reduce_contract() -> TilingContract:
             fields=("len", "rowSize", "rank", "rankSize"),
         ),
         tile_geometry_fields=frozenset({"TILE_ROWS"}),
+    )
+
+
+def ascendc_moe_dispatch_contract() -> TilingContract:
+    """moe_dispatch_impl ABI.
+
+    MoeDispatchTilingData: 8 x uint32 + 1 x uint64 (offset 32, 8-aligned)
+    = 40 B, no tail pad.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("rank", "rankSize", "globalExpertNum", "localExpertNum",
+                    "sendRows", "recvCapacityRows", "hiddenSize",
+                    "scaleGroupsPerRow", "stageScaleOffset:i64"),
+        ),
+    )
+
+
+def ascendc_moe_combine_contract() -> TilingContract:
+    """moe_combine_impl ABI.
+
+    MoeCombineTilingData: 7 x uint32, 28 B (4-byte alignment, no tail pad).
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("rank", "rankSize", "globalExpertNum", "localExpertNum",
+                    "sendRows", "recvCapacityRows", "hiddenSize"),
+        ),
+    )
+
+
+def ascendc_moe_metadata_exchange_contract() -> TilingContract:
+    """moe_metadata_exchange_impl ABI.
+
+    MoeMetadataExchangeTilingData: 3 x uint32, 12 B.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("rank", "rankSize", "globalExpertNum"),
+        ),
     )
 
 # ---- MTP op set ---------------------------------------------------------

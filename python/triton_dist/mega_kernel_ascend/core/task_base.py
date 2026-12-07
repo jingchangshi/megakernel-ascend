@@ -29,6 +29,8 @@ class OpTask:
     dispatch_type: int = 0
     # Native static fusion keeps original tasks and emits their compiled calls.
     fusion: Any = None
+    # Registry-resolved dispatch type: True for AIC+AIV MIX.
+    is_mix: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.inner_block, type(MappingProxyType({}))):
