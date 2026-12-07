@@ -59,6 +59,22 @@ class SymmetricMemory:
             raise RuntimeError("TP runtime call order differs across ranks")
         return [peer[1] for peer in peers]
 
+    def seal_graph_cache(self, cache, local_keys, *, expected_count):
+        """Collectively seal a fixed graph set for the lifetime of a worker.
+
+        Rank-local failures must terminate the worker group, not recapture.
+        """
+        keys = set(cache.entries)
+        ready = (
+            len(keys) == expected_count
+            and set(local_keys.values()) == keys
+            and cache.static_keys is None
+        )
+        peers = self._exchange("seal_graphs", sorted(keys) if ready else None)
+        if any(peer is None or peer != peers[0] for peer in peers):
+            raise RuntimeError("TP static graph sets differ or are incomplete")
+        cache.static_keys = dict(local_keys)
+
     def graph_cache_key(self, layout, binding, cache):
         """Create a collective graph key for a graph preparation.
 
