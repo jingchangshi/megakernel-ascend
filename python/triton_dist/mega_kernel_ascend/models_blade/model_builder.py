@@ -3294,6 +3294,9 @@ class ModelBuilder:
         if num_experts is None:
             num_experts = active_experts.numel() - 1
         extra = {"num_experts": int(num_experts)}
+        aiv_count = getattr(self._hardware, "aiv_count", None) if self._hardware is not None else None
+        if aiv_count is not None and int(aiv_count) > 0:
+            extra["lane_count"] = int(aiv_count)
         tiling_data = self._ascendc_tiling(
             "moe_sort_expertidx_and_token_count", [expert_idx],
             [sort_expert_and_token_count, expanded_row_idx,
@@ -3334,6 +3337,9 @@ class ModelBuilder:
             inferred = int(sort_expert_and_token_count.numel()) - aligned_rows * 2 - 1
             num_experts = max(1, min(256, inferred)) if inferred > 0 else 256
         extra = {"num_experts": int(num_experts)}
+        aiv_count = getattr(self._hardware, "aiv_count", None) if self._hardware is not None else None
+        if aiv_count is not None and int(aiv_count) > 0:
+            extra["lane_count"] = int(aiv_count)
         tiling_data = self._ascendc_tiling(
             "moe_init_routing_v3",
             [x, expert_idx, expanded_row_idx, sort_expert_and_token_count],

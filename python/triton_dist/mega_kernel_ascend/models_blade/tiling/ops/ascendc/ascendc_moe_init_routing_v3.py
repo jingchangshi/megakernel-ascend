@@ -45,11 +45,18 @@ class AscendCMoeInitRoutingV3RowsSpec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
+        attrs = {"num_experts": int(
+            (problem.semantic_attrs or {}).get("num_experts", 0))}
+        if problem.semantic_attrs and "lane_count" in problem.semantic_attrs:
+            attrs["lane_count"] = int(problem.semantic_attrs["lane_count"])
+        elif problem.hardware is not None:
+            aiv = getattr(problem.hardware, "aiv_count", None)
+            if aiv is not None and int(aiv) > 0:
+                attrs["lane_count"] = int(aiv)
         ctx = make_ctx(
             "moe_init_routing_v3", list(problem.inputs),
             list(problem.outputs),
-            attrs={"num_experts": int(
-                (problem.semantic_attrs or {}).get("num_experts", 0))})
+            attrs=attrs)
         ext = load_op_tiling_ext("moe_init_routing_v3")
         td, _ = ext.moe_init_routing_v3_tiling(ctx)
         return RuntimeTiling(
