@@ -122,7 +122,7 @@ def check_cube_provider_replay():
             builder.make_matmul_colmajor(intermediate, weight, output)
             context.record("logits", output)
         builder.compile_pipeline(outputs=(output,))
-        assert builder._execution_program()._needs_cube_event_isolation()
+        assert len(builder._compiled_ops) == 1
         for value in (1, 2):
             x.fill_(value)
             builder.run_pipeline(device_id=0)
