@@ -178,23 +178,32 @@ TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRIT
 
 ### 5. Build and Install AscendNPU-IR
 
+There is no AscendNPU-IR revision pinned in this repository. `python/setup.py`
+(`prepare_ascend_npu_ir()`) runs
+
+```bash
+git submodule update --init --checkout third_party/ascend/AscendNPU-IR
+```
+
+so the revision is whatever the gitlink in the `3rdparty/triton-ascend`
+submodule names — `4dae2d0b` while that submodule is at `030c7ccf`. No fixed
+commit is checked out, and edits made inside the submodule are preserved.
+
+A5 operator export needs a compiler that honors `--enable-bin-relocation=false`
+and emits a relocatable ELF object. That fix landed in
+[AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270). Build
+AscendNPU-IR yourself only when that gitlink predates the fix, or when you are
+working on AscendNPU-IR directly:
+
 ```bash
 # Set the CANN environment variables (using the default installation path as an example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone https://gitcode.com/Ascend/AscendNPU-IR.git
 cd AscendNPU-IR
+git checkout 4dae2d0b   # the revision the gitlink names; adjust if you changed it
 git submodule update --init --depth=1
 mkdir build
 ./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compiler=$ASCEND_HOME_PATH/bin --build-shmem-template
-```
-
-A5 operator export needs a compiler that honors `--enable-bin-relocation=false`
-and emits a relocatable ELF object. The TD setup pin `af366381` predates this
-fix. Build the revision from [AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270)
-or a revision containing the fix using the command above. From that checkout,
-select the compiler and check the path TA will actually use.
-
-```bash
 export PATH="$PWD/build/bin:$PATH"
 python -c 'from triton.backends.ascend.utils import _get_npucompiler_path; print(_get_npucompiler_path()[0])'
 ```
