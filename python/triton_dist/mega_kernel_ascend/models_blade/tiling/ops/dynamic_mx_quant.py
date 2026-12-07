@@ -1,17 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Dynamic MX quant tiling: row windows over the flattened 2-D problem.
-
-UB accounting follows the Triton kernel's actual live set (one streamed
-[BLOCK_M, 32] column block at a time, no cross-iteration accumulation):
-the bf16 input, its fp32 conversion, and the fp8 output per lane, plus
-per-row reduction scalars and the int64 offset/mask tile. This replaces
-the design-doc ops-nn DB-queue model (1584 B per row per 256 columns),
-which charges buffers the Triton kernel never keeps resident.
-"""
+"""Dynamic MX quant tiling for contiguous row windows and expert groups."""
 
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from ....dynamic_mx_quant_config import MAX_UB_GROUPS
 from ..types import (
     PackedLayout,
     ResourceEstimate,
@@ -20,82 +13,110 @@ from ..types import (
     TilingContract,
     WorkEstimate,
     cdiv,
+    normalize_request,
 )
 from ._base import FixedInnerBlockSpec, RowTilingSpec
 from ._contracts import row_contract
+from ._selection import fixed_inner_candidates, fixed_selection
 
-# OCP MX block size along the quant axis (one scale byte per block).
+# One scale byte per 32 inputs.
 MX_BLOCK = 32
 
 
-def _streaming_ub_bytes(rows: int) -> int:
-    """UB live set of the quant kernel for a [rows, MX_BLOCK] inner block.
+def _streaming_ub_bytes(inner_block):
+    elements = int(inner_block["BLOCK_M"]) * int(inner_block["BLOCK_N"])
+    # BF16 input and staging, FP8 output, and u16 maxima, FP32 reciprocal
+    # bits and E8M0 output per group. Include the reduction's lane indices.
+    return 5 * elements + 7 * max(128, elements // MX_BLOCK) + 512
 
-    The Triton kernel streams one bf16 column block per inner iteration
-    with no cross-iteration accumulation, so the residents are per lane:
-      - x bf16 load            2 B
-      - x fp32 conversion      4 B
-      - y fp8 store value      1 B
-      - int64 offset tile      8 B
-      - bool load/store mask   1 B
-    plus per-row scalars: amax, exponent bits, scale_f32, recip (~16 B).
-    """
-    per_lane = (2 + 4 + 1 + 8 + 1) * MX_BLOCK
-    per_row_scalars = 16
-    return rows * (per_lane + per_row_scalars)
+
+def _quant_work(rows, cols, tile_rows, inner_block):
+    groups = 2 * cdiv(cols, 2 * MX_BLOCK)
+    elements = int(inner_block["BLOCK_M"]) * int(inner_block["BLOCK_N"])
+    capacity = min(MAX_UB_GROUPS, elements // MX_BLOCK)
+
+    def padded_groups(live_groups):
+        return cdiv(live_groups, 16) * 16
+
+    def tile_elements(nrows):
+        if not nrows or not groups:
+            return 0
+        if cols % (2 * MX_BLOCK) == 0 and groups <= capacity:
+            loops = cdiv(nrows, capacity // groups)
+            chunk = cdiv(nrows, loops)
+            last = nrows - (loops - 1) * chunk
+            return ((loops - 1) * padded_groups(chunk * groups) +
+                    padded_groups(last * groups)) * MX_BLOCK
+        loops = cdiv(groups, capacity)
+        chunk = 2 * cdiv(groups, 2 * loops)
+        last = groups - (loops - 1) * chunk
+        return nrows * ((loops - 1) * padded_groups(chunk) + padded_groups(last)) * MX_BLOCK
+
+    full, tail = divmod(rows, tile_rows)
+    logical = 2 * rows * cols
+    executed = 2 * (full * tile_elements(tile_rows) + tile_elements(tail))
+    return WorkEstimate(
+        logical_work=logical,
+        executed_work=executed,
+        tile_volume=2 * tile_elements(min(rows, tile_rows)),
+        padding=executed - logical,
+    )
+
+
+class _MxVectorTiles:
+
+    def _requested_inner(self, problem, request):
+        request = normalize_request(request, self.contract)
+        shape = problem.inputs[0].shape
+        geometry = dict(self._default_geometry(problem))
+        geometry.update(request.tile_geometry or {})
+        if len(shape) == 2:
+            rows = min(geometry["TILE_ROWS"], int(shape[0]))
+        else:
+            rows = min(geometry["TILE_EXPERTS"], int(shape[0])) * int(shape[1])
+        cols = int(shape[-1])
+        span = rows * cols if cols % (2 * MX_BLOCK) == 0 else cols
+        # Bound the compiled UB allocation by one task window. Longer
+        # windows stream through the same kernel in multiple chunks.
+        width = 1 << (max(2048, min(32768, span)) - 1).bit_length()
+        pinned = request.inner_block or {}
+        block_n = int(pinned.get("BLOCK_N", width // 8))
+        if block_n not in (256, 512, 1024, 2048, 4096):
+            raise ValueError("dynamic_mx_quant BLOCK_N must be a power of two from 256 to 4096")
+        return {"BLOCK_M": 8, "BLOCK_N": block_n}
+
+    def baseline(self, problem, request):
+        return fixed_selection(request, self.contract, self._requested_inner(problem, request),
+                               self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(request, self.contract, self._requested_inner(problem, request))
 
 
 @dataclass(frozen=True)
-class DynamicMxQuantSpec(RowTilingSpec):
+class DynamicMxQuantSpec(_MxVectorTiles, RowTilingSpec):
 
     key = "dynamic_mx_quant.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
     default_configs = ()
-    # BLOCK_N covers 8 MX blocks of 32, matching COL_BLOCK_SIZE = 256.
-    fixed_inner_block = MappingProxyType(
-        {
-            "BLOCK_M": 8,
-            "BLOCK_N": 256,
-        }
-    )
     _row_tiles = (8, 16, 24, 32)
     _include_default_candidate = True
 
     def estimate_resources(self, problem, inner_block):
-        # Streaming UB model; see _streaming_ub_bytes. The +128 covers
-        # address/mask constants outside the inner block.
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=_streaming_ub_bytes(int(inner_block["BLOCK_M"])) + 128,
+            ub_bytes=_streaming_ub_bytes(inner_block),
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None
             ),
         )
 
     def estimate_work(self, problem, selection, runtime):
-        del runtime
         m, n = self._shape(problem)
-        tile_rows = int(selection.tile_geometry["TILE_ROWS"])
-        block_m = int(selection.inner_block["BLOCK_M"])
-        block_n = int(selection.inner_block["BLOCK_N"])
-
-        full_tasks, tail_rows = divmod(m, tile_rows)
-        row_blocks = full_tasks * cdiv(tile_rows, block_m) + cdiv(tail_rows, block_m)
-        padded_cols = cdiv(n, block_n) * block_n
-        # One bf16 read + one fp8 write per element; the per-block scale byte
-        # is amortized and ignored in the work model.
-        logical = 2 * m * n
-        executed = 2 * row_blocks * block_m * padded_cols
-        largest_task_rows = cdiv(min(m, tile_rows), block_m) * block_m
-        return WorkEstimate(
-            logical_work=logical,
-            executed_work=executed,
-            tile_volume=2 * largest_task_rows * padded_cols,
-            padding=executed - logical,
-        )
+        return _quant_work(m, n, int(runtime.args["TILE_ROWS"]), selection.inner_block)
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
         del role, index
@@ -122,7 +143,7 @@ DYNAMIC_MX_QUANT = DynamicMxQuantSpec()
 
 
 @dataclass(frozen=True)
-class DynamicMxQuant3DSpec(FixedInnerBlockSpec):
+class DynamicMxQuant3DSpec(_MxVectorTiles, FixedInnerBlockSpec):
     """[E, M, K] MX quant with one tile per TILE_EXPERTS experts (coarse).
 
     Design-doc 3D tiling: the default covers one whole expert per tile
@@ -135,7 +156,7 @@ class DynamicMxQuant3DSpec(FixedInnerBlockSpec):
     """
 
     key = "dynamic_mx_quant_3d.experts"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = TilingContract(
         packed_layout=PackedLayout(fields=("M", "N", "TILE_ROWS")),
         inner_block_fields=frozenset({"BLOCK_M", "BLOCK_N"}),
@@ -144,12 +165,6 @@ class DynamicMxQuant3DSpec(FixedInnerBlockSpec):
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
     default_configs = ()
-    fixed_inner_block = MappingProxyType(
-        {
-            "BLOCK_M": 8,
-            "BLOCK_N": 256,
-        }
-    )
 
     def _shape(self, problem):
         e, m, k = (int(ext) for ext in problem.inputs[0].shape)
@@ -192,35 +207,15 @@ class DynamicMxQuant3DSpec(FixedInnerBlockSpec):
         # Same streaming UB model as the 2D spec; the expert loop reuses it.
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=_streaming_ub_bytes(int(inner_block["BLOCK_M"])) + 128,
+            ub_bytes=_streaming_ub_bytes(inner_block),
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None
             ),
         )
 
     def estimate_work(self, problem, selection, runtime):
-        del runtime
         e, m, k, _ = self._shape(problem)
-        tile_experts = int(selection.tile_geometry["TILE_EXPERTS"])
-        block_m = int(selection.inner_block["BLOCK_M"])
-        block_n = int(selection.inner_block["BLOCK_N"])
-
-        rows_total = e * m
-        tile_rows = tile_experts * m
-        full_tasks, tail_rows = divmod(rows_total, tile_rows)
-        row_blocks = (
-            full_tasks * cdiv(tile_rows, block_m) + cdiv(tail_rows, block_m)
-        )
-        padded_cols = cdiv(k, block_n) * block_n
-        logical = 2 * rows_total * k
-        executed = 2 * row_blocks * block_m * padded_cols
-        largest_tile_rows = cdiv(min(rows_total, tile_rows), block_m) * block_m
-        return WorkEstimate(
-            logical_work=logical,
-            executed_work=executed,
-            tile_volume=2 * largest_tile_rows * padded_cols,
-            padding=executed - logical,
-        )
+        return _quant_work(e * m, k, int(runtime.args["TILE_ROWS"]), selection.inner_block)
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
         del role, index
