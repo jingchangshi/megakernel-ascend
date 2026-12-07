@@ -35,11 +35,18 @@ class Glm52MTPGraphRunner:
         self.graph_cache = ModelCache(cache_capacity)
         self._replay_inputs = {}
         self._replay_binding_signatures = {}
-        # Latest local binding per collective graph; all TP replays rendezvous.
+        # Latest local binding per collective graph, also used when sealing.
         self._collective_keys = {}
 
     def clear(self):
         self.graph_cache.clear()
+        self._clear_replay_state()
+
+    def close(self):
+        self.graph_cache.close()
+        self._clear_replay_state()
+
+    def _clear_replay_state(self):
         self._replay_inputs.clear()
         self._replay_binding_signatures.clear()
         self._collective_keys.clear()
@@ -131,8 +138,10 @@ class Glm52MTPGraphRunner:
                                  tuple(step[:-1] for step in step_keys),
                                  local_key.return_step_logits)
             collective_binding = tuple(step[-1] for step in step_keys)
-            key = self.runtime.communication.graph_cache_key(
-                collective_layout, collective_binding, self.graph_cache)
+            key = self.graph_cache.static_graph_key(local_key)
+            if key is None:
+                key = self.runtime.communication.graph_cache_key(
+                    collective_layout, collective_binding, self.graph_cache)
         else:
             key = self._layout_key(local_key)
         inputs = (input_ids, positions, target_hidden_states,
@@ -226,14 +235,16 @@ class Glm52MTPGraphRunner:
                 raise
         if replay is None:
             self._replay_inputs[key] = _ReplayPlan(inputs)
-        if collective_layout is not None:
+        if collective_layout is not None and self.graph_cache.static_keys is None:
             self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
                                      if collective != key}
             self._collective_keys[local_key] = key
         if not _prepare_only:
             try:
                 entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
-            except Exception:
+            except Exception as exc:
+                if self.graph_cache.static_keys is not None:
+                    raise self.graph_cache.invalidate_static("MTP graph launch failed") from exc
                 self.graph_cache.discard(key)
                 self._collective_keys = {
                     local: collective for local, collective in self._collective_keys.items()
