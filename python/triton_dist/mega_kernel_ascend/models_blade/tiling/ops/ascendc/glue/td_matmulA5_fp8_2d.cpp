@@ -27,8 +27,17 @@ static std::vector<triton_dist::TileSize> td_matmulA5_fp8_transB_tiling_with_bud
     ::mk::operators::MatmulOpArgsFp8_2d &tilingData) {
     auto limit = ::mk::operators::detail::td_read_max_tiles_attr(ctx);
     if (limit.has_value()) {
+        triton_dist::OpTilingContext adapted = ctx;
+        if (adapted.attrs.items.find("tile_count") == adapted.attrs.items.end()) {
+            const uint64_t n = adapted.inputs.size() > 1 && !adapted.inputs[1].shape.empty()
+                ? static_cast<uint64_t>(adapted.inputs[1].shape[0]) : 0;
+            const int64_t tc = (*limit == 0)
+                ? static_cast<int64_t>(std::max<uint64_t>(32, (n + 127) / 128))
+                : static_cast<int64_t>(*limit);
+            adapted.attrs.items["tile_count"] = tc;
+        }
         ::mk::operators::detail::ScopedMatmulDispatchTileLimit scope(*limit);
-        return ::mk::operators::MatmulFP8TransBTilingFunc(ctx, tilingData);
+        return ::mk::operators::MatmulFP8TransBTilingFunc(adapted, tilingData);
     }
     return ::mk::operators::MatmulFP8TransBTilingFunc(ctx, tilingData);
 }

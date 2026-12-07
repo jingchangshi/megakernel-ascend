@@ -117,6 +117,11 @@ class RuntimePlan:
             )
             object.__setattr__(self, "moe_gateup_block_n", gu_bn)
 
+        if (self.callback is not None
+                and Path(self.callback).name == "libskip_inactive_callback.so"
+                and (domain == "expert_n_tiles" or gu_domain == "expert_n_tiles")):
+            raise ValueError("expert_n_tiles work domain is incompatible with libskip_inactive_callback.so")
+
     def cache_key(self):
         return (
             self.callback,

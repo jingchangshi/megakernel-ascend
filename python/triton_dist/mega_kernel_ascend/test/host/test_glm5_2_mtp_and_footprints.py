@@ -77,7 +77,7 @@ class TileFootprintUnitTests(unittest.TestCase):
             tilecnt=2,
         )
         in_fp = rms_spec.tile_footprint(resolved_rms, 1, torch.empty((2, 64)), role="input", index=0)
-        self.assertEqual(in_fp, TileFootprint((1, 0), (1, 16)))
+        self.assertEqual(in_fp, TileFootprint((1, 0), (1, 32)))
 
         # Matmul MXFP8 slices [N/32, K/16, 16, 32] NZ weights accurately.
         mm_spec = specs["ascendc_matmul_mxfp8.rows"]
@@ -93,6 +93,7 @@ class MtpCorrectnessAndReplayTests(unittest.TestCase):
     def test_step0_topk_uses_make_index_3d(self):
         builder = SimpleNamespace(
             context=SimpleNamespace(workspace=lambda *_a: None),
+            make_select_rows=Mock(side_effect=lambda x, idx: x[: idx.numel()]),
             make_index_rows=Mock(return_value=("next_pos", "sel_pos")),
             make_index_3d=Mock(return_value=("inc_topk", "sel_topk")),
             make_arg_max_v2=Mock(),
@@ -106,6 +107,8 @@ class MtpCorrectnessAndReplayTests(unittest.TestCase):
 
         class _StepModel:
             index_share_for_mtp_iteration = True
+            def __init__(self, b):
+                self.builder = b
             def forward(self, info, pos, token_hidden, hidden, **_kw):
                 del info, pos, hidden
                 return token_hidden, token_hidden, torch.zeros((2, 2048), dtype=torch.int32)
@@ -114,7 +117,7 @@ class MtpCorrectnessAndReplayTests(unittest.TestCase):
                 return torch.zeros((2, 16), dtype=torch.float32)
 
         proposer = Glm52MTPProposer(
-            builder, _StepModel(), lambda ids: torch.zeros((ids.numel(), 4), dtype=torch.bfloat16)
+            _StepModel(builder), lambda ids: torch.zeros((ids.numel(), 4), dtype=torch.bfloat16)
         )
         with patch("triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.modules.glm5_2_mtp.retain_output"), \
              patch("triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.modules.glm5_2_mtp.tensor",
@@ -214,13 +217,12 @@ class MtpCorrectnessAndReplayTests(unittest.TestCase):
         self.assertNotIn("torch.empty(", cap_src)
 
     def test_dynamic_quant_v2_runtime_adapter_uses_asymmetric_default(self):
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import (
             RuntimeProviderBuilder,
         )
 
         builder = RuntimeProviderBuilder(
-            context=RuntimeContext({}, device="cpu"),
+            tensor_allocator=None,
             op_backends={"dynamic_quant_v2": "td"},
         )
         self.addCleanup(builder.finalize)

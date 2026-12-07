@@ -107,12 +107,13 @@ class MatmulTileBudgetTests(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MK_MATMUL_MAX_TILES", None)
-            # Small-tile shapes (<28) must remain unchanged.
+            # Small-tile shapes (<28) stay unpadded (N=2048, tile_count=28 -> TN=96 -> 22 tiles).
             rt_small = fp8_spec.resolve(_fp8_problem(8, 2048, 2048, hardware=hw950, intended_block_dim=28), sel)
-            self.assertEqual(rt_small.tilecnt, 16)
+            self.assertEqual(rt_small.tilecnt, 22)
 
-            # Large-tile shapes: 950 -> 28, partial launch width 16 -> 16, 910B -> 24, unknown -> 32.
-            self.assertEqual(fp8_spec.resolve(_fp8_problem(8, 6144, 8192, hardware=hw950, intended_block_dim=28), sel).tilecnt, 28)
+            # Large-tile shapes: 950 adapts N-tile to <=28 (TN=256 -> 24 tiles),
+            # partial launch width 16 -> 16, 910B -> 24, unknown -> 32.
+            self.assertEqual(fp8_spec.resolve(_fp8_problem(8, 6144, 8192, hardware=hw950, intended_block_dim=28), sel).tilecnt, 24)
             self.assertEqual(fp8_spec.resolve(_fp8_problem(8, 6144, 8192, hardware=hw950, intended_block_dim=16), sel).tilecnt, 16)
             self.assertEqual(fp8_spec.resolve(_fp8_problem(8, 6144, 8192, hardware=hw910, intended_block_dim=24), sel).tilecnt, 24)
             self.assertEqual(fp8_spec.resolve(_fp8_problem(8, 6144, 8192, hardware=None, intended_block_dim=28), sel).tilecnt, 32)
@@ -156,7 +157,7 @@ class MatmulTileBudgetTests(unittest.TestCase):
         t1.start(); t2.start(); t3.start()
         t1.join(); t2.join(); t3.join()
         self.assertEqual(results["t16"], [16] * 10)
-        self.assertEqual(results["t28"], [28] * 10)
+        self.assertEqual(results["t28"], [24] * 10)
         if os.environ.get("MK_MATMUL_MAX_TILES") is None:
             self.assertEqual(results["tdef"], [32] * 10)
 

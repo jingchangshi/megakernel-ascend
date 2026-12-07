@@ -43,21 +43,21 @@ class PreDispatchProtocolTest(unittest.TestCase):
         prefetch_call = source.index("dl.ascend.dc_preload(depend_info, 0)")
         wait = source.index("mk_sync_wait(counters")
         pre = source.index("if pre_notify:")
-        pre_notify_cond = source.index("COND_STEP_PRE_NOTIFY_AND_COMPLETION")
-        complete = source.index("notify_downstream(depend_info")
+        complete = source.index("notify_downstream(depend_info", pre)
+        final_cond = source.index("COND_STEP_PRE_NOTIFY_AND_COMPLETION", complete)
         self.assertLess(ring_snapshot, prefetch_guard)
         self.assertLess(prefetch_guard, prefetch_call)
         self.assertLess(prefetch_call, wait)
         self.assertLess(wait, pre)
-        self.assertLess(pre, pre_notify_cond)
-        self.assertLess(pre_notify_cond, complete)
+        self.assertLess(pre, complete)
+        self.assertLess(complete, final_cond)
         self.assertEqual(source.count("lctx.notify_cond("), 3)
 
     def test_profile_ends_before_completion(self):
         source = self.source(True, profile=True)
         profile_end = source.index("profile_end(profile_metrics")
-        complete = source.index("notify_downstream(depend_info")
-        finish = source.index("profile_finish(profile_metrics")
+        complete = source.index("notify_downstream(depend_info", profile_end)
+        finish = source.index("profile_finish(profile_metrics", complete)
         self.assertLess(profile_end, complete)
         self.assertLess(complete, finish)
 
@@ -117,6 +117,7 @@ class PreDispatchProtocolTest(unittest.TestCase):
         stub = object.__new__(RuntimeModelBuilder)
         stub.runtime_plan = plan
         stub._inactive_expert_groups = [(0, 2, 256, 8)]
+        stub._inactive_experts_enabled = False
         stub.configure_inactive_expert_dispatch = (
             lambda enabled: {"enabled": bool(enabled), "num_experts": 0,
                              "skip_steps": 0, "moe_experts_per_tile": 1}

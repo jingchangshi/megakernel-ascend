@@ -199,21 +199,17 @@ def _mk_sync_wait(enabled: bool) -> str:
 
 def _completion_code(pre_dispatch: bool) -> str:
     if pre_dispatch:
-        return textwrap.indent(textwrap.dedent(f"""            # NotifyScheduler: publish tile completion to AICPU first, so the
-            # scheduler can overlap the next tile with downstream publication.
-            # A pre-dispatch tile advances COND by two in total: pre_notify
-            # (dependency-ready) already sent +1 above, so completion adds the
-            # remaining +1; without pre_notify, completion sends +2 at once.
+        return textwrap.indent(textwrap.dedent(f"""            # PublishTile -> notifyDownstream: release downstream data counters
+            # BEFORE signaling final completion to AICPU, preserving R5 ordering.
+            dep_count = (sync_meta >> {TASK_SYNC_DEP_COUNT_SHIFT}) & {TASK_SYNC_DEP_COUNT_MASK}
+            notify_downstream(depend_info, dep_count, counters)
+
+            # NotifyScheduler: a pre-dispatch tile advances COND by two total
+            # (pre_notify sent +1 above, completion adds +1; otherwise +2).
             if pre_notify:
                 lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
             else:
-                lctx.notify_cond(COND_STEP_PRE_NOTIFY_AND_COMPLETION)
-
-            # PublishTile -> notifyDownstream: release downstream data counters.
-            # Successors may already be dispatched; they spin in mk_sync_wait
-            # until these counters reach zero.
-            dep_count = (sync_meta >> {TASK_SYNC_DEP_COUNT_SHIFT}) & {TASK_SYNC_DEP_COUNT_MASK}
-            notify_downstream(depend_info, dep_count, counters)"""), "                ")
+                lctx.notify_cond(COND_STEP_PRE_NOTIFY_AND_COMPLETION)"""), "                ")
     return textwrap.indent(textwrap.dedent("""        # A5 transport: advance this core's HBM cond slot
         lctx.notify_cond(COND_STEP_COMPLETION_ONLY)"""), "                ")
 

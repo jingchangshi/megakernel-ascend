@@ -53,9 +53,11 @@ class MatmulLmheadA5Spec(RowTilingSpec):
                            attrs=matmul_tile_budget_attrs(problem))
         ext = load_op_tiling_ext("matmul_lmheadA5")
         td, tiles = ext.matmul_lmheadA5_tiling(ctx)
-        # derive the count from the returned geometry instead.
-        tilecnt = (((int(td.M) + int(td.TM) - 1) // int(td.TM))
-                   * ((int(td.N) + int(td.TN) - 1) // int(td.TN)))
+        if tiles and "repeat" in tiles[0]:
+            tilecnt = int(tiles[0]["repeat"])
+        else:
+            tilecnt = (((int(td.M) + int(td.TM) - 1) // int(td.TM))
+                       * ((int(td.N) + int(td.TN) - 1) // int(td.TN)))
         return RuntimeTiling(
             args={
 "M": int(td.M), "N": int(td.N), "K": int(td.K), "TM": int(td.TM),
