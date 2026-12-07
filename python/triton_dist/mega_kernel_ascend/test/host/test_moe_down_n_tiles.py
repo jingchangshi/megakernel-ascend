@@ -124,7 +124,10 @@ class MoeDownNTilesTests(unittest.TestCase):
         hw = HardwareProfile.pinned("950")
         for token_count, expected_op in (
             (1, "ascendc_grouped_matmul_down_n_tiles"),
-            (8, "ascendc_grouped_matmul_down"),
+            (2, "ascendc_grouped_matmul_down_n_tiles"),
+            (4, "ascendc_grouped_matmul_down_n_tiles"),
+            (8, "ascendc_grouped_matmul_down_n_tiles"),
+            (32, "ascendc_grouped_matmul_down"),
         ):
             builder = ReferenceModelBuilder(
                 hardware=hw,
@@ -152,11 +155,11 @@ class MoeDownNTilesTests(unittest.TestCase):
 
             op_types = [builder._op_types[idx] for idx in sorted(builder._op_types)]
             self.assertIn(expected_op, op_types)
-            if token_count == 1:
+            if token_count <= 8:
                 self.assertNotIn("ascendc_grouped_matmul_down", op_types)
             self.assertEqual(
                 builder._moe_down_selected_domains[-1]["domain"],
-                "expert_n_tiles" if token_count == 1 else "whole_expert",
+                "expert_n_tiles" if token_count <= 8 else "whole_expert",
             )
 
         # Dense make_matmul_w4a8 must stay whole_expert (expertTileCount=1) even when M=1.
@@ -193,12 +196,12 @@ class MoeDownNTilesTests(unittest.TestCase):
         ws = ShapeTensor((256, 256, 2, 2), torch.uint8)
         act = ShapeTensor((257,), torch.int32)
         dep = ShapeTensor((256,), torch.int64)
-        # token_count != 1 raises when strict=True
+        # non-positive token_count raises when strict=True
         with self.assertRaises(ValueError):
             builder.make_grouped_matmul_w4a8(
                 x_t8, w, ends, xs, ws,
                 active_experts=act, expert_depend=dep,
-                is_routed_moe_down=True, token_count=8, strict=True,
+                is_routed_moe_down=True, token_count=0, strict=True,
             )
         # M > 64 raises when strict=True even with token_count=1
         with self.assertRaises(ValueError):

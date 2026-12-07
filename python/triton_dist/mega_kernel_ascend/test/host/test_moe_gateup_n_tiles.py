@@ -153,7 +153,10 @@ class MoeGateupNTilesTests(unittest.TestCase):
         hw = HardwareProfile.pinned("950")
         for token_count, expected_op in (
             (1, "ascendc_grouped_matmul_gateup_swiglu_n_tiles"),
-            (8, "ascendc_grouped_matmul_gateup_swiglu"),
+            (2, "ascendc_grouped_matmul_gateup_swiglu_n_tiles"),
+            (4, "ascendc_grouped_matmul_gateup_swiglu_n_tiles"),
+            (8, "ascendc_grouped_matmul_gateup_swiglu_n_tiles"),
+            (32, "ascendc_grouped_matmul_gateup_swiglu"),
         ):
             builder = ReferenceModelBuilder(
                 hardware=hw,
@@ -181,11 +184,11 @@ class MoeGateupNTilesTests(unittest.TestCase):
 
             op_types = [builder._op_types[idx] for idx in sorted(builder._op_types)]
             self.assertIn(expected_op, op_types)
-            if token_count == 1:
+            if token_count <= 8:
                 self.assertNotIn("ascendc_grouped_matmul_gateup_swiglu", op_types)
             self.assertEqual(
                 builder._moe_gateup_selected_domains[-1]["domain"],
-                "expert_n_tiles" if token_count == 1 else "whole_expert",
+                "expert_n_tiles" if token_count <= 8 else "whole_expert",
             )
 
     def test_strict_unsupported_and_td_rejection(self):
@@ -207,7 +210,7 @@ class MoeGateupNTilesTests(unittest.TestCase):
             builder.make_grouped_matmul_gateup_swiglu_quant(
                 ShapeTensor((64, 6144), torch.float8_e4m3fn), w, ends,
                 ShapeTensor((64, 96, 2), torch.uint8), ws, act, dep,
-                token_count=8, strict=True,
+                token_count=0, strict=True,
             )
         with self.assertRaises(ValueError):
             builder.make_grouped_matmul_gateup_swiglu_quant(

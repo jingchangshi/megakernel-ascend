@@ -134,7 +134,8 @@ void tiled_grouped_matmul_w4a8_n_tiles_impl(
 {
     __gm__ uint64_t* args_ptr = (__gm__ uint64_t*)args;
     const uint32_t m = static_cast<uint32_t>(args_ptr[0]);
-    if (m <= 64) {
+    const uint32_t problemCount = static_cast<uint32_t>(args_ptr[3]);
+    if (m <= 64 || (problemCount >= 16 && m <= problemCount * 16)) {
         tiled_grouped_matmul_w4a8_n_tiles_config_impl<W4A8GroupedNTilesSmallMConfig>(
             ios, args, tId, tCnt);
     } else {

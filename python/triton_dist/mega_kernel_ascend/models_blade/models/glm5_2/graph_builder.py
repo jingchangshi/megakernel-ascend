@@ -5,6 +5,7 @@ Model code calls fixed reference contracts backed by AscendC operators.
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Sequence, Tuple
 
 import torch
@@ -301,6 +302,15 @@ def validate_moe_gateup_block_n(value: Any, *, name: str = "moe_gateup_block_n")
     return int(value)
 
 
+def moe_n_tiles_max_m() -> int:
+    """Maximum expanded routed rows (M = T * topk) allowed for expert_n_tiles."""
+    raw = os.environ.get("MK_MOE_N_TILES_MAX_M", "64")
+    val = int(raw)
+    if val <= 0 or val > 512:
+        raise ValueError(f"MK_MOE_N_TILES_MAX_M must be in [1, 512], got {val}")
+    return val
+
+
 class ReferenceModelBuilder(ModelBuilder):
     """Reference operator contracts implemented through native AscendC entries."""
 
@@ -568,8 +578,9 @@ class ReferenceModelBuilder(ModelBuilder):
     def _supports_down_expert_n_tiles(self, x, weight, xs, ws, block_n: int) -> tuple[bool, str | None]:
         if int(weight.shape[0]) <= 1:
             return False, "single_group_dense"
-        if x.ndim != 2 or int(x.shape[0]) <= 0 or int(x.shape[0]) > 64:
-            return False, f"unsupported_M={x.shape[0] if x.ndim >= 1 else None}"
+        max_m = moe_n_tiles_max_m()
+        if x.ndim != 2 or int(x.shape[0]) <= 0 or int(x.shape[0]) > max_m:
+            return False, f"unsupported_M={x.shape[0] if x.ndim >= 1 else None}(max={max_m})"
         if x.dtype != torch.float8_e4m3fn:
             return False, f"unsupported_x_dtype={x.dtype}"
         if weight.ndim != 5 or list(weight.shape[-2:]) != [16, 32] or weight.dtype != torch.uint8:
@@ -601,19 +612,22 @@ class ReferenceModelBuilder(ModelBuilder):
                 raise ValueError("expert_n_tiles work domain only applies to routed MoE Down")
 
         if effective_domain == "expert_n_tiles" and is_routed_moe_down:
-            effective_block_n = (
-                DEFAULT_MOE_DOWN_BLOCK_N
-                if (block_n is None and self._moe_down_block_n is None)
-                else validate_moe_down_block_n(
+            n_dim = int(weight.shape[2]) * 16
+            if block_n is None and self._moe_down_block_n is None:
+                effective_block_n = (
+                    512 if (int(x.shape[0]) > 64 and n_dim % 512 == 0)
+                    else DEFAULT_MOE_DOWN_BLOCK_N
+                )
+            else:
+                effective_block_n = validate_moe_down_block_n(
                     block_n if block_n is not None else self._moe_down_block_n,
                     name="block_n",
                 )
-            )
-            if token_count != 1:
+            if token_count is not None and int(token_count) <= 0:
                 reason = f"token_count={token_count}"
                 if strict:
                     raise ValueError(
-                        f"expert_n_tiles requires single-token Decode (token_count=1), got {token_count}"
+                        f"expert_n_tiles requires positive token_count, got {token_count}"
                     )
             else:
                 supported, reason = self._supports_down_expert_n_tiles(
@@ -669,8 +683,9 @@ class ReferenceModelBuilder(ModelBuilder):
     def _supports_gateup_expert_n_tiles(self, x, weight, xs, ws, block_n: int) -> tuple[bool, str | None]:
         if int(weight.shape[0]) <= 1:
             return False, "single_group_dense"
-        if x.ndim != 2 or int(x.shape[0]) <= 0 or int(x.shape[0]) > 64:
-            return False, f"unsupported_M={x.shape[0] if x.ndim >= 1 else None}"
+        max_m = moe_n_tiles_max_m()
+        if x.ndim != 2 or int(x.shape[0]) <= 0 or int(x.shape[0]) > max_m:
+            return False, f"unsupported_M={x.shape[0] if x.ndim >= 1 else None}(max={max_m})"
         if x.dtype != torch.float8_e4m3fn:
             return False, f"unsupported_x_dtype={x.dtype}"
         if weight.ndim != 5 or list(weight.shape[-2:]) != [16, 32] or weight.dtype != torch.uint8:
@@ -707,11 +722,11 @@ class ReferenceModelBuilder(ModelBuilder):
             explicit_block_n = block_n if block_n is not None else self._moe_gateup_block_n
             if explicit_block_n is not None:
                 effective_block_n = validate_moe_gateup_block_n(explicit_block_n, name="block_n")
-            if token_count != 1:
+            if token_count is not None and int(token_count) <= 0:
                 reason = f"token_count={token_count}"
                 if strict:
                     raise ValueError(
-                        f"expert_n_tiles requires single-token Decode (token_count=1), got {token_count}"
+                        f"expert_n_tiles requires positive token_count, got {token_count}"
                     )
             else:
                 workers = (

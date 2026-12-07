@@ -46,8 +46,8 @@ static std::vector<mk::TileSize> GroupedMatmulNTilesTilingFunc(
     int64_t numGroups = wShape[0];
     int64_t k = wShape[1] * wShape[4];
     int64_t n = wShape[2] * wShape[3];
-    if (totalM <= 0 || totalM > 64) {
-        throw std::invalid_argument("grouped_matmul_w4a8_n_tiles supports small-M decode routing (0 < M <= 64)");
+    if (totalM <= 0 || totalM > 512) {
+        throw std::invalid_argument("grouped_matmul_w4a8_n_tiles supports small-M decode/prefill routing (0 < M <= 512)");
     }
     if (numGroups <= 0 || k <= 0 || (k % 32) != 0 || n <= 0 || (n % 16) != 0) {
         throw std::invalid_argument("grouped_matmul_w4a8_n_tiles requires positive numGroups, K % 32 == 0, N % 16 == 0");
@@ -101,8 +101,8 @@ static std::vector<mk::TileSize> GroupedMatmulGateUpSwigluNTilesTilingFunc(
     int64_t numGroups = wShape[0];
     int64_t k = wShape[1] * wShape[4];
     int64_t gateUpN = wShape[2] * wShape[3];
-    if (totalM <= 0 || totalM > 64) {
-        throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles supports small-M decode routing (0 < M <= 64)");
+    if (totalM <= 0 || totalM > 512) {
+        throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles supports small-M decode/prefill routing (0 < M <= 512)");
     }
     if (numGroups <= 0 || k <= 0 || (k % 32) != 0 || gateUpN <= 0 || (gateUpN % 2) != 0) {
         throw std::invalid_argument("grouped_matmul_w4a8_swiglu_n_tiles requires positive numGroups, K % 32 == 0, even N");

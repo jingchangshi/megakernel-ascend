@@ -9,6 +9,7 @@ import os
 import torch
 from .graph_builder import (
     ReferenceModelBuilder,
+    moe_n_tiles_max_m,
     tensor,
     validate_moe_down_work_domain,
     validate_moe_gateup_work_domain,
@@ -121,7 +122,9 @@ def _grouped_matmul_w4a8_td_compatible(
         if work_domain is None
         else validate_moe_down_work_domain(work_domain, name="work_domain")
     )
-    if effective_domain == "expert_n_tiles" and is_routed_moe_down and token_count == 1:
+    if (effective_domain == "expert_n_tiles" and is_routed_moe_down
+            and x.ndim == 2 and 0 < int(x.shape[0]) <= moe_n_tiles_max_m()
+            and (token_count is None or int(token_count) > 0)):
         return False
     return (x.ndim == 2 and weight.ndim == 5
             and expert_depend.dtype == torch.int64
@@ -139,7 +142,9 @@ def _grouped_matmul_gateup_swiglu_quant_td_compatible(
         if work_domain is None
         else validate_moe_gateup_work_domain(work_domain, name="work_domain")
     )
-    if effective_domain == "expert_n_tiles" and token_count == 1:
+    if (effective_domain == "expert_n_tiles"
+            and x.ndim == 2 and 0 < int(x.shape[0]) <= moe_n_tiles_max_m()
+            and (token_count is None or int(token_count) > 0)):
         return False
     return (x.ndim == 2 and weight.ndim == 5
             and _valid_expert_lanes(expert_tile_count, int(weight.shape[0])))
@@ -464,7 +469,9 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             if work_domain is None
             else validate_moe_down_work_domain(work_domain, name="work_domain")
         )
-        if effective_domain == "expert_n_tiles" and is_routed_moe_down and token_count == 1:
+        if (effective_domain == "expert_n_tiles" and is_routed_moe_down
+                and x.ndim == 2 and 0 < int(x.shape[0]) <= moe_n_tiles_max_m()
+                and (token_count is None or int(token_count) > 0)):
             raise NotImplementedError(
                 "TD grouped_matmul_w4a8 does not support expert_n_tiles work domain"
             )
@@ -515,7 +522,9 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             if work_domain is None
             else validate_moe_gateup_work_domain(work_domain, name="work_domain")
         )
-        if effective_domain == "expert_n_tiles" and token_count == 1:
+        if (effective_domain == "expert_n_tiles"
+                and x.ndim == 2 and 0 < int(x.shape[0]) <= moe_n_tiles_max_m()
+                and (token_count is None or int(token_count) > 0)):
             raise NotImplementedError(
                 "TD grouped_matmul_gateup_swiglu_quant does not support expert_n_tiles work domain"
             )

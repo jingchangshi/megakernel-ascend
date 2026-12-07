@@ -157,30 +157,31 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
             ),
             ("default_ascendc", None),
         )
-        for name, op_backends in cases:
-            with self.subTest(case=name):
-                builder, op_types, _ = self._capture_routed_moe(
-                    token_count=1, op_backends=op_backends
-                )
-                self.assertIn("ascendc_grouped_matmul_gateup_swiglu_n_tiles", op_types)
-                self.assertIn("ascendc_grouped_matmul_down_n_tiles", op_types)
-                self.assertNotIn("grouped_matmul_w4a8_swiglu_quant", op_types)
-                self.assertNotIn("grouped_matmul_w4a8", op_types)
-                self.assertEqual(
-                    builder._moe_gateup_selected_domains[-1]["entry"],
-                    "tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
-                )
-                self.assertEqual(
-                    builder._moe_down_selected_domains[-1]["entry"],
-                    "tiled_grouped_matmul_down_w4a8_n_tiles",
-                )
+        for token_count in (1, 2, 4, 8):
+            for name, op_backends in cases:
+                with self.subTest(token_count=token_count, case=name):
+                    builder, op_types, _ = self._capture_routed_moe(
+                        token_count=token_count, op_backends=op_backends
+                    )
+                    self.assertIn("ascendc_grouped_matmul_gateup_swiglu_n_tiles", op_types)
+                    self.assertIn("ascendc_grouped_matmul_down_n_tiles", op_types)
+                    self.assertNotIn("grouped_matmul_w4a8_swiglu_quant", op_types)
+                    self.assertNotIn("grouped_matmul_w4a8", op_types)
+                    self.assertEqual(
+                        builder._moe_gateup_selected_domains[-1]["entry"],
+                        "tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
+                    )
+                    self.assertEqual(
+                        builder._moe_down_selected_domains[-1]["entry"],
+                        "tiled_grouped_matmul_down_w4a8_n_tiles",
+                    )
 
     def test_decentralized_prefill_multi_token_preserves_auto_td_and_default_ascendc(self):
         both_auto = {
             "grouped_matmul_w4a8": "auto",
             "grouped_matmul_gateup_swiglu_quant": "auto",
         }
-        for token_count in (8, 32):
+        for token_count in (16, 32):
             with self.subTest(token_count=token_count, policy="auto"):
                 builder, op_types, _ = self._capture_routed_moe(
                     token_count=token_count, op_backends=both_auto
@@ -261,15 +262,15 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         )
         self.assertEqual(b_gu._moe_down_selected_domains, [])
 
-        # Mixed auto vs default ascendc at prefill T=8.
+        # Mixed auto vs default ascendc at prefill T=32 (whole_expert).
         _, mixed_dn_auto, _ = self._capture_routed_moe(
-            token_count=8, op_backends={"grouped_matmul_w4a8": "auto"}
+            token_count=32, op_backends={"grouped_matmul_w4a8": "auto"}
         )
         self.assertIn("ascendc_grouped_matmul_gateup_swiglu", mixed_dn_auto)
         self.assertIn("grouped_matmul_w4a8", mixed_dn_auto)
 
         _, mixed_gu_auto, _ = self._capture_routed_moe(
-            token_count=8, op_backends={"grouped_matmul_gateup_swiglu_quant": "auto"}
+            token_count=32, op_backends={"grouped_matmul_gateup_swiglu_quant": "auto"}
         )
         self.assertIn("grouped_matmul_w4a8_swiglu_quant", mixed_gu_auto)
         self.assertIn("ascendc_grouped_matmul_down", mixed_gu_auto)
@@ -357,9 +358,9 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         self.assertIn("grouped_matmul_w4a8_swiglu_quant", ops_t1_whole)
         self.assertIn("grouped_matmul_w4a8", ops_t1_whole)
 
-        _, ops_t8_td, _ = self._capture_routed_moe(token_count=8, op_backends=both_td)
-        self.assertIn("grouped_matmul_w4a8_swiglu_quant", ops_t8_td)
-        self.assertIn("grouped_matmul_w4a8", ops_t8_td)
+        _, ops_t32_td, _ = self._capture_routed_moe(token_count=32, op_backends=both_td)
+        self.assertIn("grouped_matmul_w4a8_swiglu_quant", ops_t32_td)
+        self.assertIn("grouped_matmul_w4a8", ops_t32_td)
 
     def test_graph_cache_key_and_launch_plan_identity_reflect_routing(self):
         info = ForwardBatchInfo(batch_size=1, num_blocks=1, mask_type=0)

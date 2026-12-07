@@ -24,6 +24,7 @@ from ...graph_cache import GraphCache
 from ...memory import ALIGNMENT, SHMEM_PREFIX_BYTES, canonical_tensor, storage_offset, storage_key
 from .graph_builder import (
     ShapeTensor,
+    moe_n_tiles_max_m,
     validate_moe_down_block_n,
     validate_moe_down_work_domain,
     validate_moe_expert_lanes,
@@ -84,9 +85,12 @@ class RuntimePlan:
             self.callback is not None
             and Path(self.callback).name == "libskip_inactive_callback.so"
         )
+        uses_explicit_non_skip = (
+            self.callback is not None and not uses_skip_inactive
+        )
         auto_domain = (
             "expert_n_tiles"
-            if (self.execution_backend == "decentralized" and not uses_skip_inactive)
+            if (self.execution_backend == "decentralized" or uses_explicit_non_skip)
             else "whole_expert"
         )
         domain = validate_moe_down_work_domain(
@@ -138,6 +142,7 @@ class RuntimePlan:
             self.moe_down_block_n,
             self.moe_gateup_work_domain,
             self.moe_gateup_block_n,
+            moe_n_tiles_max_m(),
         )
 
     def for_graph(self, *, has_moe):
