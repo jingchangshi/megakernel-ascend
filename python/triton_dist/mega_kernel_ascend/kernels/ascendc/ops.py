@@ -44,6 +44,7 @@ from .device import (
     matmulA5,
     matmul_lmheadA5,
     matmulA5_f32_bf16,
+    matmulA5_fp8,
     matmulA5_fp8_transB,
     matmul_transpose,
     grouped_matmul_w4a8,

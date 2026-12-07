@@ -61,6 +61,7 @@ CORE_TYPE = {
     # __DAV_CUBE__ wrappers -- aic / mix.aic halves only.
     "dtile_ascendc_matmulA5": "cube",
     "dtile_ascendc_matmulA5_f32_bf16": "cube",
+    "dtile_ascendc_matmulA5_fp8": "cube",
     "dtile_ascendc_matmulA5_fp8_transB": "cube",
     "dtile_ascendc_matmul_lmheadA5": "cube",
     "dtile_ascendc_matmul_mxfp8": "cube",
