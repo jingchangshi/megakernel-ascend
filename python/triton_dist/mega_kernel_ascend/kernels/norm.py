@@ -7,6 +7,38 @@
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+import triton.extension.buffer.language as bl
+
+
+@triton.jit
+def _add_rms_norm_resident(
+    x1_ptr, x2_ptr, gamma, y_ptr, x_out_ptr, rstd_out_ptr,
+    row_base, row_end, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    EPSILON: tl.constexpr, REDUCE_GROUPS: tl.constexpr,
+):
+    rows = row_base + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_N)
+    mask = (rows[:, None] < row_end) & (cols[None, :] < N)
+    offsets = rows[:, None].to(tl.int64) * N + cols[None, :]
+    x1 = tl.load(x1_ptr + offsets, mask=mask, other=0).to(tl.float32)
+    x2 = tl.load(x2_ptr + offsets, mask=mask, other=0).to(tl.float32)
+    z = x1 + x2
+    tl.store(x_out_ptr + offsets, z.to(tl.bfloat16), mask=mask)
+    scaled = (z * z) * (1.0 / N)
+    accumulated = tl.zeros([BLOCK_M, 64], tl.float32)
+    scaled_buffer = bl.to_buffer(scaled, al.ascend_address_space.UB)
+    for group in tl.static_range(REDUCE_GROUPS):
+        part = bl.to_tensor(bl.subview(
+            scaled_buffer, [0, group * 64], [BLOCK_M, 64], [1, 1]), writable=False)
+        accumulated = accumulated + part
+    mean_sq = tl.sum(accumulated, axis=1)
+    lanes = tl.arange(0, 64)
+    variance = tl.where(lanes[None, :] == 0, mean_sq[:, None] + EPSILON, 1.0)
+    inverse = 1.0 / tl.sqrt(variance)
+    rstd = tl.sum(tl.where(lanes[None, :] == 0, inverse, 0.0), axis=1)
+    tl.store(rstd_out_ptr + rows, rstd, mask=rows < row_end)
+    y = (z * rstd[:, None]) * gamma[None, :]
+    tl.store(y_ptr + offsets, y.to(tl.bfloat16), mask=mask)
 
 
 @triton.jit
@@ -22,7 +54,8 @@ def _add_rms_norm_block(
     lanes = tl.arange(0, CHUNK)
     base = rows.to(tl.int64) * N
     sum_sq = tl.full([BLOCK_M], 0.0, tl.float32)
-    lane_sums = tl.zeros([BLOCK_M, CHUNK], dtype=tl.float32)
+    REDUCE_N: tl.constexpr = 64 if REDUCTION_MODE == 2 else CHUNK
+    lane_sums = tl.zeros([BLOCK_M, REDUCE_N], dtype=tl.float32)
     for col in tl.range(0, N, CHUNK):
         cols = col + lanes
         mask = row_mask[:, None] & (cols[None, :] < N)
@@ -36,7 +69,13 @@ def _add_rms_norm_block(
             sum_sq = sum_sq + tl.sum(square, axis=1)
         elif REDUCTION_MODE == 2:
             scaled_square = square * (1.0 / N)
-            lane_sums = lane_sums + scaled_square
+            # Wider transfers retain the native sequence of additions for
+            # each of the 64 reduction lanes.
+            groups = tl.reshape(scaled_square, [BLOCK_M, CHUNK // 64, 64])
+            for group in tl.static_range(CHUNK // 64):
+                indices = tl.full([BLOCK_M, 1, 64], group, tl.int32)
+                part = tl.reshape(tl.gather(groups, indices, axis=1), [BLOCK_M, 64])
+                lane_sums = lane_sums + part
         else:
             lane_sums = lane_sums + square
     if REDUCTION_MODE == 1:
@@ -51,9 +90,10 @@ def _add_rms_norm_block(
         mean_sq = tl.sum(lane_sums, axis=1)
         if REDUCTION_MODE == 0:
             mean_sq = mean_sq * (1.0 / N)
-        variance = tl.where(lanes[None, :] == 0, mean_sq[:, None] + EPSILON, 1.0)
+        reduction_lanes = tl.arange(0, REDUCE_N)
+        variance = tl.where(reduction_lanes[None, :] == 0, mean_sq[:, None] + EPSILON, 1.0)
         inverse = 1.0 / tl.sqrt(variance)
-        rstd = tl.sum(tl.where(lanes[None, :] == 0, inverse, 0.0), axis=1)
+        rstd = tl.sum(tl.where(reduction_lanes[None, :] == 0, inverse, 0.0), axis=1)
     tl.store(rstd_out_ptr + rows, rstd, mask=row_mask)
     for col in tl.range(0, N, CHUNK):
         cols = col + lanes
@@ -78,6 +118,7 @@ def add_rms_norm_compute(
     BLOCK_N: tl.constexpr,
     EPSILON: tl.constexpr,
     REDUCTION_MODE: tl.constexpr,
+    RESIDENT_GROUPS: tl.constexpr = 0,
 ):
     """Fused add + RMS normalization compute kernel (Ascend C compatible).
 
@@ -98,7 +139,9 @@ def add_rms_norm_compute(
         REDUCTION_MODE: shape-selected accumulation and division order
         EPSILON: RMS normalization epsilon
     """
-    tl.static_assert(REDUCTION_MODE == 0 or BLOCK_N == 64)
+    # Keep the validated small-row reduction order while allowing wider
+    # chunks for the accumulator-based modes used by larger prefill batches.
+    tl.static_assert(REDUCTION_MODE != 1 or BLOCK_N == 64)
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
@@ -115,13 +158,27 @@ def add_rms_norm_compute(
 
         row_start = tileid * TILE_ROWS
         row_end = tl.minimum(row_start + TILE_ROWS, M)
+        if REDUCTION_MODE == 2 and RESIDENT_GROUPS > 0:
+            gamma_cols = tl.arange(0, BLOCK_N)
+            gamma = tl.load(gamma_ptr + gamma_cols, mask=gamma_cols < N, other=0).to(tl.float32)
 
         for row_base in tl.range(row_start, row_end, BLOCK_M):
-            _add_rms_norm_block(
-                x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr,
-                rstd_out_ptr, row_base, row_end, N, REDUCTION_MODE,
-                BLOCK_M, BLOCK_N, EPSILON,
-            )
+            if REDUCTION_MODE == 2 and RESIDENT_GROUPS > 0:
+                if N <= BLOCK_N:
+                    _add_rms_norm_resident(
+                        x1_ptr, x2_ptr, gamma, y_ptr, x_out_ptr,
+                        rstd_out_ptr, row_base, row_end, N,
+                        BLOCK_M, BLOCK_N, EPSILON, RESIDENT_GROUPS)
+                else:
+                    _add_rms_norm_block(
+                        x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr,
+                        rstd_out_ptr, row_base, row_end, N, REDUCTION_MODE,
+                        BLOCK_M, BLOCK_N, EPSILON)
+            else:
+                _add_rms_norm_block(
+                    x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr,
+                    rstd_out_ptr, row_base, row_end, N, REDUCTION_MODE,
+                    BLOCK_M, BLOCK_N, EPSILON)
 
 
 @triton.jit

@@ -15,7 +15,10 @@ from ..types import (
     WorkEstimate,
     cdiv,
     require_pow2,
+    TilingRequest,
+    normalize_request,
 )
+from ..hardware import fits_hardware
 from ._base import FixedInnerBlockSpec
 from ._contracts import matmul_contract
 from ._selection import (
@@ -23,6 +26,17 @@ from ._selection import (
     fixed_selection,
     readonly_int_mapping,
 )
+
+
+def _matching_blocks(request, contract, candidates):
+    pins = normalize_request(request, contract).inner_block or {}
+    result = []
+    for block in candidates:
+        if all(block[name] == value for name, value in pins.items()) and block not in result:
+            result.append(block)
+    if not result:
+        raise ValueError(f"Unavailable InnerBlock pins: {dict(pins)}")
+    return tuple(result)
 
 
 MATMUL_MN_KN_V1 = matmul_contract()
@@ -211,6 +225,30 @@ class MatmulMNSpec(FixedInnerBlockSpec):
 class MatmulColmajorSpec(MatmulMNSpec):
     """Use narrow parallel Cube tiles for small-token indexer projections."""
 
+    def _recorded_selection(self, problem):
+        """Return an operator-owned measured A5 configuration, if applicable."""
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        if m not in (50, 120) or k != 6144 or n not in (32, 128):
+            return None
+        bn = 32 if n == 32 else (64 if m == 50 else 128)
+        block = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn,
+                 "BLOCK_SIZE_K": 1024 if n == 32 else 512}
+        geometry = {"TILE_M": 16, "TILE_N": bn}
+        if problem.hardware is None or (problem.hardware.ub_bytes or 0) < 512 * 1024:
+            return None
+        if not fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:
+            return None
+        return TilingSelection(block, geometry)
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        recorded = self._recorded_selection(problem)
+        if recorded is not None and not request.inner_block and not request.tile_geometry:
+            # Automatic selection uses the measured pair. Other blocks remain
+            # available to explicit requests and config-driven searches.
+            return ((recorded.tile_geometry,) if dict(inner_block) == dict(recorded.inner_block)
+                    else ())
+        return super().generate_tile_geometries(problem, inner_block, request)
+
     def _narrow_projection(self, problem):
         """Match the small-M projections handled by AscendC's narrow tiling."""
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
@@ -223,13 +261,31 @@ class MatmulColmajorSpec(MatmulMNSpec):
         return self.fixed_inner_block
 
     def baseline(self, problem, request):
-        """Apply caller pins to the shape-specific compiled block."""
-        return fixed_selection(request, self.contract, self._inner_block(problem),
-                               self._default_geometry(problem))
+        recorded = self._recorded_selection(problem)
+        blocks = self.generate_inner_blocks(problem, request)
+        pins = request.tile_geometry or {}
+        compatible = [block for block in blocks if all(
+            int(pins.get(tile, block[size])) % int(block[size]) == 0
+            for tile, size in (("TILE_M", "BLOCK_SIZE_M"), ("TILE_N", "BLOCK_SIZE_N")))]
+        if compatible:
+            blocks = compatible
+        inner = (recorded.inner_block if recorded is not None
+                 and recorded.inner_block in blocks else blocks[0])
+        geometry = (recorded.tile_geometry if recorded is not None
+                    and dict(inner) == dict(recorded.inner_block) else {"TILE_M": inner["BLOCK_SIZE_M"], "TILE_N": inner["BLOCK_SIZE_N"]})
+        return fixed_selection(request, self.contract, inner, geometry)
 
     def generate_inner_blocks(self, problem, request):
-        """Use the same compiled block for baseline and candidate selection."""
-        return fixed_inner_candidates(request, self.contract, self._inner_block(problem))
+        _matmul_shapes(self.key, self.weight_layout, problem)
+        candidates = [self._inner_block(problem), self.fixed_inner_block]
+        candidates.extend(
+            {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk}
+            for bn, bk in ((16, 2048), (16, 1024), (16, 512),
+                           (32, 1024), (64, 512), (128, 256), (128, 512)))
+        if problem.hardware is not None:
+            candidates = [block for block in candidates if fits_hardware(
+                problem.hardware, self.estimate_resources(problem, block))[0]]
+        return _matching_blocks(request, self.contract, candidates)
 
     def _default_geometry(self, problem):
         """Assign one compiled block to each runtime tile."""
@@ -237,17 +293,22 @@ class MatmulColmajorSpec(MatmulMNSpec):
         return {"TILE_M": block["BLOCK_SIZE_M"], "TILE_N": block["BLOCK_SIZE_N"]}
 
     def _geometry_candidates(self, problem, inner_block):
-        """Keep the narrow N windows parallel under analytical pruning."""
-        if self._narrow_projection(problem):
-            return (self._default_geometry(problem),)
-        return super()._geometry_candidates(problem, inner_block)
+        # Narrow indexer outputs also occur in prefill. Keep these windows
+        # available independently of the legacy small-M baseline policy.
+        for tile_m, tile_n in ((16, 16), (16, 32), (16, 128), (64, 128)):
+            if (tile_m % int(inner_block["BLOCK_SIZE_M"]) == 0
+                    and tile_n % int(inner_block["BLOCK_SIZE_N"]) == 0):
+                yield {"TILE_M": tile_m, "TILE_N": tile_n}
+        _, n, _ = _matmul_shapes(self.key, self.weight_layout, problem)
+        if n > 512:
+            yield from super()._geometry_candidates(problem, inner_block)
 
     def estimate_resources(self, problem, inner_block):
         """Reserve compiler-managed L0 tiles separately from the L1 K block."""
         estimate = super().estimate_resources(problem, inner_block)
-        if self._narrow_projection(problem):
-            # L1Mmad subdivides the 2048-element load into physical L0 tiles,
-            # as in LM-head. Reserve the complete L0A/L0B ping-pong regions.
+        if int(inner_block["BLOCK_SIZE_K"]) >= 256:
+            # L1Mmad subdivides the wider load into physical L0 tiles.
+            # Reserve the complete L0A/L0B ping-pong regions.
             return replace(estimate, l0a_bytes=64 * 1024, l0b_bytes=64 * 1024)
         return estimate
 
@@ -451,8 +512,8 @@ MATMUL_MN_NK = MatmulColmajorSpec(
     fixed_inner_block={
         "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128,
     },
-    default_configs=({"TILE_M": 16, "TILE_N": 128},),
-    policy_version="colmajor-small-m-n.v2",
+    default_configs=(),
+    policy_version="colmajor-candidates.v6-operator-defaults",
 )
 MATMUL_MN_NK_FC1 = MatmulMNSpec(
     key="matmul.mn.nk.fc1",

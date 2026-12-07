@@ -13,12 +13,15 @@ def codegen_add_rms_norm(task: OpTask) -> str:
 
     rms_eps = task.extra_params.get("rms_eps", 1e-6)
     rows, width = map(int, task.io_tensors[0][0].shape)
+    resident_groups = ((width + 63) // 64
+                       if reduction_mode(rows, width) == 2
+                       and task.inner_block['BLOCK_N'] >= width else 0)
     code = (
         f"\nadd_rms_norm_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"EPSILON={rms_eps}, "
-        f"REDUCTION_MODE={reduction_mode(rows, width)})\n"
+        f"REDUCTION_MODE={reduction_mode(rows, width)}, RESIDENT_GROUPS={resident_groups})\n"
     )
     return code
 
