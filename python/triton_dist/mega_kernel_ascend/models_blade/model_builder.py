@@ -6409,29 +6409,6 @@ class ModelBuilder:
         """Op ids in registration order (compaction removed: ids never relabel)."""
         return sorted(self._tiling)
 
-    def _needs_cube_event_isolation(self) -> bool:
-        """Keep Triton and AscendC CUBE pipelines off shared event counters."""
-        triton_cube = ascendc_cube = False
-        aliases = {"Matmul", "matmulA5", "mlp_fc1", "mlp_fc2", "qkv_proj", "o_proj"}
-        kernel_types = _registered_kernel_types()
-        pending = list(self._op_table.values())
-        while pending:
-            task = pending.pop()
-            fusion = getattr(task, "fusion", None)
-            if fusion is not None:
-                pending.extend(fusion.tasks)
-                continue
-            kind = task.op_type
-            if kind in aliases:
-                triton_cube = True
-            elif kernel_types.get(kind, _BLADE_KERNEL_TYPE["aiv"]) in (
-                    _BLADE_KERNEL_TYPE["aic"], _BLADE_KERNEL_TYPE["mix"]):
-                if kind.startswith("ascendc_"):
-                    ascendc_cube = True
-                else:
-                    triton_cube = True
-        return triton_cube and ascendc_cube
-
     def compile_ops(self, directory, *, options=None):
         """Compile the graph's TA operators to directory, reusing cached objects.
 
@@ -6485,10 +6462,7 @@ class ModelBuilder:
         from ..core.code_generator import pre_dispatch_enabled
         self._compiled_pre_dispatch = pre_dispatch_enabled()
         self._compiled_aicore_profile = aicore_profile_enabled()
-        isolate_cube_events = program._needs_cube_event_isolation()
-        compile_options = {'disable_auto_inject_block_sync': True,
-                           'sync_solver': not isolate_cube_events,
-                           'inject_barrier_all': isolate_cube_events, 'debug': True}
+        compile_options = {'disable_auto_inject_block_sync': True, 'debug': True}
         target = mega_target()
         fusion_entries, bitcodes, fusion_report = compile_fusion_groups(
             program._op_table, registry, target, compile_options)
