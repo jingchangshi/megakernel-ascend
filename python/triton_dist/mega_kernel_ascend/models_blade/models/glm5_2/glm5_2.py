@@ -44,6 +44,8 @@ class Glm52MTPMegaKernel:
         mapped = prepare_mtp_weights(weight_dict, self.model_args)
         # Discard all address-bound graphs before replacing parameter storage.
         if self.runtime is not None:
+            if self.runtime._mtp_runner is not None:
+                self.runtime._mtp_runner.graph_cache.require_mutable()
             self.runtime.close()
             self.runtime = None
         self.runtime = Glm52Runtime(
