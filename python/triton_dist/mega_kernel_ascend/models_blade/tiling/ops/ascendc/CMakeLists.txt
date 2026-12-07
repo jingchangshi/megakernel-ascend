@@ -43,6 +43,7 @@ set(_ascendc_tiling_ops
     moe_metadata_exchange
     # Cube/mix ops: matmul family (cube) + fused/attention (mix)
     matmul_mxfp8
+    matmulA5_fp8
     matmulA5
     matmulA5_fp8_2d
     matmul_transpose
@@ -90,6 +91,7 @@ set(_per_op_include_dirs
 # unreachable to the glue).
 set(_ascendc_tiling_embedded_ops
     matmul_mxfp8
+    matmulA5_fp8
     matmulA5
     matmulA5_fp8_2d
 )

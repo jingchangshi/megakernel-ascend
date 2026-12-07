@@ -3765,10 +3765,34 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": int(td.M)},
             tiling_options=tiling_options, configs=configs)
 
+    def make_ascendc_matmulA5_fp8(
+        self, a, b, scale_a, scale_b, c, layer_id=0,
+        op_name="ascendc_matmulA5_fp8", **kw
+    ):
+        """AscendC Catlass MX-FP8 NZ matmul (b [n/32,k/16,16,32], c f32)."""
+        del layer_id
+        reg_kw = dict(kw)
+        extra_params = dict(reg_kw.pop("extra_params", None) or {})
+        budget_attrs = self._matmul_budget_attrs("matmulA5_fp8", extra_params)
+        if budget_attrs is not None:
+            extra_params.update(budget_attrs)
+        td = self._ascendc_tiling(
+            "matmulA5_fp8", [a, b, scale_a, scale_b], [c],
+            attrs=budget_attrs,
+            input_shape_overrides=reg_kw.get("input_shape_overrides"))
+        assert all(t.is_contiguous() for t in (a, b, scale_a, scale_b, c))
+        if extra_params:
+            reg_kw["extra_params"] = extra_params
+        return self._register_op(
+            "ascendc_matmulA5_fp8", [[a, b, scale_a, scale_b], [c]],
+            wire_op_name=reg_kw.pop("op_name", op_name),
+            tiling=reg_kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.TM)}, **reg_kw)
+
     def _matmul_budget_attrs(
         self, wire: str, extra_params: Optional[Mapping[str, Any]] = None
     ) -> Optional[Dict[str, int]]:
-        if wire not in ("matmulA5_fp8_transB", "matmul_lmheadA5"):
+        if wire not in ("matmulA5_fp8_transB", "matmul_lmheadA5", "matmulA5_fp8"):
             return None
         from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc._matmul_budget import (
             resolve_matmul_tile_budget,

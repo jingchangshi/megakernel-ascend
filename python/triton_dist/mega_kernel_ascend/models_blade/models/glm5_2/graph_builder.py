@@ -493,6 +493,11 @@ class ReferenceModelBuilder(ModelBuilder):
             x, weight, xs.reshape(x.shape[0], -1),
             ws.reshape(output.shape[1], -1), output, **kwargs)
 
+    def make_matmulA5_fp8(self, x, weight, xs, ws, output, **kwargs):
+        return super().make_ascendc_matmulA5_fp8(
+            x, weight, xs.reshape(x.shape[0], -1),
+            ws.reshape(output.shape[1], -1), output, **kwargs)
+
     def make_matmul_mxfp8_colmajor(self, x, weight, xs, ws, output, **kwargs):
         return super().make_ascendc_matmul_mxfp8_colmajor(
             x, weight, xs.reshape(x.shape[0], -1),

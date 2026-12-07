@@ -2,6 +2,7 @@
 """Linear wrappers that route every implemented projection through ModelBuilder."""
 from __future__ import annotations
 
+import os
 import torch
 
 from .graph_builder import ShapeTensor, ReferenceModelBuilder, rows, tensor
@@ -46,6 +47,9 @@ class MxFp8Linear:
         out = tensor((rows(x), self.out_dim), output_dtype, name=f"{self.prefix}.out")
         if self.trans_b:
             self.builder.make_matmul_mxfp8_colmajor(
+                flat, self.weight, scale, self.weight_scale, out)
+        elif os.environ.get("MK_USE_MATMULA5_FP8", "0") == "1":
+            self.builder.make_matmulA5_fp8(
                 flat, self.weight, scale, self.weight_scale, out)
         else:
             self.builder.make_matmul_mxfp8(

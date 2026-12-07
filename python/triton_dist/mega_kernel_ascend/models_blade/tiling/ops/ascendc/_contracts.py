@@ -358,6 +358,14 @@ def ascendc_matmul_mxfp8_contract() -> TilingContract:
         tile_geometry_fields=frozenset({"TILE_ROWS"}))
 
 
+def ascendc_matmulA5_fp8_contract() -> TilingContract:
+    """tiled_matmulA5_fp8_impl ABI: MatmulOpArgs (6 x uint64, 48 B)."""
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("M:i64", "N:i64", "K:i64", "batchCount:i64", "TM:i64", "TN:i64")),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}))
+
+
 def ascendc_matmulA5_contract() -> TilingContract:
     """tiled_matmulA5 / columnmajor / f32_bf16 ABI: MatmulOpArgs (40 B)."""
     return TilingContract(

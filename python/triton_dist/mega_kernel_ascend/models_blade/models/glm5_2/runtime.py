@@ -143,6 +143,7 @@ class RuntimePlan:
             self.moe_gateup_work_domain,
             self.moe_gateup_block_n,
             moe_n_tiles_max_m(),
+            os.environ.get("MK_USE_MATMULA5_FP8", "0"),
         )
 
     def for_graph(self, *, has_moe):

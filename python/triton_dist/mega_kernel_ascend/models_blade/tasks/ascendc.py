@@ -179,6 +179,7 @@ _register_op(op_type="ascendc_add_rms_norm",
 
 from ...kernels.ascendc import (  # noqa: E402
     ascendc_matmul_mxfp8_compute,
+    ascendc_matmulA5_fp8_compute,
     ascendc_matmulA5_compute,
     ascendc_matmul_lmheadA5_compute,
     ascendc_matmulA5_f32_bf16_compute,
@@ -200,6 +201,14 @@ _register_op(
     device_core="aic",
     wire_op_name="matmul_mxfp8",
     tiling_spec_key="ascendc_matmul_mxfp8.rows",
+    io_policy=OpIOPolicy(external=True))
+_register_op(
+    op_type="ascendc_matmulA5_fp8",
+    compute=ascendc_matmulA5_fp8_compute,
+    codegen_func=_codegen(ascendc_matmulA5_fp8_compute),
+    device_core="aic",
+    wire_op_name="matmulA5_fp8",
+    tiling_spec_key="ascendc_matmulA5_fp8.rows",
     io_policy=OpIOPolicy(external=True))
 _register_op(
     op_type="ascendc_matmulA5",

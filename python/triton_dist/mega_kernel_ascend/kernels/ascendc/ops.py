@@ -240,6 +240,13 @@ def ascendc_matmul_mxfp8_compute(ios, args, tileid, tilecnt):
 
 
 @triton.jit
+def ascendc_matmulA5_fp8_compute(ios, args, tileid, tilecnt):
+    """Dispatch one worker to the AscendC tiled_matmulA5_fp8_impl entry."""
+    with al.scope(core_mode="cube"):
+        matmulA5_fp8(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
 def ascendc_matmulA5_compute(ios, args, tileid, tilecnt):
     """Dispatch one tile to the AscendC matmulA5 entry."""
     with al.scope(core_mode="cube"):

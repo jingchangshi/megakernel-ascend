@@ -38,6 +38,7 @@ from . import ascendc_rms_norm_dynamic_mxfp8
 from . import ascendc_rms_norm_rope_scatter
 from . import ascendc_moe_finalize_routing_v2
 from . import ascendc_matmul_mxfp8
+from . import ascendc_matmulA5_fp8
 from . import ascendc_matmulA5
 from . import ascendc_matmul_lmheadA5
 from . import ascendc_matmulA5_f32_bf16
@@ -89,6 +90,7 @@ TILING_SPECS = (
     + ascendc_rms_norm_rope_scatter.TILING_SPECS
     + ascendc_moe_finalize_routing_v2.TILING_SPECS
     + ascendc_matmul_mxfp8.TILING_SPECS
+    + ascendc_matmulA5_fp8.TILING_SPECS
     + ascendc_matmulA5.TILING_SPECS
     + ascendc_matmul_lmheadA5.TILING_SPECS
     + ascendc_matmulA5_f32_bf16.TILING_SPECS
