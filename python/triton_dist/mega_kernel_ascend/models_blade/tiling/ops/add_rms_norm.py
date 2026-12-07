@@ -7,13 +7,27 @@ from types import MappingProxyType
 
 from ..types import (
     ResourceEstimate,
+    TilingRequest,
     WorkEstimate,
     cdiv,
+    TilingSelection,
+    normalize_request,
 )
 from ..hardware import fits_hardware
 from ._base import RowTilingSpec
 from ._contracts import row_contract
-from ._selection import fixed_inner_candidates, fixed_selection
+from ._selection import fixed_selection
+
+
+def _matching_blocks(request, contract, candidates):
+    pins = normalize_request(request, contract).inner_block or {}
+    result = []
+    for block in candidates:
+        if all(block[name] == value for name, value in pins.items()) and block not in result:
+            result.append(block)
+    if not result:
+        raise ValueError(f"Unavailable InnerBlock pins: {dict(pins)}")
+    return tuple(result)
 
 
 ROW_REDUCE_V1 = row_contract()
@@ -31,13 +45,35 @@ class AddRMSNormSpec(RowTilingSpec):
     """Row-reduce scheduling and resident UB model for add_rms_norm."""
 
     key = "add_rms_norm.rows"
-    policy_version = "v5"
+    policy_version = "v9-operator-defaults"
     contract = ROW_REDUCE_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
     _row_tiles = (1, 2, 4, 8, 16)
     _include_default_candidate = True
+
+    def _recorded_selection(self, problem):
+        """Return an operator-owned measured A5 configuration, if applicable."""
+        rows, width = self._validate_problem(problem)
+        if width != 6144 or rows not in (50, 120):
+            return None
+        block = {"BLOCK_M": 1, "BLOCK_N": 8192}
+        geometry = {"TILE_ROWS": 4 if rows == 50 else 8}
+        if problem.hardware is None or (problem.hardware.ub_bytes or 0) < 512 * 1024:
+            return None
+        if not fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:
+            return None
+        return TilingSelection(block, geometry)
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        recorded = self._recorded_selection(problem)
+        if recorded is not None and not request.inner_block and not request.tile_geometry:
+            # Automatic selection uses the measured pair. Other blocks remain
+            # available to explicit requests and config-driven searches.
+            return ((recorded.tile_geometry,) if dict(inner_block) == dict(recorded.inner_block)
+                    else ())
+        return super().generate_tile_geometries(problem, inner_block, request)
 
     def _validate_problem(self, problem):
         """Validate the exact tensor ABI consumed by the fused kernel."""
@@ -115,26 +151,54 @@ class AddRMSNormSpec(RowTilingSpec):
         return block
 
     def baseline(self, problem, request):
-        return fixed_selection(
-            request, self.contract, self._inner_block(problem),
-            self._default_geometry(problem))
+        recorded = self._recorded_selection(problem)
+        blocks = self.generate_inner_blocks(problem, request)
+        inner = (recorded.inner_block if recorded is not None
+                 and recorded.inner_block in blocks else blocks[0])
+        geometry = (recorded.tile_geometry if recorded is not None
+                    and dict(inner) == dict(recorded.inner_block) else self._default_geometry(problem))
+        return fixed_selection(request, self.contract, inner, geometry)
 
     def generate_inner_blocks(self, problem, request):
-        return fixed_inner_candidates(
-            request, self.contract, self._inner_block(problem))
+        rows, width = self._validate_problem(problem)
+        baseline = self._inner_block(problem)
+        candidates = [baseline]
+        if reduction_mode(rows, width) != 1:
+            candidates.extend({"BLOCK_M": block_m, "BLOCK_N": baseline["BLOCK_N"]}
+                              for block_m in (1, 2, 4, 8, 16)
+                              if block_m < baseline["BLOCK_M"])
+            if reduction_mode(rows, width) == 2:
+                candidates.extend(
+                    {"BLOCK_M": block_m, "BLOCK_N": block_n}
+                    for block_n in (128, 256, 512)
+                    for block_m in (1, 2, 4, 8, 16)
+                    if block_m <= baseline["BLOCK_M"])
+                candidates.append({"BLOCK_M": 1, "BLOCK_N": 1 << (width - 1).bit_length()})
+        if problem.hardware is not None:
+            candidates = [block for block in candidates if fits_hardware(
+                problem.hardware, self.estimate_resources(problem, block))[0]]
+        return _matching_blocks(request, self.contract, candidates)
 
     def resolve(self, problem, selection):
-        if dict(selection.inner_block) != self._inner_block(problem):
-            raise ValueError("add_rms_norm InnerBlock does not match the selected row block")
+        if dict(selection.inner_block) not in self.generate_inner_blocks(problem, TilingRequest()):
+            raise ValueError("add_rms_norm InnerBlock does not match an available row block")
         return super().resolve(problem, selection)
 
     def estimate_resources(self, problem, inner_block):
         """Estimate resident FP32 intermediates, metadata, and reduction state."""
-        self._validate_problem(problem)
+        problem_rows, width = self._validate_problem(problem)
         rows = int(inner_block["BLOCK_M"])
         cols = int(inner_block["BLOCK_N"])
         depth = int(self.buffer_depths["ub"])
         cells = rows * cols
+        if reduction_mode(problem_rows, width) == 2 and cols >= width:
+            # Resident path keeps the FP32 residual live through reduction;
+            # estimate its vector state separately from the chunked path.
+            return ResourceEstimate(
+                engine=self.engine,
+                ub_bytes=cells * 20 + cols * 4 + rows * 64 * 4,
+                aiv_parallelism_limit=(
+                    problem.hardware.aiv_count if problem.hardware else None))
         converted_inputs = cells * 2 * 4
         fp32_intermediates = cells * 3 * 4
         cell_metadata = cells * (8 + 1)
@@ -163,10 +227,7 @@ class AddRMSNormSpec(RowTilingSpec):
         executed_rows = full_tiles * cdiv(tile_rows, block_m) * block_m
         if tail_rows:
             executed_rows += cdiv(tail_rows, block_m) * block_m
-        # The kernel traverses N twice: add/reduce/store, then
-        # normalize/gamma/store.  Keep every WorkEstimate field in that same
-        # two-pass unit.  This corrects the absolute model without changing
-        # the relative ordering of the existing geometry candidates.
+        # The kernel traverses N twice: add/reduce/store, then normalize/store.
         logical = 2 * m * n
         executed = 2 * executed_rows * padded_n
         tile_volume = (
