@@ -385,7 +385,7 @@ def test_graph_compilation_binds_custom_calls():
                     source = builder.compile()
             assert "mk_dispatch_arm_call" in source
             assert compile_fn.call_args.kwargs["options"] == {
-                "disable_auto_inject_block_sync": True, "debug": True, "sync_solver": True, "inject_barrier_all": False,
+                "disable_auto_inject_block_sync": True, "debug": True,
             }
             assert "mk_export_dir" not in compile_fn.call_args.kwargs["options"]
             assert builder._compiled_op_kernel_types == (1, 0)
@@ -719,6 +719,7 @@ def test_target_forward_reuses_graph_and_rebuilds_for_layout_only():
 
     model = runtime.Glm52Runtime.__new__(runtime.Glm52Runtime)
     model._mtp_only = False
+    model.ep_size, model.ep_rank = 1, 0
     model.args = SimpleNamespace(tp_size=1, hidden_size=2)
     model.context = SimpleNamespace(device=torch.device("cpu"), outputs={})
     model.cache = runtime.ModelCache()
@@ -765,12 +766,14 @@ def test_target_forward_reuses_graph_and_rebuilds_for_layout_only():
         # TP rendezvous keeps the layout key stable while each rank refreshes
         # its rank-local pool addresses.
         model.args.tp_size = 2
-        local = runtime.graph_cache_key(ids, info)
-        model._collective_keys = {local: "collective"}
+        rebound_info = replace(info, k_cache=[other_pool])
+        *layout, binding = runtime.graph_cache_key(ids, rebound_info)
         model.cache.entries["collective"] = entry
         model.communication.graph_cache_key.return_value = "collective"
-        model.forward(ids, positions, info=replace(info, k_cache=[other_pool]))
-        model.communication.graph_cache_key.assert_called_once()
+        model.forward(ids, positions, info=rebound_info)
+        model.communication.graph_cache_key.assert_called_once_with(
+            ("target", (model.ep_size, model.ep_rank, *layout)), binding, model.cache)
+        assert len(builders) == 2
     finally:
         model.cache.entries.pop("collective", None)
         model.cache.clear()
