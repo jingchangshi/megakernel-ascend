@@ -3455,6 +3455,9 @@ class ModelBuilder:
         extra = {"skip2_is_null": int(skip2_is_null),
                  "bias_is_null": int(bias_is_null),
                  "round_routed_before_skip": int(round_routed_before_skip)}
+        aiv_count = getattr(self._hardware, "aiv_count", None) if self._hardware is not None else None
+        if aiv_count is not None and int(aiv_count) > 0:
+            extra["lane_count"] = int(aiv_count)
         tiling_data = self._ascendc_tiling(
             "moe_finalize_routing_v2",
             [expanded_x, expanded_row_idx, skip1, skip2, bias, scales,

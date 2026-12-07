@@ -48,9 +48,13 @@ class AscendCMoeFinalizeRoutingV2RowsSpec(RowTilingSpec):
         del selection
         attrs = {}
         for key in ("skip2_is_null", "bias_is_null",
-                    "round_routed_before_skip"):
+                    "round_routed_before_skip", "lane_count"):
             if key in problem.semantic_attrs:
                 attrs[key] = int(problem.semantic_attrs[key])
+        if "lane_count" not in attrs and problem.hardware is not None:
+            aiv_count = getattr(problem.hardware, "aiv_count", None)
+            if aiv_count is not None and int(aiv_count) > 0:
+                attrs["lane_count"] = int(aiv_count)
         ctx = make_ctx("moe_finalize_routing_v2", list(problem.inputs), list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("moe_finalize_routing_v2")
         td, _ = ext.moe_finalize_routing_v2_tiling(ctx)
