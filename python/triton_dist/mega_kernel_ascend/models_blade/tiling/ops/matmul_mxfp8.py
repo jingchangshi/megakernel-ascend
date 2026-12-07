@@ -11,10 +11,25 @@ from ..types import (
     WorkEstimate,
     cdiv,
     require_pow2,
+    TilingSelection,
+    TilingRequest,
+    normalize_request,
 )
 from ._contracts import mxfp8_matmul_contract
 from ._selection import fixed_inner_candidates, fixed_selection
+from ..hardware import fits_hardware
 from .matmul import MatmulMNSpec, _matmul_shapes
+
+
+def _matching_blocks(request, contract, candidates):
+    pins = normalize_request(request, contract).inner_block or {}
+    result = []
+    for block in candidates:
+        if all(block[name] == value for name, value in pins.items()) and block not in result:
+            result.append(block)
+    if not result:
+        raise ValueError(f"Unavailable InnerBlock pins: {dict(pins)}")
+    return tuple(result)
 
 
 MXFP8_GROUP_SIZE = 32
@@ -385,6 +400,39 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
     scale_group_size: int = MXFP8_GROUP_SIZE
     output_dtype: str = "float32"
 
+    def _recorded_selection(self, problem):
+        """Return an operator-owned measured A5 configuration, if applicable."""
+        m, n, k = self._validate_problem(problem)
+        if m not in (50, 120) or (n, k) not in (
+                (4096, 2048), (6144, 2048), (3072, 6144),
+                (6144, 1536), (6144, 256), (512, 6144)):
+            return None
+        bm, bn, bk = 16, 128, min(k, 512)
+        tm, tn = 16, 384
+        if n == 512:
+            tn = 256
+        if m == 120 and (n, k) == (6144, 2048):
+            bm, bn, bk, tm, tn = 128, 16, 256, 128, 48
+        elif m == 120 and (n, k) == (512, 6144):
+            bm, bn, bk, tm, tn = 64, 64, 512, 128, 64
+        block = {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn,
+                 "BLOCK_SIZE_K": bk, "L1_BLOCK_SIZE_K": bk}
+        geometry = {"TILE_M": tm, "TILE_N": tn}
+        if problem.hardware is None or (problem.hardware.ub_bytes or 0) < 512 * 1024:
+            return None
+        if not fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:
+            return None
+        return TilingSelection(block, geometry)
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        recorded = self._recorded_selection(problem)
+        if recorded is not None and not request.inner_block and not request.tile_geometry:
+            # Automatic selection uses the measured pair. Other blocks remain
+            # available to explicit requests and config-driven searches.
+            return ((recorded.tile_geometry,) if dict(inner_block) == dict(recorded.inner_block)
+                    else ())
+        return super().generate_tile_geometries(problem, inner_block, request)
+
     def _validate_problem(self, problem):
         """Validate data, scale and output shapes and return logical M/N/K."""
         if len(problem.inputs) != 4 or len(problem.outputs) != 1:
@@ -466,17 +514,40 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         }
 
     def baseline(self, problem, request):
-        inner = self._inner_block(problem)
-        return fixed_selection(
-            request, self.contract, inner,
-            self._small_m_geometry(problem, inner) or {
-                "TILE_M": inner["BLOCK_SIZE_M"],
-                "TILE_N": inner["BLOCK_SIZE_N"],
-            })
+        recorded = self._recorded_selection(problem)
+        blocks = self.generate_inner_blocks(problem, request)
+        pins = request.tile_geometry or {}
+        compatible = [block for block in blocks if all(
+            int(pins.get(tile, block[size])) % int(block[size]) == 0
+            for tile, size in (("TILE_M", "BLOCK_SIZE_M"), ("TILE_N", "BLOCK_SIZE_N")))]
+        if compatible:
+            blocks = compatible
+        inner = (recorded.inner_block if recorded is not None
+                 and recorded.inner_block in blocks else blocks[0])
+        geometry = (recorded.tile_geometry if recorded is not None
+                    and dict(inner) == dict(recorded.inner_block) else self._small_m_geometry(problem, inner) or {"TILE_M": inner["BLOCK_SIZE_M"], "TILE_N": inner["BLOCK_SIZE_N"]})
+        return fixed_selection(request, self.contract, inner, geometry)
 
     def generate_inner_blocks(self, problem, request):
-        return fixed_inner_candidates(
-            request, self.contract, self._inner_block(problem))
+        _, _, k = self._validate_problem(problem)
+        blocks = [self._inner_block(problem)]
+        blocks.extend(
+            {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn,
+             "BLOCK_SIZE_K": bk, "L1_BLOCK_SIZE_K": bk}
+            for bn, bk in ((64, 256), (32, 512), (64, 512),
+                           (128, 128), (32, 1024), (16, 512), (16, 1024),
+                           (128, 512), (128, 1024))
+            if bk <= k)
+        blocks.extend(
+            {'BLOCK_SIZE_M':bm,'BLOCK_SIZE_N':64,
+             'BLOCK_SIZE_K':bk,'L1_BLOCK_SIZE_K':bk}
+            for bm in (32,64) for bk in (256,512) if bk <= k)
+        blocks.append({'BLOCK_SIZE_M':128,'BLOCK_SIZE_N':16,
+                       'BLOCK_SIZE_K':256,'L1_BLOCK_SIZE_K':256})
+        if problem.hardware is not None:
+            blocks = [block for block in blocks if fits_hardware(
+                problem.hardware, self.estimate_resources(problem, block))[0]]
+        return _matching_blocks(request, self.contract, blocks)
 
     def _default_geometry(self, problem):
         inner = self._inner_block(problem)
@@ -507,13 +578,18 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         }
 
     def _geometry_candidates(self, problem, inner_block):
-        """Avoid repeating each transB GM-to-L1 conversion for masked M."""
+        # The native transB helper uses 64/192/256/384-column windows
+        # for the model's small-M projections, including prefill.
+        m, _, _ = _matmul_shapes(self.key, self.weight_layout, problem)
+        bm = int(inner_block['BLOCK_SIZE_M'])
+        for tile_m in dict.fromkeys((bm, _round_up(m,bm))):
+            yield from ({"TILE_M": tile_m, "TILE_N": n}
+                        for n in (192, 384, 16, 48, 64, 96, 128, 256, 512, 1024)
+                        if n % int(inner_block["BLOCK_SIZE_N"]) == 0)
         geometry = self._small_m_geometry(problem, inner_block)
         if geometry is not None:
             yield geometry
-            return
         yield self._default_geometry(problem)
-        yield from super()._geometry_candidates(problem, inner_block)
 
     def estimate_resources(self, problem, inner_block):
         """Model resident FP8 data, E8M0 scales and FP32 accumulation."""
@@ -531,13 +607,19 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         l1_scale_bytes = (bm + bn) * (l1_bk // self.scale_group_size)
         l0_a_bytes = bm * bk
         l0_b_bytes = bk * bn
+        if bk >= 512 and bn == 128:
+            # L1Mmad subdivides wide K operands into physical L0 tiles.
+            l0_a_bytes = min(l0_a_bytes, 32 * 1024)
+            l0_b_bytes = min(l0_b_bytes, 32 * 1024)
         return ResourceEstimate(
             engine=self.engine,
             l1_bytes=(l1_a_bytes + l1_b_bytes + l1_scale_bytes)
             * self.buffer_depths["l1"],
             l0a_bytes=l0_a_bytes * self.buffer_depths["l0a"],
             l0b_bytes=l0_b_bytes * self.buffer_depths["l0b"],
-            l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
+            # The runtime N window can share A across four independent
+            # accumulators; all four C fragments remain live across K.
+            l0c_bytes=4 * bm * bn * 4 * self.buffer_depths["l0c"],
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
         )
@@ -569,7 +651,11 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         tile_m = int(resolved.runtime.args["TILE_M"])
         tile_n = int(resolved.runtime.args["TILE_N"])
         num_tiles_n = max(int(resolved.runtime.args["NUM_TILES_N"]), 1)
-        m_idx, n_idx = divmod(int(tile_id), num_tiles_n)
+        from .ascendc._footprints import swizzle_coord
+        m = int(resolved.runtime.args["M"])
+        n = int(resolved.runtime.args["N"])
+        m_idx, n_idx = swizzle_coord(
+            int(tile_id), cdiv(m, tile_m), num_tiles_n, 0 if m > n else 1)
         shape = tuple(int(x) for x in tensor.shape)
         if len(shape) != 2:
             return TileFootprint.whole(tensor)
@@ -624,8 +710,8 @@ MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(
     weight_layout="nk",
     output_dtype="bfloat16",
     fixed_inner_block=_MXFP8_COLMAJOR_INNER_BLOCK,
-    default_configs=_MXFP8_DEFAULT_GEOMETRY,
-    policy_version="mxfp8.colmajor.v2",
+    default_configs=(),
+    policy_version="mxfp8.colmajor-native-traversal.v8-operator-defaults",
 )
 
 TILING_SPECS = (MATMUL_MXFP8, MATMUL_MXFP8_COLMAJOR)

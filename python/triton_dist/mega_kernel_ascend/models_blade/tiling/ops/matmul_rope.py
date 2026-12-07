@@ -16,8 +16,12 @@ from ..types import (
     TilingContract,
     cdiv,
     require_pow2,
+    TilingRequest,
+    normalize_request,
 )
+from ..hardware import fits_hardware
 from ._base import FixedInnerBlockSpec
+from ._selection import fixed_selection
 
 
 _MATMUL_ROPE_GEOMETRIES = (
@@ -49,6 +53,17 @@ def matmul_rope_contract() -> TilingContract:
             "BLOCK_K": "BLOCK_SIZE_K",
         },
     )
+
+
+def _matching_blocks(request, contract, candidates):
+    pins = normalize_request(request, contract).inner_block or {}
+    result = []
+    for block in candidates:
+        if all(block[name] == value for name, value in pins.items()) and block not in result:
+            result.append(block)
+    if not result:
+        raise ValueError(f"Unavailable InnerBlock pins: {dict(pins)}")
+    return tuple(result)
 
 
 MATMUL_ROPE_V1 = matmul_rope_contract()
@@ -148,15 +163,13 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
     """Tile complete head outputs over token and head windows."""
 
     key = "matmul_rope.token_heads"
-    policy_version = "v9"
+    policy_version = "v12-operator-defaults"
     contract = MATMUL_ROPE_V1
     engine = "aic"
     buffer_depths = MappingProxyType({
         "l1": 2, "l0a": 2, "l0b": 2, "l0c": 1, "ub": 1,
     })
-    default_configs = (
-        MappingProxyType({"TILE_M": 16, "TILE_HEADS": 1}),
-    )
+    default_configs = ()
     fixed_inner_block = MappingProxyType({
         "BLOCK_SIZE_M": 16,
         # Use a wider Cube block for the 512-column GLM5.2 projection.
@@ -164,6 +177,52 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
         "BLOCK_SIZE_K": 64,
         "BLOCK_ROPE": 64,
     })
+
+    def _recorded_selection(self, problem):
+        """Return an operator-owned measured A5 configuration, if applicable."""
+        m, heads, n, k, rope = _shapes(problem)
+        if m not in (50, 120) or (heads, n, k, rope) != (8, 512, 192, 64):
+            return None
+        block = {"BLOCK_SIZE_M": 2 if m == 50 else 8,
+                 "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "BLOCK_ROPE": 64}
+        geometry = ({"TILE_M": 2, "TILE_HEADS": 8} if m == 50
+                    else {"TILE_M": 40, "TILE_HEADS": 1})
+        if problem.hardware is None or (problem.hardware.ub_bytes or 0) < 512 * 1024:
+            return None
+        if not fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:
+            return None
+        return TilingSelection(block, geometry)
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        recorded = self._recorded_selection(problem)
+        if recorded is not None and not request.inner_block and not request.tile_geometry:
+            # Automatic selection uses the measured pair. Other blocks remain
+            # available to explicit requests and config-driven searches.
+            return ((recorded.tile_geometry,) if dict(inner_block) == dict(recorded.inner_block)
+                    else ())
+        return super().generate_tile_geometries(problem, inner_block, request)
+
+    def generate_inner_blocks(self, problem, request):
+        _shapes(problem)
+        return _matching_blocks(request, self.contract, (
+            self.fixed_inner_block,
+            *({"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn,
+               "BLOCK_SIZE_K": bk, "BLOCK_ROPE": 64}
+              for bn, bk in ((128, 64), (128, 128), (256, 32),
+                             (512, 32), (64, 256))),
+            *({"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 256,
+               "BLOCK_SIZE_K": 64, "BLOCK_ROPE": 64}
+              for bm in (1, 2, 4, 8)),
+        ))
+
+    def baseline(self, problem, request):
+        recorded = self._recorded_selection(problem)
+        blocks = self.generate_inner_blocks(problem, request)
+        inner = (recorded.inner_block if recorded is not None
+                 and recorded.inner_block in blocks else blocks[0])
+        geometry = (recorded.tile_geometry if recorded is not None
+                    and dict(inner) == dict(recorded.inner_block) else self._default_geometry(problem))
+        return fixed_selection(request, self.contract, inner, geometry)
 
     def _default_geometry(self, problem):
         del problem
@@ -189,10 +248,15 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
         m, heads, _, _, _ = _shapes(problem)
         shape_m = max(m, 1)
         shape_heads = max(heads, 1)
-        candidates = list(_MATMUL_ROPE_GEOMETRIES)
+        # Include a token window per group of head workers. In TP8 prefill
+        # this admits 40 tokens/head with three waves across eight heads.
+        head_workers = max(1, 24 // shape_heads)
+        balanced_m = cdiv(shape_m, head_workers)
+        candidates = [(balanced_m, 1), (1, 1), (2, heads),
+                      (1, heads), *_MATMUL_ROPE_GEOMETRIES]
         seen = set(candidates)
         for item in ((shape_m, shape_heads), (shape_m, 1)):
-            if item not in seen and len(candidates) < 8:
+            if item not in seen:
                 candidates.append(item)
                 seen.add(item)
         max_tile_m = max(block_m, cdiv(shape_m, block_m) * block_m)

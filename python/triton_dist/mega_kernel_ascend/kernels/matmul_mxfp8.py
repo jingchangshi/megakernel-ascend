@@ -11,6 +11,28 @@ MX_PAIR_ELEMS = tl.constexpr(64)
 
 
 @triton.jit
+def _colmajor_tile_coord(tileid, M, N, TILE_M, TILE_N):
+    """Use the native three-column/row serpentine block traversal."""
+    rows = tl.cdiv(M, TILE_M)
+    cols = tl.cdiv(N, TILE_N)
+    if M > N:
+        group = tileid // (3 * cols)
+        local = tileid % (3 * cols)
+        height = tl.minimum(3, rows - 3 * group)
+        mi = 3 * group + local % height
+        ni = local // height
+        ni = tl.where(group % 2 != 0, cols - ni - 1, ni)
+    else:
+        group = tileid // (3 * rows)
+        local = tileid % (3 * rows)
+        width = tl.minimum(3, cols - 3 * group)
+        mi = local // width
+        ni = 3 * group + local % width
+        mi = tl.where(group % 2 != 0, rows - mi - 1, mi)
+    return mi, ni
+
+
+@triton.jit
 def matmul_mxfp8_nz_two_level(
     ios, args, tileid, tilecnt,
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
@@ -294,8 +316,7 @@ def matmul_mxfp8_colmajor_two_level(
         scale_k_groups = (K + SCALE_GROUP_SIZE - 1) // SCALE_GROUP_SIZE
         scale_k_extent = ((scale_k_groups + 1) // 2) * 2
 
-        pid_m = tileid // NUM_TILES_N
-        pid_n = tileid % NUM_TILES_N
+        pid_m, pid_n = _colmajor_tile_coord(tileid, M, N, TILE_M, TILE_N)
         for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
             offs_m = pid_m * TILE_M + m_inner + tl.arange(0, BLOCK_SIZE_M)
             m_mask = (offs_m < M) & (offs_m < (pid_m + 1) * TILE_M)
@@ -402,12 +423,13 @@ def matmul_mxfp8_colmajor_single_level(
         SCALE_BLOCK_K: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_SIZE
         scale_k_groups = (K + SCALE_GROUP_SIZE - 1) // SCALE_GROUP_SIZE
         scale_k_extent = ((scale_k_groups + 1) // 2) * 2
-        pid_m = tileid // NUM_TILES_N
-        pid_n = tileid % NUM_TILES_N
-        for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
+        pid_m, pid_n = _colmajor_tile_coord(tileid, M, N, TILE_M, TILE_N)
+        active_m = tl.minimum(TILE_M, M - pid_m * TILE_M)
+        active_n = tl.minimum(TILE_N, N - pid_n * TILE_N)
+        for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
             offs_m = pid_m * TILE_M + m_inner + tl.arange(0, BLOCK_SIZE_M)
             m_mask = (offs_m < M) & (offs_m < (pid_m + 1) * TILE_M)
-            for n_inner in tl.range(0, TILE_N, BLOCK_SIZE_N):
+            for n_inner in tl.range(0, active_n, BLOCK_SIZE_N):
                 offs_n = pid_n * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
                 n_mask = (offs_n < N) & (offs_n < (pid_n + 1) * TILE_N)
                 accumulator = tl.zeros(
@@ -445,6 +467,85 @@ def matmul_mxfp8_colmajor_single_level(
 
 
 @triton.jit
+def _colmajor_mxfp8_grouped_n(
+    ios, args, tileid, tilecnt,
+    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr, OUTPUT_BF16: tl.constexpr,
+    N_ACCUMULATORS: tl.constexpr,
+):
+    """Share each A/AScale transfer across adjacent inner N accumulators."""
+    with al.scope(core_mode="cube"):
+        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+        M = tl.load(arg_ptr + 0)
+        N = tl.load(arg_ptr + 1)
+        K = tl.load(arg_ptr + 2)
+        TILE_M = tl.load(arg_ptr + 3)
+        TILE_N = tl.load(arg_ptr + 4)
+        io_ptr = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
+        a_ptr = tl.load(io_ptr + 0).to(tl.pointer_type(tl.float8e4nv))
+        weight_ptr = tl.load(io_ptr + 1).to(tl.pointer_type(tl.float8e4nv))
+        a_scale_ptr = tl.load(io_ptr + 2).to(tl.pointer_type(tl.uint8))
+        weight_scale_ptr = tl.load(io_ptr + 3).to(tl.pointer_type(tl.uint8))
+        if OUTPUT_BF16:
+            out_ptr = tl.load(io_ptr + 4).to(tl.pointer_type(tl.bfloat16))
+        else:
+            out_ptr = tl.load(io_ptr + 4).to(tl.pointer_type(tl.float32))
+        SCALE_BLOCK_K: tl.constexpr = BLOCK_SIZE_K // 32
+        scale_groups = tl.cdiv(K, 32)
+        scale_extent = tl.cdiv(scale_groups, 2) * 2
+        pid_m, pid_n = _colmajor_tile_coord(tileid, M, N, TILE_M, TILE_N)
+        active_m = tl.minimum(TILE_M, M - pid_m * TILE_M)
+        active_n = tl.minimum(TILE_N, N - pid_n * TILE_N)
+        for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
+            offs_m = pid_m * TILE_M + m_inner + tl.arange(0, BLOCK_SIZE_M)
+            m_mask = (offs_m < M) & (offs_m < (pid_m + 1) * TILE_M)
+            for n_inner in tl.range(0, active_n, N_ACCUMULATORS * BLOCK_SIZE_N):
+                acc0 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                acc1 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                acc2 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                acc3 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                for k in tl.range(0, K, BLOCK_SIZE_K):
+                    offs_k = k + tl.arange(0, BLOCK_SIZE_K)
+                    scales_k = k // 32 + tl.arange(0, SCALE_BLOCK_K)
+                    a = tl.load(a_ptr + offs_m[:, None] * K + offs_k[None, :],
+                                mask=m_mask[:, None] & (offs_k[None, :] < K), other=0.0)
+                    a_scale = tl.load(a_scale_ptr + offs_m[:, None] * scale_extent + scales_k[None, :],
+                                      mask=m_mask[:, None] & (scales_k[None, :] < scale_groups), other=127)
+                    for group in tl.static_range(N_ACCUMULATORS):
+                        col = pid_n * TILE_N + n_inner + group * BLOCK_SIZE_N
+                        offs_n = col + tl.arange(0, BLOCK_SIZE_N)
+                        b_ptr = tl.make_block_ptr(
+                            base=weight_ptr, shape=(K, N), strides=(1, K),
+                            offsets=(k, col), block_shape=(BLOCK_SIZE_K, BLOCK_SIZE_N), order=(0, 1))
+                        b = tl.load(b_ptr, boundary_check=(0, 1), padding_option="zero")
+                        b_scale = tl.load(weight_scale_ptr + offs_n[:, None] * scale_extent + scales_k[None, :],
+                                          mask=(offs_n[:, None] < N) & (scales_k[None, :] < scale_groups), other=127)
+                        if group == 0:
+                            acc0 = tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3", acc=acc0, out_dtype=tl.float32)
+                        elif group == 1:
+                            acc1 = tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3", acc=acc1, out_dtype=tl.float32)
+                        elif group == 2:
+                            acc2 = tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3", acc=acc2, out_dtype=tl.float32)
+                        else:
+                            acc3 = tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3", acc=acc3, out_dtype=tl.float32)
+                for group in tl.static_range(N_ACCUMULATORS):
+                    offs_n = pid_n * TILE_N + n_inner + group * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+                    n_mask = (offs_n < N) & (offs_n < (pid_n + 1) * TILE_N)
+                    if group == 0:
+                        result = acc0
+                    elif group == 1:
+                        result = acc1
+                    elif group == 2:
+                        result = acc2
+                    else:
+                        result = acc3
+                    if OUTPUT_BF16:
+                        result = result.to(tl.bfloat16)
+                    tl.store(out_ptr + offs_m[:, None] * N + offs_n[None, :], result,
+                             mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
 def matmul_mxfp8_colmajor_compute(
     ios, args, tileid, tilecnt,
     BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
@@ -458,6 +559,18 @@ def matmul_mxfp8_colmajor_compute(
             BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
             L1_BLOCK_SIZE_K, OUTPUT_BF16)
     else:
-        matmul_mxfp8_colmajor_single_level(
-            ios, args, tileid, tilecnt,
-            BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, OUTPUT_BF16)
+        with al.scope(core_mode="cube"):
+            arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+            tile_n = tl.load(arg_ptr + 4)
+            if tile_n == 3 * BLOCK_SIZE_N:
+                _colmajor_mxfp8_grouped_n(
+                    ios, args, tileid, tilecnt, BLOCK_SIZE_M, BLOCK_SIZE_N,
+                    BLOCK_SIZE_K, OUTPUT_BF16, 3)
+            elif tile_n == 4 * BLOCK_SIZE_N:
+                _colmajor_mxfp8_grouped_n(
+                    ios, args, tileid, tilecnt, BLOCK_SIZE_M, BLOCK_SIZE_N,
+                    BLOCK_SIZE_K, OUTPUT_BF16, 4)
+            else:
+                matmul_mxfp8_colmajor_single_level(
+                    ios, args, tileid, tilecnt,
+                    BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, OUTPUT_BF16)
