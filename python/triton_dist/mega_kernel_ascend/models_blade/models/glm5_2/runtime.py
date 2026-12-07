@@ -560,6 +560,15 @@ class ModelCache:
         if capacity < 1:
             raise ValueError("cache capacity must be positive")
         self.capacity, self.entries = int(capacity), OrderedDict()
+        self.static_keys = None
+
+    def static_graph_key(self, local_key):
+        if self.static_keys is None:
+            return None
+        key = self.static_keys.get(local_key)
+        if key not in self.entries:
+            raise RuntimeError("TD static graph layout or binding changed; restart TP workers")
+        return key
 
     def get(self, key, bindings):
         entry = self.entries.get(key)
@@ -861,6 +870,16 @@ class Glm52Runtime:
         MegaKernelDriver()
         self._dispatch_frozen = True
 
+    def seal_static_graphs(self, *, mtp=False):
+        """Enable fixed-layout replay after collective Session preparation."""
+        if self.communication.world_size <= 1:
+            return
+        owner = self._mtp_runner if mtp else self
+        cache = self.mtp_cache if owner is None else owner.graph_cache if mtp else self.cache
+        expected_count = 1 if mtp else 2
+        local_keys = owner._collective_keys if owner is not None else {}
+        self.communication.seal_graph_cache(cache, local_keys, expected_count=expected_count)
+
     @contextmanager
     def _dispatch_preparation(self):
         """Discard a temporary capture while retaining its compiled artifact.
@@ -955,11 +974,12 @@ class Glm52Runtime:
         key = self._collective_keys.get(local_key)
         collective_layout = collective_binding = None
         if self.args.tp_size > 1 or self.ep_size > 1:
-            # A local hit cannot prove peer bindings/caches are unchanged.
-            # Every rank must take the same host rendezvous, including hits.
+            # Only a collectively sealed graph set can skip the rendezvous.
             collective_layout, collective_binding = ("target", layout_key), local_key[-1]
-            key = self.communication.graph_cache_key(
-                collective_layout, collective_binding, self.cache)
+            key = self.cache.static_graph_key(local_key)
+            if key is None:
+                key = self.communication.graph_cache_key(
+                    collective_layout, collective_binding, self.cache)
         elif key is None:
             key = layout_key
         entry = self.cache.entries.get(key)
@@ -1013,7 +1033,7 @@ class Glm52Runtime:
         if replay is None:
             self._replay_inputs[key] = _ReplayPlan(replay_inputs)
             self._replay_binding_signatures.setdefault(key, local_key[-1])
-        if collective_layout is not None:
+        if collective_layout is not None and self.cache.static_keys is None:
             self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
                                      if collective != key}
             self._collective_keys[local_key] = key
@@ -1186,11 +1206,7 @@ class Glm52Runtime:
                              target_hidden_states, token_indices_to_sample,
                              num_spec_steps, *, next_batch_infos=None,
                              return_step_logits=False, position_zero=None):
-        """Precompile hidden-only (1 step) or greedy (>1 steps) MTP dispatch.
-
-        This uses the same proposer as run_mtp_sequence(), with symbolic draft
-        and later-index buffers. No draft/KV computation or Session is run.
-        """
+        """Prepare the same MTP Session used by replay, without launching it."""
         if self.mtp_args is None:
             raise RuntimeError("call mtp_load_weights() before preparing MTP")
         self._validate_mtp_inputs(input_ids, positions, target_hidden_states)
@@ -1199,7 +1215,10 @@ class Glm52Runtime:
                 token_indices_to_sample.device != input_ids.device):
             raise ValueError("token_indices_to_sample must be a device-local int64 vector")
         from .modules.glm5_2_mtp_graph import Glm52MTPGraphRunner
-        runner = Glm52MTPGraphRunner(None, runtime=self)
+        if self._mtp_runner is None:
+            self._mtp_runner = Glm52MTPGraphRunner(
+                None, runtime=self, cache_capacity=self.mtp_cache.capacity)
+        runner = self._mtp_runner
         return runner.prepare(
             first_batch_info, input_ids, positions, target_hidden_states,
             token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
@@ -1225,16 +1244,20 @@ class Glm52Runtime:
             raise ValueError(f"MTP sequence requires phase='mtp_decode', got {phase!r}")
         if previous_hidden_states.ndim != 2 or previous_hidden_states.shape[0] != input_ids.numel():
             raise ValueError("previous_hidden_states must match flattened input_ids")
+        indices = self._mtp_sample_indices(input_ids)
+        return self.run_mtp_sequence(
+            first_batch_info, input_ids, positions, previous_hidden_states,
+            indices, num_forward_steps, next_batch_infos=next_batch_infos,
+            **kwargs)
+
+    def _mtp_sample_indices(self, input_ids):
         key = (int(input_ids.numel()), input_ids.device)
         indices = self._mtp_indices.get(key)
         if indices is None:
             indices = torch.arange(input_ids.numel(), dtype=torch.int64,
                                    device=input_ids.device)
             self._mtp_indices[key] = indices
-        return self.run_mtp_sequence(
-            first_batch_info, input_ids, positions, previous_hidden_states,
-            indices, num_forward_steps, next_batch_infos=next_batch_infos,
-            **kwargs)
+        return indices
 
     def forward_mtp_phase(self, phase, batch_info, input_ids, positions,
                           previous_hidden_states, prev_dsa_topk_indices=None,
