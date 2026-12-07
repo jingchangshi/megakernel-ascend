@@ -638,6 +638,7 @@ def generate_decentralized_kernel_src(
     emit_mix_sync: bool = True,
     enable_instrumentation: bool = False,
     enable_device_profile: bool = False,
+    enable_task_preload: bool = True,
 ) -> str:
     """Generate the self-contained AICPU-free static-queue caller source."""
     if not ops:
@@ -772,6 +773,21 @@ def generate_decentralized_kernel_src(
         profile_exec_end = ""
         profile_finish_stmt = ""
 
+    if enable_task_preload:
+        task_table_addr_param = "    task_table_addr,\n"
+        task_preload_hook = "\n" + textwrap.indent(
+            textwrap.dedent(f"""
+                if ENABLE_TASK_PRELOAD:
+                    if i + 1 < q_count:
+                        _next_entry_addr = task_table_addr.to(tl.uint64) + (q_start + i + 1).to(tl.uint64) * {_TASK_STRIDE_U64 * 8}
+                        dl.ascend.dc_preload(_next_entry_addr, 0)
+            """).strip(),
+            "        ",
+        )
+    else:
+        task_table_addr_param = ""
+        task_preload_hook = ""
+
     header = textwrap.dedent("""
         import triton
         import triton_dist
@@ -790,9 +806,10 @@ def decentralized_worker_kernel(
     dep_slots_ptr,
     completion_ptr,
     completion_addr,
-{extra_params}    expected_gen,
+{task_table_addr_param}{extra_params}    expected_gen,
     SLOT_STRIDE: tl.constexpr,
     USE_DCCI: tl.constexpr,
+    ENABLE_TASK_PRELOAD: tl.constexpr,
 ):
     worker_id = {worker_expr}{sub_vec_guard_line}{profile_init}
     q_start = tl.load(worker_queue_offsets_ptr + worker_id)
@@ -810,27 +827,28 @@ def decentralized_worker_kernel(
         dep_end = tl.load(entry_base + 6).to(tl.int32)
         pub_slot = tl.load(entry_base + 7).to(tl.int32)
 {debug_load}{profile_wait_begin}
-        d = dep_start
-        while d < dep_end:
-            slot_idx = tl.load(dep_slots_ptr + d)
-            slot_addr = completion_addr.to(tl.uint64) + slot_idx.to(tl.uint64) * (SLOT_STRIDE * 4)
-            val = ascendc_device.call("dtile_ld_dev_u32", [slot_addr], ret_dtype=tl.int32)
-            while val != expected_gen:
+        if dep_start < dep_end:
+            d = dep_start
+            while d < dep_end:
+                slot_idx = tl.load(dep_slots_ptr + d)
+                slot_addr = completion_addr.to(tl.uint64) + slot_idx.to(tl.uint64) * (SLOT_STRIDE * 4)
                 val = ascendc_device.call("dtile_ld_dev_u32", [slot_addr], ret_dtype=tl.int32)
-                al.compile_hint(val, "DO_NOT_DCE")
-            d = d + 1
-        tl.debug_barrier()
-        if USE_DCCI:
-            al.dcci(completion_ptr, 1, 0)
-            tl.debug_barrier(){profile_wait_end}
-{pre_dispatch_hook}{profile_exec_begin}
+                while val != expected_gen:
+                    val = ascendc_device.call("dtile_ld_dev_u32", [slot_addr], ret_dtype=tl.int32)
+                    al.compile_hint(val, "DO_NOT_DCE")
+                d = d + 1
+            tl.debug_barrier()
+            if USE_DCCI:
+                al.dcci(completion_ptr, 1, 0)
+                tl.debug_barrier(){profile_wait_end}
+{pre_dispatch_hook}{task_preload_hook}{profile_exec_begin}
 {dispatch_block}
 
-        tl.debug_barrier()
-        if USE_DCCI:
-            al.dcci(completion_ptr, 1, 0)
-            tl.debug_barrier()
         if pub_slot >= 0:
+            tl.debug_barrier()
+            if USE_DCCI:
+                al.dcci(completion_ptr, 1, 0)
+                tl.debug_barrier()
             pub_addr = completion_addr.to(tl.uint64) + pub_slot.to(tl.uint64) * (SLOT_STRIDE * 4)
             ascendc_device.call("dtile_st_dev_u32", [pub_addr, expected_gen]){profile_exec_end}
 
@@ -879,6 +897,7 @@ class CompiledDecentralizedKernel:
     npubin_path: str | None
     mix_mode: str = "mix"
     enable_device_profile: bool = False
+    enable_task_preload: bool = True
 
     def launch(
         self,
@@ -898,6 +917,8 @@ class CompiledDecentralizedKernel:
         grid = (schedule.num_core_groups, 1, 1)
         completion_addr = int(schedule.completion_buf.data_ptr())
         extra_args: list[object] = []
+        if self.enable_task_preload:
+            extra_args.append(int(schedule.task_table.data_ptr()))
         if self.enable_instrumentation:
             if schedule.debug_table is None or schedule.trace_buf is None:
                 raise ValueError("instrumented kernel requires include_debug=True on StaticSchedule")
@@ -941,6 +962,7 @@ def compile_decentralized_kernel(
     emit_mix_sync: bool = True,
     enable_instrumentation: bool = False,
     enable_device_profile: bool = False,
+    enable_task_preload: bool = True,
     target=None,
     require_cached: bool = False,
 ) -> CompiledDecentralizedKernel:
@@ -954,6 +976,7 @@ def compile_decentralized_kernel(
         emit_mix_sync=emit_mix_sync,
         enable_instrumentation=enable_instrumentation,
         enable_device_profile=enable_device_profile,
+        enable_task_preload=enable_task_preload,
     )
     libraries = tuple(
         {op.device_fn.symbol: op.device_fn for op in ops if op.device_fn is not None}.values()
@@ -967,6 +990,8 @@ def compile_decentralized_kernel(
         "completion_ptr": "*i32",
         "completion_addr": "i64",
     }
+    if enable_task_preload:
+        signature["task_table_addr"] = "i64"
     if enable_instrumentation:
         signature["debug_table_ptr"] = "*i64"
         signature["trace_buf_ptr"] = "*i64"
@@ -978,6 +1003,7 @@ def compile_decentralized_kernel(
     constants = {
         "SLOT_STRIDE": int(slot_stride),
         "USE_DCCI": bool(use_dcci),
+        "ENABLE_TASK_PRELOAD": bool(enable_task_preload),
     }
 
     compile_target = target if target is not None else mega_target()
@@ -1026,4 +1052,5 @@ def compile_decentralized_kernel(
         npubin_path=npubin_path,
         mix_mode=compiled_mix_mode,
         enable_device_profile=enable_device_profile,
+        enable_task_preload=enable_task_preload,
     )
