@@ -1,6 +1,7 @@
 """GLM5.2 capture and replay using TD's native planned memory."""
 from collections import OrderedDict
 from contextlib import contextmanager
+import copy
 from dataclasses import asdict, dataclass, fields, replace
 import json
 import os
@@ -1375,7 +1376,7 @@ class Glm52Runtime:
             raise RuntimeError(
                 "MTP weights are already bound; call clear_graph_cache() and "
                 "recreate the runtime before loading a different MTP shard")
-        mtp_args = model_args or self.args
+        mtp_args = copy.deepcopy(self.args) if model_args is None else model_args
         mapped = prepare_mtp_weights(weight_dict, mtp_args)
         infer_mlp_quantization(
             mapped, mtp_args, rank_local=True,

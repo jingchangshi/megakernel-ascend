@@ -279,7 +279,8 @@ def normalize_projection_keys(weights, args, *, include_mtp=False):
 def infer_mlp_quantization(weights, args, *, rank_local=False, layer_ids=None):
     """Determine BF16/W8/W4 per module from data dtype and physical byte count."""
     import torch
-    plan = {}
+    existing = getattr(args, "mlp_quantization_plan", None)
+    plan = dict(existing) if (layer_ids is not None and isinstance(existing, dict)) else {}
     limit = args.num_hidden_layers + args.num_nextn_predict_layers
     selected_layers = range(limit) if layer_ids is None else layer_ids
     for layer in selected_layers:

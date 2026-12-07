@@ -53,8 +53,12 @@ class AscendCMoeGatingTopkRowsSpec(RowTilingSpec):
         del selection
         attrs = {}
         for key, default in _INT_ATTR_DEFAULTS.items():
-            if key in problem.semantic_attrs:
+            if problem.semantic_attrs and key in problem.semantic_attrs:
                 attrs[key] = int(problem.semantic_attrs[key])
+        if "coreNum" not in attrs and problem.hardware is not None:
+            aiv = getattr(problem.hardware, "aiv_count", None)
+            if aiv is not None and int(aiv) > 0:
+                attrs["coreNum"] = int(aiv)
         ctx = make_ctx("moe_gating_topk", list(problem.inputs), list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("moe_gating_topk")
         td, _ = ext.moe_gating_topk_tiling(ctx)
@@ -95,15 +99,18 @@ class AscendCMoeGatingTopkRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Per-core row window (perCoreRowCount rows per tile)."""
+        """Per-core row window (perCoreRowCount, lastCoreRowCount on final tile)."""
         del role, index
         args = resolved.runtime.args
         shape = tuple(int(x) for x in tensor.shape)
         if not shape or shape[0] != int(args["rowCount"]):
             return None
-        rows = int(args["TILE_ROWS"])
+        tid = int(tile_id)
+        per_core = int(args["TILE_ROWS"])
+        need_cores = int(args["needCoreNum"])
+        rows = int(args["lastCoreRowCount"]) if tid == need_cores - 1 else per_core
         return TileFootprint(
-            (int(tile_id) * rows,) + (0,) * (len(shape) - 1),
+            (tid * per_core,) + (0,) * (len(shape) - 1),
             (rows,) + shape[1:],
         )
 

@@ -78,13 +78,14 @@ def catlass_matmul_footprint(resolved, tile_id, tensor, *, role, index,
         # tiled_matmulA5_f32_bf16_impl uses RowMajorBlockScheduler.
         bm, bn = 16, int(a["TN"])
     elif variant == "columnmajor":
-        # tiled_matmul_columnmajorA5_impl dispatches by TN (<16 uses N128).
+        # tiled_matmul_columnmajorA5_impl dispatches by TN (<16 uses N128)
+        # using RowMajorBlockScheduler (not GemmIdentityBlockSwizzle).
         bm = 16
         tn = int(a["TN"])
         bn = 128 if tn < 16 else tn
     window = catlass_window(m, n, bm, bn, int(resolved.tilecnt),
                             int(tile_id), direction, batches,
-                            row_major=variant == "f32_bf16")
+                            row_major=variant in ("f32_bf16", "columnmajor", "rowmajor"))
     batch, row, col = window.start_indices
     nb, nr, nc = window.sizes
     shape = tuple(int(v) for v in tensor.shape)

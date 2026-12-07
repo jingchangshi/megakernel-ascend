@@ -3253,6 +3253,9 @@ class ModelBuilder:
         assert x.ndim == 2 and out.shape == x.shape
         assert y.shape == expert_idx.shape == (x.shape[0], k)
         extra = {"k": int(k)}
+        aiv_count = getattr(self._hardware, "aiv_count", None) if self._hardware is not None else None
+        if aiv_count is not None and int(aiv_count) > 0:
+            extra["coreNum"] = int(aiv_count)
         attrs = dict(extra)
         if renorm is not None:
             extra["renorm"] = attrs["renorm"] = int(renorm)

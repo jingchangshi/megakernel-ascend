@@ -88,6 +88,93 @@ class TileFootprintUnitTests(unittest.TestCase):
         w_fp = mm_spec.tile_footprint(resolved_mm, 1, torch.empty((4, 4, 16, 32)), role="input", index=1)
         self.assertEqual(w_fp, TileFootprint((2, 0, 0, 0), (2, 4, 16, 32)))
 
+    def test_columnmajor_m32_and_gating_topk_last_tile_footprints(self):
+        specs = tiling_specs()
+        # matmul_lmheadA5 (columnmajor) uses RowMajorBlockScheduler (no swizzle).
+        # For M=32, N=64, TN=16 -> 2x4 grid; tile 3 is row-major (m=0, n=3 -> col=48).
+        lm_spec = specs["ascendc_matmul_lmheadA5.rows"]
+        resolved_lm = SimpleNamespace(
+            runtime=SimpleNamespace(args={"M": 32, "N": 64, "K": 32, "TM": 16, "TN": 16}),
+            tilecnt=8,
+        )
+        out_fp_3 = lm_spec.tile_footprint(resolved_lm, 3, torch.empty((32, 64)), role="output", index=0)
+        self.assertEqual(out_fp_3, TileFootprint((0, 48), (16, 16)))
+        out_fp_4 = lm_spec.tile_footprint(resolved_lm, 4, torch.empty((32, 64)), role="output", index=0)
+        self.assertEqual(out_fp_4, TileFootprint((16, 0), (16, 16)))
+
+        # moe_gating_topk uses lastCoreRowCount on final tile.
+        topk_spec = specs["ascendc_moe_gating_topk.rows"]
+        resolved_topk = SimpleNamespace(
+            runtime=SimpleNamespace(
+                args={"needCoreNum": 4, "rowCount": 10, "TILE_ROWS": 3, "lastCoreRowCount": 1}
+            ),
+            tilecnt=4,
+        )
+        last_fp = topk_spec.tile_footprint(resolved_topk, 3, torch.empty((10, 8)), role="output", index=0)
+        self.assertEqual(last_fp, TileFootprint((9, 0), (1, 8)))
+
+    def test_router_f32_bf16_uses_28_core_budget_and_gating_uses_aiv_count(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingProblem, TilingSelection
+        hw950 = HardwareProfile.preset("950")
+        specs = tiling_specs()
+        router_spec = specs["ascendc_matmulA5_f32_bf16.rows"]
+        problem = TilingProblem(
+            op_type="ascendc_matmulA5_f32_bf16",
+            inputs=(torch.empty((32, 6144), dtype=torch.bfloat16), torch.empty((256, 6144), dtype=torch.bfloat16)),
+            outputs=(torch.empty((32, 256), dtype=torch.float32),),
+            semantic_attrs={},
+            hardware=hw950,
+            intended_block_dim=28,
+        )
+        resolved = router_spec.resolve(problem, TilingSelection())
+        self.assertEqual(int(resolved.args["TN"]), 32)
+        self.assertEqual(int(resolved.tilecnt), 16)
+
+        topk_spec = specs["ascendc_moe_gating_topk.rows"]
+        topk_prob = TilingProblem(
+            op_type="ascendc_moe_gating_topk",
+            inputs=(
+                torch.empty((32, 256), dtype=torch.float32),
+                torch.empty((256,), dtype=torch.float32),
+                torch.empty((32, 256), dtype=torch.float32),
+            ),
+            outputs=(
+                torch.empty((32, 8), dtype=torch.float32),
+                torch.empty((32, 8), dtype=torch.int32),
+                torch.empty((32, 256), dtype=torch.float32),
+            ),
+            semantic_attrs={"k": 8},
+            hardware=hw950,
+            intended_block_dim=56,
+        )
+        topk_resolved = topk_spec.resolve(topk_prob, TilingSelection())
+        self.assertEqual(int(topk_resolved.tilecnt), 32)
+        self.assertEqual(int(topk_resolved.args["TILE_ROWS"]), 1)
+
+    def test_infer_mlp_quantization_merges_partial_layer_ids(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.weight_loader import (
+            infer_mlp_quantization,
+        )
+        args = SimpleNamespace(
+            num_hidden_layers=2,
+            num_nextn_predict_layers=1,
+            first_k_dense_replace=1,
+            hidden_size=64,
+            intermediate_size=128,
+            n_shared_experts=1,
+            moe_intermediate_size=32,
+            tp_size=1,
+            mlp_quantization_plan={"model.layers.0.mlp": "w8a8_mxfp8", "model.layers.1.mlp.shared_experts": "w8a8_mxfp8"},
+        )
+        weights = {
+            "model.layers.2.mlp.shared_experts.gate_up_proj.weight": torch.zeros((64, 64), dtype=torch.float8_e4m3fn),
+            "model.layers.2.mlp.shared_experts.down_proj.weight": torch.zeros((64, 32), dtype=torch.float8_e4m3fn),
+        }
+        plan = infer_mlp_quantization(weights, args, rank_local=True, layer_ids=[2])
+        self.assertEqual(plan["model.layers.0.mlp"], "w8a8_mxfp8")
+        self.assertEqual(plan["model.layers.1.mlp.shared_experts"], "w8a8_mxfp8")
+        self.assertEqual(plan["model.layers.2.mlp.shared_experts"], "w8a8_mxfp8")
+
 
 class MtpCorrectnessAndReplayTests(unittest.TestCase):
     def test_step0_topk_uses_make_index_3d(self):

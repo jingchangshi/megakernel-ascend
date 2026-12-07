@@ -50,6 +50,11 @@ static bool aicore_profiling_enabled() {
     return enabled && (!strcasecmp(enabled, "on") || !strcasecmp(enabled, "true") || !strcmp(enabled, "1"));
 }
 
+static bool mk_driver_verbose() {
+    const char *enabled = std::getenv("MK_DRIVER_VERBOSE");
+    return enabled && (!strcasecmp(enabled, "on") || !strcasecmp(enabled, "true") || !strcmp(enabled, "1"));
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // GraphContext + globals
 // ════════════════════════════════════════════════════════════════════════════
@@ -355,7 +360,9 @@ static int mega_launch_aicore(const GraphContext &env, uint32_t blockDim) {
     void *syncBlockLock = env.device->syncBlockLock;
     MK_ASSERT(0 == aclrtMemsetAsync(syncBlockLock, sizeof(int64_t), 0,
         sizeof(int64_t), env.device->aicStream));
-    printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
+    if (mk_driver_verbose()) {
+        printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
+    }
     struct {
         void *syncBlockLock;
         void *workspace;
@@ -534,8 +541,10 @@ static int setup_cb_data(GraphContext &env, void *cbData, size_t cbDataSize) {
     if (cbData != nullptr && !env.cbDataCopied) {
         env.cbDependScoreBoardOffset = *((uint64_t*)cbData);
         env.cbDependScoreBoardSize = (*((uint64_t*)cbData + 1)) * 64;
-        printf("[setup_cb_data] scoreboard offset=%llu size=%llu\n",
-            env.cbDependScoreBoardOffset, env.cbDependScoreBoardSize);
+        if (mk_driver_verbose()) {
+            printf("[setup_cb_data] scoreboard offset=%llu size=%llu\n",
+                env.cbDependScoreBoardOffset, env.cbDependScoreBoardSize);
+        }
         if (cbDataSize > env.cbDataCapacity) {
             void *next = nullptr;
             MK_ASSERT(0 == aclrtMalloc(&next, cbDataSize, ACL_MEM_MALLOC_HUGE_FIRST));
@@ -545,7 +554,9 @@ static int setup_cb_data(GraphContext &env, void *cbData, size_t cbDataSize) {
                 return ret;
             }
             env.cbData = next;
-            printf("[setup_cb_data] Reallocated cbData to %zu bytes\n", cbDataSize);
+            if (mk_driver_verbose()) {
+                printf("[setup_cb_data] Reallocated cbData to %zu bytes\n", cbDataSize);
+            }
             env.cbDataCapacity = cbDataSize;
         }
         auto *host = static_cast<char *>(env.device->staging->data) + MEGA_MAX_AIC_CTX_SIZE;
@@ -696,13 +707,17 @@ static int mega_launch_aicpu(const GraphContext &env, uint32_t aicpuBlockDim, ac
 #endif
 
 #ifdef ENABLE_PLATFORM_A5
-    printf("ENABLE_PLATFORM_A5 \n");
+    if (mk_driver_verbose()) {
+        printf("ENABLE_PLATFORM_A5 \n");
+    }
     auto &regs = env.device->registers;
     if (!env.device->registersCached) {
         if (get_register_base_addr_dav3510(static_cast<int32_t>(env.device->devId), regs)) return -1;
         env.device->registersCached = true;
     }
-    printf("regs.size() = %d \n", (int)regs.size());
+    if (mk_driver_verbose()) {
+        printf("regs.size() = %d \n", (int)regs.size());
+    }
     if (0 < regs.size() && regs.size() <= DAV_3510::MAX_CORE * 3) {
         for (int i = 0; i < (int)regs.size(); ++i) {
             args.regsAddr[i] = regs[i];
@@ -852,8 +867,10 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
         handle.kernel_type = static_cast<MK_KernelType>(kt | TRITON_FLAG);
         // Filled from the source per-tile aggregation after building CbCtx.
         handle.unifiedSyncMeta = SYNC_META_SENTINEL;
-        printf("[bind] op%d %-16s kernel_type=0x%x\n",
-               op.id, op.type.c_str(), kt | TRITON_FLAG);
+        if (mk_driver_verbose()) {
+            printf("[bind] op%d %-16s kernel_type=0x%x\n",
+                   op.id, op.type.c_str(), kt | TRITON_FLAG);
+        }
         size_t ioIdx = 0;
         // Existing TD kernels keep their original slots when capture moves a
         // scratch input/output into the semantic workspace list.
