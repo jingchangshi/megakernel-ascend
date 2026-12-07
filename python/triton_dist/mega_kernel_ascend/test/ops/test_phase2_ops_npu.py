@@ -98,24 +98,22 @@ def test_op1_moe_n_tiles_replay(device_id: int) -> None:
                 msg=f"Down T={T} {label} mismatch vs whole_expert",
             )
             torch.testing.assert_close(
-                out_gn[label]["gu"], out_gw[label]["gu"], atol=0, rtol=0,
-                msg=f"GateUp gu T={T} {label} mismatch vs whole_expert",
+                out_gn[label]["gate_up"], out_gw[label]["gate_up"], atol=0, rtol=0,
+                msg=f"GateUp gate_up T={T} {label} mismatch vs whole_expert",
             )
             torch.testing.assert_close(
-                out_gn[label]["yo"], out_gw[label]["yo"], atol=0, rtol=0,
-                msg=f"GateUp yo T={T} {label} mismatch vs whole_expert",
+                out_gn[label]["y_origin"], out_gw[label]["y_origin"], atol=0, rtol=0,
+                msg=f"GateUp y_origin T={T} {label} mismatch vs whole_expert",
             )
             torch.testing.assert_close(
-                out_gn[label]["y"].view(torch.uint8),
-                out_gw[label]["y"].view(torch.uint8),
+                out_gn[label]["y"], out_gw[label]["y"],
                 atol=0, rtol=0,
                 msg=f"GateUp y T={T} {label} mismatch vs whole_expert",
             )
             torch.testing.assert_close(
-                out_gn[label]["ys"].view(torch.uint8),
-                out_gw[label]["ys"].view(torch.uint8),
+                out_gn[label]["y_scale"], out_gw[label]["y_scale"],
                 atol=0, rtol=0,
-                msg=f"GateUp ys T={T} {label} mismatch vs whole_expert",
+                msg=f"GateUp y_scale T={T} {label} mismatch vs whole_expert",
             )
         print(f"[PASS] Op-1 expert_n_tiles replay T={T} (M={M}, Down + GateUp+SwiGLU)")
 
