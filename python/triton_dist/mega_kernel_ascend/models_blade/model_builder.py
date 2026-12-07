@@ -3185,8 +3185,12 @@ class ModelBuilder:
         del layer_id
         assert x.ndim == 2 and y.shape == x.shape
         assert scale.ndim == 3 and scale.shape[0] == x.shape[0]
+        extra = {}
+        aiv_count = getattr(self._hardware, "aiv_count", None) if self._hardware is not None else None
+        if aiv_count is not None and int(aiv_count) > 0:
+            extra["lane_count"] = int(aiv_count)
         tiling_data = self._ascendc_tiling("dynamic_mx_quant", [x],
-                                           [y, scale])
+                                           [y, scale], attrs=extra)
         assert x.is_contiguous() and y.is_contiguous() and scale.is_contiguous()
         return self._register_op(
             "ascendc_dynamic_mx_quant", [[x], [y, scale]],

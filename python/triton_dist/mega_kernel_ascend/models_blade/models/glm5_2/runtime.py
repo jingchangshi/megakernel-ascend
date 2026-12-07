@@ -144,6 +144,8 @@ class RuntimePlan:
             self.moe_gateup_block_n,
             moe_n_tiles_max_m(),
             os.environ.get("MK_USE_MATMULA5_FP8", "0"),
+            os.environ.get("MK_SFA_HEADS_PER_TILE", ""),
+            os.environ.get("MK_DYNAMIC_MX_QUANT_2D_COL_SPLIT", "0"),
         )
 
     def for_graph(self, *, has_moe):

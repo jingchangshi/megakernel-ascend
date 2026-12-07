@@ -48,7 +48,14 @@ class AscendCDynamicMxQuantRowsSpec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
-        ctx = make_ctx("dynamic_mx_quant", list(problem.inputs), list(problem.outputs))
+        attrs = {}
+        if "lane_count" in problem.semantic_attrs:
+            attrs["lane_count"] = int(problem.semantic_attrs["lane_count"])
+        elif problem.hardware is not None:
+            aiv_count = getattr(problem.hardware, "aiv_count", None)
+            if aiv_count is not None and int(aiv_count) > 0:
+                attrs["lane_count"] = int(aiv_count)
+        ctx = make_ctx("dynamic_mx_quant", list(problem.inputs), list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("dynamic_mx_quant")
         td, _ = ext.dynamic_mx_quant_tiling(ctx)
         return RuntimeTiling(
