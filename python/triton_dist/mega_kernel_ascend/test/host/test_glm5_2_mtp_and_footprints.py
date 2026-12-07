@@ -126,7 +126,7 @@ class TileFootprintUnitTests(unittest.TestCase):
 
     def test_router_f32_bf16_uses_28_core_budget_and_gating_uses_aiv_count(self):
         from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingProblem, TilingSelection
-        hw950 = HardwareProfile.preset("950")
+        hw950 = HardwareProfile.pinned("950")
         specs = tiling_specs()
         router_spec = specs["ascendc_matmulA5_f32_bf16.rows"]
         problem = TilingProblem(
