@@ -246,7 +246,7 @@ def run_case(case, *, auto=False, device=0):
                 *inputs, gate_up, y, scale, y_origin, expert,
                 weight_layout="k64" if case.startswith("physical-k64") else "k32")
             resolved = builder.tiling_table()[op]
-            assert resolved.tilecnt == min(len(counts), 32)
+            assert resolved.tilecnt == min(rows, len(counts), 32)
             if auto:
                 report = builder.tiling_report()[op]
                 assert report.candidate_count == 1 and report.fallback_reason is None, report

@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_matmul_rope_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 V1 = ascendc_matmul_rope_contract()
 
@@ -30,7 +31,7 @@ class MatmulRopeSpec(RowTilingSpec):
     """Row/whole-tensor scheduling for matmul_rope."""
 
     key = "ascendc_matmul_rope.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = V1
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -74,9 +75,30 @@ class MatmulRopeSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Matmul tiles read whole operands (swizzled); conservative."""
-        del resolved, tile_id, role, index
-        return TileFootprint.whole(tensor)
+        """Token/head windows from matmul_rope_impl; workspace is packed."""
+        a = resolved.runtime.args
+        bs, heads, tb, th = (int(a[name]) for name in ("bs", "numHead", "tBs", "tNumHead"))
+        ti, hi = divmod(int(tile_id), cdiv(heads, th))
+        token, head = ti * tb, hi * th
+        nt, nh = min(tb, bs - token), min(th, heads - head)
+        shape = tuple(int(v) for v in tensor.shape)
+        if role == "output":
+            if index == 0 and len(shape) == 3:
+                return TileFootprint((token, head, 0), (nt, nh, shape[2]))
+            if index == 1:
+                # tileWorkSpace = ws + bs_in_tile * heads_in_tile * K * tId;
+                # this is tile-packed scratch, not [token, logical head*K].
+                size = nt * nh * int(a["matmulK"])
+                return flat_window(shape, size * int(tile_id), size * (int(tile_id) + 1))
+        if role == "input":
+            if index == 0 and shape == (bs, heads * (int(a["matmulK"]) + int(a["ropeK"]))):
+                width = int(a["matmulK"]) + int(a["ropeK"])
+                return TileFootprint((token, head * width), (nt, nh * width))
+            if index == 1 and len(shape) == 3 and shape[0] == heads:
+                return TileFootprint((head, 0, 0), (nh,) + shape[1:])
+            if index in (2, 3) and len(shape) == 2 and shape[0] == bs:
+                return TileFootprint((token, 0), (nt, shape[1]))
+        return None
 
 
 ROWS = MatmulRopeSpec()

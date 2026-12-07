@@ -275,7 +275,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
                 op_type="grouped_matmul_w4a8_swiglu_quant",
                 inputs=args[:7], outputs=args[7:], hardware=None, intended_block_dim=1)
             spec = get_tiling_spec("grouped_matmul_w4a8_swiglu_quant.workers")
-            self.assertEqual(spec.resolve(problem, None).tilecnt, min(groups, 32))
+            self.assertEqual(spec.resolve(problem, None).tilecnt, min(rows, groups, 32))
 
     def test_meta_tiling_does_not_compare_placeholder_addresses(self):
         args = tuple(t.to("meta") for t in tensors())

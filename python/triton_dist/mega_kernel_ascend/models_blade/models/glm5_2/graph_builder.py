@@ -884,25 +884,9 @@ class ReferenceModelBuilder(ModelBuilder):
             raise NotImplementedError("MTP equal requires INT32 positions; the native kernel cannot read INT64")
         super().make_ascendc_equal(x, scalar_value, output.view(torch.uint8))
 
-    @staticmethod
-    def _zero_word_views(x, output):
-        """Zero BF16 as raw INT32 words without a numerical dtype conversion."""
-        if x.shape != output.shape or x.dtype != output.dtype:
-            raise ValueError("zeros_like must preserve shape and dtype")
-        if x.dtype not in (torch.int32, torch.bfloat16) or x.nbytes % 4:
-            raise NotImplementedError("native zeros_like requires INT32 or an even number of BF16 elements")
-
-        def words(value):
-            raw = (value.reinterpret(torch.int32) if isinstance(value, ShapeTensor)
-                   else value.reshape(-1).view(torch.int32))
-            return raw.reshape(1, -1)
-
-        return words(x), words(output)
-
     def make_zeros_like(self, x, output=None):
         output = output if output is not None else tensor(x.shape, x.dtype)
-        source, target = self._zero_word_views(x, output)
-        super().make_ascendc_zeros_like(source, target)
+        super().make_ascendc_zeros_like(x, output)
         return output
 
     def make_select_v2(self, cond, first, second, output):

@@ -3135,9 +3135,7 @@ class ModelBuilder:
         return self._register_op(
             "ascendc_swiglu_forward_2d", [[x, group_list], [output]],
             wire_op_name=op_name, tiling=tiling,
-            # Single tile: the vendor leaves rowLenPerTile 0 (the row
-            # split lives in the kernel); the geometry pin is the row count.
-            tiling_fields={"TILE_ROWS": int(tiling_data.rowLen)},
+            tiling_fields={"TILE_ROWS": int(tiling_data.rowLenPerTile)},
             tiling_options=tiling_options, configs=configs)
 
     def make_ascendc_indexer_rope(
@@ -3509,15 +3507,14 @@ class ModelBuilder:
     ) -> int:
         """AscendC-route zeros_like (zeros_like_impl device entry).
 
-        INT32 only: the vendor kernel is compiled for int32 elements
-        (sizeof(int32_t) byte math, no dtype field in the tiling), so a
-        bf16 buffer would be written with 2x its element count and
-        overrun. The MTP reference feeds bf16 here -- until the vendor
-        kernel grows dtype support, route bf16 zero-fills elsewhere.
+        The vendor tiler counts INT32 words, including pairs of BF16 values,
+        while the graph keeps the logical row geometry.
         """
         del layer_id
         assert x.ndim == 2 and y.shape == x.shape
-        assert x.dtype == torch.int32 and y.dtype == torch.int32
+        assert x.dtype in (torch.int32, torch.bfloat16) and y.dtype == x.dtype
+        if x.dtype == torch.bfloat16 and x.shape[1] % 2:
+            raise ValueError("AscendC BF16 zeros_like requires even row width")
         tiling_data = self._ascendc_tiling("zeros_like", [x], [y])
         assert x.is_contiguous() and y.is_contiguous()
         return self._register_op(
@@ -4621,7 +4618,7 @@ class ModelBuilder:
         All tensors must be contiguous and on the same NPU; outputs must
         not overlap inputs or each other. Tiling validates metadata without
         reading device tensor values or synchronizing. Runtime arguments are
-        four uint64 values ``[M,N,K,numGroups]`` with min(G,32) expert lanes.
+        four uint64 values ``[M,N,K,numGroups]`` with min(M,G,32) expert lanes.
         Lane i owns active-expert ordinals i + k * tilecnt, matching the
         skip-inactive callback and native down matmul.
         """
@@ -6343,7 +6340,6 @@ class ModelBuilder:
         same_view = source_tensor is None or _same_tensor_view(source_tensor, tensor)
         planned = self._memory_policy == "planned"
         # Source compares reshaped RowMajor tensors in physical coordinates.
-        # Other storage/dtype/layout aliases retain the conservative fallback.
         logical_reshape = (isinstance(tensor, InputShapeView) and source_tensor is not None and
                            source_tensor.dtype == tensor.dtype and
                            storage_offset(source_tensor) == storage_offset(tensor) and
@@ -6352,9 +6348,20 @@ class ModelBuilder:
                    source_tensor.dtype == tensor.dtype and source_tensor.numel() == tensor.numel() and
                    storage_offset(source_tensor) == storage_offset(tensor) and
                    source_tensor.is_contiguous() and tensor.is_contiguous()))
-        source_view = source_tensor if reshape else tensor
-        writes = ([self._tile_footprint(src_op, t, source_view, role="output", index=out_idx)
-                   for t in range(src_tiles)] if same_view or reshape else [None] * src_tiles)
+        # External graph edges match views by data pointer and byte length.
+        # Keep each view for footprint calculation so the existing byte-range
+        # path can compare producer writes with consumer reads.
+        external_alias = (not planned and not same_view and
+                          source_tensor is not None and
+                          source_tensor.is_contiguous() and tensor.is_contiguous() and
+                          _tensor_key(source_tensor) == _tensor_key(tensor))
+        source_view = source_tensor if reshape or external_alias else tensor
+        if same_view or reshape or external_alias:
+            writes = [self._tile_footprint(src_op, t, source_view,
+                                           role="output", index=out_idx)
+                      for t in range(src_tiles)]
+        else:
+            writes = [None] * src_tiles
         reads = [self._tile_footprint(dst_op, t, tensor, role="input", index=in_idx)
                  for t in range(dst_tiles)]
 
@@ -6408,6 +6415,16 @@ class ModelBuilder:
 
         source_ranges = [interval(footprint) for footprint in writes]
         target_ranges = [interval(footprint) for footprint in reads]
+        if not same_view:
+            source_ranges = [None if w is None else
+                             w.contiguous_byte_interval(source_tensor)
+                             for w in writes]
+            target_ranges = [None if r is None else
+                             r.contiguous_byte_interval(tensor)
+                             for r in reads]
+            if not all(value is not None for value in source_ranges + target_ranges):
+                # Unknown or non-contiguous aliases still require all producers.
+                writes = [None] * src_tiles
         if all(value is not None for value in source_ranges + target_ranges):
             ordered_sources = sorted(enumerate(source_ranges), key=lambda item: item[1][0])
             ordered_targets = sorted(enumerate(target_ranges), key=lambda item: item[1][0])
@@ -6571,6 +6588,20 @@ class ModelBuilder:
                 raise RuntimeError("Graph operators changed; call compile_ops() again before compile()")
             exported_calls = self._compiled_ops
 
+        # Resolve the mode on the execution tasks used by codegen and launch.
+        op_kernel_types = []
+        for op_id, task in sorted(program._op_table.items()):
+            call = exported_calls.get(op_id)
+            if task.fusion is not None:
+                execution_mode = task.fusion.schedule.kernel_type
+            elif call is not None:
+                execution_mode = _BLADE_KERNEL_TYPE[call.function.mode]
+            else:
+                execution_mode = _op_kernel_type(task.op_type)
+            if execution_mode not in (0, 1, 2):
+                raise ValueError(f"op {op_id} ({task.op_type}) has invalid execution_mode={execution_mode!r}")
+            op_kernel_types.append(execution_mode)
+
         if self._execution_backend == "decentralized":
             from .decentralized_graph import collect_decentralized_ops
             from .decentralized_runner import compile_decentralized_kernel
@@ -6596,10 +6627,7 @@ class ModelBuilder:
                     "cores this kernel actually uses.",
                     self._mix_mode, self._compiled_mix_mode)
             self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(self._compiled_mix_mode, 1)
-            self._compiled_op_kernel_types = tuple(
-                _op_kernel_type(task.op_type)
-                for _, task in sorted(program._op_table.items())
-            )
+            self._compiled_op_kernel_types = tuple(op_kernel_types)
             self._compiled_tiling = program._tiling_signature()
             self._compiled_dispatch = program._dispatch_signature()
             self._compiled_intended_block_dim = self._intended_block_dim
@@ -6668,10 +6696,7 @@ class ModelBuilder:
                 self._mix_mode, self._compiled_mix_mode)
         self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(compiled.metadata.mix_mode, 1)
         # The scheduler indexes core types by execution op ID, including fused groups.
-        self._compiled_op_kernel_types = tuple(
-            task.fusion.schedule.kernel_type if task.fusion is not None else _op_kernel_type(task.op_type)
-            for _, task in sorted(program._op_table.items())
-        )
+        self._compiled_op_kernel_types = tuple(op_kernel_types)
         self._compiled_tiling = program._tiling_signature()
         self._compiled_dispatch = program._dispatch_signature()
         self._compiled_intended_block_dim = self._intended_block_dim

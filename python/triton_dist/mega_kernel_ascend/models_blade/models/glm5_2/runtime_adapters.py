@@ -260,8 +260,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         y = tensor(source.shape, torch.float8_e4m3fn)
         scale = tensor((source.shape[0],), torch.float32)
         offset = tensor(scale.shape, torch.float32)
-        # The model always uses the symmetric Golden contract. PR373 keeps
-        # scale=0 for all-zero rows while using an internal divisor of 1.
+        # Match BlockRT's default asymmetric dynamic_quant_v2 contract (isSym=0).
         kwargs.pop("is_symmetrical", None)
         ModelBuilder.make_dynamic_quant_v2(
             self,
@@ -269,7 +268,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             y,
             scale,
             offset,
-            is_symmetrical=True,
+            is_symmetrical=False,
             **kwargs,
         )
         return y.reshape(shape), scale.reshape(shape[:-1])

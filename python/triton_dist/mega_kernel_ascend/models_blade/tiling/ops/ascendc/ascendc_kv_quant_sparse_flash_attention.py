@@ -30,7 +30,7 @@ class KvQuantSparseFlashAttentionSpec(RowTilingSpec):
     """Row/whole-tensor scheduling for kv_quant_sparse_flash_attention."""
 
     key = "ascendc_kv_quant_sparse_flash_attention.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = V1
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -108,8 +108,35 @@ class KvQuantSparseFlashAttentionSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Matmul tiles read whole operands (swizzled); conservative."""
-        del resolved, tile_id, role, index
+        """BuildDecodeTileParams fixes query/token/head and batch metadata.
+
+        Paged KV addresses depend on runtime block tables, so the KV pool
+        stays whole. Worker-owned scratch and the reserved value input
+        retain conservative dependencies as in the Golden ABI.
+        """
+        a = resolved.runtime.args
+        if not int(a["mkDecodeOnly"]) or int(a["qSeqSize"]) != 1:
+            return None
+        query, head_tile = divmod(int(tile_id), int(a["headTilesPerBatch"]))
+        batch, token = divmod(query, int(a["originalQSeqSize"]))
+        head, nh = head_tile * int(a["headsPerTile"]), int(a["headsPerTile"])
+        shape = tuple(int(v) for v in tensor.shape)
+        if role == "output":
+            if index == 0 and len(shape) == 4:
+                return TileFootprint((batch, token, head, 0), (1, 1, nh, shape[3]))
+            # Workspace follows the physical AIC, not logical tile_id.
+            return TileFootprint.whole(tensor)
+        if role == "input":
+            if index == 0 and len(shape) == 4:
+                return TileFootprint((batch, token, head, 0), (1, 1, nh, shape[3]))
+            if index == 3 and len(shape) == 4:
+                return TileFootprint((batch, token, 0, 0), (1, 1) + shape[2:])
+            if index == 1 and int(a["keyLayout"]) == 0 and len(shape) == 4:
+                return TileFootprint((batch, 0, 0, 0), (1,) + shape[1:])
+            if index == 4 and len(shape) == 2 and int(a["keyLayout"]) == 2:
+                return TileFootprint((batch, 0), (1, shape[1]))
+            if index in (5, 6) and shape == (int(a["mkBatchSize"]),):
+                return TileFootprint((batch,), (1,))
         return TileFootprint.whole(tensor)
 
 

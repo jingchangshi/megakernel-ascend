@@ -394,6 +394,71 @@ def test_graph_compilation_binds_custom_calls():
         mega_compiler.clear_dispatch_artifact_cache()
 
 
+def test_inline_aliases_compile_with_their_compute_execution_types():
+    from triton.backends.compiler import GPUTarget
+    from triton_dist.mega_kernel_ascend.core.registry import registry
+    from triton_dist.mega_kernel_ascend.models_blade import model_builder
+
+    aliases = {
+        "qkv_proj": "matmul_colmajor", "o_proj": "matmul_colmajor",
+        "mlp_fc1": "matmul_colmajor", "mlp_fc2": "matmul_colmajor",
+        "Matmul": "Matmul", "matmulA5": "Matmul",
+        "swiglu_group_quant_grouped": "swiglu_group_quant",
+    }
+    builder = ModelBuilder()
+    mega_compiler.clear_dispatch_artifact_cache()
+    try:
+        for entry in (builder.make_qkv_proj, builder.make_o_proj,
+                      builder.make_fc1, builder.make_fc2):
+            entry(torch.empty((8, 64)), torch.empty((64, 64)), torch.empty((8, 64)))
+        for name in ("Matmul", "matmulA5"):
+            builder.make_op(name, [torch.empty((8, 64)), torch.empty((64, 64))],
+                            [torch.empty((8, 64))])
+        builder.make_swiglu_group_quant(
+            torch.empty((8, 128), dtype=torch.bfloat16),
+            torch.empty((8, 64), dtype=torch.uint8),
+            torch.empty((8, 2), dtype=torch.uint8),
+            torch.empty((8, 64), dtype=torch.bfloat16),
+            group_list=torch.empty((2,), dtype=torch.int64),
+            expert_depend=torch.empty((2,), dtype=torch.int64),
+            expert=torch.empty((2,), dtype=torch.int64))
+        expected = []
+        for _, task in sorted(builder._op_table.items()):
+            canonical = aliases[task.op_type]
+            assert registry.get_compute(task.op_type) is registry.get_compute(canonical)
+            expected.append(model_builder._op_kernel_type(canonical))
+        compiled = SimpleNamespace(metadata_group={"kernel.npubin": "kernel.npubin"},
+                                   metadata=SimpleNamespace(mix_mode="mix"))
+        with patch.dict("os.environ", {"TRITON_ASCEND_EXPORT_DIR": ""}), \
+             patch.object(model_builder, "mega_target", return_value=GPUTarget("npu-mega", "Ascend950", 0)), \
+             patch.object(mega_compiler, "device_bitcode_identity", return_value="device-bc"), \
+             patch("triton.compile", return_value=compiled) as compile_fn:
+            builder.compile()
+        compile_fn.assert_called_once()
+        assert builder._compiled_op_kernel_types == tuple(expected)
+        assert set(expected) == {0, 1}  # No fallback to the whole kernel's MIX type.
+    finally:
+        builder.finalize()
+        mega_compiler.clear_dispatch_artifact_cache()
+
+
+def test_missing_inline_execution_type_fails_before_compilation():
+    from triton.backends.compiler import GPUTarget
+    from triton_dist.mega_kernel_ascend.models_blade import model_builder
+
+    builder = ModelBuilder()
+    try:
+        with patch.object(model_builder, "_op_kernel_type", return_value=None), \
+             patch.object(model_builder, "mega_target", return_value=GPUTarget("npu-mega", "Ascend950", 0)), \
+             patch.dict("os.environ", {"TRITON_ASCEND_EXPORT_DIR": ""}), \
+             patch("triton.compile") as compile_fn:
+            builder.make_qkv_proj(torch.empty((8, 64)), torch.empty((64, 64)), torch.empty((8, 64)))
+            _assert_raises(ValueError, "execution_mode=None", builder.compile)
+        compile_fn.assert_not_called()
+    finally:
+        builder.finalize()
+
+
 def test_runtime_preparation_and_materialization_use_same_export_compiler():
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import RuntimeModelBuilder
@@ -468,6 +533,8 @@ def test_automatic_inline_fusion_preserves_compile_options():
              patch.object(mega_compiler, "device_bitcode_identity", return_value="device-bc"), \
              patch("triton.compile", return_value=compiled) as compile_fn:
             builder.compile()
+        assert program._op_table[0].is_mix is False
+        assert builder._compiled_op_kernel_types == (1,)
         assert compile_fn.call_args.kwargs["options"]["num_stages"] == 1
         assert compile_fn.call_args.kwargs["options"]["enable_fp_fusion"] is False
         assert builder._pack_tiling_data() == [program._op_table[0].fusion.payload]
@@ -806,6 +873,8 @@ def main():
         test_dispatch_key_tracks_linked_content_instead_of_build_directory,
         test_runtime_uses_shared_operator_directory,
         test_graph_compilation_binds_custom_calls,
+        test_inline_aliases_compile_with_their_compute_execution_types,
+        test_missing_inline_execution_type_fails_before_compilation,
         test_runtime_preparation_and_materialization_use_same_export_compiler,
         test_glm_skip_callback_with_planned_capture,
         test_tile_optimization_supports_external_and_planned,

@@ -219,7 +219,7 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
         del selection
         m, n, k, groups = self._shape(problem)
         explicit = problem.semantic_attrs.get("expert_tile_count")
-        tilecnt = min(groups, 32) if explicit is None else int(explicit)
+        tilecnt = min(m, groups, 32) if explicit is None else int(explicit)
         return RuntimeTiling(
             args={"M": m, "N": n, "K": k, "numGroups": groups},
             tilecnt=tilecnt,

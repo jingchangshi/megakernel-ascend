@@ -76,9 +76,9 @@ class Glm52MTPGraphRunner:
                 draft = context.tensor((num_spec_steps, token_indices_to_sample.numel()), torch.int32)
                 later = context.tensor((token_indices_to_sample.numel(),), torch.int64)
             else:
-                # Preserve the execution path's caller-visible draft buffer,
-                # including its unwritten placeholder in hidden-only mode.
-                draft = torch.empty((num_spec_steps, token_indices_to_sample.numel()),
+                # Zero-initialize the draft buffer so stale allocator content
+                # cannot become an out-of-range embedding-gather index at capture/replay.
+                draft = torch.zeros((num_spec_steps, token_indices_to_sample.numel()),
                                     dtype=torch.int32, device=input_ids.device)
                 later = torch.arange(token_indices_to_sample.numel(), dtype=torch.int64,
                                      device=input_ids.device)
@@ -92,6 +92,59 @@ class Glm52MTPGraphRunner:
                 later_sample_indices=later, return_step_logits=return_step_logits,
                 position_zero=position_zero)
         return mtp_model, proposer, result, draft, later
+
+    def _validate_launch_inputs(self, infos, input_ids, positions):
+        """Reject out-of-range token ids, block tables, or KV lengths before capture/replay."""
+        vocab = int(getattr(self.runtime.mtp_args, "vocab_size", 0) or 0)
+        if vocab > 0 and input_ids.numel() > 0:
+            ids_cpu = input_ids.detach().to("cpu", dtype=torch.int64)
+            lo, hi = int(ids_cpu.min().item()), int(ids_cpu.max().item())
+            if lo < 0 or hi >= vocab:
+                raise ValueError(
+                    f"MTP input_ids range [{lo}, {hi}] is outside [0, {vocab})"
+                )
+        validate_kv = getattr(self.runtime, "_validate_kv_batch_bounds", None)
+        for step, info in enumerate(infos):
+            step_pos = (positions if step == 0
+                        else (info.index_rope_positions
+                              if info.index_rope_positions is not None else positions))
+            k_cache = getattr(info, "k_cache", None)
+            if k_cache is not None:
+                k_caches = (k_cache,) if isinstance(k_cache, torch.Tensor) else k_cache
+                ref_kv = next((t for t in k_caches if t is not None), None)
+                if ref_kv is not None and ref_kv.ndim >= 2 and callable(validate_kv):
+                    validate_kv(step_pos, info)
+                    continue
+            num_blocks = int(getattr(info, "num_blocks", 0) or 0)
+            if num_blocks <= 0:
+                continue
+            max_slots = num_blocks * 128
+            bt = getattr(info, "block_tables", None)
+            if bt is not None and bt.numel() > 0:
+                bt_cpu = bt.detach().to("cpu", dtype=torch.int64).reshape(-1)
+                lo_b, hi_b = int(bt_cpu.min().item()), int(bt_cpu.max().item())
+                if lo_b < 0 or hi_b >= num_blocks:
+                    raise ValueError(
+                        f"block_tables index out of range [0, {num_blocks}): [{lo_b}, {hi_b}]"
+                    )
+                bt_blocks = int(bt.shape[1]) if bt.ndim >= 2 else int(bt.numel())
+                max_slots = min(max_slots, bt_blocks * 128)
+            kv = getattr(info, "kv_seq_len", None)
+            if kv is not None and kv.numel() > 0:
+                kv_cpu = kv.detach().to("cpu", dtype=torch.int64).reshape(-1)
+                lo_kv, hi_kv = int(kv_cpu.min().item()), int(kv_cpu.max().item())
+                if lo_kv <= 0 or hi_kv > max_slots:
+                    raise ValueError(
+                        f"kv_seq_len out of valid range (1..{max_slots}): [{lo_kv}, {hi_kv}]"
+                    )
+            sm = getattr(info, "slot_mapping", None)
+            if sm is not None and sm.numel() > 0:
+                sm_cpu = sm.detach().to("cpu", dtype=torch.int64).reshape(-1)
+                lo_s, hi_s = int(sm_cpu.min().item()), int(sm_cpu.max().item())
+                if lo_s < 0 or hi_s >= num_blocks * 128:
+                    raise ValueError(
+                        f"slot_mapping out of range [0, {num_blocks * 128}): [{lo_s}, {hi_s}]"
+                    )
 
     def prepare(self, first_batch_info, input_ids, positions,
                 target_hidden_states, token_indices_to_sample, num_spec_steps,
@@ -117,6 +170,8 @@ class Glm52MTPGraphRunner:
         from ..runtime import (GraphEntry, external_signature, graph_cache_key,
                                _cache_binding_pairs, _tensor_signature, _ReplayPlan)
         infos = self._step_infos(first_batch_info, next_batch_infos, num_spec_steps)
+        if not _prepare_only and not getattr(input_ids, "is_meta", False):
+            self._validate_launch_inputs(infos, input_ids, positions)
         key_builder = getattr(self.runtime, "_graph_cache_key", graph_cache_key)
         dump_enabled = bool(dump or dump_dir)
         local_key = Glm52MTPGraphCacheKey(
@@ -144,11 +199,31 @@ class Glm52MTPGraphRunner:
                   token_indices_to_sample, position_zero, infos)
         # Sessions bind device addresses at capture time. As in target decode,
         # copy new requests into those buffers before replaying the same graph.
-        replay = self._replay_inputs.get(key)
+        entry = self.graph_cache.entries.get(key)
+        if entry is None:
+            self._replay_inputs.pop(key, None)
+            self._replay_binding_signatures.pop(key, None)
+            replay = None
+        else:
+            replay = self._replay_inputs.get(key)
         if replay is not None:
-            fixed_inputs = replay.apply(inputs)
-            entry = self.graph_cache.entries.get(key)
-            if entry is not None:
+            try:
+                fixed_inputs = replay.apply(inputs)
+            except ValueError as err:
+                if ("captured replay input storage or layout changed" in str(err) or
+                        "captured persistent cache storage or layout changed" in str(err)):
+                    self.graph_cache.discard(key)
+                    self._replay_inputs.pop(key, None)
+                    self._replay_binding_signatures.pop(key, None)
+                    self._collective_keys = {
+                        local: collective for local, collective in self._collective_keys.items()
+                        if collective != key
+                    }
+                    entry = None
+                    replay = None
+                else:
+                    raise
+            else:
                 old_infos = fixed_inputs[-1]
                 binding = tuple(step[-1] for step in (local_key.first_batch_info_hash,
                                                       *local_key.next_batch_infos_hash))
@@ -160,7 +235,7 @@ class Glm52MTPGraphRunner:
                              for pair in _cache_binding_pairs(old_info, new_info)]
                     entry.builder.update_external_addrs(pairs, allow_unused=True)
                     self._replay_binding_signatures[key] = binding
-            inputs = fixed_inputs
+                inputs = fixed_inputs
         (input_ids, positions, target_hidden_states,
          token_indices_to_sample, position_zero, infos) = inputs
         first_batch_info = infos[0]

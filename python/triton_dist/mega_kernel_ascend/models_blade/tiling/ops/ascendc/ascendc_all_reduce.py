@@ -19,6 +19,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_all_reduce_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 ASCENDC_ALL_REDUCE_V1 = ascendc_all_reduce_contract()
 
@@ -31,7 +32,7 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     """
 
     key = "ascendc_all_reduce.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_ALL_REDUCE_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -88,12 +89,26 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Conservative whole-tensor footprints for both routes.
+        """Describe TD planned tiling and its dependency footprint.
 
-        Tile 0 stages the full input before publishing ready. Declaring only
-        its output chunk as input would let it publish incomplete input.
+        For the output, mirror ``GetOneShotChunkInfo``: when there are at
+        least as many rows as ranks, tile ranges are contiguous row windows;
+        when rows are fewer than ranks, the native fallback partitions the
+        flattened element range. The staging input and synchronization buffers
+        remain whole because their ready/read-done protocol is collective.
         """
-        del role, index, resolved, tile_id
+        if role == "output" and index == 0:
+            a = resolved.runtime.args
+            total, width, ranks = (int(a[name]) for name in ("len", "rowSize", "rankSize"))
+            rows = total // width
+            if rows >= ranks:
+                base, extra = divmod(rows, ranks)
+                start = (int(tile_id) * base + min(int(tile_id), extra)) * width
+                count = (base + (int(tile_id) < extra)) * width
+            else:
+                count = total // ranks
+                start = int(tile_id) * count
+            return flat_window(tensor.shape, start, start + count)
         return TileFootprint.whole(tensor)
 
 

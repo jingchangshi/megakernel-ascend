@@ -30,7 +30,7 @@ class AscendCSwigluForward2dRowsSpec(RowTilingSpec):
     SwiGluForwardTilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_swiglu_forward_2d.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_SWIGLU_FORWARD_2D_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -40,32 +40,41 @@ class AscendCSwigluForward2dRowsSpec(RowTilingSpec):
     fixed_inner_block = MappingProxyType({})
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)
 
-    def resolve(
-        self, problem: TilingProblem, selection: TilingSelection
-    ) -> RuntimeTiling:
-        """Forward the ext's tiling fields verbatim; geometry is
-        vendor-owned (see the add_rms_norm spec for the pattern).
-
-        Single tile: the vendor leaves rowLenPerTile = 0 (the row split
-        lives in the kernel) and returns one TileSize, so tile 0's
-        "last core" branch processes every row.
-        """
-        del selection
+    def _vendor_tiling(self, problem):
         ctx = make_ctx("swiglu_forward_2d", list(problem.inputs), list(problem.outputs))
         ext = load_op_tiling_ext("swiglu_forward_2d")
         td, _ = ext.swiglu_forward_2d_tiling(ctx)
+        if int(td.rowLenPerTile) <= 0:
+            raise ValueError("swiglu_forward_2d requires positive vendor rowLenPerTile")
+        return td
+
+    def _default_geometry(self, problem):
+        return {"TILE_ROWS": int(self._vendor_tiling(problem).rowLenPerTile)}
+
+    def _geometry_candidates(self, problem, inner_block):
+        del inner_block
+        return (self._default_geometry(problem),)
+
+    def resolve(
+        self, problem: TilingProblem, selection: TilingSelection
+    ) -> RuntimeTiling:
+        """Use the vendor's row split for both dispatch and packed args."""
+        td = self._vendor_tiling(problem)
+        tile_rows = int(td.rowLenPerTile)
+        if int(selection.tile_geometry["TILE_ROWS"]) != tile_rows:
+            raise ValueError("swiglu_forward_2d TILE_ROWS must match the vendor tiling")
         return RuntimeTiling(
             args={
                 "rowLen": int(td.rowLen),
                 "colLen": int(td.colLen),
-                "TILE_ROWS": int(td.rowLenPerTile),
+                "TILE_ROWS": tile_rows,
                 "colLenPerTile": int(td.colLenPerTile),
                 "tileNumPerLine": int(td.tileNumPerLine),
                 "basicRowLen": int(td.basicRowLen),
                 "basicColLen": int(td.basicColLen),
                 "dataType": int(td.dataType),
             },
-            tilecnt=1,
+            tilecnt=cdiv(int(td.rowLen), tile_rows),
         )
 
     def estimate_resources(self, problem, inner_block):
@@ -80,9 +89,16 @@ class AscendCSwigluForward2dRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Single tile covers the whole tensor (kernel loops internally)."""
-        del resolved, tile_id, role, index
-        return TileFootprint.whole(tensor)
+        """One row window covers both gate/up halves and the output."""
+        if role == "input" and index != 0:
+            return None  # The 2D kernel does not read group_list.
+        args = resolved.runtime.args
+        rows = int(args["TILE_ROWS"])
+        start = int(tile_id) * rows
+        return TileFootprint(
+            (start, 0),
+            (min(rows, int(args["rowLen"]) - start), int(tensor.shape[1])),
+        )
 
 
 ASCENDC_SWIGLU_FORWARD_2D_ROWS = AscendCSwigluForward2dRowsSpec()

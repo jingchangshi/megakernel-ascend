@@ -588,7 +588,8 @@ class _ReplayPlan:
                 if field.name in _CACHE_BINDING_FIELDS:
                     pool = getattr(value, field.name)
                     self._pools.append((path + (("field", field.name),),
-                                        _tensor_signature(pool)))
+                                        _tensor_signature(pool),
+                                        _tensor_layout_signature(pool)))
                     continue
                 self._compile(getattr(value, field.name),
                               path + (("field", field.name),))
@@ -613,9 +614,11 @@ class _ReplayPlan:
             value = _path_value(source, path)
             if type(value) is not expected_type or value != expected:
                 raise ValueError("replay input constant or optional input changed; recapture the graph")
-        for path, signature in self._pools:
+        for path, signature, layout in self._pools:
             if _tensor_signature(_path_value(self.template, path)) != signature:
                 raise ValueError("captured persistent cache storage or layout changed; recapture the graph")
+            if _tensor_layout_signature(_path_value(source, path)) != layout:
+                raise ValueError("persistent cache layout changed for the same graph cache key")
         copies = []
         for path, target, shape, dtype, device, stride, address in self._tensors:
             source_tensor = _path_value(source, path)
@@ -1172,20 +1175,41 @@ class Glm52Runtime:
         elif key is None:
             key = layout_key
         entry = self.cache.entries.get(key)
-        replay = self._replay_inputs.get(key)
+        if entry is None:
+            self._replay_inputs.pop(key, None)
+            self._replay_binding_signatures.pop(key, None)
+            replay = None
+        else:
+            replay = self._replay_inputs.get(key)
         if replay is None:
             replay_inputs = (input_ids, positions, info, intermediate_tensors, inputs_embeds)
         else:
             current_inputs = (input_ids, positions, info, intermediate_tensors, inputs_embeds)
-            fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds = replay.apply(current_inputs)
-            if entry is not None:
+            try:
+                fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds = replay.apply(current_inputs)
+            except ValueError as err:
+                if ("captured replay input storage or layout changed" in str(err) or
+                        "captured persistent cache storage or layout changed" in str(err)):
+                    self.cache.discard(key)
+                    self._replay_inputs.pop(key, None)
+                    self._replay_binding_signatures.pop(key, None)
+                    self._collective_keys = {
+                        local: collective for local, collective in self._collective_keys.items()
+                        if collective != key
+                    }
+                    entry = None
+                    replay = None
+                    replay_inputs = current_inputs
+                else:
+                    raise
+            else:
                 binding = local_key[-1]
                 if self._replay_binding_signatures.get(key) != binding:
                     entry.builder.update_external_addrs(
                         _cache_binding_pairs(fixed_info, info), allow_unused=True)
                     self._replay_binding_signatures[key] = binding
-            replay_inputs = current_inputs
-            input_ids, positions, info, intermediate_tensors, inputs_embeds = fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds
+                replay_inputs = current_inputs
+                input_ids, positions, info, intermediate_tensors, inputs_embeds = fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds
         # Full binding signatures are needed only for a new capture.  A stable
         # replay already passed its input contracts and current pool layout
         # and address checks above.
