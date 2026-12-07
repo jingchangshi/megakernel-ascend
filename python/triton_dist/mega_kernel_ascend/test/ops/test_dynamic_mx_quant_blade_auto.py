@@ -12,6 +12,7 @@
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_dynamic_mx_quant_blade_auto
 
+import argparse
 import os
 import struct
 
@@ -132,6 +133,19 @@ def check_spec_analytical(spec_key, x_shape):
         for name in spec.contract.packed_layout.fields
     )
 
+    expected_width = 8192 if spec_key == "dynamic_mx_quant.rows" else 32768
+    assert dict(baseline.inner_block) == {"BLOCK_M": 8, "BLOCK_N": expected_width // 8}
+    pinned = resolve_request(
+        spec, problem, TilingRequest(inner_block={"BLOCK_M": 8, "BLOCK_N": 256}))
+    assert dict(pinned.inner_block) == {"BLOCK_M": 8, "BLOCK_N": 256}
+    assert pinned.packed_args == baseline.packed_args
+    try:
+        resolve_request(spec, problem, TilingRequest(inner_block={"BLOCK_M": 4}))
+    except ValueError as exc:
+        assert "BLOCK_M" in str(exc), exc
+    else:
+        raise AssertionError(f"{spec_key} accepted BLOCK_M=4")
+
     # Unpinned candidate space: nonempty, >1 distinct geometry, deduplicated.
     candidates = tuple(generate_candidates(spec, TilingRequest(), 32, problem))
     assert candidates, f"{spec_key}: no candidates"
@@ -152,8 +166,8 @@ def check_spec_analytical(spec_key, x_shape):
             rejected.append((selection, str(exc)))
             continue
 
-        # InnerBlock is the fixed compiled block; geometry decides coverage.
-        assert dict(resolved.inner_block) == dict(spec.fixed_inner_block)
+        # Geometry can vary within an unpinned search with one compiled width.
+        assert dict(resolved.inner_block) == dict(baseline.inner_block)
         tile_key = next(iter(spec.contract.tile_geometry_fields))
         tile_val = int(resolved.tile_geometry[tile_key])
         assert tile_val > 0
@@ -223,7 +237,7 @@ def check_spec_analytical(spec_key, x_shape):
     assert any(tile == base_tile for tile, _ in valid)
 
 
-def check_device_auto(case):
+def check_device_auto(case, device_id=0):
     """Builder with prune=True, unpinned tiling, auto decision asserted."""
     from triton_dist.mega_kernel_ascend.test.ops.test_dynamic_mx_quant_blade import (
         CASES,
@@ -238,7 +252,6 @@ def check_device_auto(case):
     s_dim = (k + 63) // 64
 
     os.environ["TRITON_MEGAKERNEL"] = "1"
-    device_id = 0
     torch.npu.set_device(device_id)
     torch.manual_seed(0)
     device = f"npu:{device_id}"
@@ -310,11 +323,36 @@ def check_device_auto(case):
         builder.finalize()
 
 
+def check_chunk_boundaries():
+    spec = tiling_specs()["dynamic_mx_quant.rows"]
+    for cols, expected_width, expected_processed in (
+        (2048, 2048, 2048),
+        (2050, 4096, 2560),
+        (31488, 32768, 31744),
+        (31489, 32768, 31744),
+        (32769, 32768, 33280),
+    ):
+        problem = _problem(spec.key, (1, cols))
+        resolved = resolve_request(spec, problem, TilingRequest())
+        block = resolved.inner_block
+        assert block["BLOCK_M"] * block["BLOCK_N"] == expected_width
+        work = spec.estimate_work(problem, resolved.selection, resolved.runtime)
+        assert work.executed_work == 2 * expected_processed, (cols, work)
+    print("[HOST] dynamic_mx_quant.rows: compiled width and UB chunk boundaries")
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Check Dynamic MX Quant auto tiling.")
+    parser.add_argument("--host-only", action="store_true")
+    parser.add_argument("--device", type=int, default=0)
+    options = parser.parse_args()
+
     check_spec_analytical("dynamic_mx_quant.rows", HOST_2D)
     check_spec_analytical("dynamic_mx_quant_3d.experts", HOST_3D)
-    for case in DEVICE_CASES:
-        check_device_auto(case)
+    check_chunk_boundaries()
+    if not options.host_only:
+        for case in DEVICE_CASES:
+            check_device_auto(case, options.device)
 
 
 if __name__ == "__main__":
