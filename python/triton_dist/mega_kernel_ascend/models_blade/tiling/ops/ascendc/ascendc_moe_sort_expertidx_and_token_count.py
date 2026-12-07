@@ -114,6 +114,8 @@ class AscendCMoeSortRowsSpec(RowTilingSpec):
                 "etc_lastCorePerLoopElements": int(td.etc_lastCorePerLoopElements),
                 "etc_lastCoreLastLoopElements": int(td.etc_lastCoreLastLoopElements),
                 "tilingkey": int(td.tilingkey),
+                "enableMoeSortHistogram": int(td.enableMoeSortHistogram),
+                "enableMoeSortVecCumsum": int(td.enableMoeSortVecCumsum),
             },
             tilecnt=int(td.coreNum),
         )

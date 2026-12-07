@@ -226,7 +226,7 @@ def ascendc_moe_gating_topk_contract() -> TilingContract:
 def ascendc_moe_sort_expertidx_and_token_count_contract() -> TilingContract:
     """moe_sort_expertidx_and_token_count_impl ABI.
 
-    MoeSortExpertIdxAndTokenCountTilingData: 49 x int64, pack(1), 392 B.
+    MoeSortExpertIdxAndTokenCountTilingData: 51 x int64, pack(1), 408 B.
     The nine leading pointer placeholders are never set (the kernel reads
     GM addresses from ios) and pack as zeros.
     """
@@ -256,7 +256,8 @@ def ascendc_moe_sort_expertidx_and_token_count_contract() -> TilingContract:
                     "etc_perCorePerLoopElements:i64",
                     "etc_perCoreLastLoopElements:i64",
                     "etc_lastCoreLoops:i64", "etc_lastCorePerLoopElements:i64",
-                    "etc_lastCoreLastLoopElements:i64", "tilingkey:i64"),
+                    "etc_lastCoreLastLoopElements:i64", "tilingkey:i64",
+                    "enableMoeSortHistogram:i64", "enableMoeSortVecCumsum:i64"),
         ),
         tile_geometry_fields=frozenset({"TILE_ROWS"}),
     )

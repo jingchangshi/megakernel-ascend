@@ -20,8 +20,8 @@ def check_tiling_unit():
     )
     spec = tiling_specs()["ascendc_moe_sort_expertidx_and_token_count.rows"]
     fields = spec.contract.packed_layout.fields
-    assert fields == (("x:i64", "rowIdx:i64", "expertIdx:i64", "expandedX:i64", "expandedRowIdx:i64", "expandedExpertIdx:i64", "workspace:i64", "assist:i64", "expertTokensCount:i64", "coreNum:i64", "n:i64", "cols:i64", "k:i64", "expertEnd:i64", "expertStart:i64", "actualExpertNum:i64", "expertNum:i64", "expertTokensNumType:i64", "expertTokensNumFlag:i64", "dropPadMode:i64", "rowIdxType:i64", "quantMode:i64", "isInputScale:i64", "isInputOffset:i64", "gatherFirstFullload:i64", "TILE_ROWS:i64", "expertCapacity:i64", "vbs_needCoreNum:i64", "vbs_perCoreElements:i64", "vbs_perCoreLoops:i64", "vbs_perCorePerLoopElements:i64", "vbs_perCoreLastLoopElements:i64", "vbs_lastCoreElements:i64", "vbs_lastCoreLoops:i64", "vbs_lastCorePerLoopElements:i64", "vbs_lastCoreLastLoopElements:i64", "vbs_oneLoopMaxElements:i64", "vms_needCoreNum:i64", "sortOut_oneLoopMaxElements:i64", "etc_needCoreNum:i64", "etc_perCoreElements:i64", "etc_lastCoreElements:i64", "etc_perCoreLoops:i64", "etc_perCorePerLoopElements:i64", "etc_perCoreLastLoopElements:i64", "etc_lastCoreLoops:i64", "etc_lastCorePerLoopElements:i64", "etc_lastCoreLastLoopElements:i64", "tilingkey:i64"))
-    assert spec.contract.packed_size == 392
+    assert fields == ("x:i64", "rowIdx:i64", "expertIdx:i64", "expandedX:i64", "expandedRowIdx:i64", "expandedExpertIdx:i64", "workspace:i64", "assist:i64", "expertTokensCount:i64", "coreNum:i64", "n:i64", "cols:i64", "k:i64", "expertEnd:i64", "expertStart:i64", "actualExpertNum:i64", "expertNum:i64", "expertTokensNumType:i64", "expertTokensNumFlag:i64", "dropPadMode:i64", "rowIdxType:i64", "quantMode:i64", "isInputScale:i64", "isInputOffset:i64", "gatherFirstFullload:i64", "TILE_ROWS:i64", "expertCapacity:i64", "vbs_needCoreNum:i64", "vbs_perCoreElements:i64", "vbs_perCoreLoops:i64", "vbs_perCorePerLoopElements:i64", "vbs_perCoreLastLoopElements:i64", "vbs_lastCoreElements:i64", "vbs_lastCoreLoops:i64", "vbs_lastCorePerLoopElements:i64", "vbs_lastCoreLastLoopElements:i64", "vbs_oneLoopMaxElements:i64", "vms_needCoreNum:i64", "sortOut_oneLoopMaxElements:i64", "etc_needCoreNum:i64", "etc_perCoreElements:i64", "etc_lastCoreElements:i64", "etc_perCoreLoops:i64", "etc_perCorePerLoopElements:i64", "etc_perCoreLastLoopElements:i64", "etc_lastCoreLoops:i64", "etc_lastCorePerLoopElements:i64", "etc_lastCoreLastLoopElements:i64", "tilingkey:i64", "enableMoeSortHistogram:i64", "enableMoeSortVecCumsum:i64")
+    assert spec.contract.packed_size == 408
     print("[OK] tiling plugin unit checks (packed ABI)")
 
 
@@ -57,7 +57,7 @@ def main():
     args = resolved.runtime.args
     assert resolved.tilecnt == 1  # vendor coreNum is forced to 1
     assert (args["n"], args["k"], args["expertNum"]) == (N, K, E)
-    assert len(resolved.packed_args) == 392
+    assert len(resolved.packed_args) == 408
     print("[OK] ascendc_moe_sort codegen+tiling_data registered")
 
     builder.run(device_id=device_id)
