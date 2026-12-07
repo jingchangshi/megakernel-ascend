@@ -137,7 +137,7 @@ class TileFootprintUnitTests(unittest.TestCase):
             hardware=hw950,
             intended_block_dim=28,
         )
-        resolved = router_spec.resolve(problem, TilingSelection())
+        resolved = router_spec.resolve(problem, TilingSelection({}, {}))
         self.assertEqual(int(resolved.args["TN"]), 32)
         self.assertEqual(int(resolved.tilecnt), 16)
 
@@ -158,7 +158,7 @@ class TileFootprintUnitTests(unittest.TestCase):
             hardware=hw950,
             intended_block_dim=56,
         )
-        topk_resolved = topk_spec.resolve(topk_prob, TilingSelection())
+        topk_resolved = topk_spec.resolve(topk_prob, TilingSelection({}, {}))
         self.assertEqual(int(topk_resolved.tilecnt), 32)
         self.assertEqual(int(topk_resolved.args["TILE_ROWS"]), 1)
 
