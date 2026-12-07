@@ -228,14 +228,14 @@ def test_op4_dynamic_mx_quant_2d_col_split(device_id: int) -> None:
 
 
 def test_matmul_rope_regressions(device_id: int) -> None:
-    """Verify matmul_rope across T=1, 2, 4, 8, 32 with realistic head grid."""
+    """Verify matmul_rope across T=1, 2, 4, 8, 32, 120 with realistic head grid."""
     device = f"npu:{device_id}"
     hw = HardwareProfile.pinned("950")
     torch.manual_seed(202614)
     heads, qc, qn, qr = 32, 128, 128, 64
     weight = (torch.randn(heads, qc, qn, device=device) * 0.25).to(torch.bfloat16)
 
-    for T in (1, 2, 4, 8, 32):
+    for T in (1, 2, 4, 8, 32, 120):
         x = (torch.randn(T, heads * (qc + qr), device=device) * 0.25).to(torch.float32)
         sin = torch.randn(T, qr, dtype=torch.bfloat16, device=device)
         cos = torch.randn(T, qr, dtype=torch.bfloat16, device=device)
@@ -261,17 +261,17 @@ def test_matmul_rope_regressions(device_id: int) -> None:
             ref[:, h, qn::2] = (even * cos[:, : qr // 2].float() - odd * sin[:, : qr // 2].float()).to(torch.bfloat16)
             ref[:, h, qn + 1 :: 2] = (odd * cos[:, qr // 2 :].float() + even * sin[:, qr // 2 :].float()).to(torch.bfloat16)
         torch.testing.assert_close(y.float(), ref.float(), atol=5e-2, rtol=2e-2)
-    print("[PASS] matmul_rope regression T=1, 2, 4, 8, 32")
+    print("[PASS] matmul_rope regression T=1, 2, 4, 8, 32, 120")
 
 
 def test_moe_routing_and_finalize_regressions(device_id: int) -> None:
-    """Verify moe_sort, moe_init_routing_v3, and moe_finalize_routing_v2 at T=1, 8, 32."""
+    """Verify moe_sort, moe_init_routing_v3, and moe_finalize_routing_v2 at T=1, 8, 32, 120."""
     device = f"npu:{device_id}"
     hw = HardwareProfile.pinned("950")
     torch.manual_seed(202615)
     E, K, H = 256, 8, 6144
 
-    for T in (1, 8, 32):
+    for T in (1, 8, 32, 120):
         total = T * K
         x = (torch.randn(T, H, device=device) * 0.25).to(torch.bfloat16)
         expert_idx = torch.randint(0, E, (T, K), dtype=torch.int32, device=device)
@@ -330,7 +330,8 @@ def test_moe_routing_and_finalize_regressions(device_id: int) -> None:
         acc = torch.zeros(T, H, dtype=torch.float32, device=device)
         for k in range(K):
             acc += scales[:, k : k + 1] * x_fin[rows[:, k]].float()
-        ref = (skip1.float() + acc.to(torch.bfloat16).float()).to(torch.bfloat16)
+        routed_bf16 = (acc.to(torch.bfloat16).float() * 2.5).to(torch.bfloat16)
+        ref = (skip1.float() + routed_bf16.float()).to(torch.bfloat16)
         torch.testing.assert_close(y.float(), ref.float(), atol=1e-2, rtol=1e-2)
         print(
             f"[PASS] moe_sort + moe_init_routing_v3 + moe_finalize_routing_v2 T={T:2d} "
