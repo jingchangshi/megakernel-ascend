@@ -40,6 +40,13 @@ class Glm52MTPGraphRunner:
 
     def clear(self):
         self.graph_cache.clear()
+        self._clear_replay_state()
+
+    def close(self):
+        self.graph_cache.close()
+        self._clear_replay_state()
+
+    def _clear_replay_state(self):
         self._replay_inputs.clear()
         self._replay_binding_signatures.clear()
         self._collective_keys.clear()
@@ -235,7 +242,9 @@ class Glm52MTPGraphRunner:
         if not _prepare_only:
             try:
                 entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
-            except Exception:
+            except Exception as exc:
+                if self.graph_cache.static_keys is not None:
+                    raise self.graph_cache.invalidate_static("MTP graph launch failed") from exc
                 self.graph_cache.discard(key)
                 self._collective_keys = {
                     local: collective for local, collective in self._collective_keys.items()

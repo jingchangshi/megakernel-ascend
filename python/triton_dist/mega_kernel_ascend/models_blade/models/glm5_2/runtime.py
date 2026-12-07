@@ -554,6 +554,10 @@ class GraphEntry:
             self.model, self.owners, self.collective_key = None, (), None
 
 
+class StaticGraphReplayError(RuntimeError):
+    """Fatal to the TP worker group; the launcher must stop every peer."""
+
+
 class ModelCache:
     """FIFO of captured model entries; allocation is owned by TD sessions."""
     def __init__(self, capacity=16):
@@ -561,14 +565,27 @@ class ModelCache:
             raise ValueError("cache capacity must be positive")
         self.capacity, self.entries = int(capacity), OrderedDict()
         self.static_keys = None
+        self._static_failure = None
+
+    def invalidate_static(self, reason):
+        if self._static_failure is None:
+            self._static_failure = reason
+        return StaticGraphReplayError(
+            f"TD static graph replay: {self._static_failure}; restart all TP workers")
 
     def static_graph_key(self, local_key):
+        if self._static_failure is not None:
+            raise self.invalidate_static(self._static_failure)
         if self.static_keys is None:
             return None
         key = self.static_keys.get(local_key)
         if key not in self.entries:
-            raise RuntimeError("TD static graph layout or binding changed; restart TP workers")
+            raise self.invalidate_static("graph layout or KV/index binding changed, or graph is missing")
         return key
+
+    def require_mutable(self):
+        if self.static_keys is not None or self._static_failure is not None:
+            raise self.invalidate_static("sealed graph cache cannot be changed in place")
 
     def get(self, key, bindings):
         entry = self.entries.get(key)
@@ -579,6 +596,7 @@ class ModelCache:
         return entry
 
     def put(self, key, entry):
+        self.require_mutable()
         old = self.entries.pop(key, None)
         if old is not None and old is not entry:
             old.close()
@@ -590,6 +608,7 @@ class ModelCache:
         return evicted_key
 
     def discard(self, key):
+        self.require_mutable()
         entry = self.entries.pop(key, None)
         if entry is not None:
             entry.close()
@@ -598,6 +617,18 @@ class ModelCache:
         return len(self.entries)
 
     def clear(self):
+        self.require_mutable()
+        self._clear_entries()
+
+    def close(self):
+        # Terminal teardown may release sealed graphs, but must never restore
+        # the dynamic capture path on a rank that has already been sealed.
+        if self.static_keys is not None:
+            self.invalidate_static("sealed graph cache is closed")
+            self.static_keys = None
+        self._clear_entries()
+
+    def _clear_entries(self):
         for entry in self.entries.values():
             entry.close()
         self.entries.clear()
@@ -870,15 +901,25 @@ class Glm52Runtime:
         MegaKernelDriver()
         self._dispatch_frozen = True
 
-    def seal_static_graphs(self, *, mtp=False):
-        """Enable fixed-layout replay after collective Session preparation."""
+    def seal_static_graphs(self, *, expected_count, mtp=False):
+        """Collectively enable replay with fixed graph layouts and KV/index bindings.
+
+        The caller declares how many Sessions it prepared. Once sealed, any
+        replay failure must reach a supervisor that stops the whole TP group.
+        Use dynamic replay if the caller needs cache clears or pool rebinding.
+        """
         if self.communication.world_size <= 1:
             return
-        owner = self._mtp_runner if mtp else self
-        cache = self.mtp_cache if owner is None else owner.graph_cache if mtp else self.cache
-        expected_count = 1 if mtp else 2
-        local_keys = owner._collective_keys if owner is not None else {}
-        self.communication.seal_graph_cache(cache, local_keys, expected_count=expected_count)
+        if mtp:
+            runner = self._mtp_runner
+            # A rank missing its runner must still report that state to peers.
+            cache = runner.graph_cache if runner is not None else None
+            local_keys = runner._collective_keys if runner is not None else {}
+        else:
+            cache = self.cache
+            local_keys = self._collective_keys
+        self.communication.seal_graph_cache(
+            cache, local_keys, expected_count=expected_count, phase="mtp" if mtp else "target")
 
     @contextmanager
     def _dispatch_preparation(self):
@@ -964,6 +1005,8 @@ class Glm52Runtime:
 
     def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None,
                 intermediate_tensors=None, inputs_embeds=None, _prepare_only=False):
+        if getattr(self, "_closed", False):
+            raise RuntimeError("TD runtime is closed")
         if not hasattr(self, "_replay_binding_signatures"):
             self._replay_binding_signatures = {}
         self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
@@ -1043,7 +1086,11 @@ class Glm52Runtime:
                     device_id=self.context.device.index or 0,
                     callback_path=callback_path,
                 )
-            except Exception:
+            except Exception as exc:
+                if self.cache.static_keys is not None:
+                    # Leave Session teardown to the supervisor. Closing here
+                    # can wait on device collectives before failure propagates.
+                    raise self.cache.invalidate_static("target graph launch failed") from exc
                 self.cache.discard(key)
                 self._collective_keys = {
                     local: collective for local, collective in self._collective_keys.items()
@@ -1080,7 +1127,8 @@ class Glm52Runtime:
     def close(self):
         # Captured communication buffers must be released before the shared
         # heap is finalized, including buffers owned by the MTP runners.
-        self.clear_graph_cache()
+        self._closed = True
+        self._clear_graph_cache(closing=True)
         self.context.outputs.clear()
         self.context.retained_outputs.clear()
         self.context.scratch.clear()
@@ -1095,18 +1143,29 @@ class Glm52Runtime:
         self.launch_plan_cache.clear()
 
     def clear_graph_cache(self):
-        """Drop captured target and MTP graphs, matching BlockRT's API."""
-        self.cache.clear()
+        """Drop dynamic graph captures. Sealed runtimes require group teardown."""
+        self.cache.require_mutable()
+        if self._mtp_runner is not None:
+            self._mtp_runner.graph_cache.require_mutable()
+        self._clear_graph_cache(closing=False)
+
+    def _clear_graph_cache(self, *, closing):
+        if closing:
+            self.cache.close()
+        else:
+            self.cache.clear()
         self._collective_keys.clear()
         self.mtp_cache.clear()
         self._replay_inputs.clear()
         self.plan_cache.clear()
         self._replay_binding_signatures.clear()
         self._mtp_indices.clear()
-        for name in ("_mtp_runner", "_mtp_phase_runner"):
-            runner = getattr(self, name, None)
-            if runner is not None:
-                runner.clear()
+        # The compatibility phase runner delegates to this same sequence runner.
+        if self._mtp_runner is not None:
+            if closing:
+                self._mtp_runner.close()
+            else:
+                self._mtp_runner.clear()
         if self.communication.world_size > 1:
             self.communication.invalidate_graph_cache_keys()
         self.last_outputs, self.last_builder = {}, None
@@ -1178,6 +1237,8 @@ class Glm52Runtime:
                          num_spec_steps, next_batch_infos=None,
                          return_step_logits=False, **kwargs):
         """Reference-compatible name for TD's captured recurrent MTP path."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("TD runtime is closed")
         if self.mtp_args is None:
             raise RuntimeError("call mtp_load_weights() before running MTP")
         if num_spec_steps <= 0:
@@ -1207,6 +1268,8 @@ class Glm52Runtime:
                              num_spec_steps, *, next_batch_infos=None,
                              return_step_logits=False, position_zero=None):
         """Prepare the same MTP Session used by replay, without launching it."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("TD runtime is closed")
         if self.mtp_args is None:
             raise RuntimeError("call mtp_load_weights() before preparing MTP")
         self._validate_mtp_inputs(input_ids, positions, target_hidden_states)

@@ -59,29 +59,36 @@ class SymmetricMemory:
             raise RuntimeError("TP runtime call order differs across ranks")
         return [peer[1] for peer in peers]
 
-    def seal_graph_cache(self, cache, local_keys, *, expected_count):
+    def seal_graph_cache(self, cache, local_keys, *, expected_count, phase):
         """Collectively seal a fixed graph set for the lifetime of a worker.
 
-        Rank-local failures must terminate the worker group, not recapture.
+        The caller must supervise the worker group and stop all peers on a
+        rank-local failure. There is no failure-only rendezvous on replay:
+        healthy peers may already have submitted device collectives.
         """
-        keys = set(cache.entries)
+        keys = set(cache.entries) if cache is not None else set()
         ready = (
-            len(keys) == expected_count
+            cache is not None
+            and expected_count > 0
+            and len(keys) == expected_count
             and set(local_keys.values()) == keys
             and cache.static_keys is None
+            and cache._static_failure is None
         )
-        peers = self._exchange("seal_graphs", sorted(keys) if ready else None)
-        if any(peer is None or peer != peers[0] for peer in peers):
-            raise RuntimeError("TP static graph sets differ or are incomplete")
+        payload = {"phase": phase, "expected": expected_count, "keys": sorted(keys) if ready else None}
+        peers = self._exchange("seal_graphs", payload)
+        if any(peer["keys"] is None or peer != peers[0] for peer in peers):
+            raise RuntimeError(
+                f"Cannot seal TP {phase} graphs: expected {expected_count} prepared Sessions "
+                "on each rank, but graph sets differ, are incomplete, or are already sealed")
         cache.static_keys = dict(local_keys)
 
     def graph_cache_key(self, layout, binding, cache):
         """Create a collective graph key for a graph preparation.
 
-        Pool addresses are rank-local and need not match. Every TP replay,
-        including local hits, participates: one rank can replace a KV binding
-        while another keeps its local pool. A local fast path would leave the
-        changing rank blocked in ``store.wait``.
+        In dynamic mode every TP replay participates, even if the local graph
+        hits. This allows rank-local KV address changes. Sealed static replay
+        skips this method and requires fixed rank-local KV/index bindings.
         """
         binding_hash = hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
         peers = self._exchange("graph", {
