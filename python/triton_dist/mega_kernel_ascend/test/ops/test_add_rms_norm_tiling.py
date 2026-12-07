@@ -2,6 +2,7 @@
 """Host checks for AddRMSNorm's resident row block and hardware filtering."""
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
@@ -37,8 +38,11 @@ class AddRMSNormTilingTests(unittest.TestCase):
                     block_m = min(block_m, 16)
                 self.assertEqual(baseline.inner_block, {"BLOCK_M": block_m, "BLOCK_N": chunk})
                 self.assertEqual(reduction_mode(m, n), mode)
-                self.assertEqual(ADD_RMS_NORM.generate_inner_blocks(problem, TilingRequest()),
-                                 (baseline.inner_block,))
+                candidates = ADD_RMS_NORM.generate_inner_blocks(problem, TilingRequest())
+                self.assertEqual(candidates[0], baseline.inner_block)
+                for inner_block in candidates:
+                    self.assertTrue(fits_hardware(problem.hardware, ADD_RMS_NORM.estimate_resources(
+                        problem, inner_block))[0])
                 estimate = ADD_RMS_NORM.estimate_resources(problem, baseline.inner_block)
                 self.assertTrue(fits_hardware(problem.hardware, estimate)[0])
                 self.assertGreater(estimate.ub_bytes, 0)
@@ -71,6 +75,32 @@ class AddRMSNormTilingTests(unittest.TestCase):
                     ADD_RMS_NORM.generate_inner_blocks(problem, TilingRequest(inner_block=inner))
                 with self.assertRaises(ValueError):
                     ADD_RMS_NORM.resolve(problem, TilingSelection(inner, {"TILE_ROWS": 1}))
+
+    def test_explicit_candidate_matches_four_row_window(self):
+        problem = self.problem(50, 6144)
+        request = TilingRequest(inner_block={"BLOCK_M": 4, "BLOCK_N": 64},
+                                tile_geometry={"TILE_ROWS": 4})
+        selection = ADD_RMS_NORM.baseline(problem, request)
+        self.assertEqual(selection.inner_block, request.inner_block)
+        self.assertEqual(ADD_RMS_NORM.resolve(problem, selection).tilecnt, 13)
+
+    def test_wider_prefill_reduction_candidates_preserve_row_task_count(self):
+        problem = replace(self.problem(120, 6144), hardware=HardwareProfile.pinned("950"))
+        block = {"BLOCK_M": 1, "BLOCK_N": 8192}
+        self.assertIn(block, ADD_RMS_NORM.generate_inner_blocks(
+            problem, TilingRequest()))
+        selection = ADD_RMS_NORM.baseline(
+            problem, TilingRequest(inner_block=block,
+                                   tile_geometry={"TILE_ROWS": 8}))
+        self.assertEqual(ADD_RMS_NORM.resolve(problem, selection).tilecnt, 15)
+        self.assertTrue(fits_hardware(
+            problem.hardware, ADD_RMS_NORM.estimate_resources(
+                problem, selection.inner_block))[0])
+        from triton_dist.mega_kernel_ascend.models_blade.tasks.norm import codegen_add_rms_norm
+        source = codegen_add_rms_norm(SimpleNamespace(
+            extra_params={'rms_eps': 1e-5}, io_tensors=(problem.inputs, problem.outputs),
+            inner_block=selection.inner_block))
+        self.assertIn("RESIDENT_GROUPS=96", source)
 
     def test_work_counts_masked_rows_and_column_tail(self):
         problem = self.problem(17, 6133)
