@@ -109,7 +109,7 @@ def main() -> int:
         )
         assert tc32 == 32, f"expected 32, got {tc32}"
         assert torch.isfinite(ref32).all()
-        exp_28 = 24 if M <= 16 else 28
+        exp_28 = 24
         for bdim, budget, exp_tc in (
             (28, None, exp_28),
             (16, None, 16),

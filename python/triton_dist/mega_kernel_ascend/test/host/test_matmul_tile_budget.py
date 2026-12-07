@@ -120,6 +120,15 @@ class MatmulTileBudgetTests(unittest.TestCase):
             self.assertEqual(fp8_spec.resolve(_fp8_problem(8, 6144, 8192, hardware=hw950, intended_block_dim=28, semantic_attrs={"max_tiles": 48}), sel).tilecnt, 48)
             self.assertEqual(fp8_spec.resolve(_fp8_problem(8, 6144, 8192, hardware=hw950, intended_block_dim=28, semantic_attrs={"max_tiles": 0}), sel).tilecnt, 48)
 
+            # Op-2 cost-minimizing TN + L1_TILE_M=32 checks (T=32 and N=12288):
+            rt_m32 = fp8_spec.resolve(_fp8_problem(32, 6144, 8192, hardware=hw950, intended_block_dim=28), sel)
+            self.assertEqual(int(rt_m32.args["TM"]), 32)
+            self.assertEqual(int(rt_m32.args["TN"]), 256)
+            self.assertEqual(int(rt_m32.tilecnt), 24)
+            rt_gateup = fp8_spec.resolve(_fp8_problem(8, 12288, 6144, hardware=hw950, intended_block_dim=28), sel)
+            self.assertEqual(int(rt_gateup.args["TN"]), 256)
+            self.assertEqual(int(rt_gateup.tilecnt), 28)
+
             self.assertEqual(lm_spec.resolve(_lmhead_problem(8, 77440, 6144, hardware=hw950, intended_block_dim=28), sel).tilecnt, 28)
             self.assertEqual(lm_spec.resolve(_lmhead_problem(8, 77440, 6144, hardware=hw950, intended_block_dim=16), sel).tilecnt, 16)
             self.assertEqual(lm_spec.resolve(_lmhead_problem(8, 77440, 6144, hardware=hw910, intended_block_dim=24), sel).tilecnt, 24)

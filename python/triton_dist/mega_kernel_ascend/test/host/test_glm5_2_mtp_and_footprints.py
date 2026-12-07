@@ -102,6 +102,17 @@ class TileFootprintUnitTests(unittest.TestCase):
         out_fp_4 = lm_spec.tile_footprint(resolved_lm, 4, torch.empty((32, 64)), role="output", index=0)
         self.assertEqual(out_fp_4, TileFootprint((16, 0), (16, 16)))
 
+        # matmulA5_fp8_transB uses bm=32 when TM=32 (M=32, 1 M-tile), bm=16 when TM=16.
+        fp8_spec = specs["ascendc_matmulA5_fp8_transB.rows"]
+        resolved_fp8_m32 = SimpleNamespace(
+            runtime=SimpleNamespace(args={"M": 32, "N": 6144, "K": 8192, "TM": 32, "TN": 256}),
+            tilecnt=24,
+        )
+        self.assertEqual(
+            fp8_spec.tile_footprint(resolved_fp8_m32, 23, torch.empty((32, 6144)), role="output", index=0),
+            TileFootprint((0, 5888), (32, 256)),
+        )
+
         # moe_gating_topk uses lastCoreRowCount on final tile.
         topk_spec = specs["ascendc_moe_gating_topk.rows"]
         resolved_topk = SimpleNamespace(
