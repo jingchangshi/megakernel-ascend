@@ -28,7 +28,6 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 from triton_dist.language.extra import libshmem_device
-from .ascendc.device import planned_allgather_rows
 
 # int32 words per flag/epoch slot (mirrors allreduce / vendor sync layout).
 SYNC_FLAG_STRIDE = tl.constexpr(16)
@@ -127,12 +126,3 @@ def all_gather_compute(
                         tl.store(out_ptr + dst_off, values, mask=mask)
 
             tl.store(epoch_ptr, generation)
-
-
-@triton.jit
-def planned_all_gather_compute(ios, args, tileid, tilecnt,
-                               RANK: tl.constexpr, RANKS: tl.constexpr, ELEM_BYTES: tl.constexpr):
-    with al.scope(core_mode="vector"):
-        planned_allgather_rows(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt,
-                               tl.full((), RANK, tl.int32), tl.full((), RANKS, tl.int32),
-                               tl.full((), ELEM_BYTES, tl.int32))

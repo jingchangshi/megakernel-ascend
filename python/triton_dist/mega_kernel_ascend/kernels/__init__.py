@@ -4,13 +4,13 @@
 # ``from triton_dist.mega_kernel_ascend.kernels import *``.
 
 from . import ascendc
-from .ascendc import ascendc_add_compute, ascendc_planned_all_gather_compute, ascendc_planned_all_reduce_compute
+from .ascendc import ascendc_add_compute
 from .elementwise import (abs_compute, add_compute, concat_d_compute, silu_mul_up_compute,
                           zeros_like_compute)
 from .compact_active_experts import compact_active_experts_compute
 from .select_v2 import select_v2_compute
 from .index import index_compute
-from .all_gather import all_gather_compute, planned_all_gather_compute
+from .all_gather import all_gather_compute
 from .index_3d import index_3d_compute
 from .shared_for_add import shared_for_add_compute
 from .equal import equal_scalar_1d_compute
@@ -46,7 +46,7 @@ from .swiglu_group_quant import swiglu_group_quant_compute
 from .reduction import arg_max_v2_compute, cumsum_compute
 from .scatter_update import scatter_update_compute
 from .scatter_update_scalar import scatter_update_scalar_compute
-from .allreduce import allreduce_compute, planned_allreduce_compute
+from .allreduce import allreduce_compute
 from .moe_sort_expertidx_and_token_count import moe_sort_expertidx_and_token_count_compute
 from .quant_lightning_indexer import quant_lightning_indexer_compute
 from .batchmatmul import batchmatmul_compute
@@ -55,15 +55,13 @@ from .batchmatmul import batchmatmul_compute
 __all__ = [
     "ascendc",
     "ascendc_add_compute",
-    "ascendc_planned_all_gather_compute",
-    "ascendc_planned_all_reduce_compute",
     "add_compute",
     "select_v2_compute",
     "add_rms_norm_compute",
     "layer_norm_v4_compute",
     "equal_scalar_1d_compute",
     "matmul_colmajor_compute",
-    "allreduce_compute", "planned_allreduce_compute",
+    "allreduce_compute",
     "matmul_compute",
     "matmul_lmhead_compute",
     "matmul_rope_compute",
@@ -72,7 +70,7 @@ __all__ = [
     "swiglu_group_quant_compute",
     # Replace only the matching slot with the exported compute symbol.
     "abs_compute",
-    "all_gather_compute", "planned_all_gather_compute",
+    "all_gather_compute",
     "arg_max_v2_compute",
     "batchmatmul_compute",
     "compact_active_experts_compute",

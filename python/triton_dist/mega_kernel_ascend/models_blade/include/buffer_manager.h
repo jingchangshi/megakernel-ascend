@@ -153,8 +153,9 @@ public:
             state->capacity[pool] = bytes;
         }
         const auto &capacity = state->capacity;
-        if ((capacity[3] || capacity[4]) && capacity[4] != 256 * 1024)
-            throw std::invalid_argument("SHMEM requires the fixed 256 KiB prefix");
+        constexpr uint64_t kShmemPersistentReserve = 16 * 1024 * 1024;
+        if ((capacity[3] || capacity[4]) && capacity[4] != kShmemPersistentReserve)
+            throw std::invalid_argument("SHMEM requires the fixed 16 MiB prefix");
         if (capacity[3] > limit - capacity[4] || shmem_base > limit || shmem_size > limit - shmem_base)
             throw std::invalid_argument("SHMEM address/size overflow");
         if (capacity[3] + capacity[4] && (!shmem_base || shmem_base % 128 ||

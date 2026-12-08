@@ -60,10 +60,6 @@ def test_python_extern_bindings():
         (device.bind_fusion("td_mk_fused_vector_probe", "vector"), "td_mk_fused_vector_probe", "vector", tile_args),
         (device.fusion_wait, "td_mk_fusion_wait_v1", "cube_and_vector", (1 << 32, 0)),
         (device.fusion_notify, "td_mk_fusion_notify_v1", "cube_and_vector", (1 << 32, 0)),
-        (device.planned_all_reduce, "td_mk_all_reduce_v4", "vector", tile_args),
-        (device.planned_all_gather, "td_mk_all_gather_v4", "vector", tile_args),
-        (device.planned_allreduce_tiles, "td_mk_allreduce_tiles_v4", "vector", tile_args + (0, 2)),
-        (device.planned_allgather_rows, "td_mk_allgather_rows_v4", "vector", tile_args + (0, 2, 2)),
     ]
     for binding, _, _, args in cases:
         binding(*args, _semantic=semantic)

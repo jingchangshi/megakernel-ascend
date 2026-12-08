@@ -511,7 +511,7 @@ def test_automatic_inline_fusion_preserves_compile_options():
     builder = ModelBuilder(memory_policy="planned", enable_static_fusion=True)
     mega_compiler.clear_dispatch_artifact_cache()
     try:
-        for kind in ("add", "add_rms_norm", "dynamic_mx_quant", "planned_allreduce", "ascendc_add"):
+        for kind in ("add", "add_rms_norm", "dynamic_mx_quant", "ascendc_add"):
             assert registry.get_op_mapping(kind).static_fusion
         assert not registry.get_op_mapping("dynamic_mx_quant_3d").static_fusion
         x, rhs, hidden, normalized, added = (torch.empty((4, 64), dtype=torch.bfloat16) for _ in range(5))
