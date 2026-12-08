@@ -60,7 +60,19 @@ def moe_sort_expertidx_and_token_count_compute(
         )
         tl.store(meta_ptr + rows, key, mask=lane_mask)
 
-        sorted_key = al.sort(key, dim=-1, descending=True)
+        # An int32 vector sort costs about 15x an fp32 one on this backend:
+        # at BLOCK_SORT=4096 the two sorts below take ~0.56 ms of the 0.69 ms
+        # launch as int32 and ~0.02 ms as fp32. Every key here is an exact
+        # integer, so sorting through fp32 is order-identical as long as the
+        # packed key stays exact in the 24-bit mantissa. The widest key in
+        # this kernel is the inverse one, BLOCK_SORT**2 - 1, so 4096 lanes is
+        # the largest width that stays bit-exact; anything wider keeps the
+        # int32 path (it is outside the supported sort envelope anyway).
+        if BLOCK_SORT <= 4096:
+            sorted_key = al.sort(
+                key.to(tl.float32), dim=-1, descending=True).to(tl.int32)
+        else:
+            sorted_key = al.sort(key, dim=-1, descending=True)
         tl.store(meta_ptr + rows, sorted_key, mask=lane_mask)
 
         # Pad lanes carry key 0 and decode to the out-of-range expert
@@ -93,7 +105,11 @@ def moe_sort_expertidx_and_token_count_compute(
         inv_key = tl.where(
             lane_mask, (BLOCK_SORT - 1 - dst) * BLOCK_SORT + rows, dispatch_zero
         )
-        inv_sorted = al.sort(inv_key, dim=-1, descending=True)
+        if BLOCK_SORT <= 4096:
+            inv_sorted = al.sort(
+                inv_key.to(tl.float32), dim=-1, descending=True).to(tl.int32)
+        else:
+            inv_sorted = al.sort(inv_key, dim=-1, descending=True)
         tl.store(sorted_row_ptr + rows, inv_sorted % BLOCK_SORT, mask=lane_mask)
 
         # Count routes per expert with a native histogram over the sorted

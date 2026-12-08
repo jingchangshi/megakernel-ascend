@@ -2,17 +2,20 @@
 """Tiling plugin for fused SwiGLU plus microscaling group quant."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from ..hardware import fits_hardware
 from ..types import (
     PackedLayout,
     ResourceEstimate,
     RuntimeTiling,
     TileFootprint,
     TilingContract,
+    TilingRequest,
     WorkEstimate,
     cdiv,
+    normalize_request,
 )
 from ._base import RowTilingSpec
 from ._contracts import row_contract
@@ -21,6 +24,47 @@ from ._selection import fixed_selection, merge_geometry
 
 ROW_REDUCE_V1 = row_contract()
 
+# A megakernel AIV op can rely on this much A5 UB once the runtime's own
+# reserves are taken; the HardwareProfile's 512 KiB is the raw device figure
+# (see the usable-budget note in quant_lightning_indexer).
+_USABLE_UB_BYTES = 216 * 1024
+
+# Every compiled column block must stay a multiple of the 32-element
+# microscaling group so group reductions never straddle a column block.
+_NARROW_INNER_BLOCK = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 256})
+
+
+def _matching_blocks(request, contract, candidates):
+    """Apply caller InnerBlock pins to an ordered candidate list."""
+    pins = normalize_request(request, contract).inner_block or {}
+    result = []
+    for block in candidates:
+        if (all(block[name] == value for name, value in pins.items())
+                and block not in result):
+            result.append(block)
+    if not result:
+        raise ValueError(f"Unavailable InnerBlock pins: {dict(pins)}")
+    return tuple(result)
+
+
+def _filter_blocks(estimate, problem, candidates):
+    """Drop the candidates the usable hardware budget cannot hold.
+
+    A HardwareProfile reports the raw device UB; a megakernel AIV op only gets
+    what is left after the runtime's own reserves, so the budget is capped at
+    ``_USABLE_UB_BYTES`` before the fit check.  Profiles that report less than
+    that ceiling keep their own (smaller) figure and fall back to the narrow
+    block; a profile with no UB figure at all cannot reject anything.
+    """
+    hardware = problem.hardware
+    if hardware is None or hardware.ub_bytes is None:
+        return candidates
+    hardware = replace(
+        hardware, ub_bytes=min(int(hardware.ub_bytes), _USABLE_UB_BYTES))
+    return tuple(
+        block for block in candidates
+        if fits_hardware(hardware, estimate(problem, block))[0])
+
 
 @dataclass(frozen=True)
 class SwigluGroupQuantSpec(RowTilingSpec):
@@ -28,17 +72,42 @@ class SwigluGroupQuantSpec(RowTilingSpec):
 
     The compiled column block must stay a multiple of the 32-element
     microscaling group so group reductions never straddle a column block.
+
+    ``fixed_inner_block`` is the operator-owned A5 prefill default: the
+    two-deep resident model below needs ~123 KiB of UB at BLOCK_N=512 and
+    ~246 KiB at 1024.  The A5 profile reports 512 KiB, but a megakernel AIV
+    op can only rely on ~216 KiB once the runtime's own reserves are taken,
+    so 1024 stays out of the candidate list even though it is measurably
+    faster per launch in isolation.  BLOCK_N=256 stays reachable as an
+    explicit pin and as the fallback for profiles whose usable UB cannot hold
+    the wide block.
     """
 
     key = "swiglu_group_quant.rows"
-    policy_version = "v1"
+    policy_version = "v2-operator-defaults"
     contract = ROW_REDUCE_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 256})
+    fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 512})
     _row_tiles = (16, 32, 64)
     _include_default_candidate = True
+
+    def _blocks(self):
+        """Return the ordered compiled column blocks for this contract."""
+        return (self.fixed_inner_block, _NARROW_INNER_BLOCK)
+
+    def generate_inner_blocks(self, problem, request):
+        """Offer the wide operator default, then the narrow fallback."""
+        return _matching_blocks(
+            request, self.contract,
+            _filter_blocks(self.estimate_resources, problem, self._blocks()))
+
+    def baseline(self, problem, request):
+        """Take the wide default (or the caller's pin) with default geometry."""
+        inner = self.generate_inner_blocks(problem, request)[0]
+        return fixed_selection(
+            request, self.contract, inner, self._default_geometry(problem))
 
     def estimate_resources(self, problem, inner_block):
         """Estimate resident fp32 intermediates, group state, and scale bytes."""
@@ -98,7 +167,7 @@ GROUPED_V1 = TilingContract(
     packed_layout=PackedLayout(
         fields=("M", "N", "GROUPS"),
     ),
-    # Same compiled column block; it must stay a multiple of the
+    # Same compiled column blocks; they must stay multiples of the
     # 32-element microscaling group.
     inner_block_fields=frozenset({"BLOCK_M", "BLOCK_N"}),
     tile_geometry_fields=frozenset(),
@@ -118,12 +187,16 @@ class SwigluGroupQuantGroupedSpec:
     """
 
     key = "swiglu_group_quant.grouped"
-    policy_version = "v1"
+    policy_version = "v2-operator-defaults"
     contract = GROUPED_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 256})
+    fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 512})
+
+    def _blocks(self):
+        """Return the ordered compiled column blocks for this contract."""
+        return (self.fixed_inner_block, _NARROW_INNER_BLOCK)
 
     def _shape(self, problem):
         """Return (rows, columns, expert lanes) from the op's tensors."""
@@ -138,14 +211,16 @@ class SwigluGroupQuantGroupedSpec:
                 f"{self.key} needs a non-empty group_list, got {lanes} lanes")
         return int(y.shape[0]), int(y.shape[-1]), lanes
 
+    def generate_inner_blocks(self, problem, request):
+        """Offer the wide operator default, then the narrow fallback."""
+        return _matching_blocks(
+            request, self.contract,
+            _filter_blocks(self.estimate_resources, problem, self._blocks()))
+
     def baseline(self, problem, request):
         """Fixed InnerBlock with no geometry pins (lanes come from args)."""
-        return fixed_selection(
-            request, self.contract, self.fixed_inner_block, {})
-
-    def generate_inner_blocks(self, problem, request):
-        """The compiled InnerBlock is fixed by the spec."""
-        return (self.baseline(problem, request).inner_block,)
+        inner = self.generate_inner_blocks(problem, request)[0]
+        return fixed_selection(request, self.contract, inner, {})
 
     def generate_tile_geometries(self, problem, inner_block, request):
         """No runtime geometry exists: the lane set is the dispatch range."""
@@ -159,10 +234,14 @@ class SwigluGroupQuantGroupedSpec:
             raise ValueError(
                 f"{self.key} has no runtime geometry fields, got "
                 f"{dict(selection.tile_geometry)}")
-        if dict(selection.inner_block) != dict(self.fixed_inner_block):
+        # Validate against the same hardware-filtered candidates the caller
+        # selected from, so a profile that cannot hold the wide block rejects it.
+        known = [dict(block) for block in
+                 self.generate_inner_blocks(problem, TilingRequest())]
+        if dict(selection.inner_block) not in known:
             raise ValueError(
-                f"{self.key} fixes InnerBlock {dict(self.fixed_inner_block)}, "
-                f"got {dict(selection.inner_block)}")
+                f"{self.key} accepts InnerBlock {known}, got "
+                f"{dict(selection.inner_block)}")
         return RuntimeTiling(
             args={"M": m, "N": n, "GROUPS": lanes}, tilecnt=lanes)
 

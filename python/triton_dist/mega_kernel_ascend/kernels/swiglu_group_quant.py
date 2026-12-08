@@ -23,6 +23,7 @@ def swiglu_group_quant_compute(
     HAS_WEIGHT: tl.constexpr,
     WRITE_ORIGIN: tl.constexpr,
     HAS_GROUPS: tl.constexpr,
+    N_COLS: tl.constexpr,
 ):
     """Fused SwiGLU + microscaling group quant (Ascend ops::swiglu_group_quant).
 
@@ -54,11 +55,13 @@ def swiglu_group_quant_compute(
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
-        N = tl.load(arg_ptr + 1)
+        # The output width is baked in by the codegen (the packed args still
+        # carry N): a constant N makes the column loop trip count static and
+        # lets an exactly divisible width drop the column mask entirely.
         # Dense: row window. Grouped: number of expert lanes (unused here,
         # the lane set is the dispatch tile range).
         TILE_ROWS = tl.load(arg_ptr + 2)
-        scale_col = (N + 31) // 32
+        scale_col = (N_COLS + 31) // 32
 
         base = ios.to(tl.uint64)
         x_ptr = tl.load(base.to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
@@ -100,13 +103,16 @@ def swiglu_group_quant_compute(
                 row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
             if HAS_WEIGHT:
                 w = tl.load(w_ptr + rows, mask=row_mask, other=0.0)
-            for col in tl.range(0, N, BLOCK_N):
+            for col in tl.range(0, N_COLS, BLOCK_N):
                 cols = col + cols2d
-                mask = row_mask[:, None] & (cols < N)[None, :]
-                offs = rows[:, None] * (2 * N) + cols[None, :]
+                if N_COLS % BLOCK_N == 0:
+                    mask = row_mask[:, None]
+                else:
+                    mask = row_mask[:, None] & (cols < N_COLS)[None, :]
+                offs = rows[:, None] * (2 * N_COLS) + cols[None, :]
 
                 gate = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-                up = tl.load(x_ptr + offs + N, mask=mask, other=0.0).to(tl.float32)
+                up = tl.load(x_ptr + offs + N_COLS, mask=mask, other=0.0).to(tl.float32)
 
                 if HAS_CLAMP:
                     gate = tl.minimum(gate, CLAMP_LIMIT)
@@ -118,7 +124,7 @@ def swiglu_group_quant_compute(
                     y = y * w[:, None]
 
                 if WRITE_ORIGIN:
-                    tl.store(origin_ptr + rows[:, None] * N + cols[None, :],
+                    tl.store(origin_ptr + rows[:, None] * N_COLS + cols[None, :],
                              y.to(tl.bfloat16), mask=mask)
 
                 # Round the fp32 SwiGLU result to bf16 first, then
@@ -146,10 +152,13 @@ def swiglu_group_quant_compute(
                                    tl.minimum(tl.maximum(scaled, -448.0), 448.0),
                                    scaled)
                 q = clipped.to(tl.float8e4nv)
-                tl.store(y_ptr + rows[:, None] * N + cols[None, :], q, mask=mask)
+                tl.store(y_ptr + rows[:, None] * N_COLS + cols[None, :], q, mask=mask)
 
                 gcols = col // 32 + tl.arange(0, G)
-                smask = row_mask[:, None] & (gcols < scale_col)[None, :]
+                if N_COLS % BLOCK_N == 0:
+                    smask = row_mask[:, None]
+                else:
+                    smask = row_mask[:, None] & (gcols < scale_col)[None, :]
                 tl.store(scale_ptr + rows[:, None] * scale_col + gcols[None, :],
                          scale.to(tl.uint8), mask=smask)
 

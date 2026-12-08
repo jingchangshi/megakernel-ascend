@@ -9,6 +9,11 @@ from ...core.task_base import OpTask
 from ...kernels.swiglu_group_quant import swiglu_group_quant_compute
 
 
+def _output_cols(task: OpTask) -> int:
+    """Bake the output width in so the kernel's column loop stays static."""
+    return int(task.io_tensors[1][0].shape[-1])
+
+
 def codegen_swiglu_group_quant(task: OpTask) -> str:
     clamp_limit = float(task.extra_params.get("clamp_limit", 0.0))
     has_clamp = 1 if clamp_limit > 0.0 else 0
@@ -20,7 +25,8 @@ def codegen_swiglu_group_quant(task: OpTask) -> str:
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"CLAMP_LIMIT={clamp_limit!r}, "
         f"HAS_CLAMP={has_clamp}, HAS_WEIGHT={has_weight}, "
-        f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=0)\n"
+        f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=0, "
+        f"N_COLS={_output_cols(task)})\n"
     )
     return code
 
@@ -37,7 +43,8 @@ def codegen_swiglu_group_quant_grouped(task: OpTask) -> str:
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"CLAMP_LIMIT={clamp_limit!r}, "
         f"HAS_CLAMP={has_clamp}, HAS_WEIGHT=0, "
-        f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=1)\n"
+        f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=1, "
+        f"N_COLS={_output_cols(task)})\n"
     )
     return code
 
