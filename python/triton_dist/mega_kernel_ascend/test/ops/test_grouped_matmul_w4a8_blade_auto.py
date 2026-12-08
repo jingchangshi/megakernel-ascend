@@ -6,10 +6,8 @@ import unittest
 
 import torch
 
+from triton_dist.mega_kernel_ascend.models_blade.exports import _make_export_definition
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-from triton_dist.mega_kernel_ascend.models_blade.tasks.grouped_matmul_w4a8 import (
-    codegen_grouped_matmul_w4a8,
-)
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
     TileFootprint,
@@ -59,6 +57,27 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
         self.assertTrue(b.build_opgraph())
         self.assertTrue(b.build_tilegraph())
 
+    def test_ascendc_tile_selection(self):
+        cases = (
+            ((64, 256, 2048), (16, 256, 256, 128)),  # SmallM takes precedence.
+            ((65, 512, 2048), (16, 16, 3072, 512)),
+            ((65, 528, 2048), (128, 256, 256, 128)),
+            ((65, 2048, 512), (64, 512, 128, 64)),
+            ((65, 2032, 512), (128, 256, 256, 128)),
+            ((65, 2048, 544), (128, 256, 256, 128)),
+            ((960, 6144, 256), (64, 512, 128, 64)),
+        )
+        for auto in (False, True):
+            builder = self.builder(auto=auto)
+            for (m, n, k), expected in cases:
+                with self.subTest(auto=auto, m=m, n=n, k=k):
+                    op = builder.make_grouped_matmul_w4a8(*tensors(m=m, n=n, k=k, g=1))
+                    tile = builder.tiling_table()[op].inner_block
+                    self.assertEqual(tuple(tile[key] for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N",
+                                                                 "BLOCK_SIZE_K", "L0_K")), expected)
+                    definition = _make_export_definition(builder._op_table[op])
+                    self.assertEqual(definition.compute.__name__, "grouped_matmul_w4a8_compute")
+
     def test_flattened_3d_rows(self):
         inputs = list(tensors(m=24))
         inputs[0] = inputs[0].reshape(6, 4, 96)
@@ -78,10 +97,7 @@ class GroupedMatmulW4A8Tests(unittest.TestCase):
         resolved = b.tiling_table()[other]
         self.assertEqual(resolved.tilecnt, 1)
         self.assertEqual(struct.unpack("<5Q", resolved.packed_args), (1, 272, 288, 2, 1))
-        self.assertEqual(
-            codegen_grouped_matmul_w4a8(b._op_table[op]),
-            codegen_grouped_matmul_w4a8(b._op_table[other]),
-        )
+        self.assertEqual(b.tiling_table()[op].inner_block, resolved.inner_block)
 
     def test_invalid_metadata_and_removed_geometry(self):
         mutations = [

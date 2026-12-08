@@ -19,6 +19,7 @@ from ..types import (
     cdiv,
 )
 from ._base import FixedInnerBlockSpec
+from ._selection import fixed_inner_candidates, fixed_selection
 
 
 @dataclass(frozen=True)
@@ -38,20 +39,17 @@ class _AscendCArgsLayout(PackedLayout):
 @dataclass(frozen=True)
 class GroupedMatmulW4A8Spec(FixedInnerBlockSpec):
     key = "grouped_matmul_w4a8.workers"
-    policy_version = "v1"
+    policy_version = "v2"
     engine = "aic"
     contract = TilingContract(
         packed_layout=_AscendCArgsLayout(
             ("M", "N", "K", "numGroups", "expertTileCount")
         ),
-        inner_block_fields=frozenset({"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"}),
+        inner_block_fields=frozenset({"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "L0_K"}),
         tile_geometry_fields=frozenset(),
     )
-    fixed_inner_block = MappingProxyType(
-        {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128}
-    )
     default_configs = ()
-    buffer_depths = MappingProxyType({"l1": 2, "l0a": 2, "l0b": 2, "l0c": 1})
+    buffer_depths = MappingProxyType({"l1": 2, "l0a": 2, "l0b": 2, "l0c": 2})
 
     def _shape(self, problem):
         if len(problem.inputs) != 7 or len(problem.outputs) != 2:
@@ -154,9 +152,24 @@ class GroupedMatmulW4A8Spec(FixedInnerBlockSpec):
 
         return m, n, k, g
 
-    def _default_geometry(self, problem):
-        self._shape(problem)
-        return {}
+    def _inner_block(self, problem):
+        # Match DispatchGroupedMatmul, including SmallM precedence.
+        m, n, k, _ = self._shape(problem)
+        if m <= 64:
+            tile = (16, 256, 256, 128)
+        elif n <= 512 and k >= 2048:
+            tile = (16, 16, 3072, 512)
+        elif n >= 2048 and k <= 512:
+            tile = (64, 512, 128, 64)
+        else:
+            tile = (128, 256, 256, 128)
+        return dict(zip(("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "L0_K"), tile))
+
+    def baseline(self, problem, request):
+        return fixed_selection(request, self.contract, self._inner_block(problem), {})
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(request, self.contract, self._inner_block(problem))
 
     def _geometry_candidates(self, problem, inner_block):
         self._shape(problem)
@@ -177,13 +190,19 @@ class GroupedMatmulW4A8Spec(FixedInnerBlockSpec):
 
     def estimate_resources(self, problem, inner_block):
         bm, bn, bk = (int(inner_block[f"BLOCK_SIZE_{a}"]) for a in ("M", "N", "K"))
+        l0_k = int(inner_block["L0_K"])
+        _, _, k, _ = self._shape(problem)
+        mx_k = bk if max(bm, bn) * l0_k == 32768 else l0_k
+        # A final unpaired K32 block requires zero padding and sanitized MX exponents.
+        tail_l1 = 2 * (bm + bn) if k % 64 else 0
+        tail_ub = 2 * max(128, bm, bn) + 32 * bn if k % 64 else 0
         return ResourceEstimate(
             engine=self.engine,
-            l1_bytes=2 * (bm * bk + bn * bk + (bm + bn) * (bk // 32)),
-            l0a_bytes=2 * bm * bk,
-            l0b_bytes=2 * bn * bk,
-            l0c_bytes=4 * bm * bn,
-            ub_bytes=bn * bk * 8 + bm * bn * 4,
+            l1_bytes=2 * (bm + bn) * (bk + mx_k // 32) + tail_l1,
+            l0a_bytes=2 * bm * l0_k,
+            l0b_bytes=2 * bn * l0_k,
+            l0c_bytes=2 * 4 * bm * bn,
+            ub_bytes=2 * (bn * bk // 4 + bn * bk // 2) + tail_ub,
             aic_parallelism_limit=problem.hardware.aic_count if problem.hardware else None,
         )
 
