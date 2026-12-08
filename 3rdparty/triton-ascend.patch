@@ -1826,3 +1826,188 @@ index dc8ba18..a0f3a9d 100644
 
  add_triton_library(ProtonNVIDIAGPUToLLVM
      TargetInfo.cpp
+diff --git a/third_party/ascend/backend/compiler.py b/third_party/ascend/backend/compiler.py
+index 40b046afd..bbb135846 100644
+--- a/third_party/ascend/backend/compiler.py
++++ b/third_party/ascend/backend/compiler.py
+@@ -388,6 +388,9 @@ def _serialize_module(mod, opt):
+ def make_tla_ttir(mod, metadata, opt):
+     from triton.language.extra.tla.compiler import add_ttir_pipeline
+
++    if opt.export_device:
++        mod.get_function(mod.get_entry_func_name()).set_attr("export_device", ir.builder(mod.context).get_unit_attr())
++
+     if "hash" not in metadata:
+         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
+     pm = ir.pass_manager(mod.context)
+diff --git a/third_party/ascend/language/tla/compiler.py b/third_party/ascend/language/tla/compiler.py
+index 1f6e805f6..90130252d 100644
+--- a/third_party/ascend/language/tla/compiler.py
++++ b/third_party/ascend/language/tla/compiler.py
+@@ -186,15 +186,21 @@ def check_ttadapter(module):
+     if len(entries) != 1:
+         raise ValueError("expected exactly one public func.func kernel entry")
+     entry = entries[0]
+-    for key, value in (("global_kernel", "local"), ("parallel_mode", "simd")):
++    name = entry.get_str_attr("sym_name")
++    header = next((line for line in str(module).splitlines()
++                   if re.match(r"\s*func\.func (?:public )?@" + re.escape(name) + r"\(", line)), "")
++    exported = bool(re.search(r"(?:\{|, )export_device(?=[,}])", header.partition(" attributes ")[2]))
++    expected = (("parallel_mode", "simd"),) if exported else (("global_kernel", "local"), ("parallel_mode", "simd"))
++    for key, value in expected:
+         if entry.get_str_attr(key) != value:
+             raise ValueError(f"kernel entry must have {key} = {value!r}")
+     mix = entry.get_str_attr("mix_mode")
+     if mix not in ("aiv", "mix"):
+         raise ValueError(f"kernel entry mix_mode must be 'aiv' or 'mix', got {mix!r}")
+-    name = entry.get_str_attr("sym_name")
+-    header = next((line for line in str(module).splitlines()
+-                   if re.match(r"\s*func\.func (?:public )?@" + re.escape(name) + r"\(", line)), "")
++    if exported:
++        if "SyncBlockLockArgIdx" in header or "WorkspaceArgIdx" in header:
++            raise ValueError("device function exports cannot take hidden launch arguments")
++        return
+     for key, index in (("SyncBlockLockArgIdx", 0), ("WorkspaceArgIdx", 1)):
+         if not re.search(r"\b" + key + r" = " + str(index) + r" : i64\b", header):
+             raise ValueError(f"kernel entry must have {key} = {index} : i64")
+diff --git a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
+index 72c49e2c8..4aaaf4cde 100644
+--- a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
++++ b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
+@@ -26,6 +26,7 @@
+ #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
+ #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+ #include "bishengir/Dialect/HIVM/IR/HIVM.h"
++#include "bishengir/Dialect/HACC/IR/HACC.h"
+
+ #include "mlir/Dialect/Arith/IR/Arith.h"
+ #include "mlir/Dialect/Func/IR/FuncOps.h"
+@@ -74,13 +75,15 @@ public:
+     TypeConverter::SignatureConversion signature(source.getNumArguments());
+     auto runtimeArg =
+         MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type());
+-    signature.addInputs({runtimeArg, runtimeArg});
++    const bool device = source->hasAttr("export_device");
++    if (!device)
++      signature.addInputs({runtimeArg, runtimeArg});
+     if (failed(typeConverter->convertSignatureArgs(
+             source.getFunctionType().getInputs(), signature)))
+       return rewriter.notifyMatchFailure(
+           source, "TLA kernel arguments require scalar pointees");
+-    SmallVector<Type> programTypes(6, rewriter.getI32Type());
+-    signature.addInputs(programTypes);
++    if (!device)
++      signature.addInputs(SmallVector<Type>(6, rewriter.getI32Type()));
+
+     auto target = rewriter.create<func::FuncOp>(
+         source.getLoc(), source.getName(),
+@@ -88,20 +91,26 @@ public:
+     SmallVector<DictionaryAttr> argAttrs;
+     source.getAllArgAttrs(argAttrs);
+     for (auto [i, attrs] : llvm::enumerate(argAttrs))
+-      target.setArgAttrs(i + 2, attrs);
+-    target->setAttr("global_kernel", rewriter.getStringAttr("local"));
++      target.setArgAttrs(i + (device ? 0 : 2), attrs);
++    if (device) {
++      target->setAttr("export_device", rewriter.getUnitAttr());
++      target->setAttr(hacc::HACCFuncTypeAttr::name,
++                      hacc::HACCFuncTypeAttr::get(getContext(), hacc::HACCFuncType::DEVICE));
++    } else {
++      target->setAttr("global_kernel", rewriter.getStringAttr("local"));
++      target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
++      target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
++    }
+     target->setAttr("mix_mode", rewriter.getStringAttr("aiv"));
+     target->setAttr("parallel_mode", rewriter.getStringAttr("simd"));
+-    target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
+-    target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
+
+     rewriter.inlineRegionBefore(source.getBody(), target.getBody(),
+                                 target.getBody().end());
+     Block *body = rewriter.applySignatureConversion(&target.getBody().front(),
+                                                     signature, typeConverter);
+     for (BlockArgument arg : body->getArguments())
+-      if (arg.getArgNumber() < 2 ||
+-          arg.getArgNumber() >= body->getNumArguments() - 6)
++      if (!device && (arg.getArgNumber() < 2 ||
++                      arg.getArgNumber() >= body->getNumArguments() - 6))
+         arg.setLoc(source.getLoc());
+     rewriter.eraseOp(source);
+     return success();
+@@ -243,6 +252,8 @@ public:
+     auto entry = op->getParentOfType<func::FuncOp>();
+     if (!entry || axis >= 3)
+       return rewriter.notifyMatchFailure(op, "invalid TLA program ID axis");
++    if (entry->hasAttr("export_device"))
++      return op.emitOpError("requires a kernel launch grid in TLA");
+     rewriter.replaceOp(op,
+                        entry.getArgument(entry.getNumArguments() - 3 + axis));
+     return success();
+@@ -261,6 +272,8 @@ public:
+     auto entry = op->getParentOfType<func::FuncOp>();
+     if (!entry || axis >= 3)
+       return rewriter.notifyMatchFailure(op, "invalid TLA program count axis");
++    if (entry->hasAttr("export_device"))
++      return op.emitOpError("requires a kernel launch grid in TLA");
+     rewriter.replaceOp(op,
+                        entry.getArgument(entry.getNumArguments() - 6 + axis));
+     return success();
+@@ -307,7 +320,8 @@ public:
+   }
+
+   void getDependentDialects(DialectRegistry &registry) const override {
+-    registry.insert<arith::ArithDialect, func::FuncDialect, hivm::HIVMDialect,
++    registry.insert<arith::ArithDialect, func::FuncDialect, hacc::HACCDialect,
++                    hivm::HIVMDialect,
+                     memref::MemRefDialect, scf::SCFDialect>();
+   }
+
+diff --git a/third_party/ascend/unittest/tla_ut/dma/scalar_load.py b/third_party/ascend/unittest/tla_ut/dma/scalar_load.py
+index 154b98203..30ff7507e 100644
+--- a/third_party/ascend/unittest/tla_ut/dma/scalar_load.py
++++ b/third_party/ascend/unittest/tla_ut/dma/scalar_load.py
+@@ -1,4 +1,5 @@
+ """Scalar reads and writes through single-element GM and UB buffers."""
++import re
+ import sys
+ from pathlib import Path
+
+@@ -76,6 +77,38 @@ def _convert_ir(tmp_path, body):
+     return str(mod)
+
+
++@pytest.mark.parametrize("exported", [False, True])
++def test_tla_entry_signature(tmp_path, exported):
++    attrs = "attributes {export_device}" if exported else ""
++    text = _convert_ir(tmp_path, f"""
++module {{
++  tt.func public @child(%ios: i64, %args: i64, %tile: i32, %count: i32) {attrs} {{
++    tt.return
++  }}
++}}
++""")
++    header = next(line for line in text.splitlines() if "func.func @child(" in line)
++    signature, _, attributes = header.partition(" attributes ")
++    assert signature.count("%arg") == (4 if exported else 12)
++    if exported:
++        assert re.findall(r"%arg\d+: (i\d+)", signature) == ["i64", "i64", "i32", "i32"]
++    assert ("SyncBlockLockArgIdx" in attributes) == (not exported)
++    assert ("WorkspaceArgIdx" in attributes) == (not exported)
++
++
++@pytest.mark.parametrize("op", ["tt.get_program_id", "tt.get_num_programs"])
++def test_exported_function_has_no_launch_grid(tmp_path, op):
++    with pytest.raises(RuntimeError, match="PassManager::run failed"):
++        _convert_ir(tmp_path, f"""
++module {{
++  tt.func public @child() attributes {{export_device}} {{
++    %n = {op} x : i32
++    tt.return
++  }}
++}}
++""")
++
++
+ @pytest.mark.parametrize("dtype", ["i1", "i8", "i32", "i64", "f16", "bf16", "f32"])
+ def test_scalar_types(tmp_path, dtype):
+     if dtype == "i1":
