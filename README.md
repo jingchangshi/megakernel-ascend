@@ -178,29 +178,33 @@ TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRIT
 
 ### 5. Build and Install AscendNPU-IR
 
-There is no AscendNPU-IR revision pinned in this repository. `python/setup.py`
+There is no AscendNPU-IR revision pinned in `setup.py`. `python/setup.py`
 (`prepare_ascend_npu_ir()`) runs
 
 ```bash
 git submodule update --init --checkout third_party/ascend/AscendNPU-IR
 ```
 
-so the revision is whatever the gitlink in the `3rdparty/triton-ascend`
-submodule names — `4dae2d0b` while that submodule is at `030c7ccf`. No fixed
-commit is checked out, and edits made inside the submodule are preserved.
+so the checked-out source follows the gitlink in the `3rdparty/triton-ascend`
+submodule — `4dae2d0b` while that submodule is at `030c7ccf`. No fixed commit is
+forced, and edits made inside the submodule are preserved. That gitlink supplies
+AscendNPU-IR sources and headers; it does not decide which compiler is used.
 
 A5 operator export needs a compiler that honors `--enable-bin-relocation=false`
-and emits a relocatable ELF object. That fix landed in
-[AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270). Build
-AscendNPU-IR yourself only when that gitlink predates the fix, or when you are
-working on AscendNPU-IR directly:
+and emits a relocatable ELF object. That flag-forwarding fix is
+[AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270), merged
+to `master` as `82f917b2`. The gitlink pin `4dae2d0b` sits on the `stable` line
+and predates the fix, so it does not contain it. Build the compiler from
+`82f917b2` or a later revision that carries the fix:
 
 ```bash
 # Set the CANN environment variables (using the default installation path as an example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone https://gitcode.com/Ascend/AscendNPU-IR.git
 cd AscendNPU-IR
-git checkout 4dae2d0b   # the revision the gitlink names; adjust if you changed it
+# First revision carrying the #5270 relocation fix.  The gitlink pin 4dae2d0b
+# predates it and builds a compiler that ignores --enable-bin-relocation=false.
+git checkout 82f917b2
 git submodule update --init --depth=1
 mkdir build
 ./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compiler=$ASCEND_HOME_PATH/bin --build-shmem-template
