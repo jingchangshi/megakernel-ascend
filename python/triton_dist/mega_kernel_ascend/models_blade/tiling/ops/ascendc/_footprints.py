@@ -71,7 +71,7 @@ def catlass_matmul_footprint(resolved, tile_id, tensor, *, role, index,
         bn, batches = 256, int(a["numBatchs"])
         direction = 0 if m > n else 1
     elif variant == "fp8_transB":
-        # M<=16 and M>32 use L1_TILE_M=16; 16<TM<=32 uses L1_TILE_M=32.
+        # M<=16 (or N<96) uses L1_TILE_M=16; M>16 with N>=96 uses TM=min(M,32) -> L1_TILE_M=32.
         bm, bn = (32 if int(a["TM"]) > 16 else 16), int(a["TN"])
         direction = 0 if m > n else 1
     elif variant == "fp8_nz":
