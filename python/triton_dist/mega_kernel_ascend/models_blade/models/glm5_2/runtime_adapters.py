@@ -165,7 +165,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     def __init__(self, *args, op_backends=None, world_size=1, rank=0, **kwargs):
         super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
-        self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS, rms_norm="td")
+        self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS)
         self.provider_policy.update(op_backends or {})
         unknown = set(self.provider_policy) - set(ASCENDC_DEBUG_BACKENDS)
         if unknown:
@@ -173,17 +173,11 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         invalid = set(self.provider_policy.values()) - {"ascendc", "td", "auto"}
         if invalid:
             raise ValueError(f"invalid providers: {sorted(invalid)}")
-        self.provider("rms_norm")
         self.op_backends = self.provider_policy
         self._ROUTABLE_OPS = frozenset(self.provider_policy)
 
     def provider(self, op):
         value = self.provider_policy[op]
-        if op == "rms_norm" and value == "ascendc":
-            raise ValueError(
-                "rms_norm: AscendC is disabled in the GLM5.2 runtime due to known "
-                "MTP precision issues. Remove the override to use the default TD "
-                "RMSNorm, or set op_backends={'rms_norm': 'td'} (or 'auto').")
         if value == "auto":
             return "td" if op in self.TD_ADAPTERS else "ascendc"
         return value

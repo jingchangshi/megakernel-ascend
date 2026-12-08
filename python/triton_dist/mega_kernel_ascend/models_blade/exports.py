@@ -84,21 +84,23 @@ def _source(definition):
 
 def _compile_op(definition, directory, *, target, core, flags):
     import triton
-    from triton.backends.ascend.compiler import NPUOptions
-    from .compiler import get_tritondist
 
-    if definition.op_type in ("planned_allreduce", "planned_all_gather"):
-        # These wrappers call vector runtime helpers. Resolve the calls while
-        # compiling the wrapper, where the bitcode linker can see them.
-        runtime = Path(get_tritondist(target.arch)) / "megakernel_op.aiv.c310.bc"
-        extra = shlex.join(["-cce-link-aicore-ll-module", str(runtime)])
-        base = flags.get("bisheng_options", NPUOptions.bisheng_options)
-        flags = dict(flags, bisheng_options=f"{base or ''} {extra}".strip())
-
+    options = dict(flags, emit="obj", output_file=str(directory), export_symbol=definition.symbol)
     with _source(definition) as source:
-        library = triton.compile(source, target=target,
-                                 options=dict(flags, emit="obj", output_file=str(directory),
-                                              export_symbol=definition.symbol))
+        if definition.op_type in ("planned_allreduce", "planned_all_gather"):
+            from triton.compiler.compiler import get_cache_invalidating_env_vars, make_backend
+            from .compiler import get_tritondist
+
+            # The standalone wrappers need the AIV helpers in their own objects.
+            # TA ignores public bisheng_options, so link through its parsed options.
+            backend = make_backend(target)
+            parsed = backend.parse_options(dict(options, **source.parse_options()))
+            runtime = Path(get_tritondist(target.arch)) / "megakernel_op.aiv.c310.bc"
+            link = shlex.join(["-cce-link-aicore-ll-module", str(runtime)])
+            object.__setattr__(parsed, "bisheng_options", f"{parsed.bisheng_options or ''} {link}".strip())
+            library = backend.compile_device_library(source, parsed, get_cache_invalidating_env_vars())
+        else:
+            library = triton.compile(source, target=target, options=options)
 
     return DeviceFunction(library, core, target.arch)
 

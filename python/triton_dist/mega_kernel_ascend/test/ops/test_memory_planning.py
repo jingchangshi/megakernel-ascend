@@ -13,7 +13,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from triton_dist.mega_kernel_ascend.models_blade.memory import LogicalGraph, plan_memory, storage_key
+from triton_dist.mega_kernel_ascend.models_blade.memory import LogicalGraph, _fully_ordered_ops, plan_memory, storage_key
 from triton_dist.mega_triton_kernel.core.op_graph import (
     DType, MemoryPool, OpGraph, OpNode, Tensor, TensorDesc,
     deserialize_opgraph, resolve_op_input_descs, serialize_opgraph,
@@ -74,8 +74,10 @@ class MemoryPlanningTests(unittest.TestCase):
                          OpNode(id=1, inputs=[2], outputs=[4], workspaces=[5])])
         tiles = TileGraph([TileNode(i, i, 0, 0) for i in range(2)], [TileEdge(0, 1)])
         report = plan(graph, tiles)
-        self.assertEqual(report["pools"]["Recyclable"], 512)
-        self.assertEqual([report["offsets"][i] for i in range(2, 6)], [0, 128, 256, 384])
+        # The all-to-all edge retires op0's scratch before op1 starts.
+        # Live inputs and the current output still occupy separate blocks.
+        self.assertEqual(report["pools"]["Recyclable"], 384)
+        self.assertEqual([report["offsets"][i] for i in range(2, 6)], [0, 128, 256, 128])
 
     def test_reuse_switch_and_dump_preserve_separate_buffers(self):
         graph, tiles = dag([(0, 1), (1, 2), (2, 3)])
@@ -101,6 +103,62 @@ class MemoryPlanningTests(unittest.TestCase):
                           [TileEdge(s, d) for s, d in [(0, 2), (1, 3), (2, 4), (3, 5)]])
         with patch.dict(os.environ, MK_DISABLE_MEMORY_REUSE="0"):
             self.assertEqual(plan_memory(graph, tiles)["saved_bytes"], 0)
+
+    def test_workspace_order_only_records_pairs_from_owners(self):
+        count = 512
+        _, tiles = dag([(i, i + 1) for i in range(count - 1)], count=count)
+        pairs = _fully_ordered_ops(tiles, [[i] for i in range(count)], {0})
+        self.assertEqual(pairs, {(0, i) for i in range(1, count)})
+
+    def test_workspace_reuse_requires_complete_ancestor_dependency(self):
+        pools = (MemoryPool.Persistent, *([MemoryPool.Recyclable] * 4))
+        graph = OpGraph(
+            [Tensor(i, str(i), TensorDesc.make([16], DType.BF16, pool_hint=pool))
+             for i, pool in enumerate(pools)],
+            [
+                OpNode(id=0, type="qsfa", inputs=[0], outputs=[1], workspaces=[2]),
+                OpNode(id=1, type="add", inputs=[1], outputs=[3]),
+                OpNode(id=2, type="add", inputs=[3], outputs=[4]),
+            ],
+        )
+        tiles = TileGraph(
+            [TileNode(2 * op + tile, op, tile, 0)
+             for op in range(3) for tile in range(2)],
+            [
+                # QSFA -> Add only covers one query tile.
+                TileEdge(0, 2),
+                # Add -> Add covers the complete producer/consumer product.
+                TileEdge(2, 4), TileEdge(2, 5),
+                TileEdge(3, 4), TileEdge(3, 5),
+            ],
+        )
+        report = plan_memory(graph, tiles)
+        self.assertNotIn((0, 1), report["coarse_bindings"])
+        self.assertIn((1, 2), report["coarse_bindings"])
+        self.assertNotEqual(report["offsets"][2], report["offsets"][4])
+
+    def test_workspace_reuse_after_owner_tiles_fully_complete(self):
+        pools = (MemoryPool.Persistent, *([MemoryPool.Recyclable] * 4))
+        graph = OpGraph(
+            [Tensor(i, str(i), TensorDesc.make([16], DType.BF16, pool_hint=pool))
+             for i, pool in enumerate(pools)],
+            [
+                OpNode(id=0, type="qsfa", inputs=[0], outputs=[1], workspaces=[2]),
+                OpNode(id=1, type="add", inputs=[1], outputs=[3]),
+            ],
+        )
+        tiles = TileGraph(
+            [TileNode(2 * op + tile, op, tile, 0)
+             for op in range(2) for tile in range(2)],
+            [
+                # The workspace owner fully retires before the later consumer.
+                TileEdge(0, 2), TileEdge(0, 3),
+                TileEdge(1, 2), TileEdge(1, 3),
+            ],
+        )
+        report = plan_memory(graph, tiles)
+        self.assertIn((0, 1), report["coarse_bindings"])
+        self.assertEqual(report["offsets"][2], report["offsets"][3])
 
     def test_invalid_tensor_ids_and_cycles_are_rejected(self):
         graph, tiles = dag([(0, 1), (1, 2)], count=3)
