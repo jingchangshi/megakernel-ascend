@@ -18,7 +18,10 @@ from ...types import (
     TilingSelection,
 )
 from .._base import RowTilingSpec
-from ._contracts import ascendc_moe_init_routing_v3_contract
+from ._contracts import (
+    ascendc_moe_init_routing_v3_contract,
+    inject_aiv_lane_attr,
+)
 from ._ext_loader import load_op_tiling_ext, make_ctx
 
 ASCENDC_MOE_INIT_ROUTING_V3_V1 = ascendc_moe_init_routing_v3_contract()
@@ -45,11 +48,14 @@ class AscendCMoeInitRoutingV3RowsSpec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
+        attrs = inject_aiv_lane_attr(
+            {"num_experts": int((problem.semantic_attrs or {}).get("num_experts", 0))},
+            problem,
+        )
         ctx = make_ctx(
             "moe_init_routing_v3", list(problem.inputs),
             list(problem.outputs),
-            attrs={"num_experts": int(
-                (problem.semantic_attrs or {}).get("num_experts", 0))})
+            attrs=attrs)
         ext = load_op_tiling_ext("moe_init_routing_v3")
         td, _ = ext.moe_init_routing_v3_tiling(ctx)
         return RuntimeTiling(

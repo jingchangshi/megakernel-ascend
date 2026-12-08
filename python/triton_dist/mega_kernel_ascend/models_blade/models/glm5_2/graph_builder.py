@@ -269,6 +269,18 @@ def moe_finalize_routing_v2_workspace_bytes() -> int:
     return MOE_FINALIZE_WORKSPACE_BYTES
 
 
+DEFAULT_MOE_EXPERT_LANES = 32
+
+
+def validate_moe_expert_lanes(value: Any, *, name: str = "moe_expert_lanes") -> int:
+    """Validate a positive integer MoE expert lane limit."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value}")
+    return int(value)
+
+
 class ReferenceModelBuilder(ModelBuilder):
     """Reference operator contracts implemented through native AscendC entries."""
 
@@ -285,16 +297,40 @@ class ReferenceModelBuilder(ModelBuilder):
         "moe_finalize_routing_v2", "ascendc_moe_finalize_routing_v2",
     })
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, moe_expert_lanes=None, **kwargs):
         # Hidden operator workspaces must follow the same ShapeTensor/context
         # policy as ordinary model outputs.  Callers can pass
         # ``tensor_allocator=None`` explicitly for a real standalone run.
         kwargs.setdefault("tensor_allocator", tensor)
+        self._moe_expert_lanes = (
+            None
+            if moe_expert_lanes is None
+            else validate_moe_expert_lanes(moe_expert_lanes, name="moe_expert_lanes")
+        )
         super().__init__(*args, **kwargs)
         self.set_tiling_spec("ascendc_grouped_matmul_down", Glm52GroupedMatmulW4a8Spec())
         self.set_tiling_spec(
             "ascendc_grouped_matmul_gateup_swiglu", Glm52GroupedMatmulGateupSwigluW4a8Spec(),
         )
+
+    def _default_moe_expert_lanes(self) -> int:
+        hw = getattr(self, "_hardware", None)
+        aic_count = getattr(hw, "aic_count", None) if hw is not None else None
+        if aic_count is not None and int(aic_count) > 0:
+            intended = getattr(self, "_intended_block_dim", None)
+            if intended is not None and int(intended) > 0:
+                return min(int(intended), int(aic_count))
+            return int(aic_count)
+        return DEFAULT_MOE_EXPERT_LANES
+
+    def _resolve_moe_expert_lanes(self, num_experts: int, explicit: int | None = None) -> int:
+        n_exp = int(num_experts)
+        if n_exp <= 0:
+            raise ValueError(f"num_experts must be positive, got {n_exp}")
+        if explicit is not None:
+            return validate_moe_expert_lanes(explicit, name="expert_tile_count")
+        limit = self._default_moe_expert_lanes() if self._moe_expert_lanes is None else self._moe_expert_lanes
+        return min(n_exp, limit)
 
     def _ascendc_tiling(self, op, inputs, outputs, attrs=None, *, input_shape_overrides=None):
         if op in GROUPED_W4A8_OPS:
@@ -503,9 +539,8 @@ class ReferenceModelBuilder(ModelBuilder):
 
     def make_grouped_matmul_w4a8(self, x, weight, group_list, xs, ws, *,
                                  active_experts, expert_depend, expert_tile_count=None):
-        # Match Golden: active experts cannot outnumber routed rows.
-        lanes = (min(int(x.shape[0]), int(weight.shape[0]), 32)
-                 if expert_tile_count is None else expert_tile_count)
+        # Keep one lane contract across prefill and later one-token MTP steps.
+        lanes = self._resolve_moe_expert_lanes(int(weight.shape[0]), explicit=expert_tile_count)
         y = tensor((x.shape[0], weight.shape[2] * 16), torch.bfloat16)
         ready = tensor((int(weight.shape[0]),), torch.int64)
         super().make_ascendc_grouped_matmul_down(x, weight, group_list, xs, ws,
@@ -514,20 +549,22 @@ class ReferenceModelBuilder(ModelBuilder):
         return y, ready
 
     def make_grouped_matmul_gateup_swiglu_quant(self, x, weight, group_list, xs, ws,
-                                               active_experts, expert_depend):
+                                               active_experts, expert_depend,
+                                               expert_tile_count=None):
         width = int(weight.shape[2]) * 16
         gate_up = tensor((x.shape[0], width), torch.bfloat16)
         y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)
         scale = tensor((x.shape[0], (width // 2 + 63) // 64, 2), torch.uint8)
         origin = tensor(y.shape, torch.bfloat16)
         ready = tensor((int(weight.shape[0]),), torch.int64)
-        lanes = min(int(x.shape[0]), int(weight.shape[0]), 32)
+        lanes = self._resolve_moe_expert_lanes(int(weight.shape[0]), explicit=expert_tile_count)
         super().make_ascendc_grouped_matmul_gateup_swiglu_quant(
             x, weight, group_list, xs, ws, active_experts, expert_depend,
             gate_up, y, scale, origin, ready, expert_tile_count=lanes)
         return gate_up, y, scale, origin, ready
 
-    def make_swiglu_group_quant(self, x, group_list=None, expert_depend=None):
+    def make_swiglu_group_quant(self, x, group_list=None, expert_depend=None,
+                                expert_tile_count=None):
         if group_list is None:
             group_list = tensor((1,), torch.int64, value=x.shape[0])
             expert_depend = tensor((1,), torch.int64, value=1)
@@ -535,9 +572,10 @@ class ReferenceModelBuilder(ModelBuilder):
         scale = tensor((x.shape[0], (y.shape[1] + 63) // 64, 2), torch.uint8)
         origin = tensor(y.shape, torch.bfloat16)
         ready = tensor((group_list.shape[0],), torch.int64)
+        lanes = self._resolve_moe_expert_lanes(int(group_list.shape[0]), explicit=expert_tile_count)
         super().make_ascendc_swiglu_group_quant(
             x, group_list, expert_depend, y, scale, origin, ready,
-            expert_tile_count=min(int(x.shape[0]), int(group_list.shape[0]), 32))
+            expert_tile_count=lanes)
         return y, scale, origin, ready
 
     def make_moe_finalize_routing_v2(self, x, rows, ids, scales, *, skip1=None, **kwargs):

@@ -20,7 +20,11 @@ from ...types import (
     cdiv,
 )
 from .._base import RowTilingSpec
-from ._contracts import ascendc_dynamic_mx_quant_contract, _f32_bits
+from ._contracts import (
+    _f32_bits,
+    ascendc_dynamic_mx_quant_contract,
+    inject_aiv_lane_attr,
+)
 from ._ext_loader import load_op_tiling_ext, make_ctx
 from ._footprints import bounding_box, flat_window
 
@@ -48,7 +52,8 @@ class AscendCDynamicMxQuantRowsSpec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
-        ctx = make_ctx("dynamic_mx_quant", list(problem.inputs), list(problem.outputs))
+        attrs = inject_aiv_lane_attr({}, problem)
+        ctx = make_ctx("dynamic_mx_quant", list(problem.inputs), list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("dynamic_mx_quant")
         td, _ = ext.dynamic_mx_quant_tiling(ctx)
         return RuntimeTiling(

@@ -19,7 +19,10 @@ from ...types import (
     cdiv,
 )
 from .._base import RowTilingSpec
-from ._contracts import ascendc_moe_finalize_routing_v2_contract
+from ._contracts import (
+    ascendc_moe_finalize_routing_v2_contract,
+    inject_aiv_lane_attr,
+)
 from ._ext_loader import load_op_tiling_ext, make_ctx
 
 ASCENDC_MOE_FINALIZE_ROUTING_V2_V1 = ascendc_moe_finalize_routing_v2_contract()
@@ -49,8 +52,9 @@ class AscendCMoeFinalizeRoutingV2RowsSpec(RowTilingSpec):
         attrs = {}
         for key in ("skip2_is_null", "bias_is_null",
                     "round_routed_before_skip"):
-            if key in problem.semantic_attrs:
+            if problem.semantic_attrs and key in problem.semantic_attrs:
                 attrs[key] = int(problem.semantic_attrs[key])
+        inject_aiv_lane_attr(attrs, problem)
         ctx = make_ctx("moe_finalize_routing_v2", list(problem.inputs), list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("moe_finalize_routing_v2")
         td, _ = ext.moe_finalize_routing_v2_tiling(ctx)

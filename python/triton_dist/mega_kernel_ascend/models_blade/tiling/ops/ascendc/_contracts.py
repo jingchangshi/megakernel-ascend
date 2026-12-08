@@ -23,6 +23,23 @@ def _f32_bits(value: float) -> int:
     return struct.unpack("<i", struct.pack("<f", float(value)))[0]
 
 
+def inject_aiv_lane_attr(
+    attrs: dict[str, int],
+    problem,
+    *,
+    attr_name: str = "lane_count",
+) -> dict[str, int]:
+    """Populate `attr_name` from semantic_attrs or hardware AIV launch width."""
+    sem = problem.semantic_attrs or {}
+    if attr_name in sem:
+        attrs[attr_name] = int(sem[attr_name])
+    elif attr_name not in attrs and problem.hardware is not None:
+        aiv_count = getattr(problem.hardware, "aiv_count", None)
+        if aiv_count is not None and int(aiv_count) > 0:
+            attrs[attr_name] = int(aiv_count)
+    return attrs
+
+
 def ascendc_add_contract() -> TilingContract:
     """AscendC add_impl runtime ABI: AddOpTilingData, field-exact.
 
@@ -257,8 +274,7 @@ def ascendc_moe_sort_expertidx_and_token_count_contract() -> TilingContract:
                     "etc_perCoreLastLoopElements:i64",
                     "etc_lastCoreLoops:i64", "etc_lastCorePerLoopElements:i64",
                     "etc_lastCoreLastLoopElements:i64", "tilingkey:i64",
-                    "enableMoeSortHistogram:i64",
-                    "enableMoeSortVecCumsum:i64"),
+                    "enableMoeSortHistogram:i64", "enableMoeSortVecCumsum:i64"),
         ),
         tile_geometry_fields=frozenset({"TILE_ROWS"}),
     )

@@ -10,7 +10,7 @@ from ...kernels.grouped_matmul_w4a8_swiglu_quant import (
 
 def codegen_grouped_matmul_w4a8_swiglu_quant(task: OpTask) -> str:
     """Use resolved tiles; derive scale loading from input metadata."""
-    allowed = {"weight_layout", "opgraph_op_name",
+    allowed = {"weight_layout", "expert_tile_count", "opgraph_op_name",
                "opgraph_omit_attrs", "opgraph_omit_deps", "opgraph_input_shapes",
                "dispatch_type"}
     unsupported = set(task.extra_params) - allowed

@@ -2303,6 +2303,7 @@ class ModelBuilder:
         output: torch.Tensor,
         expert: torch.Tensor,
         *,
+        expert_tile_count: Optional[int] = None,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
@@ -2341,6 +2342,11 @@ class ModelBuilder:
             ],
             tiling=tiling,
             tiling_options=tiling_options, configs=configs,
+            extra_params=(
+                {"expert_tile_count": int(expert_tile_count)}
+                if expert_tile_count is not None
+                else None
+            ),
         )
 
     def make_quant_lightning_indexer(
@@ -3214,7 +3220,7 @@ class ModelBuilder:
         assert x.ndim == 2 and y.shape == x.shape
         assert scale.ndim == 3 and scale.shape[0] == x.shape[0]
         tiling_data = self._ascendc_tiling("dynamic_mx_quant", [x],
-                                           [y, scale])
+                                           [y, scale], attrs=self._aiv_lane_attrs())
         assert x.is_contiguous() and y.is_contiguous() and scale.is_contiguous()
         return self._register_op(
             "ascendc_dynamic_mx_quant", [[x], [y, scale]],
@@ -3318,7 +3324,7 @@ class ModelBuilder:
         assert expanded_row_idx.numel() == expert_idx.numel()
         if num_experts is None:
             num_experts = active_experts.numel() - 1
-        extra = {"num_experts": int(num_experts)}
+        extra = self._aiv_lane_attrs({"num_experts": int(num_experts)})
         tiling_data = self._ascendc_tiling(
             "moe_sort_expertidx_and_token_count", [expert_idx],
             [sort_expert_and_token_count, expanded_row_idx,
@@ -3354,7 +3360,7 @@ class ModelBuilder:
         del layer_id
         assert x.ndim == 2 and expert_idx.ndim == 2
         assert expanded_x.shape == (expert_idx.numel(), x.shape[1])
-        extra = {"num_experts": int(num_experts)}
+        extra = self._aiv_lane_attrs({"num_experts": int(num_experts)})
         tiling_data = self._ascendc_tiling(
             "moe_init_routing_v3",
             [x, expert_idx, expanded_row_idx, sort_expert_and_token_count],
@@ -3467,9 +3473,11 @@ class ModelBuilder:
         weak fallback stubs (20 cores) unless real symbols are linked."""
         del layer_id
         assert y.ndim == 2 and expanded_row_idx.ndim == 1
-        extra = {"skip2_is_null": int(skip2_is_null),
-                 "bias_is_null": int(bias_is_null),
-                 "round_routed_before_skip": int(round_routed_before_skip)}
+        extra = self._aiv_lane_attrs({
+            "skip2_is_null": int(skip2_is_null),
+            "bias_is_null": int(bias_is_null),
+            "round_routed_before_skip": int(round_routed_before_skip),
+        })
         tiling_data = self._ascendc_tiling(
             "moe_finalize_routing_v2",
             [expanded_x, expanded_row_idx, skip1, skip2, bias, scales,
@@ -3836,6 +3844,14 @@ class ModelBuilder:
             wire_op_name=reg_kw.pop("op_name", op_name),
             tiling=reg_kw.pop("tiling", None),
             tiling_fields={"TILE_ROWS": int(td.TM)}, **reg_kw)
+
+    def _aiv_lane_attrs(self, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Include hardware AIV launch width in AscendC routing/quant tiling attrs."""
+        attrs = dict(base or {})
+        aiv_count = getattr(self._hardware, "aiv_count", None) if self._hardware is not None else None
+        if aiv_count is not None and int(aiv_count) > 0:
+            attrs["lane_count"] = int(aiv_count)
+        return attrs
 
     def _matmul_budget_attrs(
         self, wire: str, extra_params: Optional[Mapping[str, Any]] = None
@@ -4600,6 +4616,7 @@ class ModelBuilder:
         expert: torch.Tensor,
         *,
         weight_layout: str = "k32",
+        expert_tile_count: Optional[int] = None,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
@@ -4662,7 +4679,11 @@ class ModelBuilder:
             tiling=tiling,
             tiling_options=tiling_options,
             configs=configs,
-            extra_params={"weight_layout": weight_layout},
+            extra_params=(
+                {"weight_layout": weight_layout, "expert_tile_count": int(expert_tile_count)}
+                if expert_tile_count is not None
+                else {"weight_layout": weight_layout}
+            ),
         )
 
     def make_swiglu_group_quant(

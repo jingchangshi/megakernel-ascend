@@ -124,6 +124,56 @@ class TileFootprintUnitTests(unittest.TestCase):
         last_fp = topk_spec.tile_footprint(resolved_topk, 3, torch.empty((10, 8)), role="output", index=0)
         self.assertEqual(last_fp, TileFootprint((9, 0), (1, 8)))
 
+    def test_router_f32_bf16_uses_28_core_budget_and_gating_uses_aiv_count(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling import (
+            HardwareProfile,
+            TilingProblem,
+            TilingSelection,
+        )
+
+        hw950 = HardwareProfile.pinned("950")
+        specs = tiling_specs()
+        router_spec = specs["ascendc_matmulA5_f32_bf16.rows"]
+        problem = TilingProblem(
+            op_type="ascendc_matmulA5_f32_bf16",
+            inputs=(
+                torch.empty((32, 6144), dtype=torch.bfloat16),
+                torch.empty((256, 6144), dtype=torch.bfloat16),
+            ),
+            outputs=(torch.empty((32, 256), dtype=torch.float32),),
+            semantic_attrs={},
+            hardware=hw950,
+            intended_block_dim=28,
+        )
+        resolved = router_spec.resolve(
+            problem, TilingSelection({}, {}),
+        )
+        self.assertEqual(int(resolved.args["TN"]), 32)
+        self.assertEqual(int(resolved.tilecnt), 16)
+
+        topk_spec = specs["ascendc_moe_gating_topk.rows"]
+        topk_prob = TilingProblem(
+            op_type="ascendc_moe_gating_topk",
+            inputs=(
+                torch.empty((32, 256), dtype=torch.float32),
+                torch.empty((256,), dtype=torch.float32),
+                torch.empty((32, 256), dtype=torch.float32),
+            ),
+            outputs=(
+                torch.empty((32, 8), dtype=torch.float32),
+                torch.empty((32, 8), dtype=torch.int32),
+                torch.empty((32, 256), dtype=torch.float32),
+            ),
+            semantic_attrs={"k": 8},
+            hardware=hw950,
+            intended_block_dim=56,
+        )
+        topk_resolved = topk_spec.resolve(
+            topk_prob, TilingSelection({}, {}),
+        )
+        self.assertEqual(int(topk_resolved.tilecnt), 32)
+        self.assertEqual(int(topk_resolved.args["TILE_ROWS"]), 1)
+
     def test_infer_mlp_quantization_merges_partial_layer_ids(self):
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.weight_loader import (
             infer_mlp_quantization,

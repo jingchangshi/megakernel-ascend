@@ -23,7 +23,7 @@ from .weight_loader import load_glm5_2_weights, infer_mlp_quantization, shard_we
 from .mtp_weights import prepare_mtp_weights
 from ...graph_cache import GraphCache
 from ...memory import ALIGNMENT, SHMEM_PREFIX_BYTES, canonical_tensor, storage_offset, storage_key
-from .graph_builder import ShapeTensor
+from .graph_builder import ShapeTensor, validate_moe_expert_lanes
 from ...tiling import HardwareProfile, TilingOptions
 
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
@@ -48,10 +48,23 @@ class RuntimePlan:
     skip_steps: int = 0
     moe_experts_per_tile: int = 1
     fusion_groups: tuple = ()
+    matmul_max_tiles: int | None = None
+    moe_expert_lanes: int | None = None
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
             raise ValueError("manual fusion_groups require static_fusion=False")
+        if self.matmul_max_tiles is not None:
+            from ...tiling.ops.ascendc._matmul_budget import validate_matmul_tile_budget
+            val = validate_matmul_tile_budget(
+                self.matmul_max_tiles, name="RuntimePlan.matmul_max_tiles"
+            )
+            object.__setattr__(self, "matmul_max_tiles", val)
+        if self.moe_expert_lanes is not None:
+            lanes = validate_moe_expert_lanes(
+                self.moe_expert_lanes, name="RuntimePlan.moe_expert_lanes"
+            )
+            object.__setattr__(self, "moe_expert_lanes", lanes)
 
     def cache_key(self):
         return (
@@ -61,6 +74,11 @@ class RuntimePlan:
             int(self.skip_steps),
             int(self.moe_experts_per_tile),
             tuple(self.fusion_groups),
+            self.matmul_max_tiles,
+            self.moe_expert_lanes,
+            os.environ.get("MK_USE_MATMULA5_FP8", "0"),
+            os.environ.get("MK_SFA_HEADS_PER_TILE", ""),
+            os.environ.get("MK_DYNAMIC_MX_QUANT_2D_COL_SPLIT", "0"),
         )
 
     def for_graph(self, *, has_moe):
@@ -133,7 +151,9 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         super().__init__(memory_policy="planned", auto_declare=True, hardware=HardwareProfile.pinned(hardware),
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
-                         enable_static_fusion=self.runtime_plan.static_fusion)
+                         enable_static_fusion=self.runtime_plan.static_fusion,
+                         matmul_max_tiles=self.runtime_plan.matmul_max_tiles,
+                         moe_expert_lanes=self.runtime_plan.moe_expert_lanes)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None

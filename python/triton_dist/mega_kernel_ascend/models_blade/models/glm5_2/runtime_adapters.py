@@ -8,6 +8,7 @@ from functools import wraps
 import os
 import torch
 from .graph_builder import ReferenceModelBuilder, tensor
+from .tiling import Glm52TDGroupedMatmulW4A8Spec
 from ...model_builder import ModelBuilder
 from ...tiling.ops.allreduce import ALLREDUCE_BLOCK_N
 
@@ -98,10 +99,18 @@ def _kv_sparse_td_compatible(
 def _grouped_matmul_w4a8_td_compatible(
         x, weight, group_list, xs, ws, *, active_experts, expert_depend,
         expert_tile_count=None):
+    valid_lanes = (
+        expert_tile_count is None
+        or (
+            not isinstance(expert_tile_count, bool)
+            and isinstance(expert_tile_count, int)
+            and 0 < expert_tile_count <= int(weight.shape[0])
+        )
+    )
     return (x.ndim == 2 and weight.ndim == 5
             and expert_depend.dtype == torch.int64
             and expert_depend.shape == (weight.shape[0],)
-            and expert_tile_count in (None, min(weight.shape[0], 32)))
+            and valid_lanes)
 
 
 def _swiglu_group_quant_td_compatible(x, group_list=None, expert_depend=None):
@@ -176,6 +185,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             raise ValueError(f"invalid providers: {sorted(invalid)}")
         self.op_backends = self.provider_policy
         self._ROUTABLE_OPS = frozenset(self.provider_policy)
+        self.set_tiling_spec("grouped_matmul_w4a8", Glm52TDGroupedMatmulW4A8Spec())
 
     def provider(self, op):
         value = self.provider_policy[op]
@@ -414,13 +424,14 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
                 expert_depend=expert_depend, expert_tile_count=expert_tile_count):
             raise NotImplementedError(
                 "TD grouped_matmul_w4a8 requires 2D X, 5D packed weights, "
-                "INT64 [experts] producer dependencies and the native worker count; "
+                "INT64 [experts] producer dependencies and valid expert lane count; "
                 "keep fused gate/up enabled for explicit TD down projection")
+        lanes = self._resolve_moe_expert_lanes(int(weight.shape[0]), explicit=expert_tile_count)
         y = tensor((x.shape[0], weight.shape[2] * 16), torch.bfloat16)
         ready = tensor((weight.shape[0],), torch.int64)
         ModelBuilder.make_grouped_matmul_w4a8(
             self, x, weight, group_list, xs, ws,
-            active_experts, expert_depend, y, ready)
+            active_experts, expert_depend, y, ready, expert_tile_count=lanes)
         return y, ready
 
     @routed("matmul_w4a8")
@@ -440,7 +451,8 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     @routed("grouped_matmul_gateup_swiglu_quant")
     def make_grouped_matmul_gateup_swiglu_quant(
-            self, x, weight, group_list, xs, ws, active_experts, expert_depend):
+            self, x, weight, group_list, xs, ws, active_experts, expert_depend,
+            expert_tile_count=None):
         width = int(weight.shape[2]) * 16
         gate_up = tensor((x.shape[0], width), torch.bfloat16)
         y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)
@@ -450,9 +462,10 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         # callback pairs each TD expert lane with the same native down lane;
         # ordinary dispatch conservatively waits for every TD worker.
         ready = tensor((int(weight.shape[0]),), torch.int64)
+        lanes = self._resolve_moe_expert_lanes(int(weight.shape[0]), explicit=expert_tile_count)
         ModelBuilder.make_grouped_matmul_w4a8_swiglu_quant(
             self, x, weight, group_list, xs, ws, active_experts, expert_depend,
-            gate_up, y, scale, origin, ready)
+            gate_up, y, scale, origin, ready, expert_tile_count=lanes)
         return gate_up, y, scale, origin, ready
 
     @routed("quant_lightning_indexer")
