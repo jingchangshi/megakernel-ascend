@@ -4545,7 +4545,7 @@ class ModelBuilder:
         op_name: str = "swiglu_group_quant",
         tiling: Optional[TilingRequest] = None,
         TILE_ROWS: Optional[int] = None,
-        BLOCK_N: Optional[int] = None,  # InnerBlock assertion: spec fixes 256
+        BLOCK_N: Optional[int] = None,  # InnerBlock pin; the spec defaults to 512
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
