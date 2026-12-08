@@ -5,6 +5,7 @@ import torch
 
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
+from ..tiling.ops.quant_lightning_indexer import query_block_rows
 from ...kernels.quant_lightning_indexer import quant_lightning_indexer_compute
 
 
@@ -36,7 +37,8 @@ quant_lightning_indexer_compute(
     BLOCK_TOPK={task.inner_block["BLOCK_TOPK"]},
     BLOCK_TOPK_KEEP={task.inner_block["BLOCK_TOPK_KEEP"]},
     QK_DTYPE={qk_dtype}, WEIGHT_DTYPE={dtype_map[weights.dtype]},
-    SCALE_DTYPE={dtype_map[query_scale.dtype]}, IS_INT8={is_int8}, IS_PA={is_pa})
+    SCALE_DTYPE={dtype_map[query_scale.dtype]}, IS_INT8={is_int8}, IS_PA={is_pa},
+    ENCODED_STRIDE={2 * int(task.io_tensors[1][3].shape[-1])}, QUERY_ROWS={query_block_rows(query)}, HEADS={int(query.shape[2])})
 """
 
 
