@@ -1445,6 +1445,7 @@ def get_packages():
             "triton_dist/language/extra/ascend",
             "triton_dist/mega_triton_kernel",
             "triton_dist/mega_triton_kernel/core",
+            "triton_dist/mega_triton_kernel/core/passes",
             "triton_dist/mega_triton_kernel/kernels",
             "triton_dist/mega_triton_kernel/models",
             "triton_dist/mega_triton_kernel/models/layers",

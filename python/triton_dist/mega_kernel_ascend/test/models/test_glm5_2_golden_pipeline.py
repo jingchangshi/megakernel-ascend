@@ -60,12 +60,8 @@ ROOT = Path(__file__).resolve().parents[5]
 TESTS = Path(__file__).resolve().parent
 FORMAT = "glm52-golden-pipeline-v3"
 
-# Direct file execution is the supported entry point.  The old shell wrapper
-# used to inject this path into PYTHONPATH; keep that behavior in Python so
-# both the parent and torchrun workers resolve the checkout consistently.
-PYTHON_ROOT = ROOT / "python"
-if str(PYTHON_ROOT) not in sys.path:
-    sys.path.insert(0, str(PYTHON_ROOT))
+# Triton/distributed packages come from the installed environment.  The
+# Golden blockrt worker below explicitly adds its runtime checkout instead.
 
 
 def _bridge():
@@ -760,7 +756,11 @@ def _worker_environment(args, kind, result):
     if kind == "td":
         env["GLM52_TRACE_REPLAY"] = "1"
     inherited = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = str(PYTHON_ROOT) + (os.pathsep + inherited if inherited else "")
+    if kind == "blockrt":
+        runtime_python = str(runtime_home / "python")
+        env["PYTHONPATH"] = runtime_python + (os.pathsep + inherited if inherited else "")
+    else:
+        env["PYTHONPATH"] = inherited
     return env
 
 
@@ -1521,8 +1521,8 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
 
 def _worker(args):
     worker_started = time.perf_counter()
-    source = args.runtime_home if args.worker == "blockrt" else ROOT
-    sys.path.insert(0, str(source / "python"))
+    if args.worker == "blockrt":
+        sys.path.insert(0, str(args.runtime_home / "python"))
     import torch
     import torch_npu
     import torch.distributed as dist
@@ -1783,9 +1783,14 @@ def _worker(args):
 
 def _compare_runs(actual, golden, key, size, atol, rtol, *, verbose=False):
     import torch
-    from triton_dist.mega_kernel_ascend.test.models.compare_glm5_2_outputs import (
-        _boundary_order, compare_directories,
-    )
+    if __package__:
+        from .compare_glm5_2_outputs import (
+            _boundary_order, compare_directories,
+        )
+    else:
+        from compare_glm5_2_outputs import (
+            _boundary_order, compare_directories,
+        )
 
     summaries, failures = [], []
     for rank in range(size):
@@ -2055,7 +2060,6 @@ def main(argv=None):
         raise FileNotFoundError(f"MEGA_RUNTIME_HOME does not exist: {args.runtime_home}")
     _runtime_state(args.runtime_home)
     if args.model_path is None:
-        sys.path.insert(0, str(ROOT / "python"))
         generator = _random_checkpoint()
         config = generator.configuration(args.random_config, args.layers, args.full_model)
         if not args.mtp_steps:
