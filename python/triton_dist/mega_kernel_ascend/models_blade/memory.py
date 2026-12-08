@@ -3,7 +3,8 @@
 
 The lifecycle/refcount traversal, duplicate removal, greedyMatch and active
 occupant rules follow megakernel-mega_rebuild/blade/builder/src/memory_planner.cpp.
-No source-repository import, native bridge, or alternative reuse algorithm.
+Private scratch additionally shares storage across fully ordered workspace
+owners. No source-repository import or native planning bridge is required.
 """
 from __future__ import annotations
 
@@ -879,6 +880,66 @@ def _coarse_bindings(graph, tiles, producers, op_tiles):
     return result
 
 
+def _fully_ordered_ops(tiles, op_tiles, workspace_owners):
+    """Return (owner, target) pairs ordered across all of their tiles."""
+    if not workspace_owners:
+        return set()
+    successors = [set() for _ in tiles.nodes]
+    for edge in tiles.edges:
+        successors[edge.src].add(edge.dst)
+    indegrees = [0] * len(tiles.nodes)
+    for posts in successors:
+        for dst in posts:
+            indegrees[dst] += 1
+    ready = deque(i for i, degree in enumerate(indegrees) if degree == 0)
+    order = []
+    while ready:
+        node = ready.popleft()
+        order.append(node)
+        for dst in successors[node]:
+            indegrees[dst] -= 1
+            if indegrees[dst] == 0:
+                ready.append(dst)
+    if len(order) != len(tiles.nodes):
+        raise ValueError("cyclic TileGraph")
+
+    # Only workspace-owner source tiles need identities. Forward propagation
+    # records which of those source tiles precede each node; unrelated tiles
+    # never widen these bitsets or produce op-pair records.
+    source_indices, owner_masks = {}, {}
+    for owner in workspace_owners:
+        first = len(source_indices)
+        for tile in op_tiles[owner]:
+            source_indices[tile] = len(source_indices)
+        owner_masks[owner] = ((1 << len(op_tiles[owner])) - 1) << first
+    ancestors = [0] * len(tiles.nodes)
+    for src in order:
+        mask = ancestors[src]
+        index = source_indices.get(src)
+        if index is not None:
+            mask |= 1 << index
+        if mask:
+            for dst in successors[src]:
+                ancestors[dst] |= mask
+
+    result = set()
+    for dst, target_tiles in enumerate(op_tiles):
+        # Every target tile must have every tile of an owner as an ancestor.
+        common = ancestors[target_tiles[0]]
+        for tile in target_tiles[1:]:
+            common &= ancestors[tile]
+            if not common:
+                break
+        if not common:
+            continue
+        for src, sources in owner_masks.items():
+            if src == dst:
+                continue
+            if common & sources == sources:
+                result.add((src, dst))
+    return result
+
+
 @dataclass(eq=False)
 class _CoarseNode:
     op_id: int
@@ -934,6 +995,7 @@ def _coarse_tree(graph, bindings, producers):
             filtered.append((src, dst))
             occupied.update((src, dst))
     root, nodes = _CoarseNode(-1), {}
+    complete = set(bindings)
 
     def link(a, b):
         if b not in a.posts:
@@ -955,22 +1017,34 @@ def _coarse_tree(graph, bindings, producers):
                 continue
             visited.add(op_id)
             current = nodes[op_id]
-            queue, seen = deque(graph.ops[op_id].inputs), set()
+            queue = deque(
+                (producers.get(tid), op_id)
+                for tid in graph.ops[op_id].inputs
+            )
+            seen = set()
             while queue:
-                pred = producers.get(queue.popleft())
-                if pred is None or pred in seen:
+                pred, consumer = queue.popleft()
+                if pred is None or (pred, consumer) not in complete or pred in seen:
                     continue
                 seen.add(pred)
                 if pred not in nodes:
-                    queue.extend(graph.ops[pred].inputs)
+                    queue.extend(
+                        (producers.get(tid), pred)
+                        for tid in graph.ops[pred].inputs
+                    )
                 elif not same_role or nodes[pred].producer == current.producer:
                     link(nodes[pred], current)
     return root, filtered
 
 
-def _record_coarse_nodes(graph, root, producers, managed):
+def _record_coarse_nodes(graph, root, producers, managed, complete_bindings, tiles, op_tiles):
     consumers = {}
     refs = Counter(t for op in graph.ops for t in op.inputs)
+    workspaces = {
+        op.id: tuple(t for t in op.workspaces if managed[t])
+        for op in graph.ops if any(managed[t] for t in op.workspaces)
+    }
+    fully_ordered = _fully_ordered_ops(tiles, op_tiles, workspaces)
     for op in graph.ops:
         for tid in op.inputs:
             consumers.setdefault(tid, set()).add(op.id)
@@ -986,7 +1060,11 @@ def _record_coarse_nodes(graph, root, producers, managed):
             completed.add(op_id)
             op = graph.ops[op_id]
             if node.producer:
-                queue.extend(producers[t] for t in op.inputs if t in producers)
+                queue.extend(
+                    producers[t]
+                    for t in op.inputs
+                    if t in producers and (producers[t], op_id) in complete_bindings
+                )
                 for tid in op.inputs:
                     if managed[tid]:
                         remaining[tid] -= 1
@@ -995,10 +1073,23 @@ def _record_coarse_nodes(graph, root, producers, managed):
                 node.produce.update(t for t in op.outputs if managed[t] and t not in consumers)
             else:
                 for tid in op.outputs:
-                    queue.extend(consumers.get(tid, ()))
+                    queue.extend(
+                        consumer
+                        for consumer in consumers.get(tid, ())
+                        if (op_id, consumer) in complete_bindings
+                    )
                     if managed[tid]:
                         node.consume.add(tid)
                 node.consume.update(t for t in op.inputs if managed[t] and t not in producers)
+        # A workspace is eligible only after every tile of its owner is
+        # ordered before every tile of this coarse node. This avoids using a
+        # partially completed QSFA workspace while retaining reuse after the
+        # owner has fully retired.
+        owners = [owner for owner in workspaces
+                  if owner == node.op_id or (owner, node.op_id) in fully_ordered]
+        target = node.produce if node.producer else node.consume
+        for owner in owners:
+            target.update(workspaces[owner])
     # Source removes duplicate sets using the original records, then commits
     # all records together. Mutating them during traversal changes the policy.
     records = {}
@@ -1014,6 +1105,7 @@ def _record_coarse_nodes(graph, root, producers, managed):
             node.produce = values
         else:
             node.consume = values
+    return fully_ordered
 
 
 def _greedy_match(node, predecessors, blocks):
@@ -1046,6 +1138,39 @@ def _greedy_match(node, predecessors, blocks):
         predecessor.produce.discard(producer)
 
 
+def _reuse_ordered_workspaces(graph, blocks, fully_ordered):
+    """Seed scratch chains only across complete owner-to-owner tile order."""
+    owners = {}
+    logical = {tid for op in graph.ops for tid in (*op.inputs, *op.outputs)}
+    for op in graph.ops:
+        for tid in op.workspaces:
+            owners.setdefault(tid, set()).add(op.id)
+    chains = []
+    for tid, users in sorted(owners.items()):
+        # Shared or semantically exposed storage has a wider lifetime than a
+        # single task's private scratch; leave it to the ordinary planner.
+        if tid not in blocks or tid in logical or len(users) != 1:
+            continue
+        owner = next(iter(users))
+        current = blocks[tid]
+        available = [(block, last) for block, last in chains
+                     if (last, owner) in fully_ordered]
+        if not available:
+            chains.append((current, owner))
+            continue
+        fitting = [(block, last) for block, last in available if block.size >= current.size]
+        previous, last = (min(fitting, key=lambda pair: pair[0].size) if fitting
+                          else max(available, key=lambda pair: pair[0].size))
+        chains.remove((previous, last))
+        previous.size = max(previous.size, current.size)
+        previous.members.append(tid)
+        # Coarse matching must not release this chain at an earlier owner's
+        # retirement. Only its final scratch occupant is considered active.
+        previous.active = tid
+        blocks[tid] = previous
+        chains.append((previous, owner))
+
+
 def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_enabled=False,
                 reuse_shmem=True):
     """Plan five pools using the source coarse-tree/refcount/greedyMatch policy.
@@ -1057,6 +1182,8 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
     SHMEM stages start after SHMEM_PREFIX_BYTES in the borrowed heap.
     Source collectives require reuse_shmem=False: local tile completion does
     not establish that every remote rank has stopped reading a stage.
+    Private scratch chains require complete owner-to-owner tile ordering and
+    remain pinned through their final owner before ordinary coarse matching.
     """
     from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
     sizes, managed, producers, op_tiles = _validate_graph(graph, tiles)
@@ -1075,10 +1202,11 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
                     not any(producers.get(t) == pair[0] for t in graph.ops[pair[1]].inputs)):
                 raise ValueError("invalid coarse binding; expected real producer/consumer op IDs")
     root, filtered = _coarse_tree(graph, bindings, producers)
-    _record_coarse_nodes(graph, root, producers, managed)
+    fully_ordered = _record_coarse_nodes(graph, root, producers, managed, set(filtered), tiles, op_tiles)
     def _seed():
         return {i: _MemoryBlock(size, i, [i]) for i, size in enumerate(sizes) if managed[i]}
     blocks = _seed()
+    _reuse_ordered_workspaces(graph, blocks, fully_ordered)
     for node in _walk(root, "posts"):
         if not node.producer:
             _greedy_match(node, _role_neighbors(node, producer=True, recurse=True), blocks)
