@@ -19,6 +19,8 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
 # name: (rows, columns, input dtype, gamma/beta dtype)
 CASES = {
     "mixed": (8, 128, torch.bfloat16, torch.float32),
+    "prefill": (120, 128, torch.bfloat16, torch.float32),
+    "row-batch-tail": (4097, 128, torch.bfloat16, torch.float32),
     "fp32-tail": (10, 513, torch.float32, torch.float32),
     "bf16": (8, 128, torch.bfloat16, torch.bfloat16),
 }
