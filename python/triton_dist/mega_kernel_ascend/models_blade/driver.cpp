@@ -80,6 +80,7 @@ struct HostStaging {
 };
 struct DeviceResources {
     uint32_t devId = 0;
+    uint32_t physicalId = 0;
     aclrtStream aicStream = nullptr;
     void *aicLocal = nullptr;
     void *syncBlockLock = nullptr;
@@ -179,7 +180,17 @@ static uint32_t get_device_count()
     return count;
 }
 
-uint64_t get_register_base_addr(int32_t deviceId)
+static uint32_t physical_device_id(uint32_t logicalDeviceId)
+{
+    int32_t physical = static_cast<int32_t>(logicalDeviceId);
+    if (aclrtGetPhyDevIdByLogicDevId(static_cast<int32_t>(logicalDeviceId), &physical) != ACL_SUCCESS) {
+        printf("aclrtGetPhyDevIdByLogicDevId(logical=%u) failed; using logical id\n", logicalDeviceId);
+        return logicalDeviceId;
+    }
+    return static_cast<uint32_t>(physical);
+}
+
+uint64_t get_register_base_addr(int32_t deviceId, uint32_t physicalId)
 {
     if (deviceId < 0 || static_cast<uint32_t>(deviceId) >= get_device_count()) {
         mk_err("Invalid device ID %d.\n", deviceId);
@@ -200,7 +211,7 @@ uint64_t get_register_base_addr(int32_t deviceId)
 
     struct AddrMapInPara inMapPara;
     struct AddrMapOutPara outMapPara;
-    inMapPara.devid = static_cast<uint32_t>(deviceId);
+    inMapPara.devid = physicalId;
     inMapPara.addr_type = ADDR_MAP_TYPE_REG_AIC_CTRL;  // ADDR_MAP_TYPE_REG_AIC_CTRL == 2
     auto ret = halFunc(0, reinterpret_cast<void *>(&inMapPara), sizeof(struct AddrMapInPara),
                        reinterpret_cast<void *>(&outMapPara), nullptr);
@@ -221,7 +232,7 @@ static uint32_t get_aicore_num()
     return DAV_3510::MAX_CORE;
 }
 
-int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs)
+int get_register_base_addr_dav3510(int32_t deviceId, uint32_t physicalId, std::vector<uint64_t> &regs)
 {
     int64_t aicDim = 0, aivDim = 0, dieNum = 0;
     if (rtGetDeviceInfo(deviceId, RT_MODULE_TYPE_AICORE, INFO_TYPE_CORE_NUM, &aicDim) ||
@@ -243,7 +254,7 @@ int get_register_base_addr_dav3510(int32_t deviceId, std::vector<uint64_t> &regs
     auto halFunc = (int (*)(unsigned int devId, struct res_map_info *res_info, unsigned long *va,
         unsigned int *len))dlsym(nullptr, "halResMap");
     if (!halFunc) return -1;
-    unsigned int devId = deviceId; // GetLogDeviceId();
+    unsigned int devId = physicalId;
 
     struct res_map_info mapInfo;
     mapInfo.target_proc_type = tagProcType::PROCESS_CP1;
@@ -401,7 +412,7 @@ static void fill_aic_ctx_meta(AicCtx *ctx, const GraphContext &env, size_t opLen
     ctx->blockDim = blockDim;
     ctx->aicCnt = env.device->aicDim;
     ctx->aivCnt = env.device->aivDim;
-    ctx->devId = env.device->devId;
+    ctx->devId = env.device->physicalId;
     ctx->ioCapacity = triton_dist::OpHandle::kIoCapacity;
     ctx->profileFlags = env.profileLevel > 0 ? MEGA_PROFILE_AICPU : 0;
     ctx->profileFilterLevel = env.profileLevel;
@@ -456,6 +467,7 @@ static void acquire_device(GraphContext &env, uint32_t devId) {
     // partially initialized device, so its rollback can release every field.
     auto device = env.device = std::make_shared<DeviceResources>();
     device->devId = devId;
+    device->physicalId = physical_device_id(devId);
     device->unregisterBinary = reinterpret_cast<int (*)(void *)>(dlsym(nullptr, "rtDevBinaryUnRegister"));
     if (!device->unregisterBinary)
         throw std::runtime_error("runtime lacks rtDevBinaryUnRegister required for owned kernel registration");
@@ -659,7 +671,7 @@ static int mega_launch_aicpu(const GraphContext &env, uint32_t aicpuBlockDim, ac
     args.graphId = 0;
     args.kernel_type = kernel_type;  // 0=cube, 1=aiv, 2=mix; 3=uninitialized
 #ifdef ENABLE_PLATFORM_A3
-    args.regBaseAddr = get_register_base_addr(static_cast<int32_t>(env.device->devId));
+    args.regBaseAddr = get_register_base_addr(static_cast<int32_t>(env.device->devId), env.device->physicalId);
     if (!args.regBaseAddr) return -1;
 #endif
 
@@ -667,7 +679,7 @@ static int mega_launch_aicpu(const GraphContext &env, uint32_t aicpuBlockDim, ac
     printf("ENABLE_PLATFORM_A5 \n");
     auto &regs = env.device->registers;
     if (!env.device->registersCached) {
-        if (get_register_base_addr_dav3510(static_cast<int32_t>(env.device->devId), regs)) return -1;
+        if (get_register_base_addr_dav3510(static_cast<int32_t>(env.device->devId), env.device->physicalId, regs)) return -1;
         env.device->registersCached = true;
     }
     printf("regs.size() = %d \n", (int)regs.size());
