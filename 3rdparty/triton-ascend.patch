@@ -1816,6 +1816,255 @@ index 80b387a..6242c5f 100644
 
  add_triton_library(ProtonAMDGPUToLLVM
      TargetInfo.cpp
+diff --git a/third_party/ascend/backend/compiler.py b/third_party/ascend/backend/compiler.py
+index 40b046afd..842c13cf9 100644
+--- a/third_party/ascend/backend/compiler.py
++++ b/third_party/ascend/backend/compiler.py
+@@ -1247,6 +1247,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt, *, expor
+             save_dir = Path(save_temps).resolve()
+             save_dir.mkdir(parents=True, exist_ok=True)
+             _compile_option_list += [f"--save-temps={save_dir}"]
++        if relocatable and opt.disable_hivm_auto_inject_sync:
++            _compile_option_list.append("--disable-hivm-auto-inject-sync=true")
+         if relocatable or objects:
+             _compile_option_list.append("--enable-bin-relocation=false")
+             bin_path = os.path.join(tmpdir, "kernel.o")
+@@ -1583,6 +1585,8 @@ class NPUOptions:
+     device_function: bool = False
+     # Separately compiled device function; the caller owns completion.
+     export_device: bool = False
++    # Exported operators with handwritten pipe events manage their own intra-core sync.
++    disable_hivm_auto_inject_sync: bool = False
+     debug: bool = False
+     sanitize_overflow: bool = True
+     # Env variable must be read earlier than cache decision.
+diff --git a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
+index 72c49e2c8..439fab45e 100644
+--- a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
++++ b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
+@@ -35,6 +35,7 @@
+ #include "mlir/IR/BuiltinOps.h"
+ #include "mlir/Pass/Pass.h"
+ #include "mlir/Transforms/DialectConversion.h"
++#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+ #include "triton/Dialect/Triton/IR/Dialect.h"
+ #include "triton/Dialect/Triton/IR/Types.h"
+
+@@ -332,6 +334,7 @@ public:
+     TLATypeConverter typeConverter;
+     RewritePatternSet patterns(&getContext());
+     patterns.add<TLAKernelEntryConversion>(typeConverter, &getContext());
++    patterns.add<TTOpConverters::IntToPtrConverter>(typeConverter, &getContext());
+     patterns.add<TLABufferBridgeConversion, TLABitcastConversion,
+                  TLAProgramIdConversion, TLANumProgramsConversion,
+                  TLAReturnConversion, TLAOverflowAssertConversion>(
+@@ -348,7 +351,7 @@ public:
+     // dialect. Other pointer-free operations may be handled by later stages;
+     // this does not introduce SIMT scope support or a generic Tile pipeline.
+     target.addIllegalOp<triton::FuncOp, triton::ReturnOp, triton::AddPtrOp,
+-                        triton::PtrToIntOp, triton::GetProgramIdOp,
++                        triton::PtrToIntOp, triton::IntToPtrOp, triton::GetProgramIdOp,
+                         triton::GetNumProgramsOp, triton::AssertOp,
+                         triton::LoadOp, triton::MakeTensorPtrOp,
+                         triton::BitcastOp, triton::ClampFOp>();
+@@ -366,6 +369,16 @@ public:
+       signalPassFailure();
+       return;
+     }
++    module.walk([&](hivm::PointerCastOp pointer) {
++      if (!pointer->hasAttr("ScalarPointerCarrier") ||
++          !pointer->getParentOfType<func::FuncOp>()->hasAttr("export_device"))
++        return;
++      OpBuilder builder(pointer);
++      builder.setInsertionPointAfter(pointer);
++      auto mark = builder.create<annotation::MarkOp>(pointer.getLoc(), pointer.getResult());
++      mark->setAttr(hivm::AddressSpaceAttr::getMnemonic(),
++                    hivm::AddressSpaceAttr::get(&getContext(), hivm::AddressSpace::GM));
++    });
+   }
+ };
+
+diff --git a/third_party/ascend/language/tla/dma.py b/third_party/ascend/language/tla/dma.py
+index e5c380004..63e69e6eb 100644
+--- a/third_party/ascend/language/tla/dma.py
++++ b/third_party/ascend/language/tla/dma.py
+@@ -127,6 +127,8 @@ class FixpipePreQuantMode(Enum):
+     - ``S322I8``: ``int32`` to ``int8``.
+     - ``QF322F32_PRE``: quantized ``float32`` to ``float32``.
+     - ``F322BF16``: ``float32`` to ``bfloat16``.
++    - ``QF322BF16_PRE``: scale ``float32`` by ``quant_scale`` before rounding
++      to ``bfloat16`` on Ascend 950.
+
+     The source and destination dtypes must match the selected conversion; the
+     backend validates the combination.
+@@ -137,6 +139,7 @@ class FixpipePreQuantMode(Enum):
+     S322I8 = "S322I8"
+     QF322F32_PRE = "QF322F32_PRE"
+     F322BF16 = "F322BF16"
++    QF322BF16_PRE = "QF322BF16_PRE"
+
+
+ class FixpipePreReluMode(Enum):
+@@ -316,8 +319,7 @@ class FixpipeL0C2GMParams:
+         preserves NZ, ``NZ2ND`` produces ND, and ``NZ2DN`` produces transposed ND.
+     :type dma_mode: tla.FixpipeDMAMode
+     :param pre_quant: Compile-time conversion mode. Defaults to ``NO_QUANT``.
+-        Members include ``F322F16``, ``F322BF16``, ``S322I8`` and
+-        ``QF322F32_PRE``. The backend validates the dtype/mode combination.
++        See :class:`FixpipePreQuantMode` for the supported conversions.
+     :type pre_quant: tla.FixpipePreQuantMode
+     :param pre_relu: Compile-time activation mode. Defaults to ``NO_RELU``.
+         Other enum members are ``NORMAL_RELU``, ``LEAKY_RELU`` and ``P_RELU``;
+diff --git a/third_party/ascend/unittest/tla_ut/dma/fixpipe.py b/third_party/ascend/unittest/tla_ut/dma/fixpipe.py
+index 1770859a6..bb38bc008 100644
+--- a/third_party/ascend/unittest/tla_ut/dma/fixpipe.py
++++ b/third_party/ascend/unittest/tla_ut/dma/fixpipe.py
+@@ -22,6 +22,7 @@ CONFIGS += [
+     dict(name="l1_nz", target="l1", dtype="fp16", mode=tla.FixpipeDMAMode.NZ2NZ),
+     dict(name="gm_relu", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2ND, relu=True),
+     dict(name="gm_scale", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2ND, scale=0.5),
++    dict(name="gm_scale_bf16", target="gm", dtype="bf16", mode=tla.FixpipeDMAMode.NZ2ND, scale=64.0),
+     dict(name="gm_unit0", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2ND, unit=tla.UnitFlagMode.DISABLED)
+ ]
+ DTYPES = {
+@@ -36,7 +37,8 @@ def params(case):
+         tla.FixpipePreQuantMode.F322BF16
+     }[case["dtype"]]
+     if case.get("scale") is not None:
+-        quant = tla.FixpipePreQuantMode.QF322F32_PRE
++        quant = (tla.FixpipePreQuantMode.QF322BF16_PRE
++                 if case["dtype"] == "bf16" else tla.FixpipePreQuantMode.QF322F32_PRE)
+     return cls(dma_mode=case["mode"], pre_quant=quant,
+                pre_relu=tla.FixpipePreReluMode.NORMAL_RELU if case.get("relu") else tla.FixpipePreReluMode.NO_RELU,
+                quant_scale=case.get("scale"), unit_flag_ctrl=case.get("unit"))
+@@ -126,7 +128,7 @@ def test_ir(case, output_dir=None):
+     if case["mode"] != tla.FixpipeDMAMode.NZ2NZ:
+         assert case["mode"].value in text
+     if case.get("scale") is not None:
+-        assert "quant_scale = %" in text and "QF322F32_PRE" in text
++        assert "quant_scale = %" in text and params(case).pre_quant.value in text
+     if case["target"] in ("ub", "l1"):
+         assert text.count("hivm.hir.sync_block_set") == 1
+         assert text.count("hivm.hir.sync_block_wait") == 1
+diff --git a/third_party/ascend/language/tla/cpp/tla_builder.cc b/third_party/ascend/language/tla/cpp/tla_builder.cc
+index 839e3f627..a81ce7ede 100644
+--- a/third_party/ascend/language/tla/cpp/tla_builder.cc
++++ b/third_party/ascend/language/tla/cpp/tla_builder.cc
+@@ -1975,7 +1975,7 @@ void init_tla_builder(py::module &&m) {
+              Value c, bool init_condition, int64_t real_m, int64_t real_k,
+              int64_t real_n, std::optional<int32_t> lhsFormat,
+              std::optional<int32_t> rhsFormat, bool transposeA,
+-             bool transposeB, std::optional<Value> perChannelBias) {
++             bool transposeB, std::optional<Value> perChannelBias, bool l0DoubleBuffer) {
+             auto &builder = self.getBuilder();
+             auto loc = self.getLastLoc();
+             auto init = builder.create<arith::ConstantOp>(
+@@ -1991,11 +1991,13 @@ void init_tla_builder(py::module &&m) {
+             auto rhsAttr = rhsFormat
+                                ? builder.getI32IntegerAttr(*rhsFormat)
+                                : IntegerAttr{};
+-            self.create<hivm::MmadMxL1Op>(
++            auto op = self.create<hivm::MmadMxL1Op>(
+                 TypeRange{}, a, b, scaleA, scaleB, init, m, k, n, c,
+                 /*lhsFormat=*/lhsAttr, /*rhsFormat=*/rhsAttr,
+                 /*a_transpose=*/aTrans, /*b_transpose=*/bTrans,
+                 /*per_channel_bias=*/perChannelBias.value_or(Value{}));
++            if (l0DoubleBuffer)
++              op->setAttr("tla.l0_double_buffer", builder.getUnitAttr());
+           },
+           py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"),
+           py::arg("c"), py::arg("init_condition"), py::arg("real_m"),
+@@ -2003,7 +2005,7 @@ void init_tla_builder(py::module &&m) {
+           py::arg("lhs_format") = std::nullopt,
+           py::arg("rhs_format") = std::nullopt,
+           py::arg("transpose_a") = false, py::arg("transpose_b") = false,
+-          py::arg("per_channel_bias") = std::nullopt)
++          py::arg("per_channel_bias") = std::nullopt, py::arg("l0_double_buffer") = false)
+       // GM -> L1 MX scale load (hivm.hir.load_scale). The source is a 2-D ND
+       // E8M0 tensor and the destination the 4-D zZ/nN fractal buffer.
+       .def(
+diff --git a/third_party/ascend/language/tla/cube.py b/third_party/ascend/language/tla/cube.py
+index b4631b54c..cde3c9711 100644
+--- a/third_party/ascend/language/tla/cube.py
++++ b/third_party/ascend/language/tla/cube.py
+@@ -382,7 +382,8 @@ def _mx_scale(scale, rows, k32, name):
+
+ @builtin
+ def mmad_mx(a, b, scale_a, scale_b, acc, *, format_a=None, format_b=None, transpose_a=False, transpose_b=False,
+-            clear_accum=False, bias=None, real_m=None, real_k=None, real_n=None, _semantic=None):
++            clear_accum=False, bias=None, real_m=None, real_k=None, real_n=None, l0_double_buffer=False,
++            _semantic=None):
+     """Multiplies microscaled L1 matrices into L0C using ``hivm.hir.mmadmxL1``.
+
+     Computes ``acc = MX(a, scale_a) @ MX(b, scale_b) (+bias)``, where each
+@@ -431,6 +432,9 @@ def mmad_mx(a, b, scale_a, scale_b, acc, *, format_a=None, format_b=None, transp
+     :type real_k: int or None
+     :param real_n: Actual N extent, or ``None`` (default) for the full ``N``.
+     :type real_n: int or None
++    :param l0_double_buffer: Rotate the two L0A/L0B banks when the kernel manages
++        synchronization. Initialize and drain M-to-MTE1 events 0 and 1.
++    :type l0_double_buffer: bool
+     :return: None. The result is stored in ``acc``.
+     :rtype: None
+
+@@ -484,4 +488,5 @@ def mmad_mx(a, b, scale_a, scale_b, acc, *, format_a=None, format_b=None, transp
+                                          real_k=k_stored, real_n=n, lhs_format=code_a, rhs_format=code_b,
+                                          transpose_a=bool(_unwrap_if_constexpr(transpose_a)),
+                                          transpose_b=bool(_unwrap_if_constexpr(transpose_b)),
+-                                         per_channel_bias=bias.handle if bias is not None else None)
++                                         per_channel_bias=bias.handle if bias is not None else None,
++                                         l0_double_buffer=_boolean(l0_double_buffer, "l0_double_buffer"))
+diff --git a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
+index 439fab45e..5a98c6516 100644
+--- a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
++++ b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
+@@ -369,6 +369,25 @@ public:
+       signalPassFailure();
+       return;
+     }
++    // All MX matmuls opting into manual L0 double buffering share one bank
++    // index per core. Create it after inlining, outside every K or tile loop.
++    Value l0Bank;
++    module.walk([&](hivm::MmadMxL1Op op) {
++      if (!op->removeAttr("tla.l0_double_buffer"))
++        return;
++      if (!l0Bank) {
++        auto func = op->getParentOfType<func::FuncOp>();
++        OpBuilder builder = OpBuilder::atBlockBegin(&func.getBody().front());
++        auto loc = func.getLoc();
++        auto type = MemRefType::get({}, builder.getI32Type());
++        auto slot = builder.create<memref::AllocaOp>(loc, type);
++        slot->setAttr(hivm::PingPongSignalAttr::name, builder.getUnitAttr());
++        l0Bank = slot.getResult();
++        auto zero = builder.create<arith::ConstantIntOp>(loc, 0, 32);
++        builder.create<memref::StoreOp>(loc, zero, l0Bank, ValueRange{});
++      }
++      op.setPingPongSignal(l0Bank);
++    });
+     module.walk([&](hivm::PointerCastOp pointer) {
+       if (!pointer->hasAttr("ScalarPointerCarrier") ||
+           !pointer->getParentOfType<func::FuncOp>()->hasAttr("export_device"))
+diff --git a/third_party/ascend/unittest/tla_ut/cube/mmad_mx_frontend_contract.py b/third_party/ascend/unittest/tla_ut/cube/mmad_mx_frontend_contract.py
+index 2056357f4..d0397daa1 100644
+--- a/third_party/ascend/unittest/tla_ut/cube/mmad_mx_frontend_contract.py
++++ b/third_party/ascend/unittest/tla_ut/cube/mmad_mx_frontend_contract.py
+@@ -91,7 +91,15 @@ def test_fp8_formats_are_inferred_and_emit_no_native_format():
+     cube.mmad_mx(a, b, sa, sb, acc, clear_accum=True, _semantic=sem)
+     assert sem.builder.calls == [((a.handle, b.handle, sa.handle, sb.handle, acc.handle),
+                                   dict(init_condition=True, real_m=32, real_k=64, real_n=128, lhs_format=None,
+-                                       rhs_format=None, transpose_a=False, transpose_b=False, per_channel_bias=None))]
++                                       rhs_format=None, transpose_a=False, transpose_b=False, per_channel_bias=None,
++                                       l0_double_buffer=False))]
++
++
++def test_explicit_l0_double_buffer():
++    a, b, sa, sb, acc, _ = mx()
++    sem = Semantic()
++    cube.mmad_mx(a, b, sa, sb, acc, l0_double_buffer=True, _semantic=sem)
++    assert sem.builder.calls[0][1]["l0_double_buffer"] is True
+
+
+ @pytest.mark.parametrize("fmt,code", [(cube.MxFormat.E5M2, 1), (cube.MxFormat.E4M3, 2), (cube.MxFormat.E2M1, 3)])
 diff --git a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt b/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt
 index dc8ba18..a0f3a9d 100644
 --- a/third_party/proton/Dialect/lib/ProtonGPUToLLVM/ProtonNvidiaGPUToLLVM/CMakeLists.txt
