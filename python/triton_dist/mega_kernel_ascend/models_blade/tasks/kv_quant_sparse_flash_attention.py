@@ -142,5 +142,7 @@ registry.register_op(
     wire_op_name="kv_quant_sparse_flash_attention",
     device_core="mix",
     tiling_spec_key="kv_quant_sparse_flash_attention.query",
-    io_policy=OpIOPolicy(external=True),
+    # V0/C1/V1/C2 scratch has no graph consumers; release its eager storage
+    # during capture and let planned memory own it. Port 4 is attention_out.
+    io_policy=OpIOPolicy(external=True, workspace_output_indices={0, 1, 2, 3}),
 )
