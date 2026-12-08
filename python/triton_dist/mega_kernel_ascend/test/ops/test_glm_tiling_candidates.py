@@ -3,13 +3,16 @@
 # CONDITION: ASCEND
 """Host regression checks for native task windows and caller block pins."""
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingRequest
-from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul import MATMUL_MN_NK, MATMUL_N
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul import MATMUL_F32_BF16, MATMUL_MN_NK, MATMUL_N
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_rope import MATMUL_ROPE
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import MATMUL_MXFP8_COLMAJOR
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.scatter_update import SCATTER_UPDATE
+from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import generate_candidates
 from triton_dist.mega_kernel_ascend.models_blade.tiling.types import TilingProblem
 
 
@@ -23,6 +26,52 @@ def problem(spec, inputs, outputs):
 
 
 class GlmTilingCandidateTests(unittest.TestCase):
+    def test_scatter_keeps_row_windows_and_scales_the_inner_block(self):
+        spec = SCATTER_UPDATE
+        data = empty((256, 128))
+        for rows, native_rows, pin, expected_rows, block_rows in (
+            (8, 128, 2, 2, 8),
+            (120, 3, None, 3, 8),
+            (120, 120, None, 120, 128),
+            (8, None, None, 1, 8),
+        ):
+            with self.subTest(rows=rows, native_rows=native_rows, pin=pin):
+                p = problem(spec, (data, empty((rows, 1), torch.int32), empty((rows, 128))), (data,))
+                request = TilingRequest(tile_geometry={"TILE_ROWS": pin}) if pin else TilingRequest()
+                with patch.object(type(spec), "_ascendc_tile_rows", return_value=native_rows) as native:
+                    selection = spec.baseline(p, request)
+                    self.assertEqual(selection.tile_geometry["TILE_ROWS"], expected_rows)
+                    self.assertEqual(selection.inner_block["BLOCK_M"], block_rows)
+                    self.assertEqual(spec.resolve(p, selection).tilecnt, (rows + expected_rows - 1) // expected_rows)
+                    candidates = generate_candidates(spec, request, 64, p)
+                    self.assertTrue(candidates)
+                    if pin or native_rows is not None:
+                        self.assertEqual(candidates, (selection,))
+                    if pin:
+                        native.assert_not_called()
+
+    def test_router_uses_masked_blocks_for_ascendc_windows_and_falls_back(self):
+        spec = MATMUL_F32_BF16
+        p = problem(spec, (empty((120, 6144)), empty((256, 6144))), (empty((120, 256), torch.float32),))
+        for native_rows, native_cols, expected_m, expected_n in (
+            (64, 16, 64, 16), (72, 16, 128, 16), (16, 88, 16, 128), (136, 16, 64, 128),
+        ):
+            with self.subTest(native_rows=native_rows, native_cols=native_cols):
+                geometry = {"TILE_M": native_rows, "TILE_N": native_cols}
+                with patch.object(type(spec), "_ascendc_geometry", return_value=geometry):
+                    request = TilingRequest()
+                    baseline = spec.baseline(p, request)
+                    candidates = generate_candidates(spec, request, 128, p)
+                    self.assertIn(baseline, candidates)
+                    self.assertEqual(baseline.inner_block["BLOCK_SIZE_M"], expected_m)
+                    self.assertEqual(baseline.inner_block["BLOCK_SIZE_N"], expected_n)
+                    if native_rows == 136:
+                        self.assertEqual(dict(baseline.tile_geometry), {"TILE_M": 64, "TILE_N": 128})
+                    else:
+                        self.assertTrue(all(candidate.tile_geometry == geometry for candidate in candidates))
+                    for candidate in candidates:
+                        self.assertGreater(spec.resolve(p, candidate).tilecnt, 0)
+
     def test_n_parallel_prefill_windows_are_public_candidates(self):
         for n,k,bm,bn,bk,tn,count in ((6144,2048,128,16,256,48,128),
                                      (512,6144,64,64,512,64,8)):
