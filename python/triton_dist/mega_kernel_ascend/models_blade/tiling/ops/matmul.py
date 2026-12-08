@@ -124,6 +124,9 @@ class MatmulMNSpec(FixedInnerBlockSpec):
             for tile_m, tile_n in _MATMUL_GEOMETRIES
         )
 
+    def _valid_tile_extent(self, tile, block):
+        return tile > 0 and tile % block == 0
+
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
     ) -> RuntimeTiling:
@@ -140,14 +143,12 @@ class MatmulMNSpec(FixedInnerBlockSpec):
             ("BLOCK_SIZE_K", bk),
         ):
             require_pow2(name, value)
-        if tile_m <= 0 or tile_m % bm:
+        if not self._valid_tile_extent(tile_m, bm):
             raise ValueError(
-                f"TILE_M must be a positive multiple of "
-                f"BLOCK_SIZE_M={bm}, got {tile_m}")
-        if tile_n <= 0 or tile_n % bn:
+                f"TILE_M={tile_m} is incompatible with BLOCK_SIZE_M={bm}")
+        if not self._valid_tile_extent(tile_n, bn):
             raise ValueError(
-                f"TILE_N must be a positive multiple of "
-                f"BLOCK_SIZE_N={bn}, got {tile_n}")
+                f"TILE_N={tile_n} is incompatible with BLOCK_SIZE_N={bn}")
         num_tiles_n = cdiv(n, tile_n)
         return RuntimeTiling(
             args={
@@ -185,15 +186,22 @@ class MatmulMNSpec(FixedInnerBlockSpec):
         tile_m = int(selection.tile_geometry["TILE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
-        padded_m = cdiv(m, tile_m) * tile_m
-        padded_n = cdiv(n, tile_n) * tile_n
+        block_m = int(selection.inner_block["BLOCK_SIZE_M"])
+        block_n = int(selection.inner_block["BLOCK_SIZE_N"])
+        padded_m = cdiv(m, tile_m) * cdiv(tile_m, block_m) * block_m
+        padded_n = cdiv(n, tile_n) * cdiv(tile_n, block_n) * block_n
         padded_k = cdiv(k, block_k) * block_k
         logical = m * n * k
         executed = padded_m * padded_n * padded_k
+        tile_volume = (
+            cdiv(tile_m, block_m) * block_m
+            * cdiv(tile_n, block_n) * block_n
+            * block_k
+        )
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
-            tile_volume=tile_m * tile_n * block_k,
+            tile_volume=tile_volume,
             padding=executed - logical,
         )
 
@@ -399,6 +407,61 @@ class MatmulNSpec(MatmulMNSpec):
 class MatmulF32Bf16Spec(MatmulMNSpec):
     """MN matmul with BF16 inputs and FP32 output."""
 
+    def _valid_tile_extent(self, tile, block):
+        # The kernel masks a single partial block at a short outer tile.
+        return 0 < tile < block or super()._valid_tile_extent(tile, block)
+
+    def _ascendc_geometry(self, problem):
+        """Read the vendor geometry used by the matching AscendC entry.
+
+        The TD kernel keeps its own ABI and compiled block, while the outer
+        tile windows follow the same host tiling result as AscendC.  A missing
+        optional tiling extension leaves the ordinary TD candidate policy in
+        place for host-only environments.
+        """
+        try:
+            from .ascendc._ext_loader import load_op_tiling_ext, make_ctx
+
+            ctx = make_ctx("matmulA5_f32_bf16",
+                           list(problem.inputs), list(problem.outputs))
+            ext = load_op_tiling_ext("matmulA5_f32_bf16")
+            td, _ = ext.matmulA5_f32_bf16_tiling(ctx)
+            return {"TILE_M": int(td.TM), "TILE_N": int(td.TN)}
+        except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            return None
+
+    def _aligned_inner_blocks(self, problem, geometry, request):
+        """Return TD blocks that can execute one AscendC-sized outer tile."""
+        _, _, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        tile_m, tile_n = int(geometry["TILE_M"]), int(geometry["TILE_N"])
+        pins = request.inner_block
+
+        def axis_blocks(tile, name):
+            pin = pins.get(name)
+            valid = tuple(block for block in (128, 64, 32, 16)
+                          if (pin is None or block == pin) and self._valid_tile_extent(tile, block))
+            # Prefer blocks that divide the window and use the smallest
+            # masked block when the vendor window has no supported divisor.
+            return tuple(block for block in valid if block <= tile) or valid[-1:]
+
+        candidates = []
+        for block_m in axis_blocks(tile_m, "BLOCK_SIZE_M"):
+            for block_n in axis_blocks(tile_n, "BLOCK_SIZE_N"):
+                for block_k in (1024, 512, 256, 128, 64, 32):
+                    if block_k <= max(k, 32) and block_k == pins.get("BLOCK_SIZE_K", block_k):
+                        candidates.append({
+                            "BLOCK_SIZE_M": block_m,
+                            "BLOCK_SIZE_N": block_n,
+                            "BLOCK_SIZE_K": block_k,
+                        })
+        if problem.hardware is not None:
+            candidates = [
+                block for block in candidates
+                if fits_hardware(problem.hardware,
+                                 self.estimate_resources(problem, block))[0]
+            ]
+        return tuple(candidates)
+
     def _inner_block(self, problem):
         """Use Golden's router specialization for the small-M large-K path."""
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
@@ -411,6 +474,12 @@ class MatmulF32Bf16Spec(MatmulMNSpec):
         return self.fixed_inner_block
 
     def baseline(self, problem, request):
+        if not request.tile_geometry:
+            geometry = self._ascendc_geometry(problem)
+            if geometry is not None:
+                blocks = self._aligned_inner_blocks(problem, geometry, request)
+                if blocks:
+                    return fixed_selection(request, self.contract, blocks[0], geometry)
         inner = self._inner_block(problem)
         return fixed_selection(request, self.contract, inner, {
             "TILE_M": inner["BLOCK_SIZE_M"],
@@ -418,8 +487,23 @@ class MatmulF32Bf16Spec(MatmulMNSpec):
         })
 
     def generate_inner_blocks(self, problem, request):
+        if not request.tile_geometry:
+            geometry = self._ascendc_geometry(problem)
+            if geometry is not None:
+                blocks = self._aligned_inner_blocks(problem, geometry, request)
+                if blocks:
+                    return blocks
         return fixed_inner_candidates(request, self.contract,
                                       self._inner_block(problem))
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        if not request.tile_geometry:
+            geometry = self._ascendc_geometry(problem)
+            if geometry is not None:
+                pinned = request.with_inner_block(**inner_block)
+                if self._aligned_inner_blocks(problem, geometry, pinned):
+                    return (geometry,)
+        return super().generate_tile_geometries(problem, inner_block, request)
 
     def _default_geometry(self, problem):
         inner = self._inner_block(problem)
@@ -502,8 +586,7 @@ MATMUL_F32_BF16 = MatmulF32Bf16Spec(
     fixed_inner_block={
         "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64,
     },
-    default_configs=({"TILE_M": 64, "TILE_N": 128},),
-    policy_version="f32_bf16.v2",
+    policy_version="f32_bf16.v4",
 )
 MATMUL_MN_NK = MatmulColmajorSpec(
     key="matmul.mn.nk",

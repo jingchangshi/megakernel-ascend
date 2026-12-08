@@ -10,6 +10,7 @@ from ..types import (
     TilingContract, TilingProblem, TilingSelection, WorkEstimate, cdiv,
 )
 from ._base import RowTilingSpec
+from ._selection import fixed_selection
 
 
 SCATTER_UPDATE_ROWS_V1 = TilingContract(
@@ -24,7 +25,7 @@ class ScatterUpdateSpec(RowTilingSpec):
     """Tile the update rows; target rows are selected by runtime indices."""
 
     key = "scatter_update.rows"
-    policy_version = "v1"
+    policy_version = "v4-ascendc-geometry"
     contract = SCATTER_UPDATE_ROWS_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -35,6 +36,20 @@ class ScatterUpdateSpec(RowTilingSpec):
     def _shape(self, problem: TilingProblem) -> tuple[int, int]:
         updates = problem.inputs[2]
         return int(updates.shape[0]), int(updates.shape[1])
+
+    def _ascendc_tile_rows(self, problem):
+        """Read the vendor row window for the matching AscendC operation."""
+        try:
+            from .ascendc._ext_loader import load_op_tiling_ext, make_ctx
+
+            ctx = make_ctx("scatter_update", list(problem.inputs),
+                           list(problem.outputs))
+            ext = load_op_tiling_ext("scatter_update")
+            td, _ = ext.scatter_update_tiling(ctx)
+            tile_rows = int(td.updateBlockRows)
+            return tile_rows if tile_rows > 0 else None
+        except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            return None
 
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
@@ -47,6 +62,32 @@ class ScatterUpdateSpec(RowTilingSpec):
             args={"K": k, "N": n, "TILE_ROWS": tile_rows},
             tilecnt=cdiv(k, tile_rows),
         )
+
+    def baseline(self, problem, request):
+        tile_rows = request.tile_geometry.get("TILE_ROWS")
+        if tile_rows is None:
+            tile_rows = self._ascendc_tile_rows(problem)
+        inner = dict(self.fixed_inner_block)
+        if tile_rows is not None:
+            k, _ = self._shape(problem)
+            rows = max(1, min(k, tile_rows))
+            inner["BLOCK_M"] = min(128, max(8, 1 << (rows - 1).bit_length()))
+        pinned = request.inner_block.get("BLOCK_M")
+        if pinned in (8, 16, 32, 64, 128):
+            inner["BLOCK_M"] = pinned
+        geometry = (self._default_geometry(problem) if tile_rows is None
+                    else {"TILE_ROWS": tile_rows})
+        return fixed_selection(request, self.contract, inner, geometry)
+
+    def generate_inner_blocks(self, problem, request):
+        return (self.baseline(problem, request).inner_block,)
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        if not request.tile_geometry:
+            tile_rows = self._ascendc_tile_rows(problem)
+            if tile_rows is not None:
+                return ({"TILE_ROWS": tile_rows},)
+        return super().generate_tile_geometries(problem, inner_block, request)
 
     def estimate_resources(self, problem, inner_block):
         rows = int(inner_block["BLOCK_M"])
