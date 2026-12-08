@@ -178,6 +178,26 @@ TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRIT
 
 ### 5. Build and Install AscendNPU-IR
 
+There is no AscendNPU-IR revision pinned in `setup.py`. `python/setup.py`
+(`prepare_ascend_npu_ir()`) runs
+
+```bash
+git submodule update --init --checkout third_party/ascend/AscendNPU-IR
+```
+
+so the checked-out source follows the gitlink in the `3rdparty/triton-ascend`
+submodule — `4dae2d0b` while that submodule is at `030c7ccf`. No fixed commit is
+forced, and edits made inside the submodule are preserved. That gitlink supplies
+AscendNPU-IR sources and headers; it does not decide which compiler is used.
+
+A5 operator export needs a compiler that honors `--enable-bin-relocation=false`
+and emits a relocatable ELF object. That flag-forwarding fix is
+[AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270), merged
+to `master` as `82f917b2`. The gitlink pin `4dae2d0b` sits on the `stable` line
+and predates the fix, so it cannot produce a usable compiler. Build from
+`master` — the branch a plain clone checks out — or any revision after
+`82f917b2`:
+
 ```bash
 # Set the CANN environment variables (using the default installation path as an example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -186,15 +206,6 @@ cd AscendNPU-IR
 git submodule update --init --depth=1
 mkdir build
 ./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compiler=$ASCEND_HOME_PATH/bin --build-shmem-template
-```
-
-A5 operator export needs a compiler that honors `--enable-bin-relocation=false`
-and emits a relocatable ELF object. The TD setup pin `af366381` predates this
-fix. Build the revision from [AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270)
-or a revision containing the fix using the command above. From that checkout,
-select the compiler and check the path TA will actually use.
-
-```bash
 export PATH="$PWD/build/bin:$PATH"
 python -c 'from triton.backends.ascend.utils import _get_npucompiler_path; print(_get_npucompiler_path()[0])'
 ```
