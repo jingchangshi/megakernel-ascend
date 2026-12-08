@@ -27,7 +27,7 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 
 M, N = 16, 256            # x [M, 2*N]; y / y_origin [M, N]
 G = (N + 31) // 32
-TILE_ROWS, BLOCK_N = 8, 256
+TILE_ROWS, BLOCK_N = 8, 512
 TILECNT = (M + TILE_ROWS - 1) // TILE_ROWS
 DEVICE_ID = int(os.environ.get("SWIGLU_TEST_DEVICE", "0"))
 
@@ -150,8 +150,8 @@ def case_basic():
     src, op_src = run_case("basic", x, TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
     assert (
         "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-        "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-        "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0)"
+        f"BLOCK_M=8, BLOCK_N={BLOCK_N}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
+        f"HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0, N_COLS={N})"
     ) in op_src
     assert "if dispatch_type == 0:" in src
     builder = ModelBuilder()
@@ -183,8 +183,8 @@ def case_weight_clamp():
     )
     assert (
         "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-        "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=7.5, HAS_CLAMP=1, "
-        "HAS_WEIGHT=1, WRITE_ORIGIN=1, HAS_GROUPS=0)"
+        f"BLOCK_M=8, BLOCK_N={BLOCK_N}, CLAMP_LIMIT=7.5, HAS_CLAMP=1, "
+        f"HAS_WEIGHT=1, WRITE_ORIGIN=1, HAS_GROUPS=0, N_COLS={N})"
     ) in op_src
 
 
@@ -195,7 +195,7 @@ def case_unaligned():
     # M not a multiple of TILE_ROWS).
     m3, n3 = 5, 100
     x3 = torch.randn(m3, 2 * n3, dtype=torch.bfloat16, device="npu")
-    run_case("unaligned", x3, TILE_ROWS=8, BLOCK_N=256)
+    run_case("unaligned", x3, TILE_ROWS=8, BLOCK_N=BLOCK_N)
 
 
 CASES = {

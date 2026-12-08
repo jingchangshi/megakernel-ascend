@@ -27,8 +27,8 @@ def check_codegen(src: str, *, op_src=None) -> None:
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (
         "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-        "BLOCK_M=8, BLOCK_N=256, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-        "HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=1)"
+        "BLOCK_M=8, BLOCK_N=512, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
+        f"HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=1, N_COLS={N})"
     ) in op_src
     assert "if dispatch_type == 0:" in src
 
@@ -56,7 +56,7 @@ def main():
     src, op_src = compile_exported(builder)
 
     check_codegen(src, op_src=op_src)
-    assert dict(resolved.inner_block) == {"BLOCK_M": 8, "BLOCK_N": 256}
+    assert dict(resolved.inner_block) == {"BLOCK_M": 8, "BLOCK_N": 512}
     assert dict(resolved.tile_geometry) == {}
     assert resolved.tilecnt == G, resolved.tilecnt
     assert resolved.runtime.args == {"M": M, "N": N, "GROUPS": G}, (
