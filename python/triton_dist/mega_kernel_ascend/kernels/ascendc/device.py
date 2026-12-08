@@ -18,10 +18,6 @@ CORE_TYPE = {
     "dtile_profile_finish": "cube_or_vector",
     "td_mk_fusion_wait_v1": "cube_and_vector",
     "td_mk_fusion_notify_v1": "cube_and_vector",
-    "td_mk_all_gather_v4": "vector",
-    "td_mk_all_reduce_v4": "vector",
-    "td_mk_allreduce_tiles_v4": "vector",
-    "td_mk_allgather_rows_v4": "vector",
     # __DAV_VEC__ wrappers -- aiv / mix.aiv halves only.
     "dtile_ascendc_abs": "vector",
     "dtile_ascendc_add": "vector",
@@ -211,20 +207,9 @@ def fusion_notify(sync, inner, _semantic=None):
     return call("td_mk_fusion_notify_v1", [sync, inner], _semantic=_semantic)
 
 
-@builtin
-def planned_allreduce_tiles(ios, args, tile, tiles, rank, ranks, _semantic=None):
-    return call("td_mk_allreduce_tiles_v4", [ios, args, tile, tiles, rank, ranks],
-                _semantic=_semantic)
 
 
-@builtin
-def planned_allgather_rows(ios, args, tile, tiles, rank, ranks, elem_bytes, _semantic=None):
-    return call("td_mk_allgather_rows_v4", [ios, args, tile, tiles, rank, ranks, elem_bytes],
-                _semantic=_semantic)
 
-
-planned_all_gather = _extern_op("td_mk_all_gather_v4")
-planned_all_reduce = _extern_op("td_mk_all_reduce_v4")
 
 
 abs = _extern_op("dtile_ascendc_abs")

@@ -128,18 +128,19 @@ class ShmemHeap:
     def verify(self, protocols):
         """Check local protocol reuse across graphs sharing this heap.
 
-        A shared prefix contains persistent protocol state. Different graph
-        sizes can reuse it, but overlapping flag slots must have the same
-        counter interpretation. Native collectives retain their epoch in
-        read-done and local completion in the rank-owned ready line, independent
-        of tile count, operator kind or input size.
+        A shared prefix contains persistent protocol state. Overlapping flag
+        slots must have the same counter interpretation, including world size
+        and tile count where the kernel uses tilecnt in its generation target.
         """
         self._validate()
         for offset, size, protocol in protocols:
             for old_offset, old_size, old_protocol in self._protocols:
                 if offset < old_offset + old_size and old_offset < offset + size:
                     if (offset, size, protocol) != (old_offset, old_size, old_protocol):
-                        raise ValueError("shared SHMEM prefix has incompatible flag protocols; use a separate heap")
+                        raise ValueError(
+                            "shared SHMEM prefix has incompatible flag protocols "
+                            f"(existing={old_offset}:{old_size}:{old_protocol}, "
+                            f"new={offset}:{size}:{protocol}); use a separate heap")
         for protocol in protocols:
             if protocol not in self._protocols:
                 self._protocols.append(protocol)

@@ -100,20 +100,7 @@ def _compile_op(definition, directory, *, target, core, flags):
 
     options = dict(flags, emit="obj", output_file=str(directory), export_symbol=definition.symbol)
     with _source(definition) as source:
-        if definition.op_type in ("planned_allreduce", "planned_all_gather"):
-            from triton.compiler.compiler import get_cache_invalidating_env_vars, make_backend
-            from .compiler import get_tritondist
-
-            # The standalone wrappers need the AIV helpers in their own objects.
-            # TA ignores public bisheng_options, so link through its parsed options.
-            backend = make_backend(target)
-            parsed = backend.parse_options(dict(options, **source.parse_options()))
-            runtime = Path(get_tritondist(target.arch)) / "megakernel_op.aiv.c310.bc"
-            link = shlex.join(["-cce-link-aicore-ll-module", str(runtime)])
-            object.__setattr__(parsed, "bisheng_options", f"{parsed.bisheng_options or ''} {link}".strip())
-            library = backend.compile_device_library(source, parsed, get_cache_invalidating_env_vars())
-        else:
-            library = triton.compile(source, target=target, options=options)
+        library = triton.compile(source, target=target, options=options)
 
     return DeviceFunction(library, core, target.arch)
 

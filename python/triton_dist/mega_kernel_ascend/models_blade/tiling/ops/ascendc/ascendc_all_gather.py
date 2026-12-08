@@ -25,20 +25,13 @@ ASCENDC_ALL_GATHER_V1 = ascendc_all_gather_contract()
 
 @dataclass(frozen=True)
 class AscendCAllGatherRowsSpec(RowTilingSpec):
-    """Rank-per-tile AllGatherTilingData for planned and vendor routes.
+    """Rank-per-tile AllGatherTilingData for the vendor route.
 
-    The planned AscendC entry is ``td_mk_all_gather_v4``. Its packed ABI is
-    ``(len_bytes, rank, rankSize, numTokens)`` and its tile count is exactly
-    ``rankSize``: tile ``i`` stages the complete local rank input, waits for
-    the collective ready state, and writes rank ``i`` into the token-major
-    output slice. The staging and synchronization operands therefore have
-    whole-tensor footprints; only the output is a rank-local column window.
-
-    The row-form entry ``td_mk_allgather_rows_v4`` uses the same tile axis but
-    receives explicit row geometry from its separate ABI. The public
-    ``ascendc_all_gather.rows`` contract describes the rank-form path here;
-    row geometry remains a launch-side value and is not packed into this
-    four-field payload.
+    The packed ABI is ``(len_bytes, rank, rankSize, numTokens)`` and its tile
+    count is exactly ``rankSize``: tile ``i`` stages the complete local rank
+    input and writes rank ``i`` into the token-major output slice. The staging
+    and synchronization operands therefore have whole-tensor footprints; only
+    the output is a rank-local column window.
     """
 
     key = "ascendc_all_gather.rows"
@@ -62,11 +55,6 @@ class AscendCAllGatherRowsSpec(RowTilingSpec):
             "rank_size": int((problem.semantic_attrs or {}).get(
                 "rank_size", 1)),
         }
-        if (problem.semantic_attrs or {}).get("planned_collective"):
-            x = problem.inputs[0]
-            return RuntimeTiling(args={"len": int(x.numel() * x.element_size()),
-                                       "rank": attrs["rank"], "rankSize": attrs["rank_size"],
-                                       "numTokens": int(x.shape[0])}, tilecnt=attrs["rank_size"])
         ctx = make_ctx("all_gather", list(problem.inputs),
                        list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("all_gather")

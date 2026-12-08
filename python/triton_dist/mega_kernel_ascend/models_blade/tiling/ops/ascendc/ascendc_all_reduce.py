@@ -25,17 +25,17 @@ ASCENDC_ALL_REDUCE_V1 = ascendc_all_reduce_contract()
 
 @dataclass(frozen=True)
 class AscendCAllReduceRowsSpec(RowTilingSpec):
-    """One chunk per rank; native planned and vendor external share packed args.
+    """One chunk per rank; managed and vendor external share packed args.
 
-    Planned chunks balance all len elements; the vendor kernel truncates
+    Managed chunks balance all len elements; the vendor kernel truncates
     len/rankSize. Both keep source A5 BF16 accumulation in rank order.
 
-    The TD planned entry is ``td_mk_all_reduce_v4``. Its packed tiling is
-    ``(len, rowSize, rank, rankSize)`` and its tile count is ``rankSize``;
-    tile ``i`` owns the output interval selected by the native one-shot
-    partitioner. The input, stage and flag operands intentionally retain whole
-    tensor footprints: tile zero stages the complete local input before it
-    publishes the ready flag, and every tile may read every rank's stage.
+    The managed entry packs ``(len, rowSize, rank, rankSize)`` and uses
+    ``rankSize`` tiles; tile ``i`` owns the output interval selected by the
+    native one-shot partitioner. The input, stage and flag operands
+    intentionally retain whole tensor footprints: tile zero stages the
+    complete local input before it publishes the ready flag, and every tile
+    may read every rank's stage.
     """
 
     key = "ascendc_all_reduce.rows"
@@ -54,10 +54,10 @@ class AscendCAllReduceRowsSpec(RowTilingSpec):
     ) -> RuntimeTiling:
         """Pack ``len,rowSize,rank,rankSize`` and derive one tile per rank.
 
-        Planned ``td_mk_all_reduce_v4`` consumes the same four-field payload;
-        its native entry computes the outer interval from ``len`` and the tile
-        index before reducing in rank order. The legacy external AscendC
-        route obtains the equivalent fields from its host tiling extension.
+        The managed route consumes the same four-field payload and computes
+        the outer interval from ``len`` and the tile index before reducing in
+        rank order. The external AscendC route obtains the equivalent fields
+        from its host tiling extension.
         """
         del selection
         attrs = {

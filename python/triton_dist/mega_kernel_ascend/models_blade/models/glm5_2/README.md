@@ -89,18 +89,10 @@ acceptance. Explicit TD selection must be checked with
 test_glm5_2_golden_pipeline.py before
 being used as an accepted replacement.
 
-## AscendC collective implementation comparison
+## AscendC collective implementation
 
-`MK_ASCENDC_COLLECTIVE_IMPL=planned` retains the native
-`td_mk_all_reduce_v4` / `td_mk_all_gather_v4` routes and shared stage protocol.
-Set `MK_ASCENDC_COLLECTIVE_IMPL=source` before starting **every rank** to use
-the existing AscendC `all_reduce` / `all_gather` bitcode and host tiling instead:
-
-```bash
-MK_ASCENDC_COLLECTIVE_IMPL=source python python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py <same arguments>
-```
-
-The choice is fixed when a builder is created; restart workers to change it.
+AscendC `all_reduce` and `all_gather` both use the existing AscendC bitcode
+ABI and host tiling. The planned native collective variants have been removed.
 It affects only the AscendC communication routes, independently of `--td`;
 explicit TD communication providers keep their own kernels. This is a
 communication implementation/workspace comparison, not a kernel-only toggle:

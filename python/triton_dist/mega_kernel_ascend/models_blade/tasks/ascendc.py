@@ -12,8 +12,6 @@ from ...kernels.ascendc import (
     ascendc_add_compute,
     ascendc_add_rms_norm_compute,
     ascendc_all_gather_compute,
-    ascendc_planned_all_gather_compute,
-    ascendc_planned_all_reduce_compute,
     ascendc_all_reduce_compute,
     ascendc_arg_max_v2_compute,
     ascendc_concat_d_compute,
@@ -50,8 +48,6 @@ def _register_op(*, compute, **kwargs):
     symbol = {
         "ascendc_index_3d": "dtile_ascendc_index",
         "ascendc_concat_d": "dtile_ascendc_concat_D",
-        "ascendc_planned_all_gather": "td_mk_all_gather_v4",
-        "ascendc_planned_all_reduce": "td_mk_all_reduce_v4",
     }.get(name, "dtile_" + name)
     return registry.register_op(compute=compute, native_fusion_symbol=symbol, **kwargs)
 
@@ -278,29 +274,3 @@ _register_op(
     wire_op_name="quant_lightning_indexer",
     tiling_spec_key="ascendc_quant_lightning_indexer.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
-
-
-def _planned_all_gather_codegen(task):
-    del task
-    return "ascendc.ascendc_planned_all_gather_compute(ios, args, tileid, tilecnt)"
-
-
-_register_op(
-    op_type="planned_ascendc_all_gather", device_core="aiv", compute=ascendc_planned_all_gather_compute,
-    codegen_func=_planned_all_gather_codegen, wire_op_name="td_planned_ascendc_all_gather",
-    tiling_spec_key="ascendc_all_gather.rows",
-    io_policy=OpIOPolicy(external=True, workspace_input_indices={1},
-                        workspace_output_indices={1, 2}, borrowed_workspace_outputs={1, 2}))
-
-
-def _planned_all_reduce_codegen(task):
-    del task
-    return "ascendc.ascendc_planned_all_reduce_compute(ios, args, tileid, tilecnt)"
-
-
-_register_op(
-    op_type="planned_ascendc_all_reduce", device_core="aiv", compute=ascendc_planned_all_reduce_compute,
-    codegen_func=_planned_all_reduce_codegen, wire_op_name="td_planned_ascendc_all_reduce",
-    tiling_spec_key="ascendc_all_reduce.rows",
-    io_policy=OpIOPolicy(external=True, workspace_output_indices={1, 2}, borrowed_workspace_outputs={1, 2}),
-    static_fusion=True)
