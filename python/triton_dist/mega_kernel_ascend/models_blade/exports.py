@@ -70,6 +70,19 @@ def _source(definition):
     import triton.language as tl
     from triton.compiler import ASTSource
 
+    # A TLA device function already has the MK ABI. Bind the tile constants
+    # from the generated call directly so the frontend sees the kernel entry.
+    source_type = getattr(type(definition.compute), "ASTSource", None)
+    if source_type is not None:
+        call = ast.parse(definition.source.strip(), mode="eval").body
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id == definition.compute.__name__
+                and [ast.unparse(arg) for arg in call.args] == list(SIGNATURE)):
+            raise ValueError(f"Expected a single MK device call for {definition.op_type}")
+        constants = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+        yield source_type(definition.compute, {**SIGNATURE, **dict.fromkeys(constants, "constexpr")}, constants)
+        return
+
     # JITFunction reads its Python source while compiling; keep it until then.
     with tempfile.TemporaryDirectory(prefix="mk-device-op-") as temporary:
         path = Path(temporary) / "op.py"
