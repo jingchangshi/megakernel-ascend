@@ -96,17 +96,10 @@ class AllGatherSpec(RowTilingSpec):
         return (self._requested_inner_block(request),)
 
     def _shape(self, problem):
-        planned = bool((problem.semantic_attrs or {}).get("planned_collective"))
-        if planned:
-            if len(problem.inputs) != 1 or len(problem.outputs) != 3:
-                raise ValueError("planned all_gather expects local and output, stage, flags")
-            (local,) = problem.inputs
-            output, stage, sync = problem.outputs
-        else:
-            if len(problem.inputs) != 3 or len(problem.outputs) != 1:
-                raise ValueError("all_gather expects local, stage_shmem, sync_shmem and 1 output")
-            local, stage, sync = problem.inputs
-            (output,) = problem.outputs
+        if len(problem.inputs) != 3 or len(problem.outputs) != 1:
+            raise ValueError("all_gather expects local, stage_shmem, sync_shmem and 1 output")
+        local, stage, sync = problem.inputs
+        (output,) = problem.outputs
         if local.ndim != 2 or output.ndim != 2:
             raise ValueError(
                 "all_gather expects local[M, N] and output[M, N * WORLD_SIZE]"
@@ -126,11 +119,7 @@ class AllGatherSpec(RowTilingSpec):
             raise ValueError("all_gather stage/output dtype must match local")
         if sync.dtype != torch.int32:
             raise ValueError("all_gather sync_shmem must be int32")
-        if planned:
-            from ...shmem import collective_flag_words
-            if sync.numel() < collective_flag_words(world_size):
-                raise ValueError("planned all_gather flags are too small")
-        stage_elements = m * n if planned else world_size * m * n
+        stage_elements = world_size * m * n
         if stage.numel() < stage_elements:
             raise ValueError(
                 f"all_gather stage_shmem needs >= {stage_elements} elements, got {stage.numel()}"
@@ -154,8 +143,7 @@ class AllGatherSpec(RowTilingSpec):
         """Drop multi-rank splits that cannot all reside on AIVs at once."""
         world_size = _world_size(problem)
         m, _ = self._shape(problem)
-        planned = bool((problem.semantic_attrs or {}).get("planned_collective"))
-        limit = _resident_tile_limit(problem) if world_size > 1 and not planned else None
+        limit = _resident_tile_limit(problem) if world_size > 1 else None
         for geom in super()._geometry_candidates(problem, inner_block):
             if limit is None or cdiv(m, int(geom["TILE_ROWS"])) <= limit:
                 yield geom
@@ -167,8 +155,7 @@ class AllGatherSpec(RowTilingSpec):
             raise ValueError(f"TILE_ROWS must be positive, got {tile_rows}")
         tilecnt = cdiv(m, tile_rows)
         world_size = _world_size(problem)
-        planned = bool((problem.semantic_attrs or {}).get("planned_collective"))
-        if world_size > 1 and not planned:
+        if world_size > 1:
             limit = _resident_tile_limit(problem)
             if tilecnt > limit:
                 raise ValueError(
@@ -177,15 +164,14 @@ class AllGatherSpec(RowTilingSpec):
                     f"generation*tilecnt, so {tilecnt} tiles deadlock. "
                     "Use a larger TILE_ROWS or keep the default one-tile path."
                 )
-        if not planned:
-            sync = problem.inputs[2]
-            need = _sync_words(world_size, tilecnt)
-            if sync.numel() < need:
-                raise ValueError(
-                    "all_gather sync_shmem needs >= (world_size + tilecnt) * "
-                    f"{SYNC_FLAG_STRIDE} = {need} words for tilecnt={tilecnt}, "
-                    f"got {sync.numel()}"
-                )
+        sync = problem.inputs[2]
+        need = _sync_words(world_size, tilecnt)
+        if sync.numel() < need:
+            raise ValueError(
+                "all_gather sync_shmem needs >= (world_size + tilecnt) * "
+                f"{SYNC_FLAG_STRIDE} = {need} words for tilecnt={tilecnt}, "
+                f"got {sync.numel()}"
+            )
         return RuntimeTiling(
             args={"M": m, "N": n, "TILE_ROWS": tile_rows},
             tilecnt=tilecnt,
@@ -251,24 +237,5 @@ class AllGatherSpec(RowTilingSpec):
         return None
 
 
-@dataclass(frozen=True)
-class PlannedAllGatherSpec(AllGatherSpec):
-    """The native protocol publishes the entire input before gathering rows."""
-
-    key = "planned_all_gather.rows"
-
-    def estimate_resources(self, problem, inner_block):
-        del inner_block
-        # Two DMA buffers: offsets 0 and 96 KiB, at most 90 KiB each.
-        return ResourceEstimate(engine=self.engine, ub_bytes=192 * 1024,
-                                aiv_parallelism_limit=getattr(problem.hardware, "aiv_count", None))
-
-    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
-        if role == "input":
-            return TileFootprint.whole(tensor)
-        return super().tile_footprint(resolved, tile_id, tensor, role=role, index=index)
-
-
 ALL_GATHER = AllGatherSpec()
-PLANNED_ALL_GATHER = PlannedAllGatherSpec()
-TILING_SPECS = (ALL_GATHER, PLANNED_ALL_GATHER)
+TILING_SPECS = (ALL_GATHER,)

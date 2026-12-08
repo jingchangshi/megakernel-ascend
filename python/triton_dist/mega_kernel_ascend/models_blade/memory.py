@@ -16,7 +16,7 @@ import os
 from types import SimpleNamespace
 
 ALIGNMENT = 128
-SHMEM_PREFIX_BYTES = 256 * 1024
+SHMEM_PREFIX_BYTES = 16 * 1024 * 1024
 MAX_BYTES = (1 << 63) - 1
 
 

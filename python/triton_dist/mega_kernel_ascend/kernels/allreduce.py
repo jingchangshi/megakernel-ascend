@@ -21,7 +21,6 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 from triton_dist.language.extra import libshmem_device
-from .ascendc.device import planned_allreduce_tiles
 
 # int32 words per flag/epoch slot (mirrors the vendor kFlagStride).
 SYNC_FLAG_STRIDE = tl.constexpr(16)
@@ -96,12 +95,3 @@ def allreduce_compute(ios, args, tileid, tilecnt,
 
         # Persist this round's generation for the next invocation.
         tl.store(epoch_ptr, generation)
-
-
-
-@triton.jit
-def planned_allreduce_compute(ios, args, tileid, tilecnt,
-                              RANK: tl.constexpr, RANKS: tl.constexpr):
-    with al.scope(core_mode="vector"):
-        planned_allreduce_tiles(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt,
-                                tl.full((), RANK, tl.int32), tl.full((), RANKS, tl.int32))

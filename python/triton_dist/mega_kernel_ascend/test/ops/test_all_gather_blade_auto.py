@@ -307,20 +307,20 @@ class PlannedAllGatherTilingTests(unittest.TestCase):
             "short_flags", shape=((WORLD_SIZE + 1) * SYNC_STRIDE,),
             dtype=torch.int32, device="cpu", pool_hint=MemoryPool.ShmemPersistent,
         )
-        with self.assertRaisesRegex(ValueError, "flags are too small"):
-            builder.make_all_gather(local, out, sync_shmem=short_flags)
+        with self.assertRaisesRegex(ValueError, "sync_shmem needs >="):
+            builder.make_all_gather(local, out, TILE_ROWS=8, sync_shmem=short_flags)
         op_id = builder.make_all_gather(local, out, TILE_ROWS=8)
         self.assertEqual(op_id, 0)
         task = builder._op_table[op_id]
         inputs, outputs = task.io_tensors
-        self.assertEqual(task.op_type, "planned_all_gather")
-        self.assertEqual(inputs, [local])
+        self.assertEqual(task.op_type, "all_gather")
+        self.assertEqual(inputs[0], local)
         self.assertIs(outputs[0], out)
-        stage, flags = outputs[1:]
-        self.assertEqual(stage.numel(), local.numel())
+        stage, sync = inputs[1:]
+        self.assertEqual(stage.numel(), WORLD_SIZE * local.numel())
         self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
-        self.assertEqual(flags.numel(), 256)
-        self.assertEqual(flags.pool_hint, MemoryPool.ShmemPersistent)
+        self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
+        self.assertGreaterEqual(sync.numel(), (WORLD_SIZE + 16) * SYNC_STRIDE)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 16)
         self.assertEqual(
             builder._tile_footprint(op_id, 0, local, role="input", index=0),
@@ -352,14 +352,14 @@ class AllGatherAdapterTests(unittest.TestCase):
         op_id = next(iter(builder._op_table))
         task = builder._op_table[op_id]
         inputs, outputs = task.io_tensors
-        self.assertEqual(task.op_type, "planned_all_gather")
-        self.assertEqual(inputs, [local])
+        self.assertEqual(task.op_type, "all_gather")
+        self.assertEqual(inputs[0], local)
         self.assertIs(outputs[0], output)
-        stage, sync = outputs[1:]
+        stage, sync = inputs[1:]
         self.assertEqual(tuple(output.shape), (m, world_size * n))
-        self.assertEqual(stage.numel(), local.numel())
+        self.assertEqual(stage.numel(), world_size * local.numel())
         self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
-        self.assertEqual(sync.numel(), 256)
+        self.assertGreaterEqual(sync.numel(), (world_size + 1) * SYNC_STRIDE)
         self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
         self.assertEqual(

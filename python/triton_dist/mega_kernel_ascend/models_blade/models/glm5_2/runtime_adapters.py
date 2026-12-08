@@ -9,6 +9,7 @@ import os
 import torch
 from .graph_builder import ReferenceModelBuilder, tensor
 from ...model_builder import ModelBuilder
+from ...tiling.ops.allreduce import ALLREDUCE_BLOCK_N
 
 ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "gather_v2", "add_rms_norm", "matmul", "matmul_colmajor",
@@ -660,10 +661,9 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         output = tensor(x.shape, x.dtype)
         if self._memory_policy != "planned":
             raise ValueError("executable GLM5.2 TD collectives require planned memory")
-        # Planned collective tiles wait together; fit the complete tile grid
-        # into the configured launch width instead of the legacy publisher cap.
-        minimum = (x.numel() + self._intended_block_dim - 1) // self._intended_block_dim
-        block_size = max(1024, ((minimum + 255) // 256) * 256)
+        target = max(1, min(int(self._world_size), int(self._intended_block_dim)))
+        minimum = (x.numel() + target - 1) // target
+        block_size = max(ALLREDUCE_BLOCK_N, ((minimum + ALLREDUCE_BLOCK_N - 1) // ALLREDUCE_BLOCK_N) * ALLREDUCE_BLOCK_N)
         ModelBuilder.make_allreduce(self, x, output, block_size=block_size)
         return output
 

@@ -2,12 +2,15 @@
 """Device regression shared by the existing distributed collective entries."""
 import time
 
+from triton_dist.mega_kernel_ascend.models_blade.memory import SHMEM_PREFIX_BYTES
 from triton_dist.mega_kernel_ascend.models_blade.shmem import ShmemHeap
 
 
 def check_planned_replay(torch, dist, ash, ModelBuilder, rank, world_size, kind):
     shape = (7, 147)  # row, reduction and byte-copy tails
-    heap_tensor = ash.aclshmem_create_tensor([262144 + 2176], dtype=torch.uint8, device_id=rank)
+    heap_tensor = ash.aclshmem_create_tensor(
+        [SHMEM_PREFIX_BYTES + 100 * 1024 * 1024 + 2176],
+        dtype=torch.uint8, device_id=rank)
     heap = ShmemHeap(heap_tensor, rank=rank, world_size=world_size)
     builders = []
     cases = []
@@ -31,7 +34,7 @@ def check_planned_replay(torch, dist, ash, ModelBuilder, rank, world_size, kind)
                     if native:
                         builder.make_ascendc_all_reduce(source, output)
                     else:
-                        builder.make_allreduce(source, output, block_size=256)
+                        builder.make_allreduce(source, output, block_size=8192)
                 elif native:
                     builder.make_ascendc_all_gather(source, output)
                 else:
@@ -39,8 +42,9 @@ def check_planned_replay(torch, dist, ash, ModelBuilder, rank, world_size, kind)
             builder.compile()
             report = builder.prepare(device_id=rank)
             flags = [row for row in report["tensors"] if row["pool"] == 4]
-            assert [(row["offset"], row["bytes"]) for row in flags] == [(0, 1024), (1024, 1024)]
-            assert report["pools"]["ShmemPersistent"] == 262144
+            expected_flags = [] if native and kind == "gather" else [(0, 1024), (1024, 1024)]
+            assert [(row["offset"], row["bytes"]) for row in flags] == expected_flags
+            assert report["pools"]["ShmemPersistent"] == SHMEM_PREFIX_BYTES
             cases.append((builder, outputs))
         for step in range(2):
             value = step

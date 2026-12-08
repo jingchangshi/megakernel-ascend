@@ -13,7 +13,8 @@ import os
 import unittest
 from unittest.mock import patch
 
-from triton_dist.mega_kernel_ascend.models_blade.memory import LogicalGraph, _fully_ordered_ops, plan_memory, storage_key
+from triton_dist.mega_kernel_ascend.models_blade.memory import (
+    LogicalGraph, SHMEM_PREFIX_BYTES, _fully_ordered_ops, plan_memory, storage_key)
 from triton_dist.mega_triton_kernel.core.op_graph import (
     DType, MemoryPool, OpGraph, OpNode, Tensor, TensorDesc,
     deserialize_opgraph, resolve_op_input_descs, serialize_opgraph,
@@ -52,7 +53,7 @@ class MemoryPlanningTests(unittest.TestCase):
               (7, DType.I8, MemoryPool.External)), (128, 256, 0, 0), (0, 0, 0)),
             (((1, DType.I32, MemoryPool.ShmemPersistent), (33, DType.I32, MemoryPool.ShmemPersistent),
               (129, DType.U8, MemoryPool.ShmemRecyclable), (257, DType.U8, MemoryPool.ShmemRecyclable)),
-             (0, 0, 262144, 384), (0, 128, 0, 0)),
+             (0, 0, SHMEM_PREFIX_BYTES, 384), (0, 128, 0, 0)),
         ):
             with self.subTest(metadata=metadata):
                 graph = OpGraph([Tensor(i, str(i), TensorDesc.make([n], dtype, pool_hint=pool))
@@ -61,7 +62,7 @@ class MemoryPlanningTests(unittest.TestCase):
                 self.assertEqual(tuple(report["pools"][name] for name in
                                        ("Persistent", "Recyclable", "ShmemPersistent", "ShmemRecyclable")), sizes)
                 self.assertEqual(tuple(row["offset"] for row in report["tensors"]), offsets)
-        graph.tensors = [Tensor(0, "flags", TensorDesc.make([262145], DType.U8,
+        graph.tensors = [Tensor(0, "flags", TensorDesc.make([SHMEM_PREFIX_BYTES + 1], DType.U8,
                                                          pool_hint=MemoryPool.ShmemPersistent))]
         with self.assertRaisesRegex(ValueError, "kShmemPersistentReserve"):
             plan(graph)
