@@ -194,17 +194,15 @@ A5 operator export needs a compiler that honors `--enable-bin-relocation=false`
 and emits a relocatable ELF object. That flag-forwarding fix is
 [AscendNPU-IR #5270](https://gitcode.com/Ascend/AscendNPU-IR/pull/5270), merged
 to `master` as `82f917b2`. The gitlink pin `4dae2d0b` sits on the `stable` line
-and predates the fix, so it does not contain it. Build the compiler from
-`82f917b2` or a later revision that carries the fix:
+and predates the fix, so it cannot produce a usable compiler. Build from
+`master` — the branch a plain clone checks out — or any revision after
+`82f917b2`:
 
 ```bash
 # Set the CANN environment variables (using the default installation path as an example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone https://gitcode.com/Ascend/AscendNPU-IR.git
 cd AscendNPU-IR
-# First revision carrying the #5270 relocation fix.  The gitlink pin 4dae2d0b
-# predates it and builds a compiler that ignores --enable-bin-relocation=false.
-git checkout 82f917b2
 git submodule update --init --depth=1
 mkdir build
 ./build-tools/build.sh -o ./build -t --build-type Release --apply-patches --bisheng-compiler=$ASCEND_HOME_PATH/bin --build-shmem-template
