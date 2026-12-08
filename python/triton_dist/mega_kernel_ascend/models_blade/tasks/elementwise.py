@@ -28,10 +28,10 @@ def codegen_abs(task: OpTask) -> str:
     dtype_map = {torch.int32: "tl.int32", torch.float32: "tl.float32"}
     input_tensor = task.io_tensors[0][0]
     rows, cols = input_tensor.shape
-    # A short, contiguous power-of-two row fits in a single vector tile.
-    vector_n = cols if rows == 1 and 0 < cols <= 2048 and (cols & (cols - 1)) == 0 else 0
+    # Match the AscendC ABS chunk capacity. A short final chunk uses a lane mask.
+    block = 1 << (max(1, min(2048, rows * cols)) - 1).bit_length()
     return f"""
-abs_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]}, DTYPE={dtype_map[input_tensor.dtype]}, VECTOR_N={vector_n})
+abs_compute(ios, args, tileid, tilecnt, ROWS={rows}, COLS={cols}, BLOCK={block}, DTYPE={dtype_map[input_tensor.dtype]})
 """
 
 

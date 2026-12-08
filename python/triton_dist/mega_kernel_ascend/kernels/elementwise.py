@@ -62,35 +62,30 @@ def add_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.c
 
 @triton.jit
 def abs_compute(ios, args, tileid, tilecnt,
-                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                DTYPE: tl.constexpr, VECTOR_N: tl.constexpr = 0):
-    """Compute abs over one runtime row window."""
+                ROWS: tl.constexpr, COLS: tl.constexpr, BLOCK: tl.constexpr,
+                DTYPE: tl.constexpr):
+    """Process the tile's contiguous row window in vector-sized chunks."""
     with al.scope(core_mode="vector"):
         input_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(
             tl.pointer_type(DTYPE))
         output_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(
             tl.pointer_type(DTYPE))
 
-        if VECTOR_N:
-            lanes = tl.arange(0, VECTOR_N)
-            values = tl.load(input_ptr + lanes)
-            tl.store(output_ptr + lanes, tl.abs(values))
+        if ROWS == 1:
+            start = 0
+            count = COLS
         else:
             arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-            M = tl.load(arg_ptr + 0)
-            N = tl.load(arg_ptr + 1)
-            TILE_ROWS = tl.load(arg_ptr + 2)
-            row_start = tileid * TILE_ROWS
-            for row in tl.range(0, TILE_ROWS, BLOCK_M):
-                rows = row_start + row + tl.arange(0, BLOCK_M)
-                row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
-                for col in tl.range(0, N, BLOCK_N):
-                    cols = col + tl.arange(0, BLOCK_N)
-                    mask = row_mask[:, None] & (cols[None, :] < N)
-                    offsets = rows[:, None] * N + cols[None, :]
-                    values = tl.load(input_ptr + offsets, mask=mask)
-                    absolute = tl.abs(values)
-                    tl.store(output_ptr + offsets, absolute, mask=mask)
+            tile_rows = tl.load(arg_ptr + 2)
+            first_row = tileid.to(tl.int64) * tile_rows
+            start = first_row * COLS
+            count = tl.minimum(tile_rows, ROWS - first_row) * COLS
+
+        lanes = tl.arange(0, BLOCK)
+        for offset in range(0, count, BLOCK):
+            indices = offset + lanes
+            values = tl.load(input_ptr + start + indices, mask=indices < count, other=0)
+            tl.store(output_ptr + start + indices, tl.abs(values), mask=indices < count)
 
 
 @triton.jit
