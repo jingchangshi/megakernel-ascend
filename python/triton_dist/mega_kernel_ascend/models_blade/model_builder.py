@@ -613,10 +613,11 @@ class ModelBuilder:
                 raise RuntimeError("prepared/closed graph is immutable; create a new builder")
             self._graph.validate_op(op_type, *io_tensors, policy=io_policy)
             if any(int((extra_params or {}).get(key, 1)) > 1 for key in ("world_size", "rank_size")):
-                if (op_type not in ("planned_all_gather", "planned_ascendc_all_gather", "planned_allreduce", "planned_ascendc_all_reduce")
-                        and not (self._ascendc_collective_impl == "source" and
-                                 op_type in ("ascendc_all_reduce", "ascendc_all_gather"))):
-                    raise ValueError("this multi-rank communication ABI does not support the planned SHMEM layout")
+                if op_type not in ("all_gather", "ascendc_all_gather",
+                                   "ascendc_all_reduce", "allreduce"):
+                    raise ValueError(
+                        f"{op_type} (rank={self._rank}, world_size={self._world_size}) "
+                        "does not support the planned SHMEM layout")
         graph_op_type = wire_op_name or spec.wire_op_name or op_type
         inputs, outputs = io_tensors
         input_shapes = normalize_input_shapes(inputs, input_shape_overrides)
@@ -708,7 +709,7 @@ class ModelBuilder:
             ) from exc
 
         collective = self._memory_policy == "planned" and bool((extra_params or {}).get("planned_collective"))
-        source_collective = (self._memory_policy == "planned" and self._ascendc_collective_impl == "source"
+        source_collective = (self._memory_policy == "planned"
                              and op_type in ("ascendc_all_reduce", "ascendc_all_gather"))
         if collective or source_collective:
             ranks = int((extra_params or {}).get("world_size", (extra_params or {}).get("rank_size", 1)))
@@ -1562,34 +1563,26 @@ class ModelBuilder:
         host barrier between ``run()`` calls, as allreduce does.
         world_size=1 is a local copy and does not touch the workspaces.
 
-        Planned mode manages input-sized SHMEM staging and independent
-        generation/read-completion flags through the native protocol.
+        Planned mode allocates the Triton kernel's symmetric stage and
+        generation/counter workspaces directly.
         """
         rank = self._rank if rank is None else int(rank)
         world_size = self._world_size if world_size is None else int(world_size)
         if local.ndim != 2:
             raise ValueError(f"all_gather local must be 2D, got {tuple(local.shape)}")
         if self._memory_policy == "planned":
-            stage = self._comm_tensor(
+            m, n = map(int, local.shape)
+            stage_shmem = self._comm_tensor(
                 stage_shmem, "all_gather_stage", MemoryPool.ShmemRecyclable,
-                shape=local.shape, dtype=local.dtype, device=local.device)
-            sync = self._comm_tensor(
-                sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
-                shape=(collective_flag_words(world_size),), dtype=torch.int32,
+                shape=(world_size * m * n,), dtype=local.dtype,
                 device=local.device)
-            if output.numel() * output.element_size() > 2**32 - 1:
-                raise ValueError("planned gather output exceeds uint32 offsets")
-            self._claim_comm_workspace(stage, "all_gather stage_shmem")
-            self._claim_comm_workspace(sync, "all_gather sync_shmem")
-            return self._register_op(
-                "planned_all_gather", [[local], [output, stage, sync]],
-                tiling=tiling,
-                tiling_fields={
-                    "TILE_ROWS": TILE_ROWS, "BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N,
-                },
-                tiling_options=tiling_options, configs=configs,
-                extra_params={"rank": rank, "world_size": world_size, "planned_collective": True},
-            )
+            # The Triton kernel needs (world_size + tilecnt) * 16 words.
+            # Reserve for the full resident budget so any candidate tiling fits.
+            budget = max(1, int(self._intended_block_dim))
+            sync_words = max(256, (world_size + budget) * 16)
+            sync_shmem = self._comm_tensor(
+                sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
+                shape=(sync_words,), dtype=torch.int32, device=local.device)
         if stage_shmem is None or sync_shmem is None:
             raise ValueError("external all_gather requires caller-allocated stage and sync workspaces")
         m, n = map(int, local.shape)
@@ -2579,13 +2572,9 @@ class ModelBuilder:
         entry): y = concat of every rank's x along dim 1, token-major
         (y[t, r*n + j] = rank r's x[t, j]).
 
-        In planned mode, stage and flags are separate managed TensorRefs; omitted
-        workspaces are declared automatically. The stage has input byte capacity
-        and flags use 256 int32 words in ShmemPersistent, as in A5 AllReduce.
-        The v3 ready/read-done slots also hold local completion state; their
-        interpretation is incompatible with source/vendor and former v2 flags.
-
-        In external mode, shmem_buf is the caller-allocated symmetric staging workspace.
+        In planned mode the combined workspace is declared automatically. Both
+        planned and external mode use the vendor bitcode ABI, so shmem_buf is
+        the symmetric staging workspace.
         The kernel stages x's bytes at the buffer base and keeps its sync
         flags at byte offset 99 MiB (vendor AG_MB_SIZE layout), so the
         buffer must be at least 100 MiB and x itself at most 99 MiB --
@@ -2600,51 +2589,19 @@ class ModelBuilder:
         otherwise it is allocated here for a real NPU call.
         """
         del layer_id
-        planned = self._memory_policy == "planned"
-        managed_source = planned and self._ascendc_collective_impl == "source"
-        if managed_source:
+        managed = self._memory_policy == "planned"
+        if managed:
             if sync_shmem is not None:
-                raise ValueError("source all_gather uses flags inside shmem_buf, not sync_shmem")
+                raise ValueError("AscendC all_gather keeps flags inside shmem_buf, not sync_shmem")
             shmem_buf = self._comm_tensor(
                 shmem_buf, "source_all_gather_workspace", MemoryPool.ShmemRecyclable,
                 shape=(100 * 1024 * 1024,), dtype=torch.uint8, device=x.device)
-            # The source kernel uses one combined workspace, including its
-            # flags at 99 MiB. Continue through the existing source ABI below.
-            planned = False
         if rank is None:
             rank = self._rank
         if rank_size is None:
             rank_size = self._world_size
         if not 0 <= rank < rank_size or (self._memory_policy == "planned" and (rank, rank_size) != (self._rank, self._world_size)):
             raise ValueError("all_gather rank/world_size must match the planned builder")
-        if planned:
-            if x.ndim != 2 or y.ndim != 2 or not all(int(d) > 0 for d in x.shape):
-                raise ValueError("planned AscendC all_gather requires nonempty rank-2 tensors")
-            if tuple(y.shape) != (x.shape[0], x.shape[1] * rank_size) or x.dtype != y.dtype:
-                raise ValueError("all_gather output must match input dtype and token-major concatenation shape")
-            if (not x.is_contiguous() or not y.is_contiguous() or
-                    x.numel() * x.element_size() > 0x7FFFFFFF or y.numel() * y.element_size() > 0xFFFFFFFF):
-                raise ValueError("all_gather requires contiguous tensors within uint32 tiling bounds")
-            stage = self._comm_tensor(shmem_buf, "ascendc_all_gather_stage", MemoryPool.ShmemRecyclable,
-                                      shape=(x.numel() * x.element_size(),), dtype=torch.uint8, device=x.device)
-            flags = self._comm_tensor(sync_shmem, "ascendc_all_gather_flags", MemoryPool.ShmemPersistent,
-                                      shape=(collective_flag_words(rank_size),), dtype=torch.int32, device=x.device)
-            if stage.numel() * stage.element_size() < x.numel() * x.element_size():
-                raise ValueError("all_gather stage is smaller than input bytes")
-            if flags.dtype != torch.int32 or flags.numel() < collective_flag_words(rank_size):
-                raise ValueError("all_gather flags require at least 256 int32 elements")
-            if not stage.is_contiguous() or not flags.is_contiguous():
-                raise ValueError("all_gather workspaces must be contiguous")
-            _assert_same_npu("ascendc_all_gather", [x, y, stage, flags])
-            self._claim_comm_workspace(stage, "all_gather stage")
-            self._claim_comm_workspace(flags, "all_gather flags")
-            carrier = TensorRef(f"all_gather_ranks_{len(self._graph._nodes)}", (rank_size,),
-                                torch.bfloat16, x.device, self._graph.token)
-            return self._register_op(
-                "planned_ascendc_all_gather", [[x, carrier], [y, stage, flags]],
-                wire_op_name="td_planned_ascendc_all_gather", tiling=tiling,
-                tiling_options=tiling_options, configs=configs,
-                extra_params={"rank": int(rank), "rank_size": int(rank_size), "planned_collective": True})
         if shmem_buf is None or sync_shmem is not None:
             raise ValueError("external AscendC all_gather requires its legacy combined shmem_buf")
         assert x.ndim == 2 and y.ndim == 2
@@ -2668,7 +2625,7 @@ class ModelBuilder:
             "shmem_buf base, so a larger x overruns the sync flags at the "
             "99 MiB offset and the flag waits can hang")
         if rank_carrier is None:
-            if managed_source:
+            if managed:
                 rank_carrier = TensorRef(f"all_gather_rank_carrier_{len(self._graph._nodes)}",
                                         (rank_size,), torch.bfloat16, x.device, self._graph.token)
             else:
@@ -2710,12 +2667,11 @@ class ModelBuilder:
     ) -> int:
         """BF16 sum through the A5 AscendC route, with one tile per rank.
 
-        Planned mode uses the native ready-driven rank-order reduction and
-        balanced element slices, including the remainder. It creates an
-        input-sized ShmemRecyclable stage and 256 int32
-        ShmemPersistent flags when omitted. Stage reuse waits for all remote
-        reads; every collective requires separate flags. External mode keeps
-        the vendor bitcode/tiling, caller stage and >=256-int32 flag ABI.
+        Planned mode creates an input-sized ShmemRecyclable stage and 256
+        int32 ShmemPersistent flags when omitted. The ordinary AscendC
+        all_reduce ABI is used in both planned and external mode. External
+        mode keeps the vendor bitcode/tiling, caller stage and >=256-int32
+        flag ABI.
         """
         del layer_id
         if rank is None:
@@ -2723,7 +2679,6 @@ class ModelBuilder:
         if rank_size is None:
             rank_size = self._world_size
         planned = self._memory_policy == "planned"
-        source = planned and self._ascendc_collective_impl == "source"
         if planned and (rank, rank_size) != (self._rank, self._world_size):
             raise ValueError("all_reduce rank/world_size must match the planned builder")
         if planned:
@@ -2731,22 +2686,30 @@ class ModelBuilder:
                                             shape=x.shape, dtype=x.dtype, device=x.device)
             sync_shmem = self._comm_tensor(sync_shmem, "all_reduce_sync", MemoryPool.ShmemPersistent,
                                            shape=(collective_flag_words(rank_size),), dtype=torch.int32, device=x.device)
-        if source:
-            if x.numel() % rank_size:
-                raise ValueError("source all_reduce requires equal-sized rank chunks")
-            planned = False
+            # This route reuses the shared stage across collectives but has no
+            # read-done join. A fast rank may therefore overwrite the stage
+            # while a slower peer is still reading it. This is a deliberate
+            # performance/memory tradeoff, not a formal lifetime guarantee.
         if stage_shmem is None or sync_shmem is None:
             raise ValueError("external all_reduce requires caller-allocated stage and sync workspaces")
         assert x.ndim == 2 and y.shape == x.shape
         assert x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16
         assert stage_shmem.shape == x.shape and \
             stage_shmem.dtype == torch.bfloat16
-        assert sync_shmem.dtype == torch.int32 and sync_shmem.numel() >= (collective_flag_words(rank_size) if planned else 256)
+        assert sync_shmem.dtype == torch.int32 and sync_shmem.numel() >= 256
         assert 1 <= rank_size <= 8, (
             "all_reduce rank_size must be in [1, 8]: the sync flag layout "
             "is sized for the vendor kMaxRank=8")
         assert 0 <= rank < rank_size, (
             f"all_reduce rank {rank} out of range [0, {rank_size})")
+        # The vendor one-shot partitioner truncates len/rank_size when the
+        # row count is smaller than rank_size. Reject shapes whose tail would
+        # be dropped instead of returning a partially reduced output.
+        if int(x.shape[0]) < rank_size and x.numel() % rank_size:
+            raise ValueError(
+                "AscendC all_reduce cannot cover the tail when rows < "
+                f"rank_size: shape={tuple(x.shape)}, rank_size={rank_size}, "
+                f"numel={x.numel()}; pad the row or use TD all_reduce")
         assert x.is_contiguous() and y.is_contiguous() and \
             stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), (
                 "all_reduce requires contiguous x, y, stage_shmem and "
@@ -2761,8 +2724,8 @@ class ModelBuilder:
         if not planned:
             self._ascendc_tiling("all_reduce", [x], [y], attrs=attrs)
         return self._register_op(
-            "planned_ascendc_all_reduce" if planned else "ascendc_all_reduce", [[x], [y, stage_shmem, sync_shmem]],
-            wire_op_name="td_planned_ascendc_all_reduce" if planned else op_name, tiling=tiling,
+            "ascendc_all_reduce", [[x], [y, stage_shmem, sync_shmem]],
+            wire_op_name=op_name, tiling=tiling,
             tiling_options=tiling_options, configs=configs,
             extra_params=attrs)
 
@@ -5798,7 +5761,7 @@ class ModelBuilder:
         """BF16 sum with the planned source protocol or external fused windows."""
         planned = self._memory_policy == "planned"
         if block_size is None:
-            block_size = 1024 if planned else ALLREDUCE_BLOCK_N
+            block_size = ALLREDUCE_BLOCK_N
         if not planned:
             if stage_shmem is None or sync_shmem is None:
                 raise ValueError("external allreduce requires caller-allocated stage and sync workspaces")
@@ -5812,19 +5775,29 @@ class ModelBuilder:
         n = input.numel()
         if n <= 0:
             raise ValueError("allreduce requires a nonempty input")
-        if int(block_size) <= 0:
-            raise ValueError("allreduce block_size must be positive")
+        block_size = int(block_size)
+        if block_size <= 0 or block_size % ALLREDUCE_BLOCK_N:
+            raise ValueError(
+                f"allreduce block_size must be a positive multiple of {ALLREDUCE_BLOCK_N}")
+        budget = max(1, int(self._intended_block_dim))
+        tilecnt = (n + block_size - 1) // block_size
+        if tilecnt > budget:
+            block_size = ((n + budget - 1) // budget + ALLREDUCE_BLOCK_N - 1) // ALLREDUCE_BLOCK_N * ALLREDUCE_BLOCK_N
+            tilecnt = (n + block_size - 1) // block_size
+        if tilecnt > budget:
+            raise ValueError(
+                f"allreduce needs {tilecnt} co-resident tiles but the block "
+                f"budget is {budget}; increase block_size to at most {budget} tiles")
         stage_shmem = self._comm_tensor(stage_shmem, "allreduce_stage", MemoryPool.ShmemRecyclable,
                                        shape=(n,), dtype=input.dtype, device=input.device)
+        sync_words = max(256, tilecnt * (self._world_size + 1) * 16)
         sync_shmem = self._comm_tensor(sync_shmem, "allreduce_sync", MemoryPool.ShmemPersistent,
-                                      shape=(collective_flag_words(self._world_size),), dtype=torch.int32,
-                                      device=input.device)
+                                      shape=(sync_words,), dtype=torch.int32, device=input.device)
         assert stage_shmem.dtype == torch.bfloat16, f"stage_shmem must be bf16, got {stage_shmem.dtype}"
         assert stage_shmem.numel() >= n, f"stage_shmem needs >= {n} elements, got {stage_shmem.numel()}"
         assert sync_shmem.dtype == torch.int32, f"sync_shmem must be int32, got {sync_shmem.dtype}"
-        flag_words = collective_flag_words(self._world_size)
-        assert sync_shmem.numel() >= flag_words, (
-            f"sync_shmem needs >= {flag_words} words, got {sync_shmem.numel()}")
+        assert sync_shmem.numel() >= sync_words, (
+            f"sync_shmem needs >= {sync_words} words, got {sync_shmem.numel()}")
         assert input.is_contiguous() and output.is_contiguous() and \
             stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), \
             "allreduce requires contiguous input, output, stage_shmem and sync_shmem"
@@ -5832,9 +5805,9 @@ class ModelBuilder:
         self._claim_comm_workspace(stage_shmem, "allreduce stage_shmem")
         self._claim_comm_workspace(sync_shmem, "allreduce sync_shmem")
         return self._register_op(
-            "planned_allreduce", [[input, stage_shmem, sync_shmem], [output]],
-            wire_op_name="td_planned_allreduce", tiling_fields={"TILE_N": int(block_size)},
-            extra_params={"rank": self._rank, "world_size": self._world_size, "planned_collective": True},
+            "allreduce", [[input, stage_shmem, sync_shmem], [output]],
+            tiling_fields={"TILE_N": block_size},
+            extra_params={"world_size": self._world_size},
         )
 
     def _make_external_allreduce(self, input, output, stage_shmem, sync_shmem,
@@ -7125,7 +7098,10 @@ class ModelBuilder:
         import copy
         dump_enabled = self._graph.capture.tensor_dump_enabled
         cache = getattr(self, "_graph_plan_cache", None)
-        reuse_shmem = self._ascendc_collective_impl != "source"
+        # Stage reuse remains enabled, but the ordinary AscendC/Triton
+        # collectives do not join remote readers before returning. A fast rank
+        # can overwrite the stage while a slower peer is still reading it.
+        reuse_shmem = True
         key = f"{fingerprint}/{bool(reuse)}/{os.environ.get('MK_DISABLE_MEMORY_REUSE') == '1'}/{dump_enabled}/{reuse_shmem}"
         entry = None if cache is None else cache.get(key)
         cache_hit = entry is not None
@@ -7152,14 +7128,20 @@ class ModelBuilder:
                          for child in (task.fusion.tasks if getattr(task, "fusion", None) else (task,))]
                 for task in tasks:
                     kind = task.op_type
-                    if kind == "planned_allreduce":
-                        tid = program._graph.tensor_id(task.io_tensors[0][2])
-                        protocol = ("td_collective_v3", self._world_size)
-                    elif kind in ("planned_all_gather", "planned_ascendc_all_reduce", "planned_ascendc_all_gather"):
-                        tid = program._graph.tensor_id(task.io_tensors[1][2])
-                        protocol = ("td_collective_v3", self._world_size)
+                    if kind == "allreduce":
+                        sync = task.io_tensors[0][2]
+                        protocol = ("allreduce_window", self._world_size,
+                                    int(program._tiling[task.op_id].tilecnt))
+                    elif kind == "all_gather":
+                        sync = task.io_tensors[0][2]
+                        protocol = ("all_gather_counting", self._world_size,
+                                    int(program._tiling[task.op_id].tilecnt))
+                    elif kind == "ascendc_all_reduce":
+                        sync = task.io_tensors[1][2]
+                        protocol = ("ascendc_allreduce_oneshot", self._world_size)
                     else:
                         continue
+                    tid = program._graph.tensor_id(sync)
                     address = report["tensors"][tid]
                     protocols.append((address["offset"], address["bytes"], protocol))
                 heap.verify(protocols)
