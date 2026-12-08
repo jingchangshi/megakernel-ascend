@@ -9,6 +9,7 @@ projection key convention used by the model wrappers.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -176,6 +177,15 @@ class WeightLoader:
         """Fuse per-expert gate/up/down keys into grouped-projection tensors."""
         import torch
 
+        # Index the original keys once, including optional tensors under each expert.
+        keys_by_layer = defaultdict(list)
+        expert_ids = {str(i) for i in range(self.model_args.n_routed_experts)}
+        for key in result:
+            layer, marker, parameter = key.partition(".mlp.experts.")
+            expert, dot, _ = parameter.partition(".")
+            if dot and expert in expert_ids:
+                keys_by_layer[layer + marker].append(key)
+
         limit = self.model_args.num_hidden_layers + (self.model_args.num_nextn_predict_layers if self.include_mtp else 0)
         for layer_id in range(limit):
             if layer_id < self.model_args.first_k_dense_replace and layer_id < self.model_args.num_hidden_layers:
@@ -213,13 +223,8 @@ class WeightLoader:
             for key, value in outputs.items():
                 result[key] = self._to_device(value, device)
 
-            stale_prefixes = [
-                prefix + f"{expert_id}."
-                for expert_id in range(self.model_args.n_routed_experts)
-            ]
-            for key in list(result):
-                if any(key.startswith(stale) for stale in stale_prefixes):
-                    del result[key]
+            for key in keys_by_layer[prefix]:
+                del result[key]
 
             # Shared-expert tensors remain in ``result`` exactly as stored;
             # their operator adapter owns any later layout conversion.
