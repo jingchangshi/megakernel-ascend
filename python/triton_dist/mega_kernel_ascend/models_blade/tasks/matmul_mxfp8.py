@@ -21,7 +21,11 @@ matmul_mxfp8_compute(ios, args, tileid, tilecnt,
                      USE_TWO_LEVEL_K={use_two_level_k},
                      WEIGHT_NK=False,
                      WEIGHT_NZ=True,
-                     OUTPUT_BF16=False)
+                     OUTPUT_BF16=False,
+                     K_TAIL={int(task.io_tensors[0][0].shape[1]) % task.inner_block["L1_BLOCK_SIZE_K"]},
+                     M_SIZE={int(task.io_tensors[0][0].shape[0])},
+                     N_SIZE={int(task.io_tensors[1][0].shape[1])},
+                     K_SIZE={int(task.io_tensors[0][0].shape[1])})
 """
 
 
