@@ -22,7 +22,7 @@ from .driver import MegaKernelDriver, MegaKernelUtils
 from .profile_metadata import run_profiled_session
 from .memory import (
     LogicalGraph, PreparedMemory, TensorRef, plan_memory, signature,
-    storage_key, storage_offset, tensors_overlap, ExternalRebind, planning_graph_bytes,
+    canonical_tensor, storage_key, storage_offset, tensors_overlap, ExternalRebind, planning_graph_bytes,
 )
 from .graph_cache import GraphCache
 from .input_shapes import InputShapeView, input_view, normalize_input_shapes, resolve_input_tensors
@@ -75,11 +75,26 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+def _tensor_data_ptr(tensor) -> int:
+    phys = getattr(tensor, "_td_physical_tensor", tensor)
+    fn = getattr(phys, "data_ptr", None)
+    if not callable(fn):
+        return 0
+    try:
+        return int(fn())
+    except Exception:
+        return 0
+
+
 def _same_tensor_view(source, target) -> bool:
     """Require matching coordinates before intersecting footprints of aliased tensors."""
     if source is target:
         return True
     if tuple(source.shape) != tuple(target.shape) or source.dtype != target.dtype:
+        return False
+    src_ptr = _tensor_data_ptr(source)
+    dst_ptr = _tensor_data_ptr(target)
+    if src_ptr and dst_ptr and src_ptr != dst_ptr:
         return False
     source_stride = getattr(source, "stride", None)
     target_stride = getattr(target, "stride", None)
@@ -90,6 +105,69 @@ def _same_tensor_view(source, target) -> bool:
     return (source_stride is not None and target_stride is not None
             and tuple(source_stride) == tuple(target_stride)
             and storage_offset(source) == storage_offset(target))
+
+
+def _ext_tensor_region(tensor):
+    """Describe an external operand's device, storage identity, and byte span."""
+    phys = getattr(tensor, "_td_physical_tensor", tensor)
+    numel = int(phys.numel())
+    if numel <= 0:
+        return None
+    elem_size = int(phys.element_size())
+    shape = tuple(int(s) for s in phys.shape)
+    strides = getattr(phys, "stride", None)
+    if callable(strides):
+        strides = strides()
+    storage_fn = getattr(phys, "untyped_storage", None)
+    has_storage = storage_fn is not None and int(storage_fn().nbytes()) > 0
+    skey = storage_key(phys) if storage_fn is not None else ("object", id(canonical_tensor(phys)))
+    storage_span = None
+    ptr_span = None
+    is_dense_span = False
+    if strides is not None and len(strides) == len(shape):
+        stride_vals = tuple(int(st) for st in strides)
+        if all(st >= 0 for st in stride_vals):
+            max_elem_off = sum((s - 1) * st for s, st in zip(shape, stride_vals) if s > 0)
+            span_bytes = (max_elem_off + 1) * elem_size
+            is_dense_span = (span_bytes == numel * elem_size)
+            if has_storage:
+                s_start = int(storage_offset(phys)) * elem_size
+                storage_span = (s_start, s_start + span_bytes)
+            ptr_fn = getattr(phys, "data_ptr", None)
+            ptr = int(ptr_fn()) if callable(ptr_fn) else 0
+            if ptr > 0:
+                ptr_span = (ptr, ptr + span_bytes)
+    return (phys.device, skey, storage_span, ptr_span, is_dense_span)
+
+
+def _ext_regions_overlap(lhs, rhs) -> bool:
+    """Return True if two non-empty external tensor regions may alias in GM."""
+    if lhs is None or rhs is None:
+        return False
+    l_dev, l_skey, l_sspan, l_pspan, _ = lhs
+    r_dev, r_skey, r_sspan, r_pspan, _ = rhs
+    if l_dev != r_dev:
+        return False
+    if l_skey == r_skey:
+        if l_sspan is None or r_sspan is None:
+            return True
+        return l_sspan[0] < r_sspan[1] and r_sspan[0] < l_sspan[1]
+    if l_pspan is not None and r_pspan is not None:
+        return l_pspan[0] < r_pspan[1] and r_pspan[0] < l_pspan[1]
+    return False
+
+
+def _ext_region_covers(outer, inner) -> bool:
+    """Return True only when a dense output span completely overwrites an earlier region."""
+    if outer is None or inner is None:
+        return False
+    o_dev, o_skey, o_sspan, _, o_dense = outer
+    i_dev, i_skey, i_sspan, _, _ = inner
+    if not o_dense or o_dev != i_dev or o_skey != i_skey:
+        return False
+    if o_sspan is None or i_sspan is None:
+        return False
+    return o_sspan[0] <= i_sspan[0] and i_sspan[1] <= o_sspan[1]
 
 
 def _assert_same_npu(op_name: str, tensors: Sequence[torch.Tensor]) -> None:
@@ -5990,10 +6068,10 @@ class ModelBuilder:
         if self._memory_policy == "planned":
             from .tile_optimizer import PlannedTileGraph
             bindings = []
-            edges = self._tile_edges(node_id, coarse_bindings=bindings)
+            edges = self._tile_edges(node_id, coarse_bindings=bindings, nodes=nodes)
             graph = PlannedTileGraph(nodes=nodes, edges=edges, coarse_bindings=tuple(bindings))
         else:
-            graph = TileGraph(nodes=nodes, edges=self._tile_edges(node_id))
+            graph = TileGraph(nodes=nodes, edges=self._tile_edges(node_id, nodes=nodes))
         if self._inactive_experts_enabled:
             from .inactive_experts import build_inactive_tilegraph
             graph = build_inactive_tilegraph(self, graph)
@@ -6008,7 +6086,8 @@ class ModelBuilder:
                 counts = Counter((nodes[e.src].op_id, nodes[e.dst].op_id)
                                  for e in {(e.src, e.dst): e for e in graph.edges}.values())
                 full = {pair for pair, count in counts.items()
-                        if count == self._tiling[pair[0]].tilecnt * self._tiling[pair[1]].tilecnt}
+                        if pair[0] in self._tiling and pair[1] in self._tiling
+                        and count == self._tiling[pair[0]].tilecnt * self._tiling[pair[1]].tilecnt}
                 graph = PlannedTileGraph(graph.nodes, graph.edges, ordered_coarse_bindings(logical, full))
             # The compact-active callback consumes init fanout and advances
             # matching lanes itself. Preserve that interface during reduction.
@@ -6083,8 +6162,8 @@ class ModelBuilder:
             # every tensor, so they take no role/index.
             return fn(resolved, tile_id, tensor)
 
-    def _tile_edges(self, node_id, *, coarse_bindings=None):
-        from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge
+    def _tile_edges(self, node_id, *, coarse_bindings=None, nodes=None):
+        from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge, TileNode
 
         if self._memory_policy == "planned":
             self._tile_edge_skipped = []
@@ -6150,33 +6229,107 @@ class ModelBuilder:
                 coarse_bindings.extend(ordered_coarse_bindings(logical, full))
             return list(edges.values())
 
-        producer: Dict[int, Tuple[int, int]] = {}     # tensor key -> (op_id, out index)
+        # Track live writers and active readers by storage identity and byte
+        # span so RAW, WAR, and WAW hazards remain ordered across slice views
+        # and partial overwrites in external memory mode.
+        writers = []  # (op_id, out_idx, tensor, region)
+        readers = []  # (op_id, region)
         edges = []
         self._tile_edge_skipped = []
-        # Scan in registration order: the last-writer-wins producer map
-        # below assumes dataflow order, which the (possibly compacted)
-        # node list does not preserve.
+        from collections import Counter
+        conservative_hubs = {}
+        hub_connected = set()
+        direct_connected = set()
+        producer_out_count = Counter()
+        VIRTUAL_OP_ID = 65535
+
+        def _add_conservative_pair(deps_map, src_op, dst_op):
+            src_tiles = self._tiling[src_op].tilecnt if src_op in self._tiling else 0
+            dst_tiles = self._tiling[dst_op].tilecnt if dst_op in self._tiling else 0
+            if src_tiles <= 0 or dst_tiles <= 0:
+                return
+            # Route high-fanout conservative hazards through a VIRTUAL_OP_ID star hub
+            # scoped per dst_op so neither producer aggregate depCount (>768) nor
+            # consumer myCounter (>8) overflows native sync limits.
+            use_hub = nodes is not None and (
+                dst_op in conservative_hubs
+                or (dst_tiles > 64 and src_tiles * dst_tiles > 64)
+                or (producer_out_count[src_op] + dst_tiles > 512)
+            )
+            if use_hub:
+                hub_id = conservative_hubs.get(dst_op)
+                if hub_id is None:
+                    hub_id = len(nodes)
+                    nodes.append(TileNode(id=hub_id, op_id=VIRTUAL_OP_ID, tile_id=0, output_index=0))
+                    conservative_hubs[dst_op] = hub_id
+                    for dt in range(dst_tiles):
+                        e_out = TileEdge(src=hub_id, dst=node_id[(dst_op, dt)], origin=EdgeOrigin.Conservative)
+                        deps_map.setdefault((e_out.src, e_out.dst), e_out)
+                for st in range(src_tiles):
+                    e_in = TileEdge(src=node_id[(src_op, st)], dst=hub_id, origin=EdgeOrigin.Conservative)
+                    deps_map.setdefault((e_in.src, e_in.dst), e_in)
+                if (src_op, dst_op) not in hub_connected:
+                    hub_connected.add((src_op, dst_op))
+                    producer_out_count[src_op] += 1
+                return
+            for st in range(src_tiles):
+                for dt in range(dst_tiles):
+                    e = TileEdge(
+                        src=node_id[(src_op, st)],
+                        dst=node_id[(dst_op, dt)],
+                        origin=EdgeOrigin.Conservative,
+                    )
+                    deps_map.setdefault((e.src, e.dst), e)
+            if (src_op, dst_op) not in direct_connected:
+                direct_connected.add((src_op, dst_op))
+                producer_out_count[src_op] += dst_tiles
+
         for op_id in self._registration_ordered_ids():
             node = self._graph._nodes[op_id]
             inputs, outputs = node.io_tensors
-            # A tile completes all its outputs together. Count each producer /
-            # consumer tile pair once, even when they share multiple tensors.
             dependencies = {}
-            for in_idx, tensor in enumerate(inputs):
-                key = _tensor_key(tensor)
-                src = producer.get(key)
-                if src is None:
+            in_regions = [(in_idx, tensor, _ext_tensor_region(tensor))
+                          for in_idx, tensor in enumerate(inputs)]
+            out_regions = [(out_idx, tensor, _ext_tensor_region(tensor))
+                           for out_idx, tensor in enumerate(outputs)]
+
+            # RAW: every prior writer whose span overlaps this input.
+            for in_idx, tensor, in_reg in in_regions:
+                if in_reg is None:
                     continue
-                src_op, out_idx = src
-                for edge in self._pair_edges(
-                        node_id, src_op, out_idx, op_id, in_idx, tensor,
-                        EdgeOrigin, TileEdge,
-                        source_tensor=self._graph._nodes[src_op].io_tensors[1][out_idx]):
-                    dependencies.setdefault((edge.src, edge.dst), edge)
+                for w_op, w_out_idx, w_tensor, w_reg in writers:
+                    if w_op == op_id or not _ext_regions_overlap(w_reg, in_reg):
+                        continue
+                    if _same_tensor_view(w_tensor, tensor):
+                        for edge in self._pair_edges(
+                                node_id, w_op, w_out_idx, op_id, in_idx, tensor,
+                                EdgeOrigin, TileEdge, source_tensor=w_tensor):
+                            dependencies.setdefault((edge.src, edge.dst), edge)
+                    else:
+                        _add_conservative_pair(dependencies, w_op, op_id)
+
+            # WAR / WAW: every prior reader or writer whose span overlaps this output.
+            for _, _, out_reg in out_regions:
+                if out_reg is None:
+                    continue
+                for r_op, r_reg in readers:
+                    if r_op != op_id and _ext_regions_overlap(r_reg, out_reg):
+                        _add_conservative_pair(dependencies, r_op, op_id)
+                for w_op, _, _, w_reg in writers:
+                    if w_op != op_id and _ext_regions_overlap(w_reg, out_reg):
+                        _add_conservative_pair(dependencies, w_op, op_id)
+
             edges.extend(dependencies.values())
-            for out_idx, tensor in enumerate(outputs):
-                key = _tensor_key(tensor)
-                producer[key] = (op_id, out_idx)
+
+            for out_idx, tensor, out_reg in out_regions:
+                if out_reg is None:
+                    continue
+                writers = [w for w in writers if not _ext_region_covers(out_reg, w[3])]
+                readers = [r for r in readers if not _ext_region_covers(out_reg, r[1])]
+                writers.append((op_id, out_idx, tensor, out_reg))
+            for _, _, in_reg in in_regions:
+                if in_reg is not None:
+                    readers.append((op_id, in_reg))
         return edges
 
     def _pair_edges(self, node_id, src_op, out_idx, dst_op, in_idx, tensor,
