@@ -5,9 +5,9 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 import triton.extension.buffer.language as bl
+import triton.language.extra.tla as tla
 
 MX_BLOCK_SIZE = tl.constexpr(32)
-MX_PAIR_ELEMS = tl.constexpr(64)
 
 
 @triton.jit
@@ -32,209 +32,13 @@ def _colmajor_tile_coord(tileid, M, N, TILE_M, TILE_N):
     return mi, ni
 
 
-@triton.jit
-def matmul_mxfp8_nz_two_level(
-    ios, args, tileid, tilecnt,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-    L1_BLOCK_SIZE_K: tl.constexpr,
-):
-    """Keep one wide K window resident in L1 for several L0 dots.
-
-    Each physical slab has row-major [K,32] offsets.  A wide GM-to-L1 load is
-    split into static ``BLOCK_SIZE_K`` L1 subviews, preserving the physical NZ
-    layout without a Vector/UB conversion.
-    """
-    with al.scope(core_mode="cube"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        M = tl.load(arg_ptr + 0).to(tl.int64)
-        N = tl.load(arg_ptr + 1).to(tl.int64)
-        K = tl.load(arg_ptr + 2).to(tl.int64)
-        TILE_M = tl.load(arg_ptr + 3)
-        TILE_N = tl.load(arg_ptr + 4)
-        NUM_TILES_N = tl.load(arg_ptr + 5)
-        io_ptr = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-        a_ptr = tl.load(io_ptr + 0).to(tl.pointer_type(tl.float8e4nv))
-        b_ptr = tl.load(io_ptr + 1).to(tl.pointer_type(tl.float8e4nv))
-        sa_ptr = tl.load(io_ptr + 2).to(tl.pointer_type(tl.uint8))
-        sb_ptr = tl.load(io_ptr + 3).to(tl.pointer_type(tl.uint8))
-        c_ptr = tl.load(io_ptr + 4).to(tl.pointer_type(tl.float32))
-        pid_m = tileid // NUM_TILES_N
-        pid_n = tileid % NUM_TILES_N
-        scale_extent = tl.cdiv(K, MX_BLOCK_SIZE)
-        SCALE_BLOCK_K: tl.constexpr = BLOCK_SIZE_K // MX_BLOCK_SIZE
-        m_end = tl.minimum(TILE_M, M - pid_m * TILE_M)
-        n_end = tl.minimum(TILE_N, N - pid_n * TILE_N)
-        if tileid < tilecnt:
-            for mi in tl.range(0, m_end, BLOCK_SIZE_M):
-                rows = pid_m * TILE_M + mi + tl.arange(0, BLOCK_SIZE_M)
-                row_mask = (rows < M) & (rows < (pid_m + 1) * TILE_M)
-                for ni in tl.range(0, n_end, BLOCK_SIZE_N):
-                    first_n = pid_n * TILE_N + ni
-                    lanes = tl.arange(0, MX_BLOCK_SIZE)
-                    cols0 = first_n + lanes
-                    cols1 = first_n + MX_BLOCK_SIZE + lanes
-                    tile_limit = (pid_n + 1) * TILE_N
-                    col_mask0 = (cols0 < N) & (cols0 < tile_limit)
-                    col_mask1 = (cols1 < N) & (cols1 < tile_limit)
-                    acc0 = tl.full((BLOCK_SIZE_M, MX_BLOCK_SIZE), 0, tl.float32)
-                    acc1 = tl.full((BLOCK_SIZE_M, MX_BLOCK_SIZE), 0, tl.float32)
-                    for l1_k in tl.range(0, K, L1_BLOCK_SIZE_K):
-                        ks = l1_k + tl.arange(0, L1_BLOCK_SIZE_K)
-                        k_mask = ks < K
-                        a = tl.load(a_ptr + rows[:, None] * K + ks[None, :],
-                                    row_mask[:, None] & k_mask[None, :], other=0.0)
-                        slab_base = first_n // MX_BLOCK_SIZE
-                        b0 = tl.load(
-                            b_ptr + (slab_base + 0) * K * MX_BLOCK_SIZE
-                            + ks[:, None] * MX_BLOCK_SIZE + lanes[None, :],
-                            mask=k_mask[:, None] & col_mask0[None, :], other=0.0)
-                        b1 = tl.load(
-                            b_ptr + (slab_base + 1) * K * MX_BLOCK_SIZE
-                            + ks[:, None] * MX_BLOCK_SIZE + lanes[None, :],
-                            mask=k_mask[:, None] & col_mask1[None, :], other=0.0)
-                        a_l1 = bl.to_buffer(a, al.ascend_address_space.L1)
-                        b0_l1 = bl.to_buffer(b0, al.ascend_address_space.L1)
-                        b1_l1 = bl.to_buffer(b1, al.ascend_address_space.L1)
-                        for l0_k in tl.static_range(
-                                0, L1_BLOCK_SIZE_K, BLOCK_SIZE_K):
-                            scale_k = l0_k // MX_BLOCK_SIZE
-                            a_l0 = bl.subview(
-                                a_l1, [0, l0_k],
-                                [BLOCK_SIZE_M, BLOCK_SIZE_K], [1, 1])
-                            b0_l0 = bl.subview(
-                                b0_l1, [l0_k, 0],
-                                [BLOCK_SIZE_K, MX_BLOCK_SIZE], [1, 1])
-                            b1_l0 = bl.subview(
-                                b1_l1, [l0_k, 0],
-                                [BLOCK_SIZE_K, MX_BLOCK_SIZE], [1, 1])
-                            sk = (l1_k // MX_BLOCK_SIZE + scale_k
-                                  + tl.arange(0, SCALE_BLOCK_K))
-                            scale_mask = sk < scale_extent
-                            sa_l0 = tl.load(
-                                sa_ptr + rows[:, None] * scale_extent
-                                + sk[None, :],
-                                row_mask[:, None] & scale_mask[None, :],
-                                other=127)
-                            sb0_l0 = tl.load(
-                                sb_ptr + cols0[:, None] * scale_extent
-                                + sk[None, :],
-                                mask=col_mask0[:, None]
-                                & scale_mask[None, :], other=127)
-                            sb1_l0 = tl.load(
-                                sb_ptr + cols1[:, None] * scale_extent
-                                + sk[None, :],
-                                mask=col_mask1[:, None]
-                                & scale_mask[None, :], other=127)
-                            acc0 = tl.dot_scaled(
-                                bl.to_tensor(a_l0), sa_l0, "e4m3",
-                                bl.to_tensor(b0_l0), sb0_l0, "e4m3",
-                                acc=acc0)
-                            acc1 = tl.dot_scaled(
-                                bl.to_tensor(a_l0), sa_l0, "e4m3",
-                                bl.to_tensor(b1_l0), sb1_l0, "e4m3",
-                                acc=acc1)
-                    tl.store(c_ptr + rows[:, None] * N + cols0[None, :], acc0,
-                             row_mask[:, None] & col_mask0[None, :])
-                    tl.store(c_ptr + rows[:, None] * N + cols1[None, :], acc1,
-                             row_mask[:, None] & col_mask1[None, :])
+@tl.core.builtin
+def _load_mxfp8_nz(src, dst, _semantic=None):
+    """Copy already-NZ weight slabs directly from GM to L1, without conversion."""
+    _semantic.builder.create_hivm_load(src.handle, dst.handle)
 
 
-@triton.jit
-def matmul_mxfp8_nz_single_level(
-    ios, args, tileid, tilecnt,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-):
-    """Original narrow-K path for non-L1-aligned shapes."""
-    with al.scope(core_mode="cube"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        M = tl.load(arg_ptr + 0).to(tl.int64)
-        N = tl.load(arg_ptr + 1).to(tl.int64)
-        K = tl.load(arg_ptr + 2).to(tl.int64)
-        TILE_M = tl.load(arg_ptr + 3)
-        TILE_N = tl.load(arg_ptr + 4)
-        NUM_TILES_N = tl.load(arg_ptr + 5)
-        io_ptr = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-        a_ptr = tl.load(io_ptr + 0).to(tl.pointer_type(tl.float8e4nv))
-        b_ptr = tl.load(io_ptr + 1).to(tl.pointer_type(tl.float8e4nv))
-        sa_ptr = tl.load(io_ptr + 2).to(tl.pointer_type(tl.uint8))
-        sb_ptr = tl.load(io_ptr + 3).to(tl.pointer_type(tl.uint8))
-        c_ptr = tl.load(io_ptr + 4).to(tl.pointer_type(tl.float32))
-        pid_m = tileid // NUM_TILES_N
-        pid_n = tileid % NUM_TILES_N
-        scale_extent = tl.cdiv(K, MX_BLOCK_SIZE)
-        SCALE_BLOCK_K: tl.constexpr = BLOCK_SIZE_K // MX_BLOCK_SIZE
-        m_end = tl.minimum(TILE_M, M - pid_m * TILE_M)
-        n_end = tl.minimum(TILE_N, N - pid_n * TILE_N)
-        if tileid < tilecnt:
-            for mi in tl.range(0, m_end, BLOCK_SIZE_M):
-                rows = pid_m * TILE_M + mi + tl.arange(0, BLOCK_SIZE_M)
-                row_mask = (rows < M) & (rows < (pid_m + 1) * TILE_M)
-                for ni in tl.range(0, n_end, BLOCK_SIZE_N):
-                    first_n = pid_n * TILE_N + ni
-                    lanes = tl.arange(0, MX_BLOCK_SIZE)
-                    cols0 = first_n + lanes
-                    cols1 = first_n + MX_BLOCK_SIZE + lanes
-                    cols2 = first_n + 2 * MX_BLOCK_SIZE + lanes
-                    cols3 = first_n + 3 * MX_BLOCK_SIZE + lanes
-                    tile_limit = (pid_n + 1) * TILE_N
-                    masks = (
-                        (cols0 < N) & (cols0 < tile_limit),
-                        (cols1 < N) & (cols1 < tile_limit),
-                        (cols2 < N) & (cols2 < tile_limit),
-                        (cols3 < N) & (cols3 < tile_limit),
-                    )
-                    acc0 = tl.full((BLOCK_SIZE_M, MX_BLOCK_SIZE), 0, tl.float32)
-                    acc1 = tl.full((BLOCK_SIZE_M, MX_BLOCK_SIZE), 0, tl.float32)
-                    acc2 = tl.full((BLOCK_SIZE_M, MX_BLOCK_SIZE), 0, tl.float32)
-                    acc3 = tl.full((BLOCK_SIZE_M, MX_BLOCK_SIZE), 0, tl.float32)
-                    for ki in tl.range(0, K, BLOCK_SIZE_K):
-                        ks = ki + tl.arange(0, BLOCK_SIZE_K)
-                        k_mask = ks < K
-                        a = tl.load(
-                            a_ptr + rows[:, None] * K + ks[None, :],
-                            row_mask[:, None] & k_mask[None, :], other=0.0)
-                        slab = first_n // MX_BLOCK_SIZE
-                        b0 = tl.load(b_ptr + (slab + 0) * K * MX_BLOCK_SIZE
-                                     + ks[:, None] * MX_BLOCK_SIZE + lanes[None, :],
-                                     k_mask[:, None] & masks[0][None, :], other=0.0)
-                        b1 = tl.load(b_ptr + (slab + 1) * K * MX_BLOCK_SIZE
-                                     + ks[:, None] * MX_BLOCK_SIZE + lanes[None, :],
-                                     k_mask[:, None] & masks[1][None, :], other=0.0)
-                        b2 = tl.load(b_ptr + (slab + 2) * K * MX_BLOCK_SIZE
-                                     + ks[:, None] * MX_BLOCK_SIZE + lanes[None, :],
-                                     k_mask[:, None] & masks[2][None, :], other=0.0)
-                        b3 = tl.load(b_ptr + (slab + 3) * K * MX_BLOCK_SIZE
-                                     + ks[:, None] * MX_BLOCK_SIZE + lanes[None, :],
-                                     k_mask[:, None] & masks[3][None, :], other=0.0)
-                        sk = ki // MX_BLOCK_SIZE + tl.arange(0, SCALE_BLOCK_K)
-                        scale_mask = sk < scale_extent
-                        sa = tl.load(sa_ptr + rows[:, None] * scale_extent + sk[None, :],
-                                     row_mask[:, None] & scale_mask[None, :], other=127)
-                        sb0 = tl.load(sb_ptr + cols0[:, None] * scale_extent + sk[None, :],
-                                      masks[0][:, None] & scale_mask[None, :], other=127)
-                        sb1 = tl.load(sb_ptr + cols1[:, None] * scale_extent + sk[None, :],
-                                      masks[1][:, None] & scale_mask[None, :], other=127)
-                        sb2 = tl.load(sb_ptr + cols2[:, None] * scale_extent + sk[None, :],
-                                      masks[2][:, None] & scale_mask[None, :], other=127)
-                        sb3 = tl.load(sb_ptr + cols3[:, None] * scale_extent + sk[None, :],
-                                      masks[3][:, None] & scale_mask[None, :], other=127)
-                        acc0 = tl.dot_scaled(a, sa, "e4m3", b0, sb0, "e4m3", acc=acc0)
-                        acc1 = tl.dot_scaled(a, sa, "e4m3", b1, sb1, "e4m3", acc=acc1)
-                        acc2 = tl.dot_scaled(a, sa, "e4m3", b2, sb2, "e4m3", acc=acc2)
-                        acc3 = tl.dot_scaled(a, sa, "e4m3", b3, sb3, "e4m3", acc=acc3)
-                    tl.store(c_ptr + rows[:, None] * N + cols0[None, :], acc0,
-                             row_mask[:, None] & masks[0][None, :])
-                    tl.store(c_ptr + rows[:, None] * N + cols1[None, :], acc1,
-                             row_mask[:, None] & masks[1][None, :])
-                    tl.store(c_ptr + rows[:, None] * N + cols2[None, :], acc2,
-                             row_mask[:, None] & masks[2][None, :])
-                    tl.store(c_ptr + rows[:, None] * N + cols3[None, :], acc3,
-                             row_mask[:, None] & masks[3][None, :])
-
-
-@triton.jit
+@tla.jit
 def matmul_mxfp8_compute(
     ios,
     args,
@@ -248,32 +52,99 @@ def matmul_mxfp8_compute(
     WEIGHT_NK: tl.constexpr,
     WEIGHT_NZ: tl.constexpr,
     OUTPUT_BF16: tl.constexpr,
+    K_TAIL: tl.constexpr,
+    M_SIZE: tl.constexpr,
+    N_SIZE: tl.constexpr,
+    K_SIZE: tl.constexpr,
 ):
+    """NZ/FP32 MX matmul using upstream L1-to-Cube microscaling transfers."""
+    tl.static_assert(WEIGHT_NZ and not WEIGHT_NK and not OUTPUT_BF16)
     tl.static_assert(BLOCK_SIZE_M % 16 == 0)
-    tl.static_assert(BLOCK_SIZE_N % MX_BLOCK_SIZE == 0)
-    tl.static_assert(BLOCK_SIZE_K % MX_PAIR_ELEMS == 0)
+    tl.static_assert(BLOCK_SIZE_N % 32 == 0)
+    tl.static_assert(BLOCK_SIZE_K % 64 == 0)
     tl.static_assert(L1_BLOCK_SIZE_K % BLOCK_SIZE_K == 0)
-    tl.static_assert(USE_TWO_LEVEL_K == 0 or USE_TWO_LEVEL_K == 1)
-    tl.static_assert(WEIGHT_NZ != WEIGHT_NK,
-                     "MXFP8 requires exactly one weight layout")
-    tl.static_assert(OUTPUT_BF16 == WEIGHT_NK,
-                     "MXFP8 NZ writes FP32 and contiguous NK writes BF16")
-
-    if WEIGHT_NZ:
-        if USE_TWO_LEVEL_K:
-            matmul_mxfp8_nz_two_level(
-                ios, args, tileid, tilecnt,
-                BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                L1_BLOCK_SIZE_K)
-        else:
-            matmul_mxfp8_nz_single_level(
-                ios, args, tileid, tilecnt,
-                BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K)
-    elif WEIGHT_NK:
-        matmul_mxfp8_colmajor_compute(ios, args, tileid, tilecnt,
-                                    BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                                    L1_BLOCK_SIZE_K, USE_TWO_LEVEL_K,
-                                    OUTPUT_BF16)
+    with tla.scope.cube():
+        ap = args.to(tl.pointer_type(tl.int32))
+        m = M_SIZE
+        n = N_SIZE
+        k = K_SIZE
+        tm = tl.load(ap + 3)
+        tn = tl.load(ap + 4)
+        tiles_n = tl.load(ap + 5)
+        ip = ios.to(tl.pointer_type(tl.int64))
+        x = tl.load(ip).to(tl.pointer_type(tl.float8e4nv))
+        w = tl.load(ip + 1).to(tl.pointer_type(tl.float8e4nv))
+        xs = tl.load(ip + 2).to(tl.pointer_type(tl.uint8))
+        ws = tl.load(ip + 3).to(tl.pointer_type(tl.uint8))
+        y = tl.load(ip + 4).to(tl.pointer_type(tl.float32))
+        row0 = (tileid // tiles_n).to(tl.int64) * tm
+        col0 = (tileid % tiles_n).to(tl.int64) * tn
+        row_end = tl.minimum(m, row0 + tm)
+        col_end = tl.minimum(n, col0 + tn)
+        scale_stride = tl.cdiv(k, 64) * 2
+        # MMADMX owns the L1-to-L0 slicing and its internal ping/pong buffers.
+        a_l1 = tla.alloc((L1_BLOCK_SIZE_K // 32, BLOCK_SIZE_M // 16, 16, 32), tl.float8e4nv, 'l1')
+        b_l1 = tla.alloc((BLOCK_SIZE_N // 32, L1_BLOCK_SIZE_K // 16, 16, 32), tl.float8e4nv, 'l1')
+        sa_l1 = tla.alloc((BLOCK_SIZE_M // 16, L1_BLOCK_SIZE_K // 64, 16, 2), tl.uint8, 'l1')
+        sb_l1 = tla.alloc((BLOCK_SIZE_N // 16, L1_BLOCK_SIZE_K // 64, 16, 2), tl.uint8, 'l1')
+        if K_SIZE > L1_BLOCK_SIZE_K:
+            tla.annotate_multi_buffer(a_l1, 2)
+        if K_SIZE > L1_BLOCK_SIZE_K:
+            tla.annotate_multi_buffer(b_l1, 2)
+        if K_SIZE > L1_BLOCK_SIZE_K:
+            tla.annotate_multi_buffer(sa_l1, 2)
+        if K_SIZE > L1_BLOCK_SIZE_K:
+            tla.annotate_multi_buffer(sb_l1, 2)
+        acc = tla.alloc((BLOCK_SIZE_N // 16, BLOCK_SIZE_M // 16, 16, 16), tl.float32, 'l0c')
+        for row in range(row0, row_end, BLOCK_SIZE_M):
+            if M_SIZE <= BLOCK_SIZE_M:
+                active_m: tl.constexpr = M_SIZE
+            elif M_SIZE % BLOCK_SIZE_M == 0:
+                active_m: tl.constexpr = BLOCK_SIZE_M
+            else:
+                active_m = tl.minimum(BLOCK_SIZE_M, row_end - row)
+            for col in range(col0, col_end, BLOCK_SIZE_N):
+                if N_SIZE % BLOCK_SIZE_N == 0:
+                    active_n: tl.constexpr = BLOCK_SIZE_N
+                else:
+                    active_n = tl.minimum(BLOCK_SIZE_N, col_end - col)
+                # Keep initialization out of the steady-state loop so the
+                # compiler can pipeline its loads and accumulating MMADMX.
+                for phase in tl.static_range(2):
+                    for ki in range(0 if phase == 0 else L1_BLOCK_SIZE_K,
+                                    min(K_SIZE, L1_BLOCK_SIZE_K) if phase == 0 else K_SIZE,
+                                    L1_BLOCK_SIZE_K):
+                        if K_TAIL == 0:
+                            active_k: tl.constexpr = L1_BLOCK_SIZE_K
+                        else:
+                            active_k = tl.minimum(L1_BLOCK_SIZE_K, k - ki)
+                        a_gm = tla.view(x + row * k + ki, (active_m, active_k), strides=(k, 1))
+                        tla.load_gm_to_l1(a_gm, a_l1)
+                        b_gm = tla.view(w + (col // 32) * k * 32 + ki * 32,
+                                        (active_n // 32, active_k * 32), strides=(k * 32, 1))
+                        b_dma = tla.reshape(b_l1, (BLOCK_SIZE_N // 32, L1_BLOCK_SIZE_K * 32))
+                        # The tail occupies a prefix of each NZ slab; retain
+                        # the full slab pitch expected by the native MMADMX.
+                        b_active = tla.subview(b_dma, (0, 0), (active_n // 32, active_k * 32))
+                        _load_mxfp8_nz(b_gm, b_active)
+                        sa_gm = tla.view(xs + row * scale_stride + ki // 32,
+                                         (active_m, active_k // 32), strides=(scale_stride, 1))
+                        sb_gm = tla.view(ws + col * scale_stride + ki // 32,
+                                         (active_n, active_k // 32), strides=(scale_stride, 1))
+                        tla.load_gm_to_l1_mx_scale(sa_gm, sa_l1)
+                        tla.load_gm_to_l1_mx_scale(sb_gm, sb_l1)
+                        if K_TAIL > 0 and ki + L1_BLOCK_SIZE_K > k:
+                            if phase == 0:
+                                tla.cube.mmad_mx(a_l1, b_l1, sa_l1, sb_l1, acc, real_k=K_TAIL, clear_accum=True)
+                            else:
+                                tla.cube.mmad_mx(a_l1, b_l1, sa_l1, sb_l1, acc, real_k=K_TAIL)
+                        else:
+                            if phase == 0:
+                                tla.cube.mmad_mx(a_l1, b_l1, sa_l1, sb_l1, acc, clear_accum=True)
+                            else:
+                                tla.cube.mmad_mx(a_l1, b_l1, sa_l1, sb_l1, acc)
+                dst = tla.view(y + row * n + col, (active_m, active_n), strides=(n, 1))
+                tla.store_l0c_to_gm(acc, dst, tla.FixpipeL0C2GMParams(dma_mode=tla.FixpipeDMAMode.NZ2ND))
 
 
 @triton.jit

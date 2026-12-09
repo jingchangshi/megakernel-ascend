@@ -16,7 +16,7 @@ from ..types import (
     normalize_request,
 )
 from ._contracts import mxfp8_matmul_contract
-from ._selection import fixed_inner_candidates, fixed_selection
+from ._selection import fixed_selection
 from ..hardware import fits_hardware
 from .matmul import MatmulMNSpec, _matmul_shapes
 
@@ -52,11 +52,12 @@ def _require_contiguous(spec_key: str, name: str, tensor) -> None:
 
 
 def _validate_k_hierarchy(
-    spec_key: str, block_k: int, l1_block_k: int
+    spec_key: str, block_k: int, l1_block_k: int, *, native_mx: bool = False
 ) -> None:
-    """Validate the unique single/two-level K representation."""
+    """Native MX buffers accept non-power-of-two multiples of the inner K."""
     require_pow2("BLOCK_SIZE_K", block_k)
-    require_pow2("L1_BLOCK_SIZE_K", l1_block_k)
+    if not native_mx:
+        require_pow2("L1_BLOCK_SIZE_K", l1_block_k)
     if block_k % 64:
         raise ValueError(
             f"{spec_key} requires BLOCK_SIZE_K divisible by 64, "
@@ -83,30 +84,59 @@ class MatmulMxfp8Spec(MatmulMNSpec):
     output_dtype: str = "bfloat16"
 
     def _inner_block(self, problem):
-        """Use two-level K only when every L1 window is complete."""
-        _, _, k = self._logical_shapes(problem)
-        if k >= 2048 and k % 2048 == 0:
-            return {
-                "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64,
-                "BLOCK_SIZE_K": 512, "L1_BLOCK_SIZE_K": 2048,
-            }
+        """Reuse A rows within one native-width MX Cube task."""
+        m, _, k = self._logical_shapes(problem)
+        block_m = max(16, min(128, 1 << (m - 1).bit_length()))
+        # Narrow A tiles leave room for a larger double-buffered K window.
+        # Reduce DMA/scale setup while preserving the outer MN task split.
+        block_k = min(1024 if block_m <= 32 else 512, k & -k)
+        # A whole short-K tile needs only one slot. A 1536-wide window
+        # uses 495 KiB at M32/N128 with both slots for a longer reduction.
+        l1_k = (k if block_m <= 32 and k <= 2048 else
+                1536 if block_m <= 32 and k % 1536 == 0 else block_k)
         return {
-            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128,
-            "BLOCK_SIZE_K": 256, "L1_BLOCK_SIZE_K": 256,
+            "BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 512 if l1_k == 1536 else block_k,
+            "L1_BLOCK_SIZE_K": l1_k,
         }
 
     def baseline(self, problem, request):
-        inner = self._inner_block(problem)
+        blocks = self.generate_inner_blocks(problem, request)
+        pins = request.tile_geometry or {}
+        compatible = [block for block in blocks if all(
+            int(pins.get(tile, block[size])) % int(block[size]) == 0
+            for tile, size in (("TILE_M", "BLOCK_SIZE_M"), ("TILE_N", "BLOCK_SIZE_N")))]
+        inner = (compatible or blocks)[0]
         return fixed_selection(
             request, self.contract, inner,
-            self._golden_small_m_geometry(problem, inner) or {
-                "TILE_M": inner["BLOCK_SIZE_M"],
-                "TILE_N": inner["BLOCK_SIZE_N"],
-            })
+            self._geometry_for_inner(problem, inner))
 
     def generate_inner_blocks(self, problem, request):
-        return fixed_inner_candidates(
-            request, self.contract, self._inner_block(problem))
+        default = self._inner_block(problem)
+        candidates = [default]
+        for bm in (16, 32, 64, 128):
+            for bk in (64, 128, 256, 512, 1024):
+                candidates.append({**default, "BLOCK_SIZE_M": bm,
+                                   "BLOCK_SIZE_K": bk, "L1_BLOCK_SIZE_K": bk})
+        for bm in (16, 32, 64, 128):
+            candidates.append({"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 128,
+                               "BLOCK_SIZE_K": 512, "L1_BLOCK_SIZE_K": 1536})
+        for bm in (16, 32, 64, 128):
+            candidates.append({"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 128,
+                               "BLOCK_SIZE_K": 1024, "L1_BLOCK_SIZE_K": 2048})
+        # Retain the former fixed two-level configuration for explicit pins.
+        candidates.append({"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64,
+                           "BLOCK_SIZE_K": 512, "L1_BLOCK_SIZE_K": 2048})
+        return _matching_blocks(request, self.contract, candidates)
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        # Analytical utilization prefers many 16-row tasks, but that repeats
+        # NZ/scale transfers. Keep the row-reuse pair for automatic selection;
+        # explicit block/geometry requests can still explore every candidate.
+        if self._logical_shapes(problem)[0] <= 128 and not request.inner_block and not request.tile_geometry:
+            return ((self._geometry_for_inner(problem, inner_block),)
+                    if dict(inner_block) == self._inner_block(problem) else ())
+        return super().generate_tile_geometries(problem, inner_block, request)
 
     def _logical_shapes(self, problem):
         """Return logical M/N/K from the operator's physical weight ABI."""
@@ -233,7 +263,7 @@ class MatmulMxfp8Spec(MatmulMNSpec):
             raise ValueError(
                 f"{self.key} requires BLOCK_SIZE_M divisible by 16, "
                 f"got {block_m}")
-        _validate_k_hierarchy(self.key, block_k, l1_block_k)
+        _validate_k_hierarchy(self.key, block_k, l1_block_k, native_mx=True)
         if self.weight_layout == "nz" and block_n not in (
                 2 * MXFP8_GROUP_SIZE, 4 * MXFP8_GROUP_SIZE):
             raise ValueError(
@@ -284,12 +314,14 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         }
 
     def _default_geometry(self, problem):
-        inner = self._inner_block(problem)
+        return self._geometry_for_inner(problem, self._inner_block(problem))
+
+    def _geometry_for_inner(self, problem, inner):
         geometry = self._golden_small_m_geometry(
             problem, inner)
         return geometry or {
             "TILE_M": inner["BLOCK_SIZE_M"],
-            "TILE_N": inner["BLOCK_SIZE_N"],
+            "TILE_N": max(128, inner["BLOCK_SIZE_N"]),
         }
 
     def _geometry_candidates(self, problem, inner_block):
@@ -299,7 +331,7 @@ class MatmulMxfp8Spec(MatmulMNSpec):
             yield geometry
             yield {**geometry, "TILE_N": geometry["TILE_N"] * 2}
             return
-        yield self._default_geometry(problem)
+        yield self._geometry_for_inner(problem, inner_block)
         yield from super()._geometry_candidates(problem, inner_block)
 
     def estimate_resources(self, problem, inner_block):
@@ -315,17 +347,17 @@ class MatmulMxfp8Spec(MatmulMNSpec):
                 f"got {bk}")
         l1_a_bytes = bm * l1_bk
         l1_b_bytes = l1_bk * bn
-        # Scale groups are loaded for each L0 K slice; only one BK slice is
-        # resident even while the FP8 data keeps the wider L1 K window.
-        l1_scale_bytes = (bm + bn) * (bk // self.scale_group_size)
-        l0_a_bytes = bm * bk
-        l0_b_bytes = bk * bn
+        l1_scale_bytes = (bm + bn) * (l1_bk // self.scale_group_size)
+        # Upstream MMADMX splits an L1 K window into half-L0 ping/pong
+        # slices. Wider L1 windows do not allocate wider L0 matrices.
+        l0_a_bytes = min(bm * l1_bk, 32 * 1024)
+        l0_b_bytes = min(l1_bk * bn, 32 * 1024)
         return ResourceEstimate(
             engine=self.engine,
             # The path stays Cube-only; GM loads are materialized in L1.
             ub_bytes=0,
             l1_bytes=(l1_a_bytes + l1_b_bytes + l1_scale_bytes)
-            * self.buffer_depths["l1"],
+            * (1 if int(problem.inputs[0].shape[1]) <= l1_bk else self.buffer_depths["l1"]),
             l0a_bytes=l0_a_bytes * self.buffer_depths["l0a"],
             l0b_bytes=l0_b_bytes * self.buffer_depths["l0b"],
             l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
@@ -679,10 +711,10 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
 
 
 _MXFP8_NZ_INNER_BLOCK = {
-    "BLOCK_SIZE_M": 16,
-    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 128,
     "BLOCK_SIZE_K": 512,
-    "L1_BLOCK_SIZE_K": 2048,
+    "L1_BLOCK_SIZE_K": 512,
 }
 _MXFP8_COLMAJOR_INNER_BLOCK = {
     "BLOCK_SIZE_M": 16,
@@ -690,7 +722,6 @@ _MXFP8_COLMAJOR_INNER_BLOCK = {
     "BLOCK_SIZE_K": 256,
     "L1_BLOCK_SIZE_K": 256,
 }
-_MXFP8_DEFAULT_GEOMETRY = ({"TILE_M": 16, "TILE_N": 64},)
 
 MATMUL_MXFP8 = MatmulMxfp8Spec(
     key="matmul_mxfp8.mn.nz",
@@ -698,8 +729,9 @@ MATMUL_MXFP8 = MatmulMxfp8Spec(
     weight_layout="nz",
     output_dtype="float32",
     fixed_inner_block=_MXFP8_NZ_INNER_BLOCK,
-    default_configs=_MXFP8_DEFAULT_GEOMETRY,
-    policy_version="mxfp8.nz.v3",
+    buffer_depths={"l1": 2, "l0a": 2, "l0b": 2, "l0c": 1},
+    default_configs=(),
+    policy_version="mxfp8.nz.v7-resident-short-k",
 )
 
 MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(
