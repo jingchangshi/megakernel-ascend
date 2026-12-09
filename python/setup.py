@@ -158,8 +158,18 @@ def prepare_ascend_npu_ir(TA_dir, TA_patch):
                                    f"--build-fake-ancestor={index}", TA_patch], cwd=TA_dir, env=env)
         if not subprocess.check_output(["git", "ls-files"], cwd=TA_dir, env=env):
             subprocess.check_call(["git", "read-tree", "HEAD"], cwd=TA_dir, env=env)
+        target = subprocess.check_output(["git", "rev-parse", f":{ASCEND_NPU_IR_PATH}"],
+                                         cwd=TA_dir, env=env, text=True).strip()
+        # Some Git versions give a reversed fake ancestor mode 100644 even
+        # for a gitlink. Submodule update silently skips that regular file.
+        subprocess.check_call(["git", "update-index", "--add", "--cacheinfo",
+                               f"160000,{target},{ASCEND_NPU_IR_PATH}"], cwd=TA_dir, env=env)
         subprocess.check_call(["git", "submodule", "update", "--init", "--checkout", ASCEND_NPU_IR_PATH],
                               cwd=TA_dir, env=env)
+        actual = subprocess.check_output(["git", "rev-parse", "HEAD"],
+                                         cwd=TA_dir / ASCEND_NPU_IR_PATH, text=True).strip()
+        if actual != target:
+            raise RuntimeError(f"AscendNPU-IR checkout mismatch: expected {target}, got {actual}")
 
 
 def apply_upstream_ascend_patches(TA_dir):
