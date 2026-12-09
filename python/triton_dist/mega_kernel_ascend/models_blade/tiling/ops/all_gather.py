@@ -50,8 +50,11 @@ def _resident_tile_limit(problem) -> int:
     )
 
 
-def _sync_words(world_size: int, tilecnt: int) -> int:
-    return (world_size + tilecnt) * SYNC_FLAG_STRIDE
+def all_gather_sync_words(world_size: int, tilecnt: int) -> int:
+    return (2 * int(world_size) + int(tilecnt)) * SYNC_FLAG_STRIDE
+
+
+_sync_words = all_gather_sync_words
 
 
 @dataclass(frozen=True)
@@ -165,10 +168,10 @@ class AllGatherSpec(RowTilingSpec):
                     "Use a larger TILE_ROWS or keep the default one-tile path."
                 )
         sync = problem.inputs[2]
-        need = _sync_words(world_size, tilecnt)
+        need = all_gather_sync_words(world_size, tilecnt)
         if sync.numel() < need:
             raise ValueError(
-                "all_gather sync_shmem needs >= (world_size + tilecnt) * "
+                "all_gather sync_shmem needs >= (2 * world_size + tilecnt) * "
                 f"{SYNC_FLAG_STRIDE} = {need} words for tilecnt={tilecnt}, "
                 f"got {sync.numel()}"
             )

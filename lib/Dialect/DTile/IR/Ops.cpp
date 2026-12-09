@@ -10,10 +10,15 @@ using namespace mlir;
 using namespace mlir::triton::dtile;
 
 // -- WaitDepsOp --
+// Blocking poll on the tile scoreboard until the producer signals
+// TILE_READY_SIGNAL.  Both Read and Write effects are attached so the backend
+// neither hoists/sinks it as a pure load nor eliminates it as a dead store.
 void WaitDepsOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   effects.emplace_back(MemoryEffects::Read::get(),
+                       SideEffects::DefaultResource::get());
+  effects.emplace_back(MemoryEffects::Write::get(),
                        SideEffects::DefaultResource::get());
 }
 

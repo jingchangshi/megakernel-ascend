@@ -19,8 +19,9 @@
 # ios[1]: stage_shmem -- symmetric [WORLD_SIZE * M * N]: rank r's rows
 #         land at [r * M * N + ...];
 # ios[2]: sync_shmem -- symmetric int32 flags:
-#           [0 .. WORLD_SIZE * STRIDE)  per-rank window counters;
-#           [WORLD_SIZE * STRIDE ...)   per-tile generation epochs;
+#           [0 .. WORLD_SIZE * STRIDE)               per-rank ready counters
+#           [WORLD_SIZE * STRIDE .. +tilecnt*STRIDE) per-tile generation epochs
+#           [(WORLD_SIZE + tilecnt) * STRIDE ..)     per-rank READ_DONE ACK counters
 # ios[3]: output -- regular [M, N * WORLD_SIZE].
 # args = int32 [M, N, TILE_ROWS]. world_size=1 is a local copy.
 
@@ -124,5 +125,25 @@ def all_gather_compute(
                         dst_off = rows[:, None] * gathered_n + out_cols[None, :]
                         values = tl.load(source_ptr + src_off, mask=mask, other=0)
                         tl.store(out_ptr + dst_off, values, mask=mask)
+
+            # Acknowledge remote shard reads so peers do not overwrite a
+            # recycled shared stage while this rank is still copying from it.
+            ack_base = WORLD_SIZE + tilecnt
+            ack_slot = sync_ptr + (ack_base + rank) * SYNC_FLAG_STRIDE
+            for pe in range(WORLD_SIZE):
+                if pe != rank:
+                    libshmem_device.signal_op(
+                        ack_slot,
+                        1,
+                        libshmem_device.ACLSHMEM_SIGNAL_ADD,
+                        pe,
+                    )
+            for pe in range(WORLD_SIZE):
+                if pe != rank:
+                    libshmem_device.signal_wait_until(
+                        sync_ptr + (ack_base + pe) * SYNC_FLAG_STRIDE,
+                        libshmem_device.ACLSHMEM_CMP_GE,
+                        target,
+                    )
 
             tl.store(epoch_ptr, generation)
