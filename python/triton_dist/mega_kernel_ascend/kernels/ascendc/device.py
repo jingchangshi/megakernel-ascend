@@ -61,7 +61,9 @@ CORE_TYPE = {
     "dtile_ascendc_matmul_transpose": "cube",
     # __CCE_AICORE_ENABLE_MIX__ wrappers -- both mix halves.
     "dtile_ascendc_grouped_matmul_w4a8": "cube_and_vector",
+    "dtile_ascendc_grouped_matmul_w4a8_n_tiles": "cube_and_vector",
     "dtile_ascendc_grouped_matmul_w4a8_swiglu": "cube_and_vector",
+    "dtile_ascendc_grouped_matmul_w4a8_swiglu_n_tiles": "cube_and_vector",
     "dtile_ascendc_kv_quant_sparse_flash_attention": "cube_and_vector",
     "dtile_ascendc_matmul_rope": "cube_and_vector",
     "dtile_ascendc_quant_lightning_indexer": "cube_and_vector",
@@ -254,7 +256,9 @@ matmulA5_f32_bf16 = _extern_op("dtile_ascendc_matmulA5_f32_bf16")
 matmulA5_fp8_transB = _extern_op("dtile_ascendc_matmulA5_fp8_transB")
 matmul_transpose = _extern_op("dtile_ascendc_matmul_transpose")
 grouped_matmul_w4a8 = _extern_op("dtile_ascendc_grouped_matmul_w4a8")
+grouped_matmul_w4a8_n_tiles = _extern_op("dtile_ascendc_grouped_matmul_w4a8_n_tiles")
 grouped_matmul_w4a8_swiglu = _extern_op("dtile_ascendc_grouped_matmul_w4a8_swiglu")
+grouped_matmul_w4a8_swiglu_n_tiles = _extern_op("dtile_ascendc_grouped_matmul_w4a8_swiglu_n_tiles")
 matmul_rope = _extern_op("dtile_ascendc_matmul_rope")
 kv_quant_sparse_flash_attention = _extern_op("dtile_ascendc_kv_quant_sparse_flash_attention")
 quant_lightning_indexer = _extern_op("dtile_ascendc_quant_lightning_indexer")

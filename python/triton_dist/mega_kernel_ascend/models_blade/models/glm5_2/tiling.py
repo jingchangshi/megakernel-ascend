@@ -7,14 +7,22 @@ from ...tiling.ops.grouped_matmul_w4a8 import GroupedMatmulW4A8Spec as TDGrouped
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc.ascendc_grouped_matmul_w4a8 import (
     GroupedMatmulW4a8Spec,
 )
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc.ascendc_grouped_matmul_w4a8_n_tiles import (
+    GroupedMatmulW4a8NTilesSpec,
+)
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc.ascendc_grouped_matmul_gateup_swiglu_w4a8 import (
     GroupedMatmulGateupSwigluW4a8Spec,
+)
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc.ascendc_grouped_matmul_gateup_swiglu_w4a8_n_tiles import (
+    GroupedMatmulGateupSwigluW4a8NTilesSpec,
 )
 
 
 GROUPED_W4A8_OPS = frozenset({
     "tiled_grouped_matmul_down_w4a8",
+    "tiled_grouped_matmul_down_w4a8_n_tiles",
     "tiled_grouped_matmul_gateup_swiglu_w4a8",
+    "tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
 })
 
 
@@ -72,10 +80,20 @@ class Glm52GroupedMatmulW4a8Spec(_PackedW4A8Spec, GroupedMatmulW4a8Spec):
     """GLM5.2 packed-weight descriptors with the upstream down-projection ABI."""
 
 
+class Glm52GroupedMatmulW4a8NTilesSpec(_PackedW4A8Spec, GroupedMatmulW4a8NTilesSpec):
+    """GLM5.2 packed-weight descriptors with the N-tile down-projection ABI."""
+
+
 class Glm52GroupedMatmulGateupSwigluW4a8Spec(
     _PackedW4A8Spec, GroupedMatmulGateupSwigluW4a8Spec,
 ):
     """GLM5.2 packed-weight descriptors with the upstream fused gate/up ABI."""
+
+
+class Glm52GroupedMatmulGateupSwigluW4a8NTilesSpec(
+    _PackedW4A8Spec, GroupedMatmulGateupSwigluW4a8NTilesSpec,
+):
+    """GLM5.2 packed-weight descriptors with the paired N-tile fused gate/up ABI."""
 
 
 class Glm52TDGroupedMatmulW4A8Spec(TDGroupedMatmulW4A8Spec):

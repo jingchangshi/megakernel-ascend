@@ -449,6 +449,15 @@ def ascendc_grouped_matmul_w4a8_contract() -> TilingContract:
         tile_geometry_fields=frozenset({"TILE_ROWS"}))
 
 
+def ascendc_grouped_matmul_w4a8_n_tiles_contract() -> TilingContract:
+    """tiled_grouped_matmul_down_w4a8_n_tiles ABI: GroupedMatmulNTilesOpArgs (7 x u64, 56 B)."""
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("M:i64", "N:i64", "K:i64", "numGroups:i64",
+                    "dispatchWorkers:i64", "blockN:i64", "numPartitions:i64")),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}))
+
+
 def ascendc_grouped_matmul_gateup_swiglu_w4a8_contract() -> TilingContract:
     """tiled_grouped_matmul_w4a8_swiglu ABI: GroupedMatmulSwigluOpArgs
     (40 B matmul head + the 200 B swiglu tail at offset 40)."""
@@ -456,6 +465,26 @@ def ascendc_grouped_matmul_gateup_swiglu_w4a8_contract() -> TilingContract:
         packed_layout=PackedLayout(
             fields=("M:i64", "N:i64", "K:i64", "numGroups:i64",
                     "matmul_expertTileCount:i64",
+                    "bs:i64", "d:i64", "splitD:i64", "scaleCol:i64",
+                    "rowOfFormerBlock:i64", "rowOfTailBlock:i64",
+                    "rowLoopOfFormerBlock:i64", "rowLoopOfTailBlock:i64",
+                    "rowFactor:i64", "tailRowFactorOfFormerBlock:i64",
+                    "tailRowFactorOfTailBlock:i64", "dLoop:i64",
+                    "dFactor:i64", "tailDFactor:i64", "roundScale:i64",
+                    "outputOrigin:i64", "clampLimit", ":pad4",
+                    "hasClampLimit:i64", "g:i64", "ubSize:i64", "gLoop:i64",
+                    "gFactor:i64", "tailGFactor:i64", "coreNum:i64",
+                    "expertTileCount:i64")),
+        tile_geometry_fields=frozenset({"TILE_ROWS"}))
+
+
+def ascendc_grouped_matmul_gateup_swiglu_w4a8_n_tiles_contract() -> TilingContract:
+    """tiled_grouped_matmul_w4a8_swiglu_n_tiles ABI: GroupedMatmulSwigluNTilesOpArgs
+    (56 B matmul n-tiles head + the 200 B swiglu tail at offset 56)."""
+    return TilingContract(
+        packed_layout=PackedLayout(
+            fields=("M:i64", "N:i64", "K:i64", "numGroups:i64",
+                    "dispatchWorkers:i64", "blockN:i64", "numPartitions:i64",
                     "bs:i64", "d:i64", "splitD:i64", "scaleCol:i64",
                     "rowOfFormerBlock:i64", "rowOfTailBlock:i64",
                     "rowLoopOfFormerBlock:i64", "rowLoopOfTailBlock:i64",

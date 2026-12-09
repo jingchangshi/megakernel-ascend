@@ -3960,6 +3960,70 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": int(td.M)},
             extra_params=attrs, **kw)
 
+    def make_ascendc_grouped_matmul_down_n_tiles(self, x, w, group_list, scale_a,
+                                                 scale_b, active_experts,
+                                                 expert_depend, y, expert,
+                                                 dispatch_workers, block_n=256,
+                                                 num_partitions=1, **kw):
+        """AscendC W4A8 grouped matmul down projection over active experts x N tiles."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [y, expert])
+        for name, tensor in zip(
+            ("x", "w", "group_list", "scale_a", "scale_b", "active_experts",
+             "expert_depend", "y", "expert"),
+            (*ios[0], *ios[1]),
+        ):
+            if not tensor.is_contiguous():
+                raise ValueError(f"grouped_matmul_down_n_tiles {name} must be contiguous")
+        dispatch_workers = int(dispatch_workers)
+        block_n = int(block_n)
+        num_partitions = int(num_partitions)
+        if not 1 <= dispatch_workers <= 65535:
+            raise ValueError(f"dispatch_workers must be in [1, 65535], got {dispatch_workers}")
+        if block_n <= 0 or (block_n % 16) != 0 or block_n > 65535:
+            raise ValueError(f"block_n must be a positive multiple of 16 in [16, 65535], got {block_n}")
+        if num_partitions <= 0 or num_partitions > dispatch_workers or (dispatch_workers % num_partitions) != 0:
+            raise ValueError(f"num_partitions ({num_partitions}) must cleanly divide dispatch_workers ({dispatch_workers})")
+        if x.ndim != 2 or x.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"grouped_matmul_down_n_tiles x must be 2D float8_e4m3fn, got {tuple(x.shape)} {x.dtype}")
+        if w.ndim != 5 or w.dtype != torch.uint8 or tuple(int(d) for d in w.shape[3:]) != (16, 32):
+            raise ValueError(f"grouped_matmul_down_n_tiles w must be 5D uint8 [E, K', N', 16, 32], got {tuple(w.shape)} {w.dtype}")
+        if group_list.ndim != 1 or group_list.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_down_n_tiles group_list must be 1D int64, got {tuple(group_list.shape)} {group_list.dtype}")
+        scale_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
+        if scale_a.dtype not in scale_dtypes or scale_b.dtype not in scale_dtypes:
+            raise ValueError("grouped_matmul_down_n_tiles scale_a and scale_b must be uint8/e8m0")
+        if active_experts.ndim != 1 or active_experts.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_down_n_tiles active_experts must be 1D int32/int64, got {tuple(active_experts.shape)} {active_experts.dtype}")
+        if expert_depend.ndim != 1 or expert_depend.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_down_n_tiles expert_depend must be 1D int32/int64, got {tuple(expert_depend.shape)} {expert_depend.dtype}")
+        if y.ndim != 2 or y.dtype != torch.bfloat16:
+            raise ValueError(f"grouped_matmul_down_n_tiles y must be 2D bfloat16, got {tuple(y.shape)} {y.dtype}")
+        if expert.ndim != 1 or expert.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_down_n_tiles expert must be 1D int64, got {tuple(expert.shape)} {expert.dtype}")
+        k = int(x.shape[1])
+        weight_k = int(w.shape[1]) * int(w.shape[4])
+        n = int(w.shape[2]) * int(w.shape[3])
+        if (k % 32) != 0 or (weight_k != k and weight_k * 2 != k) or int(y.shape[0]) != int(x.shape[0]) or int(y.shape[1]) != n:
+            raise ValueError(
+                f"grouped_matmul_down_n_tiles shape mismatch: x={tuple(x.shape)} w={tuple(w.shape)} y={tuple(y.shape)}"
+            )
+        attrs = {
+            "work_domain": "expert_n_tiles",
+            "dispatch_workers": dispatch_workers,
+            "block_n": block_n,
+            "num_partitions": num_partitions,
+        }
+        td = self._ascendc_tiling("tiled_grouped_matmul_down_w4a8_n_tiles",
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
+        return self._register_op(
+            "ascendc_grouped_matmul_down_n_tiles", [list(ios[0]), list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_down_w4a8_n_tiles",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
     def make_ascendc_grouped_matmul_gateup_swiglu_quant(
         self, x, w, group_list, scale_a, scale_b, active_experts,
         expert_depend, gate_up, y, y_scale, y_origin, expert,
@@ -3979,6 +4043,88 @@ class ModelBuilder:
             "ascendc_grouped_matmul_gateup_swiglu", [list(ios[0]),
                                                      list(ios[1])],
             wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
+    def make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+        self, x, w, group_list, scale_a, scale_b, active_experts,
+        expert_depend, gate_up, y, y_scale, y_origin, expert,
+        dispatch_workers, block_n=256, num_partitions=1, **kw,
+    ):
+        """AscendC fused W4A8 grouped gate/up + SwiGLU + MX quant over active experts x paired N tiles."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [gate_up, y, y_scale, y_origin, expert])
+        for name, tensor in zip(
+            ("x", "w", "group_list", "scale_a", "scale_b", "active_experts",
+             "expert_depend", "gate_up", "y", "y_scale", "y_origin", "expert"),
+            (*ios[0], *ios[1]),
+        ):
+            if not tensor.is_contiguous():
+                raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles {name} must be contiguous")
+        dispatch_workers = int(dispatch_workers)
+        block_n = int(block_n)
+        num_partitions = int(num_partitions)
+        if not 1 <= dispatch_workers <= 65535:
+            raise ValueError(f"dispatch_workers must be in [1, 65535], got {dispatch_workers}")
+        if not (block_n == 128 or (256 <= block_n <= 8192 and (block_n % 256) == 0)):
+            raise ValueError(f"block_n must be 128 or a positive multiple of 256 in [256, 8192], got {block_n}")
+        if num_partitions <= 0 or num_partitions > dispatch_workers or (dispatch_workers % num_partitions) != 0:
+            raise ValueError(f"num_partitions ({num_partitions}) must cleanly divide dispatch_workers ({dispatch_workers})")
+        if x.ndim != 2 or x.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles x must be 2D float8_e4m3fn, got {tuple(x.shape)} {x.dtype}")
+        if w.ndim != 5 or w.dtype != torch.uint8 or tuple(int(d) for d in w.shape[3:]) != (16, 32):
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles w must be 5D uint8 [E, K', N', 16, 32], got {tuple(w.shape)} {w.dtype}")
+        if group_list.ndim != 1 or group_list.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles group_list must be 1D int64, got {tuple(group_list.shape)} {group_list.dtype}")
+        scale_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
+        if scale_a.dtype not in scale_dtypes or scale_b.dtype not in scale_dtypes:
+            raise ValueError("grouped_matmul_gateup_swiglu_n_tiles scale_a and scale_b must be uint8/e8m0")
+        if active_experts.ndim != 1 or active_experts.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles active_experts must be 1D int32/int64, got {tuple(active_experts.shape)} {active_experts.dtype}")
+        if expert_depend.ndim != 1 or expert_depend.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles expert_depend must be 1D int32/int64, got {tuple(expert_depend.shape)} {expert_depend.dtype}")
+        if gate_up.ndim != 2 or gate_up.dtype != torch.bfloat16:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles gate_up must be 2D bfloat16, got {tuple(gate_up.shape)} {gate_up.dtype}")
+        if y.ndim != 2 or y.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles y must be 2D float8_e4m3fn, got {tuple(y.shape)} {y.dtype}")
+        if y_scale.dtype not in scale_dtypes:
+            raise ValueError("grouped_matmul_gateup_swiglu_n_tiles y_scale must be uint8/e8m0")
+        if y_origin.ndim != 2 or y_origin.dtype != torch.bfloat16:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles y_origin must be 2D bfloat16, got {tuple(y_origin.shape)} {y_origin.dtype}")
+        if expert.ndim != 1 or expert.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles expert must be 1D int64, got {tuple(expert.shape)} {expert.dtype}")
+        k = int(x.shape[1])
+        weight_k = int(w.shape[1]) * int(w.shape[4])
+        gateup_n = int(w.shape[2]) * int(w.shape[3])
+        out_n = gateup_n // 2
+        req_align = 128 if block_n == 128 else 256
+        if (
+            (k % 32) != 0
+            or (weight_k != k and weight_k * 2 != k)
+            or (gateup_n % 2) != 0
+            or (out_n % req_align) != 0
+            or tuple(int(d) for d in gate_up.shape) != (int(x.shape[0]), gateup_n)
+            or tuple(int(d) for d in y.shape) != (int(x.shape[0]), out_n)
+            or tuple(int(d) for d in y_origin.shape) != (int(x.shape[0]), out_n)
+        ):
+            raise ValueError(
+                f"grouped_matmul_gateup_swiglu_n_tiles shape mismatch: x={tuple(x.shape)} w={tuple(w.shape)} "
+                f"gate_up={tuple(gate_up.shape)} y={tuple(y.shape)} y_origin={tuple(y_origin.shape)}"
+            )
+        attrs = {
+            "work_domain": "expert_n_tiles",
+            "dispatch_workers": dispatch_workers,
+            "block_n": block_n,
+            "num_partitions": num_partitions,
+        }
+        td = self._ascendc_tiling("tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
+        return self._register_op(
+            "ascendc_grouped_matmul_gateup_swiglu_n_tiles", [list(ios[0]),
+                                                             list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
             tiling=kw.pop("tiling", None),
             tiling_fields={"TILE_ROWS": int(td.M)},
             extra_params=attrs, **kw)

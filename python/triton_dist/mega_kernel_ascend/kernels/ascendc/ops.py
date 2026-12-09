@@ -46,7 +46,9 @@ from .device import (
     matmulA5_fp8_transB,
     matmul_transpose,
     grouped_matmul_w4a8,
+    grouped_matmul_w4a8_n_tiles,
     grouped_matmul_w4a8_swiglu,
+    grouped_matmul_w4a8_swiglu_n_tiles,
     matmul_rope,
     kv_quant_sparse_flash_attention,
     quant_lightning_indexer,
@@ -285,9 +287,21 @@ def ascendc_grouped_matmul_w4a8_compute(ios, args, tileid, tilecnt):
 
 
 @triton.jit
+def ascendc_grouped_matmul_w4a8_n_tiles_compute(ios, args, tileid, tilecnt):
+    """Dispatch one worker to the N-tile grouped_matmul_w4a8 entry."""
+    grouped_matmul_w4a8_n_tiles(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
 def ascendc_grouped_matmul_w4a8_swiglu_compute(ios, args, tileid, tilecnt):
     """Dispatch one tile to the AscendC grouped_matmul_w4a8_swiglu entry."""
     grouped_matmul_w4a8_swiglu(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_grouped_matmul_w4a8_swiglu_n_tiles_compute(ios, args, tileid, tilecnt):
+    """Dispatch one worker to the paired N-tile grouped_matmul_w4a8_swiglu entry."""
+    grouped_matmul_w4a8_swiglu_n_tiles(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
 
 
 @triton.jit
