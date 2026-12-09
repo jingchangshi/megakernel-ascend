@@ -93,8 +93,8 @@ class AscendCGatherV2RowsSpec(RowTilingSpec):
     ):
         """y[i] = x[indices[i]].
         x: any row can be gathered (indices are runtime data) -- whole.
-        indices: GetIndex may prefetch an entire batch of indices, so a
-        narrow gathered-count window would omit actual reads.
+        indices: whole -- the standard layout is [batch, count], whose
+        first dim is the batch axis, not the gathered-count axis.
         y: the vendor head/tail core window (core t < lastCoreElements
         covers rows [t*(P+1), +P+1), the rest [lastCoreElements + t*P,
         +P), with P = perCoreElements and L = lastCoreElements).

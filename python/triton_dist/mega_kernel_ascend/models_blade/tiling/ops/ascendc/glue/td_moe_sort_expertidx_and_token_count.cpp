@@ -82,6 +82,8 @@ void td_register_moe_sort_expertidx_and_token_count(pybind11::module_& m) {
     tiling_data_cls.def_property_readonly(
         "etc_lastCoreLastLoopElements", [](const mk::operators::MoeSortExpertIdxAndTokenCountOpArgs &td) { return (int64_t)td.expertTokensCountParamsOp.lastCoreLastLoopElements; });
     td_field(tiling_data_cls, "tilingkey", &mk::operators::MoeSortExpertIdxAndTokenCountOpArgs::tilingkey);
+    td_field(tiling_data_cls, "enableMoeSortHistogram", &mk::operators::MoeSortExpertIdxAndTokenCountOpArgs::enableMoeSortHistogram);
+    td_field(tiling_data_cls, "enableMoeSortVecCumsum", &mk::operators::MoeSortExpertIdxAndTokenCountOpArgs::enableMoeSortVecCumsum);
     m.def("moe_sort_expertidx_and_token_count_tiling",
           triton_dist::wrap_tiling_func(&::mk::operators::MoeSortExpertIdxAndTokenCountTilingFunc),
           py::arg("ctx"), py::arg("tiling_data") = py::none());

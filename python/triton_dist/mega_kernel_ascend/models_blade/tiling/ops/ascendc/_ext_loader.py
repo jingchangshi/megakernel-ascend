@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import sysconfig
 
 # Directory layout: this file lives in .../models_blade/tiling/ops/ascendc;
 # the cmake build (CMakeLists.txt here) drops the built ext into _prebuilt/.
@@ -10,24 +11,53 @@ _PREBUILT_DIR = _ASCENDC_DIR / "_prebuilt"
 # master TU binds the framework types once; each op's glue registers its
 # ABI struct and a ``<op>_tiling`` entry on it.
 _MODULE_NAME = "megakernel_ascendc_tiling"
+_EXPECTED_TILING_ABI_VERSION = 2
 
 _module_cache: dict = {}
+
+
+def _candidate_prebuilt_dirs() -> list[Path]:
+    """Return local _prebuilt dir followed by installed site-packages fallbacks for source overlays."""
+    dirs = [_PREBUILT_DIR]
+    sys_paths = sysconfig.get_paths()
+    rel = Path("triton_dist/mega_kernel_ascend/models_blade/tiling/ops/ascendc/_prebuilt")
+    for key in ("platlib", "purelib"):
+        base = sys_paths.get(key)
+        if not base:
+            continue
+        cand = Path(base) / rel
+        if cand not in dirs:
+            dirs.append(cand)
+    return dirs
 
 
 def _load_module():
     if "ext" in _module_cache:
         return _module_cache["ext"]
 
-    cands = sorted(_PREBUILT_DIR.glob(f"{_MODULE_NAME}*.so"))
+    searched = _candidate_prebuilt_dirs()
+    cands: list[Path] = []
+    for d in searched:
+        if d.is_dir():
+            cands = sorted(d.glob(f"{_MODULE_NAME}*.so"))
+            if cands:
+                break
     if not cands:
+        searched_str = ", ".join(str(d) for d in searched)
         raise RuntimeError(
-            f"no prebuilt ascendc tiling ext: looked for "
-            f"{_PREBUILT_DIR}/{_MODULE_NAME}*.so. Build it: "
+            f"no prebuilt ascendc tiling ext: looked for {_MODULE_NAME}*.so in "
+            f"[{searched_str}]. Build it: "
             f"cmake --build <build-dir> --target {_MODULE_NAME} "
             f"(manifest: _ascendc_tiling_ops in ascendc/CMakeLists.txt)")
     spec = importlib.util.spec_from_file_location(_MODULE_NAME, str(cands[-1]))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    abi_ver = getattr(mod, "_TD_TILING_ABI_VERSION", None)
+    if abi_ver != _EXPECTED_TILING_ABI_VERSION:
+        raise RuntimeError(
+            f"ascendc tiling ext {cands[-1]} ABI version {abi_ver!r} != expected "
+            f"{_EXPECTED_TILING_ABI_VERSION}; rebuild target {_MODULE_NAME}"
+        )
     _module_cache["ext"] = mod
     return mod
 

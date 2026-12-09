@@ -124,6 +124,7 @@ class KvQuantSparseFlashAttentionSpec(RowTilingSpec):
         if role == "output":
             if index == 0 and len(shape) == 4:
                 return TileFootprint((batch, token, head, 0), (1, 1, nh, shape[3]))
+            # Workspace follows the physical AIC, not logical tile_id.
             return TileFootprint.whole(tensor)
         if role == "input":
             if index == 0 and len(shape) == 4:

@@ -38,9 +38,9 @@ class AscendCSwigluForward2dRowsSpec(RowTilingSpec):
     # No compiled inner block: the AscendC helper is compiled separately and the
     # codegen ignores inner_block entirely (contract declares none).
     fixed_inner_block = MappingProxyType({})
+    _row_tiles = (1, 2, 4, 8, 16, 32, 64)
 
-    @staticmethod
-    def _vendor_tiling(problem):
+    def _vendor_tiling(self, problem):
         ctx = make_ctx("swiglu_forward_2d", list(problem.inputs), list(problem.outputs))
         ext = load_op_tiling_ext("swiglu_forward_2d")
         td, _ = ext.swiglu_forward_2d_tiling(ctx)
@@ -67,7 +67,7 @@ class AscendCSwigluForward2dRowsSpec(RowTilingSpec):
             args={
                 "rowLen": int(td.rowLen),
                 "colLen": int(td.colLen),
-                "TILE_ROWS": int(td.rowLenPerTile),
+                "TILE_ROWS": tile_rows,
                 "colLenPerTile": int(td.colLenPerTile),
                 "tileNumPerLine": int(td.tileNumPerLine),
                 "basicRowLen": int(td.basicRowLen),
