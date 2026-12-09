@@ -15,6 +15,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_grouped_matmul_gateup_swiglu_w4a8_n_tiles_contract, _f32_bits
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._moe_partition import moe_partition_footprint
 
 V1 = ascendc_grouped_matmul_gateup_swiglu_w4a8_n_tiles_contract()
 
@@ -98,7 +99,18 @@ class GroupedMatmulGateupSwigluW4a8NTilesSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        del resolved, tile_id, role, index
+        """Partition GateUp quantized outputs & ready signal when numPartitions > 1."""
+        if role == "output" and index in (1, 2, 4):
+            num_groups = int(resolved.runtime.args.get("numGroups", 0))
+            workers = int(resolved.runtime.args.get("dispatchWorkers", 0))
+            parts = int(resolved.runtime.args.get("numPartitions", 1))
+            if parts > 1 and workers >= parts and workers % parts == 0:
+                return moe_partition_footprint(
+                    tensor,
+                    num_groups=num_groups,
+                    num_partitions=parts,
+                    partition_id=int(tile_id) // (workers // parts),
+                )
         return TileFootprint.whole(tensor)
 
 

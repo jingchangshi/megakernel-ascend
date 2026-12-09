@@ -254,7 +254,8 @@ class Glm52MoEExpert:
             gate_up, quantized, quant_scale, origin, ready = (
                 self.builder.make_grouped_matmul_gateup_swiglu_quant(
                     expanded, self.up_proj_local, group_list, scale,
-                    self.up_scale_local, active, depend))
+                    self.up_scale_local, active, depend,
+                    token_count=int(x.shape[0])))
             up_op = len(self.builder._graph._nodes) - 1
         else:
             gate_up, ready = self.builder.make_grouped_matmul_w4a8(
@@ -268,7 +269,9 @@ class Glm52MoEExpert:
         down, _ = self.builder.make_grouped_matmul_w4a8(
             quantized, self.down_proj_local, group_list, quant_scale,
             self.down_scale_local, active_experts=active,
-            expert_depend=ready)
+            expert_depend=ready,
+            is_routed_moe_down=(self.ep_comm is None),
+            token_count=int(x.shape[0]))
         if self.ep_comm is not None:
             returned = self.ep_comm.combine(down, matrix)
             record(f"{self.prefix}.combine", returned)

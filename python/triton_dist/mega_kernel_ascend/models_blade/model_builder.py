@@ -6419,11 +6419,21 @@ class ModelBuilder:
             descriptor = self._graph._descriptor_tensor(tensor) if shapes and self._memory_policy == "planned" else None
             tensor = input_view(tensor, index, shapes, descriptor)
         try:
-            return fn(resolved, tile_id, tensor, role=role, index=index)
+            footprint = fn(resolved, tile_id, tensor, role=role, index=index)
         except TypeError:
             # The elementwise/reduce strategies split one axis the same way for
             # every tensor, so they take no role/index.
-            return fn(resolved, tile_id, tensor)
+            footprint = fn(resolved, tile_id, tensor)
+        if (
+            footprint is not None
+            and footprint.partition_tag is not None
+            and footprint.partition_tag[0] == "moe_active_expert_mod"
+        ):
+            from .tiling.ops.ascendc._moe_partition import moe_partition_edges_enabled
+            if not moe_partition_edges_enabled(getattr(self, "_execution_backend", "aicpu")):
+                from .tiling.types import TileFootprint
+                return TileFootprint.whole(tensor)
+        return footprint
 
     def _tile_edges(self, node_id, *, coarse_bindings=None, nodes=None):
         from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge, TileNode
@@ -6595,6 +6605,70 @@ class ModelBuilder:
                     readers.append((op_id, in_reg))
         return edges
 
+    @staticmethod
+    def _ext_tensor_span(t):
+        phys = getattr(t, "_td_physical_tensor", t)
+        if isinstance(phys, TensorRef):
+            return None
+        is_contig = getattr(phys, "is_contiguous", None)
+        if not callable(is_contig) or not is_contig():
+            return None
+        data_ptr_fn = getattr(phys, "data_ptr", None)
+        if not callable(data_ptr_fn):
+            return None
+        ptr = int(data_ptr_fn())
+        nbytes = int(phys.numel()) * int(phys.element_size())
+        return (ptr, ptr + nbytes)
+
+    def _moe_routing_provenance(self, op_id):
+        """Return (group_list_sig, active_experts_sig, group_t, active_t, group_span, active_span)."""
+        node = self._graph._nodes[op_id]
+        inputs = node.io_tensors[0]
+        if len(inputs) < 6:
+            return None
+        planned = self._memory_policy == "planned"
+
+        def _view_sig(t):
+            phys = getattr(t, "_td_physical_tensor", t)
+            stride_fn = getattr(phys, "stride", None)
+            stride = stride_fn() if callable(stride_fn) else getattr(phys, "strides", None)
+            return (
+                storage_key(phys),
+                int(storage_offset(phys)),
+                tuple(int(s) for s in phys.shape),
+                tuple(int(s) for s in stride) if stride is not None else None,
+                str(phys.dtype),
+            )
+
+        sigs = []
+        spans = []
+        for idx in (2, 5):
+            t = inputs[idx]
+            is_contig = getattr(t, "is_contiguous", None)
+            if not callable(is_contig) or not is_contig():
+                return None
+            if planned:
+                if idx in node.input_producers:
+                    prod_node, prod_out = node.input_producers[idx]
+                    src = ("prod", id(prod_node), int(prod_out))
+                else:
+                    src = ("plan_ext", storage_key(t))
+                sigs.append((src, _view_sig(t)))
+                spans.append(None)
+            else:
+                span = self._ext_tensor_span(t)
+                if span is None:
+                    return None
+                if idx in node.input_producers:
+                    prod_node, prod_out = node.input_producers[idx]
+                    src = ("prod", id(prod_node), int(prod_out))
+                else:
+                    src = ("ext", span)
+                sigs.append((src, span, tuple(int(s) for s in t.shape), str(t.dtype)))
+                spans.append(span)
+
+        return (sigs[0], sigs[1], inputs[2], inputs[5], spans[0], spans[1])
+
     def _pair_edges(self, node_id, src_op, out_idx, dst_op, in_idx, tensor,
                     EdgeOrigin, TileEdge, *, source_tensor=None):
         """Intersect compatible view ranges; conservatively order unknown or reshaped accesses."""
@@ -6649,6 +6723,79 @@ class ModelBuilder:
         limit = getattr(self, "TILE_PRECISE_EDGE_LIMIT", 1_000_000) if planned or logical_reshape else None
         if (planned or logical_reshape) and any(x is None for x in writes + reads):
             return connect_full()
+        if (
+            same_view
+            and not reshape
+            and writes
+            and reads
+            and all(getattr(fp, "partition_tag", None) is not None for fp in writes)
+            and all(getattr(fp, "partition_tag", None) is not None for fp in reads)
+        ):
+            w_domains = {(fp.partition_tag[0], fp.partition_tag[1]) for fp in writes}
+            r_domains = {(fp.partition_tag[0], fp.partition_tag[1]) for fp in reads}
+            if len(w_domains) == 1 and w_domains == r_domains:
+                domain_name, _ = next(iter(w_domains))
+                can_narrow = True
+                if domain_name == "moe_active_expert_mod":
+                    src_prov = self._moe_routing_provenance(src_op)
+                    dst_prov = self._moe_routing_provenance(dst_op)
+                    can_narrow = (
+                        src_prov is not None
+                        and dst_prov is not None
+                        and src_prov[:2] == dst_prov[:2]
+                    )
+                    if can_narrow:
+                        for mid in range(int(src_op) + 1, int(dst_op)):
+                            mid_node = self._graph._nodes[mid]
+                            mid_inputs, mid_outputs = mid_node.io_tensors
+                            policy = getattr(mid_node, "io_policy", None)
+                            if policy is None:
+                                mid_task = getattr(self, "_op_table", {}).get(mid)
+                                mid_op_type = (
+                                    mid_task.op_type
+                                    if mid_task is not None
+                                    else mid_node.op_type
+                                )
+                                try:
+                                    policy = get_op_spec(mid_op_type).io_policy
+                                except KeyError:
+                                    policy = None
+                            written = list(mid_outputs) + [
+                                mid_inputs[i]
+                                for i in getattr(policy, "workspace_input_indices", ())
+                                if 0 <= i < len(mid_inputs)
+                            ]
+                            if planned:
+                                for wt in written:
+                                    if (
+                                        self._graph._overlaps(wt, src_prov[2])
+                                        or self._graph._overlaps(wt, src_prov[3])
+                                    ):
+                                        can_narrow = False
+                                        break
+                            else:
+                                prot_spans = (src_prov[4], src_prov[5])
+                                for wt in written:
+                                    w_span = self._ext_tensor_span(wt)
+                                    if w_span is None or any(
+                                        w_span[0] < pe and ps < w_span[1]
+                                        for ps, pe in prot_spans
+                                    ):
+                                        can_narrow = False
+                                        break
+                            if not can_narrow:
+                                break
+                if can_narrow:
+                    return [
+                        TileEdge(
+                            src=node_id[(src_op, src)],
+                            dst=node_id[(dst_op, dst)],
+                            origin=EdgeOrigin.Exact,
+                        )
+                        for src, wfp in enumerate(writes)
+                        for dst, rfp in enumerate(reads)
+                        if wfp.partition_tag[2] == rfp.partition_tag[2]
+                    ]
         if reshape:
             from .tile_optimizer import row_major_runs, runs_overlap
             producer_runs = [row_major_runs(tuple(source_tensor.shape), fp) for fp in writes]

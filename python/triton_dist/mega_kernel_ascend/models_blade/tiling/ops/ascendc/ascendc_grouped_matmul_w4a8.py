@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_grouped_matmul_w4a8_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._moe_partition import moe_partition_footprint
 
 V1 = ascendc_grouped_matmul_w4a8_contract()
 
@@ -75,12 +76,16 @@ class GroupedMatmulW4a8Spec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Runtime active-expert compaction owns lanes and routed row ranges.
-
-        Static tile_id is not an expert ID; retain all possible expert
-        weights and activation rows, matching Golden's coarse schema.
-        """
-        del resolved, tile_id, role, index
+        """Scope Down activation inputs & depend signal by active-expert lane."""
+        if role == "input" and index in (0, 3, 6):
+            num_groups = int(resolved.runtime.args.get("numGroups", 0))
+            lanes = int(resolved.runtime.args.get("expertTileCount", 0))
+            return moe_partition_footprint(
+                tensor,
+                num_groups=num_groups,
+                num_partitions=lanes,
+                partition_id=int(tile_id),
+            )
         return TileFootprint.whole(tensor)
 
 

@@ -23,7 +23,19 @@ from .weight_loader import load_glm5_2_weights, infer_mlp_quantization, shard_we
 from .mtp_weights import prepare_mtp_weights
 from ...graph_cache import GraphCache
 from ...memory import ALIGNMENT, SHMEM_PREFIX_BYTES, canonical_tensor, storage_offset, storage_key
-from .graph_builder import ShapeTensor, validate_moe_expert_lanes
+from .graph_builder import (
+    ShapeTensor,
+    moe_down_block_n_override,
+    moe_gateup_block_n_override,
+    moe_n_tiles_max_m,
+    moe_n_tiles_partitions,
+    validate_moe_down_block_n,
+    validate_moe_down_work_domain,
+    validate_moe_expert_lanes,
+    validate_moe_gateup_block_n,
+    validate_moe_gateup_work_domain,
+)
+from ...tiling.ops.ascendc._moe_partition import moe_partition_edges_enabled
 from ...tiling import HardwareProfile, TilingOptions
 
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
@@ -50,6 +62,10 @@ class RuntimePlan:
     fusion_groups: tuple = ()
     matmul_max_tiles: int | None = None
     moe_expert_lanes: int | None = None
+    moe_down_work_domain: str | None = None
+    moe_down_block_n: int | None = None
+    moe_gateup_work_domain: str | None = None
+    moe_gateup_block_n: int | None = None
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
@@ -65,10 +81,52 @@ class RuntimePlan:
                 self.moe_expert_lanes, name="RuntimePlan.moe_expert_lanes"
             )
             object.__setattr__(self, "moe_expert_lanes", lanes)
+        uses_skip_inactive = (
+            self.callback is not None
+            and Path(self.callback).name == "libskip_inactive_callback.so"
+        )
+        uses_explicit_non_skip = (
+            self.callback is not None and not uses_skip_inactive
+        )
+        auto_domain = "expert_n_tiles" if uses_explicit_non_skip else "whole_expert"
+        domain = validate_moe_down_work_domain(
+            auto_domain if self.moe_down_work_domain is None else self.moe_down_work_domain,
+            name="RuntimePlan.moe_down_work_domain",
+        )
+        object.__setattr__(self, "moe_down_work_domain", domain)
+        if self.moe_down_block_n is not None:
+            if domain != "expert_n_tiles":
+                raise ValueError(
+                    "RuntimePlan.moe_down_block_n requires moe_down_work_domain='expert_n_tiles'"
+                )
+            bn = validate_moe_down_block_n(
+                self.moe_down_block_n, name="RuntimePlan.moe_down_block_n"
+            )
+            object.__setattr__(self, "moe_down_block_n", bn)
+        gu_domain = validate_moe_gateup_work_domain(
+            auto_domain if self.moe_gateup_work_domain is None else self.moe_gateup_work_domain,
+            name="RuntimePlan.moe_gateup_work_domain",
+        )
+        object.__setattr__(self, "moe_gateup_work_domain", gu_domain)
+        if self.moe_gateup_block_n is not None:
+            if gu_domain != "expert_n_tiles":
+                raise ValueError(
+                    "RuntimePlan.moe_gateup_block_n requires moe_gateup_work_domain='expert_n_tiles'"
+                )
+            gu_bn = validate_moe_gateup_block_n(
+                self.moe_gateup_block_n, name="RuntimePlan.moe_gateup_block_n"
+            )
+            object.__setattr__(self, "moe_gateup_block_n", gu_bn)
+        if (
+            self.callback is not None
+            and Path(self.callback).name == "libskip_inactive_callback.so"
+            and (domain == "expert_n_tiles" or gu_domain == "expert_n_tiles")
+        ):
+            raise ValueError("expert_n_tiles work domain is incompatible with libskip_inactive_callback.so")
 
     def cache_key(self):
         return (
-            self.callback,
+            str(self.callback) if self.callback is not None else None,
             bool(self.static_fusion),
             int(self.num_experts),
             int(self.skip_steps),
@@ -76,6 +134,16 @@ class RuntimePlan:
             tuple(self.fusion_groups),
             self.matmul_max_tiles,
             self.moe_expert_lanes,
+            self.moe_down_work_domain,
+            self.moe_down_block_n,
+            self.moe_gateup_work_domain,
+            self.moe_gateup_block_n,
+            moe_n_tiles_max_m(),
+            moe_n_tiles_partitions(),
+            moe_down_block_n_override(),
+            moe_gateup_block_n_override(),
+            "1" if moe_partition_edges_enabled(getattr(self, "execution_backend", "aicpu")) else "0",
+            os.environ.get("MK_MATMUL_MAX_TILES", ""),
             os.environ.get("MK_USE_MATMULA5_FP8", "0"),
             os.environ.get("MK_SFA_HEADS_PER_TILE", ""),
             os.environ.get("MK_DYNAMIC_MX_QUANT_2D_COL_SPLIT", "0"),
@@ -83,8 +151,22 @@ class RuntimePlan:
 
     def for_graph(self, *, has_moe):
         """Fix the callback ABI before configuring graph dependencies/storage."""
+        uses_n_tiles = (
+            self.moe_down_work_domain == "expert_n_tiles"
+            or self.moe_gateup_work_domain == "expert_n_tiles"
+        )
         if self.callback is not None:
+            if (
+                uses_n_tiles
+                and Path(self.callback).name == "libskip_inactive_callback.so"
+            ):
+                raise ValueError("expert_n_tiles work domain is incompatible with libskip_inactive_callback.so")
             return self
+        if uses_n_tiles and has_moe:
+            raise ValueError(
+                "expert_n_tiles work domain cannot use libskip_inactive_callback.so; "
+                "specify an explicit non-skip callback"
+            )
         callback = ("libskip_inactive_callback.so" if has_moe
                     else "libdefault_callback.so")
         return replace(self, callback=callback)
@@ -153,7 +235,11 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
                          enable_static_fusion=self.runtime_plan.static_fusion,
                          matmul_max_tiles=self.runtime_plan.matmul_max_tiles,
-                         moe_expert_lanes=self.runtime_plan.moe_expert_lanes)
+                         moe_expert_lanes=self.runtime_plan.moe_expert_lanes,
+                         moe_down_work_domain=self.runtime_plan.moe_down_work_domain,
+                         moe_down_block_n=self.runtime_plan.moe_down_block_n,
+                         moe_gateup_work_domain=self.runtime_plan.moe_gateup_work_domain,
+                         moe_gateup_block_n=self.runtime_plan.moe_gateup_block_n)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
@@ -1148,7 +1234,10 @@ class Glm52Runtime:
                     )
 
     def _graph_cache_key(self, ids, info):
-        return (self.ep_size, self.ep_rank, *graph_cache_key(ids, info))
+        base = graph_cache_key(ids, info)
+        plan = getattr(self, "runtime_plan", None)
+        plan_key = plan.cache_key() if plan is not None else None
+        return (self.ep_size, self.ep_rank, *base[:-1], plan_key, base[-1])
 
     def prepare_forward_graph(self, input_ids, positions, *, info,
                               intermediate_tensors=None, inputs_embeds=None,

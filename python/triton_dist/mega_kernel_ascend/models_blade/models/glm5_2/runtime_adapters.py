@@ -7,7 +7,13 @@ provider selection must not insert conversion or publication-copy nodes.
 from functools import wraps
 import os
 import torch
-from .graph_builder import ReferenceModelBuilder, tensor
+from .graph_builder import (
+    ReferenceModelBuilder,
+    moe_n_tiles_max_m,
+    tensor,
+    validate_moe_down_work_domain,
+    validate_moe_gateup_work_domain,
+)
 from .tiling import Glm52TDGroupedMatmulW4A8Spec
 from ...model_builder import ModelBuilder
 from ...tiling.ops.allreduce import ALLREDUCE_BLOCK_N
@@ -31,15 +37,16 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
 # leading axis, so the adapter views [D, H, W] as one row and uses index.
 TD_CONTRACT_DEFERRED = {}
 
-def routed(op, *, compatible=None):
+def routed(op, *, compatible=None, pass_builder=False):
     def decorate(td_method):
         native = getattr(ReferenceModelBuilder, "make_" + op, None)
         @wraps(td_method)
         def call(self, *args, **kwargs):
             use_reference = self.provider(op) == "ascendc"
-            if (self.provider_policy[op] == "auto" and compatible is not None
-                    and not compatible(*args, **kwargs)):
-                use_reference = True
+            if self.provider_policy[op] == "auto" and compatible is not None:
+                ok = compatible(self, *args, **kwargs) if pass_builder else compatible(*args, **kwargs)
+                if not ok:
+                    use_reference = True
             if use_reference:
                 if native is None:
                     raise NotImplementedError(f"{op}: no AscendC provider registered")
@@ -96,21 +103,61 @@ def _kv_sparse_td_compatible(
     return True
 
 
-def _grouped_matmul_w4a8_td_compatible(
-        x, weight, group_list, xs, ws, *, active_experts, expert_depend,
-        expert_tile_count=None):
-    valid_lanes = (
+def _valid_expert_lanes(expert_tile_count, group_count: int) -> bool:
+    return (
         expert_tile_count is None
         or (
             not isinstance(expert_tile_count, bool)
             and isinstance(expert_tile_count, int)
-            and 0 < expert_tile_count <= int(weight.shape[0])
+            and 0 < expert_tile_count <= group_count
         )
     )
+
+
+def _grouped_matmul_w4a8_td_compatible(
+        builder, x, weight, group_list, xs, ws, *, active_experts, expert_depend,
+        expert_tile_count=None, is_routed_moe_down=False, token_count=None,
+        work_domain=None, block_n=None, strict=False):
+    del group_list, active_experts
+    try:
+        use_n_tiles, _, _ = builder._plan_down_expert_n_tiles(
+            x, weight, xs, ws,
+            is_routed_moe_down=is_routed_moe_down,
+            token_count=token_count,
+            work_domain=work_domain,
+            block_n=block_n,
+            strict=strict,
+        )
+    except ValueError:
+        return False
+    if use_n_tiles:
+        return False
     return (x.ndim == 2 and weight.ndim == 5
             and expert_depend.dtype == torch.int64
             and expert_depend.shape == (weight.shape[0],)
-            and valid_lanes)
+            and _valid_expert_lanes(expert_tile_count, int(weight.shape[0])))
+
+
+def _grouped_matmul_gateup_swiglu_quant_td_compatible(
+        builder, x, weight, group_list, xs, ws, active_experts, expert_depend,
+        expert_tile_count=None, token_count=None, work_domain=None, block_n=None,
+        strict=False):
+    del group_list, active_experts, expert_depend
+    try:
+        use_n_tiles, _, _, _ = builder._plan_gateup_expert_n_tiles(
+            x, weight, xs, ws,
+            expert_tile_count=expert_tile_count,
+            token_count=token_count,
+            work_domain=work_domain,
+            block_n=block_n,
+            strict=strict,
+        )
+    except ValueError:
+        return False
+    if use_n_tiles:
+        return False
+    return (x.ndim == 2 and weight.ndim == 5
+            and _valid_expert_lanes(expert_tile_count, int(weight.shape[0])))
 
 
 def _swiglu_group_quant_td_compatible(x, group_list=None, expert_depend=None):
@@ -416,12 +463,28 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             expert_depend=expert_depend, expert=ready)
         return y, scale, origin, ready
 
-    @routed("grouped_matmul_w4a8", compatible=_grouped_matmul_w4a8_td_compatible)
+    @routed("grouped_matmul_w4a8", compatible=_grouped_matmul_w4a8_td_compatible, pass_builder=True)
     def make_grouped_matmul_w4a8(self, x, weight, group_list, xs, ws, *,
-                                 active_experts, expert_depend, expert_tile_count=None):
+                                 active_experts, expert_depend, expert_tile_count=None,
+                                 is_routed_moe_down=False, token_count=None,
+                                 work_domain=None, block_n=None, strict=False):
+        use_n_tiles, _, _ = self._plan_down_expert_n_tiles(
+            x, weight, xs, ws,
+            is_routed_moe_down=is_routed_moe_down,
+            token_count=token_count,
+            work_domain=work_domain,
+            block_n=block_n,
+            strict=strict,
+        )
+        if use_n_tiles:
+            raise NotImplementedError(
+                "TD grouped_matmul_w4a8 does not support expert_n_tiles work domain"
+            )
         if not _grouped_matmul_w4a8_td_compatible(
-                x, weight, group_list, xs, ws, active_experts=active_experts,
-                expert_depend=expert_depend, expert_tile_count=expert_tile_count):
+                self, x, weight, group_list, xs, ws, active_experts=active_experts,
+                expert_depend=expert_depend, expert_tile_count=expert_tile_count,
+                is_routed_moe_down=is_routed_moe_down, token_count=token_count,
+                work_domain=work_domain, block_n=block_n, strict=strict):
             raise NotImplementedError(
                 "TD grouped_matmul_w4a8 requires 2D X, 5D packed weights, "
                 "INT64 [experts] producer dependencies and valid expert lane count; "
@@ -449,10 +512,35 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             xs.reshape(1, m, -1), ws.reshape(1, n, -1), y.reshape(1, m, n))
         return y
 
-    @routed("grouped_matmul_gateup_swiglu_quant")
+    @routed(
+        "grouped_matmul_gateup_swiglu_quant",
+        compatible=_grouped_matmul_gateup_swiglu_quant_td_compatible,
+        pass_builder=True,
+    )
     def make_grouped_matmul_gateup_swiglu_quant(
             self, x, weight, group_list, xs, ws, active_experts, expert_depend,
-            expert_tile_count=None):
+            expert_tile_count=None, token_count=None,
+            work_domain=None, block_n=None, strict=False):
+        use_n_tiles, _, _, _ = self._plan_gateup_expert_n_tiles(
+            x, weight, xs, ws,
+            expert_tile_count=expert_tile_count,
+            token_count=token_count,
+            work_domain=work_domain,
+            block_n=block_n,
+            strict=strict,
+        )
+        if use_n_tiles:
+            raise NotImplementedError(
+                "TD grouped_matmul_gateup_swiglu_quant does not support expert_n_tiles work domain"
+            )
+        if not _grouped_matmul_gateup_swiglu_quant_td_compatible(
+                self, x, weight, group_list, xs, ws, active_experts, expert_depend,
+                expert_tile_count=expert_tile_count, token_count=token_count,
+                work_domain=work_domain, block_n=block_n, strict=strict):
+            raise NotImplementedError(
+                "TD grouped_matmul_gateup_swiglu_quant requires 2D X, 5D packed weights, "
+                "and valid expert lane count"
+            )
         width = int(weight.shape[2]) * 16
         gate_up = tensor((x.shape[0], width), torch.bfloat16)
         y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)

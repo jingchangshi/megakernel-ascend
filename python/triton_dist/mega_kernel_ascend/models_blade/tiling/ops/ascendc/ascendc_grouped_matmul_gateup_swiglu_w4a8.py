@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_grouped_matmul_gateup_swiglu_w4a8_contract, _f32_bits
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._moe_partition import moe_partition_footprint
 
 V1 = ascendc_grouped_matmul_gateup_swiglu_w4a8_contract()
 
@@ -95,11 +96,16 @@ class GroupedMatmulGateupSwigluW4a8Spec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Runtime active-expert compaction and group_list select row ranges.
-
-        A lane is not a fixed expert/row slice; Golden is coarse here too.
-        """
-        del resolved, tile_id, role, index
+        """Scope GateUp quantized outputs & ready signal by active-expert lane."""
+        if role == "output" and index in (1, 2, 4):
+            num_groups = int(resolved.runtime.args.get("numGroups", 0))
+            lanes = int(resolved.runtime.args.get("matmul_expertTileCount", 0))
+            return moe_partition_footprint(
+                tensor,
+                num_groups=num_groups,
+                num_partitions=lanes,
+                partition_id=int(tile_id),
+            )
         return TileFootprint.whole(tensor)
 
 
