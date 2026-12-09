@@ -6896,6 +6896,19 @@ class ModelBuilder:
         if getattr(self, "_compiled_pre_dispatch", False) != pre_dispatch_enabled():
             raise RuntimeError("ENABLE_PRE_DISPATCH changed after compile(); restart the process")
 
+    def prepare_runtime(self, callback_path=None, block_dim=None, aicpu_block_dim=2, device_id=0,
+                        *, num_experts=0, skip_steps=0, moe_experts_per_tile=1,
+                        inactive_expert_groups=()):
+        """Validate the graph and build its native runtime Session without launching."""
+        if self._session_closed or self._memory_closed:
+            raise RuntimeError("builder is closed")
+        if self._session_quarantined:
+            raise RuntimeError("session completion unknown; storage retained, restart this process")
+        if not self._runtime_frozen:
+            self._prepare_runtime(
+                callback_path, block_dim, aicpu_block_dim, device_id,
+                num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
+
     def run(self, callback_path=None, block_dim=None, aicpu_block_dim=2, device_id=0,
             *, stream=None, synchronize=False, num_experts=0, skip_steps=0,
             moe_experts_per_tile=1, inactive_expert_groups=()):

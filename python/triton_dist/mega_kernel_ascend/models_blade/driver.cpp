@@ -1133,13 +1133,28 @@ static BuiltCbCtxData buildCbCtxData(
             }
         }
         for (uint32_t post : tileToPostTiles[i]) {
-            bool skipPost = skipPreDispatchOps.count(nodes[post].opId) != 0;
+            bool skipPost = false;
             if (nodes[post].opId == UINT16_MAX) {
-                for (auto dst : tileToPostTiles[post])
-                    skipPost |= skipPreDispatchOps.count(nodes[dst].opId) != 0;
+                bool anySkip = false;
+                bool anyNonSkip = false;
+                for (auto dst : tileToPostTiles[post]) {
+                    if (skipPreDispatchOps.count(nodes[dst].opId) != 0) {
+                        anySkip = true;
+                    } else {
+                        anyNonSkip = true;
+                    }
+                }
+                if (anySkip) {
+                    info.nextTileSkipPreDispatch = 1;
+                }
+                skipPost = (anySkip && !anyNonSkip);
+            } else {
+                skipPost = skipPreDispatchOps.count(nodes[post].opId) != 0;
+                if (skipPost) {
+                    info.nextTileSkipPreDispatch = 1;
+                }
             }
             if (skipPost) {
-                info.nextTileSkipPreDispatch = 1;
                 continue;
             }
             if (info.depCount >= COUNTER_DEP_MAX_NUM) {
@@ -1574,7 +1589,7 @@ static void wait_upload(GraphContext &env) {
 static void allocate_core_profile(GraphContext &env) {
     static_assert(sizeof(TaskStat) == 64 && offsetof(TaskStat, execStart) == 8, "TaskStat ABI drift");
     static_assert(sizeof(Metrics) == 640064 && offsetof(Metrics, tasks) == 64, "Metrics ABI drift");
-    const size_t workers = env.device->aicDim + env.device->aivDim;
+    const size_t workers = static_cast<size_t>(std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim));
     if (!env.aicProfSts)
         MK_ASSERT(0 == aclrtMalloc(&env.aicProfSts, workers * sizeof(Metrics), ACL_MEM_MALLOC_HUGE_FIRST));
     if (!env.aicProfInitialHeader) {
@@ -1585,7 +1600,7 @@ static void allocate_core_profile(GraphContext &env) {
 }
 
 static void reset_core_profile(GraphContext &env) {
-    const size_t workers = env.device->aicDim + env.device->aivDim;
+    const size_t workers = static_cast<size_t>(std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim));
     const size_t bytes = workers * sizeof(Metrics);
     auto stream = env.device->aicStream;
     MK_ASSERT(0 == aclrtMemsetAsync(env.aicProfSts, bytes, 0, bytes, stream));
@@ -1600,7 +1615,8 @@ static void reset_core_profile(GraphContext &env) {
 static void validate_core_profile(const GraphContext &env) {
     int64_t total = 0;
     size_t saturated = 0;
-    for (size_t worker = 0; worker < static_cast<size_t>(env.device->aicDim + env.device->aivDim); ++worker) {
+    const size_t workers = static_cast<size_t>(std::max(env.device->aicDim + env.device->aivDim, 2 * env.device->aivDim));
+    for (size_t worker = 0; worker < workers; ++worker) {
         int64_t header[2] = {};
         MK_ASSERT(0 == aclrtMemcpy(header, sizeof(header),
             static_cast<char *>(env.aicProfSts) + worker * sizeof(Metrics),

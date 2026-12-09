@@ -8,7 +8,7 @@ import unittest
 from triton_dist.mega_kernel_ascend.models_blade.inactive_experts import (
     build_inactive_tilegraph, callback_metadata, skip_pre_dispatch_ops,
 )
-from triton_dist.mega_triton_kernel.core.tile_graph import TileEdge, TileGraph, TileNode
+from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge, TileGraph, TileNode
 
 
 def fixture(lanes=8, fused=True, td=False):
@@ -127,6 +127,22 @@ class InactiveExpertGraphTests(unittest.TestCase):
                                     next(n.id for n in graph.nodes if n.op_id == 2)))
         with self.assertRaisesRegex(ValueError, "early consumer"):
             build_inactive_tilegraph(builder, graph)
+
+    def test_inactive_tilegraph_emits_no_hidden_edges(self):
+        for fused, td in ((False, False), (True, False), (True, True)):
+            builder, raw = fixture(lanes=4, fused=fused, td=td)
+            graph = build_inactive_tilegraph(builder, raw)
+            self.assertTrue(all(e.origin != EdgeOrigin.Hidden for e in graph.edges))
+
+    def test_virtual_hub_backward_edge_allowed_when_skip_active(self):
+        builder, raw = fixture(lanes=4, fused=True)
+        hub_id = len(raw.nodes)
+        raw.nodes.append(TileNode(hub_id, 65535, 0, 0))
+        aux_node = next(n.id for n in raw.nodes if n.op_id == 2)
+        raw.edges.append(TileEdge(aux_node - 1, hub_id, EdgeOrigin.Conservative))
+        raw.edges.append(TileEdge(hub_id, aux_node, EdgeOrigin.Conservative))
+        graph = build_inactive_tilegraph(builder, raw)
+        self.assertIn(TileEdge(hub_id, aux_node, EdgeOrigin.Conservative), graph.edges)
 
 
 if __name__ == "__main__":
