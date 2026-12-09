@@ -34,32 +34,32 @@ class MoeGateupNTilesTests(unittest.TestCase):
         self.assertEqual(default_plan.moe_gateup_work_domain, "whole_expert")
         self.assertIsNone(default_plan.moe_gateup_block_n)
 
-        cb_default_plan = RuntimePlan(callback="libdefault_callback.so")
-        self.assertEqual(cb_default_plan.moe_gateup_work_domain, "expert_n_tiles")
-        self.assertEqual(cb_default_plan.moe_down_work_domain, "expert_n_tiles")
-        cb_whole_override = RuntimePlan(
-            callback="libdefault_callback.so",
+        dec_default_plan = RuntimePlan(execution_backend="decentralized")
+        self.assertEqual(dec_default_plan.moe_gateup_work_domain, "expert_n_tiles")
+        self.assertEqual(dec_default_plan.moe_down_work_domain, "expert_n_tiles")
+        dec_whole_override = RuntimePlan(
+            execution_backend="decentralized",
             moe_gateup_work_domain="whole_expert",
         )
-        self.assertEqual(cb_whole_override.moe_gateup_work_domain, "whole_expert")
-        self.assertNotEqual(cb_default_plan.cache_key(), cb_whole_override.cache_key())
+        self.assertEqual(dec_whole_override.moe_gateup_work_domain, "whole_expert")
+        self.assertNotEqual(dec_default_plan.cache_key(), dec_whole_override.cache_key())
 
         gu_default = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_gateup_work_domain="expert_n_tiles",
         )
         gu_256 = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_gateup_work_domain="expert_n_tiles",
             moe_gateup_block_n=256,
         )
         gu_128 = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_gateup_work_domain="expert_n_tiles",
             moe_gateup_block_n=128,
         )
         paired = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_down_work_domain="expert_n_tiles",
             moe_down_block_n=256,
             moe_gateup_work_domain="expert_n_tiles",
@@ -78,10 +78,14 @@ class MoeGateupNTilesTests(unittest.TestCase):
             with self.assertRaises((TypeError, ValueError)):
                 RuntimePlan(moe_gateup_work_domain="expert_n_tiles", moe_gateup_block_n=bad_bn)
         with self.assertRaises(ValueError):
-            RuntimePlan(moe_gateup_work_domain="expert_n_tiles").for_graph(has_moe=True)
+            RuntimePlan(
+                execution_backend="aicpu",
+                moe_gateup_work_domain="expert_n_tiles",
+            ).for_graph(has_moe=True)
         with self.assertRaises(ValueError):
             RuntimePlan(
                 callback="libskip_inactive_callback.so",
+                execution_backend="aicpu",
                 moe_gateup_work_domain="expert_n_tiles",
             ).for_graph(has_moe=True)
 
@@ -96,6 +100,7 @@ class MoeGateupNTilesTests(unittest.TestCase):
                 hardware=hw,
                 intended_block_dim=intended,
                 tiling_options=TilingOptions(prune=False),
+                execution_backend="decentralized",
                 moe_gateup_work_domain="expert_n_tiles",
                 moe_gateup_block_n=128,
             )
@@ -289,7 +294,7 @@ class MoeGateupNTilesTests(unittest.TestCase):
             prune=False,
             world_size=1,
             runtime_plan=RuntimePlan(
-                callback="libdefault_callback.so",
+                execution_backend="decentralized",
                 moe_down_work_domain="expert_n_tiles",
                 moe_down_block_n=256,
                 moe_gateup_work_domain="expert_n_tiles",

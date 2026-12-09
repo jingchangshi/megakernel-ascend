@@ -28,7 +28,7 @@ class _Tensor:
 def _problem(n, world_size, budget):
     x = _Tensor(n)
     stage = _Tensor(world_size * n)
-    sync = _Tensor((world_size + 1) * budget * 16, 4)
+    sync = _Tensor((2 * world_size + 1) * budget * 16, 4)
     y = _Tensor(n)
     return TilingProblem("allreduce", (x, stage, sync), (y,), None, budget)
 

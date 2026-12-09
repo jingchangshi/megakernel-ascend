@@ -58,7 +58,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         op_backends: dict[str, str] | None = None,
         runtime_plan: RuntimePlan | None = None,
     ):
-        plan = runtime_plan or RuntimePlan(callback="libdefault_callback.so")
+        plan = runtime_plan or RuntimePlan(execution_backend="decentralized")
         context = RuntimeContext({}, device="cpu")
         builder = RuntimeModelBuilder(
             context=context,
@@ -93,7 +93,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         gateup_work_domain: str | None = None,
         down_work_domain: str | None = None,
     ):
-        plan = runtime_plan or RuntimePlan(callback="libdefault_callback.so")
+        plan = runtime_plan or RuntimePlan(execution_backend="decentralized")
         context = RuntimeContext({}, device="cpu")
         builder = RuntimeModelBuilder(
             context=context,
@@ -237,7 +237,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         }
 
         whole_plan = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_down_work_domain="whole_expert",
             moe_gateup_work_domain="whole_expert",
         )
@@ -248,7 +248,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         self.assertIn("grouped_matmul_w4a8", whole_ops)
 
         down_only_plan = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_down_work_domain="expert_n_tiles",
             moe_gateup_work_domain="whole_expert",
         )
@@ -264,7 +264,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         )
 
         gu_only_plan = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_down_work_domain="whole_expert",
             moe_gateup_work_domain="expert_n_tiles",
         )
@@ -299,7 +299,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
         _, ops_to_td, _ = self._capture_explicit_callsite(
             token_count=1,
             op_backends=both_auto,
-            runtime_plan=RuntimePlan(callback="libdefault_callback.so"),
+            runtime_plan=RuntimePlan(execution_backend="decentralized"),
             gateup_work_domain="whole_expert",
             down_work_domain="whole_expert",
         )
@@ -311,7 +311,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
             token_count=1,
             op_backends=both_auto,
             runtime_plan=RuntimePlan(
-                callback="libdefault_callback.so",
+                execution_backend="decentralized",
                 moe_down_work_domain="whole_expert",
                 moe_gateup_work_domain="whole_expert",
             ),
@@ -355,7 +355,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
             )
 
         whole_plan = RuntimePlan(
-            callback="libdefault_callback.so",
+            execution_backend="decentralized",
             moe_down_work_domain="whole_expert",
             moe_gateup_work_domain="whole_expert",
         )
@@ -401,7 +401,7 @@ class MoeNTilesProviderDispatchTests(unittest.TestCase):
             token_count=1,
             op_backends=both_auto,
             runtime_plan=RuntimePlan(
-                callback="libdefault_callback.so",
+                execution_backend="decentralized",
                 moe_down_work_domain="whole_expert",
                 moe_gateup_work_domain="whole_expert",
             ),

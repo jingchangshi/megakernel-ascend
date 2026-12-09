@@ -175,13 +175,13 @@ class MatmulTileBudgetTests(unittest.TestCase):
             self.assertEqual(results["tdef"], [32] * 10)
 
     def test_runtime_plan_cache_key_and_model_builder_budget(self):
-        p_auto = RuntimePlan()
-        p_28 = RuntimePlan(matmul_max_tiles=28)
-        p_32 = RuntimePlan(matmul_max_tiles=32)
+        p_auto = RuntimePlan(execution_backend="decentralized")
+        p_28 = RuntimePlan(execution_backend="decentralized", matmul_max_tiles=28)
+        p_32 = RuntimePlan(execution_backend="decentralized", matmul_max_tiles=32)
         self.assertNotEqual(p_auto.cache_key(), p_28.cache_key())
         self.assertNotEqual(p_28.cache_key(), p_32.cache_key())
         with self.assertRaises(ValueError):
-            RuntimePlan(matmul_max_tiles=70000)
+            RuntimePlan(execution_backend="decentralized", matmul_max_tiles=70000)
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MK_MATMUL_MAX_TILES", None)
@@ -193,6 +193,7 @@ class MatmulTileBudgetTests(unittest.TestCase):
                     memory_policy="planned",
                     auto_declare=True,
                     hardware=HardwareProfile.pinned("950"),
+                    execution_backend="decentralized",
                 )
                 a_lm = torch.empty((8, 6144), dtype=torch.bfloat16)
                 w_lm = torch.empty((77440, 6144), dtype=torch.bfloat16)
@@ -204,6 +205,7 @@ class MatmulTileBudgetTests(unittest.TestCase):
                     memory_policy="planned",
                     auto_declare=True,
                     hardware=HardwareProfile.pinned("950"),
+                    execution_backend="decentralized",
                     matmul_max_tiles=24,
                 )
                 op_lm_24 = b_explicit.make_ascendc_matmul_lmhead(a_lm, w_lm, c_lm)

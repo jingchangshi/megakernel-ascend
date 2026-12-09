@@ -91,12 +91,14 @@ class PreDispatchProtocolTest(unittest.TestCase):
         # Rejection: skip-inactive callback is incompatible with expert_n_tiles.
         with self.assertRaisesRegex(ValueError, "libskip_inactive_callback.so"):
             RuntimePlan(
+                execution_backend="aicpu",
                 callback="libskip_inactive_callback.so",
                 moe_down_work_domain="expert_n_tiles",
                 moe_gateup_work_domain="expert_n_tiles",
             )
         with self.assertRaisesRegex(ValueError, "libskip_inactive_callback.so"):
             RuntimePlan(
+                execution_backend="aicpu",
                 moe_down_work_domain="expert_n_tiles",
                 moe_gateup_work_domain="expert_n_tiles",
             ).for_graph(has_moe=True)
@@ -104,6 +106,7 @@ class PreDispatchProtocolTest(unittest.TestCase):
         # Acceptance: explicit default callback + expert_n_tiles under AICPU
         # clears skip-inactive dispatch without passing stale metadata.
         plan = RuntimePlan(
+            execution_backend="aicpu",
             callback="libdefault_callback.so",
             moe_down_work_domain="expert_n_tiles",
             moe_gateup_work_domain="expert_n_tiles",

@@ -2,13 +2,25 @@
 """Host tests for MoE TileFootprint.partition pipeline, T=120 3D n_tiles, and routing provenance."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 import struct
+from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
 import torch
+
+from triton_dist.language.extra.ascend.device_export import DeviceFunction
+from triton_dist.mega_kernel_ascend.models_blade.decentralized_graph import (
+    collect_decentralized_ops,
+    lower_tilegraph_to_tasks,
+)
+from triton_dist.mega_kernel_ascend.models_blade.decentralized_runner import (
+    build_static_schedule,
+    validate_static_schedule_invariants,
+)
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
@@ -40,6 +52,30 @@ from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin
 
 def _glm52_moe_args():
     return ModelArgsGLM5(moe_intermediate_size=1024, tp_size=1)
+
+
+@dataclass(frozen=True)
+class _FakePrebuiltCall:
+    function: DeviceFunction
+
+
+def _fake_device_fn(symbol: str, mode: str, content_hash: str) -> DeviceFunction:
+    fn = object.__new__(DeviceFunction)
+    object.__setattr__(fn, "library", NS(symbol=symbol))
+    object.__setattr__(fn, "mode", mode)
+    object.__setattr__(fn, "arch", "Ascend950PR_9579")
+    object.__setattr__(fn, "content_hash", content_hash)
+    return fn
+
+
+def _fake_exported_calls(builder) -> dict[int, _FakePrebuiltCall]:
+    calls = {}
+    for op_id, task in builder._op_table.items():
+        if not str(task.op_type).startswith(("ascendc_", "planned_ascendc_")):
+            calls[int(op_id)] = _FakePrebuiltCall(
+                _fake_device_fn(f"ta_{task.op_type}_{op_id}", "aiv", f"h_{task.op_type}_{op_id}")
+            )
+    return calls
 
 
 def _real_preds_and_direct_edges(graph, src_op: int, dst_op: int):
@@ -607,11 +643,11 @@ class MoePartitionPipelineTests(unittest.TestCase):
                             {(int(src), int(dst)) for src, dst in graph.coarse_bindings},
                         )
 
-    def test_runtime_graph_cache_key_tracks_partition_env(self):
+    def test_runtime_graph_cache_key_tracks_partition_and_affinity_env(self):
         rt = object.__new__(Glm52Runtime)
         rt.ep_size = 1
         rt.ep_rank = 0
-        rt.runtime_plan = RuntimePlan(callback="libdefault_callback.so")
+        rt.runtime_plan = RuntimePlan(execution_backend="decentralized")
         ids = torch.zeros((120,), dtype=torch.int32)
         info = ForwardBatchInfo(batch_size=1, num_blocks=1, mask_type=0)
 
@@ -620,6 +656,7 @@ class MoePartitionPipelineTests(unittest.TestCase):
             {
                 "MK_MOE_PARTITION_EDGES": "0",
                 "MK_MOE_N_TILES_PARTITIONS": "1",
+                "MK_DEC_MOE_AFFINITY": "0",
             },
         ):
             k_base = rt._graph_cache_key(ids, info)
@@ -630,6 +667,7 @@ class MoePartitionPipelineTests(unittest.TestCase):
             {
                 "MK_MOE_PARTITION_EDGES": "1",
                 "MK_MOE_N_TILES_PARTITIONS": "4",
+                "MK_DEC_MOE_AFFINITY": "1",
             },
         ):
             k_opt = rt._graph_cache_key(ids, info)
@@ -724,6 +762,111 @@ class MoePartitionPipelineTests(unittest.TestCase):
             g_abs = b_abs._tilegraph()
             _, _, up_to_dn2, _ = _real_preds_and_direct_edges(g_abs, up_op2, down_op2)
             self.assertEqual(len(up_to_dn2), 28 * 14)
+
+    def test_decentralized_mix_affinity_and_anti_wedging(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MK_MOE_PARTITION_EDGES": "1",
+                "MK_DEC_MOE_AFFINITY": "1",
+                "MK_MOE_N_TILES_MAX_M": "64",
+            },
+        ):
+            b_opt, o_opt = _build_captured_routed_block(
+                token_count=120,
+                work_domain="whole_expert",
+                with_shared=True,
+                callback="libdefault_callback.so",
+            )
+            self.addCleanup(b_opt.close)
+            tg_opt = b_opt._tilegraph()
+            opgraph_opt = b_opt._graph.export()
+            cat_opt = collect_decentralized_ops(b_opt, _fake_exported_calls(b_opt))
+            tasks_opt, _ = lower_tilegraph_to_tasks(
+                b_opt,
+                opgraph_opt,
+                tg_opt,
+                cat_opt,
+                resolve_ptr=lambda tid: 0x100000 + int(tid) * 4096,
+                num_core_groups=28,
+            )
+            sched_opt = build_static_schedule(
+                tasks_opt,
+                cat_opt.ops,
+                num_core_groups=28,
+                launch_mode=cat_opt.launch_mode,
+                completion_mode="per_role",
+                slot_stride=16,
+                device="cpu",
+            )
+            validate_static_schedule_invariants(sched_opt, tasks_opt, cat_opt.ops)
+
+            up_name = cat_opt.model_op_to_spec_name[o_opt["up_op"]]
+            dn_name = cat_opt.model_op_to_spec_name[o_opt["down_op"]]
+            up_by_id = {t.task_id: t for t in tasks_opt if t.op_name == up_name}
+            dn_tasks = [t for t in tasks_opt if t.op_name == dn_name]
+            self.assertEqual(len(up_by_id), 28)
+            self.assertEqual(len(dn_tasks), 28)
+            for dt in dn_tasks:
+                gu_deps = [d for d in dt.deps if d in up_by_id]
+                self.assertEqual(len(gu_deps), 1)
+                up_task = up_by_id[gu_deps[0]]
+                self.assertEqual(dt.core_group, up_task.core_group)
+
+            task_by_id = {t.task_id: t for t in tasks_opt}
+            up_cgs = {t.core_group: t.task_id for t in up_by_id.values()}
+            dn_cgs = {t.core_group: t.task_id for t in dn_tasks}
+            self.assertEqual(set(up_cgs.keys()), set(range(28)))
+            self.assertEqual(set(dn_cgs.keys()), set(range(28)))
+            for cg in range(28):
+                q_ids = [
+                    t.task_id for t in tasks_opt
+                    if t.core_group == cg and t.role == "mix"
+                ]
+                up_idx = q_ids.index(up_cgs[cg])
+                dn_idx = q_ids.index(dn_cgs[cg])
+                self.assertLess(up_idx, dn_idx)
+                between_ops = [task_by_id[tid].op_name for tid in q_ids[up_idx + 1 : dn_idx]]
+                self.assertEqual(between_ops, [])
+
+        for p, max_deps in ((4, 7), (7, 4)):
+            with self.subTest(num_partitions=p), patch.dict(
+                os.environ,
+                {
+                    "MK_MOE_PARTITION_EDGES": "1",
+                    "MK_DEC_MOE_AFFINITY": "1",
+                    "MK_MOE_N_TILES_MAX_M": "4096",
+                    "MK_MOE_N_TILES_PARTITIONS": str(p),
+                },
+            ):
+                b_p, o_p = _build_captured_routed_block(
+                    token_count=120,
+                    work_domain="expert_n_tiles",
+                    block_n=512,
+                    callback="libdefault_callback.so",
+                )
+                self.addCleanup(b_p.close)
+                tg_p = b_p._tilegraph()
+                og_p = b_p._graph.export()
+                cat_p = collect_decentralized_ops(b_p, _fake_exported_calls(b_p))
+                tasks_p, _ = lower_tilegraph_to_tasks(
+                    b_p, og_p, tg_p, cat_p,
+                    resolve_ptr=lambda tid: 0x100000 + int(tid) * 4096,
+                    num_core_groups=28,
+                )
+                sched_p = build_static_schedule(
+                    tasks_p, cat_p.ops, num_core_groups=28,
+                    launch_mode=cat_p.launch_mode, completion_mode="per_role",
+                    slot_stride=16, device="cpu",
+                )
+                validate_static_schedule_invariants(sched_p, tasks_p, cat_p.ops)
+                up_name_p = cat_p.model_op_to_spec_name[o_p["up_op"]]
+                dn_name_p = cat_p.model_op_to_spec_name[o_p["down_op"]]
+                up_ids_p = {t.task_id for t in tasks_p if t.op_name == up_name_p}
+                dn_tasks_p = [t for t in tasks_p if t.op_name == dn_name_p]
+                for dt in dn_tasks_p:
+                    gu_deps = [d for d in dt.deps if d in up_ids_p]
+                    self.assertEqual(len(gu_deps), max_deps)
 
 
 if __name__ == "__main__":
