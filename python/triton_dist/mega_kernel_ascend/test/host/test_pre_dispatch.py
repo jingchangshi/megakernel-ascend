@@ -1,13 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Host checks for the TD pre-dispatch protocol and mode selection."""
+"""Host checks for the TD pre-dispatch protocol, mode guards, and explicit N-tile AICPU callback."""
 import inspect
 import os
 import unittest
 from unittest.mock import patch
 
-from triton_dist.mega_kernel_ascend.core.code_generator import make_mega_kernel_src
+from triton_dist.mega_kernel_ascend.core.code_generator import (
+    make_mega_kernel_src,
+    pre_dispatch_enabled,
+)
 from triton_dist.mega_kernel_ascend.core.task_base import OpTask
-from triton_dist.mega_kernel_ascend.core.code_generator import pre_dispatch_enabled
 import triton_dist.mega_kernel_ascend.models_blade.tasks  # noqa: F401
 
 
@@ -79,6 +81,48 @@ class PreDispatchProtocolTest(unittest.TestCase):
         for method in (ModelBuilder.prepare_runtime, ModelBuilder.run):
             sig = inspect.signature(method)
             self.assertEqual(sig.parameters["aicpu_block_dim"].default, 2)
+
+    def test_explicit_default_callback_allows_expert_n_tiles_under_aicpu(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
+            RuntimeModelBuilder,
+            RuntimePlan,
+        )
+
+        # Rejection: skip-inactive callback is incompatible with expert_n_tiles.
+        with self.assertRaisesRegex(ValueError, "libskip_inactive_callback.so"):
+            RuntimePlan(
+                callback="libskip_inactive_callback.so",
+                moe_down_work_domain="expert_n_tiles",
+                moe_gateup_work_domain="expert_n_tiles",
+            )
+        with self.assertRaisesRegex(ValueError, "libskip_inactive_callback.so"):
+            RuntimePlan(
+                moe_down_work_domain="expert_n_tiles",
+                moe_gateup_work_domain="expert_n_tiles",
+            ).for_graph(has_moe=True)
+
+        # Acceptance: explicit default callback + expert_n_tiles under AICPU
+        # clears skip-inactive dispatch without passing stale metadata.
+        plan = RuntimePlan(
+            callback="libdefault_callback.so",
+            moe_down_work_domain="expert_n_tiles",
+            moe_gateup_work_domain="expert_n_tiles",
+        )
+        self.assertEqual(plan.for_graph(has_moe=True), plan)
+
+        stub = object.__new__(RuntimeModelBuilder)
+        stub.runtime_plan = plan
+        stub._inactive_expert_groups = [(0, 2, 256, 8)]
+        stub._inactive_experts_enabled = False
+        stub.configure_inactive_expert_dispatch = (
+            lambda enabled: {"enabled": bool(enabled), "num_experts": 0,
+                             "skip_steps": 0, "moe_experts_per_tile": 1}
+            if not enabled else {"enabled": True, "num_experts": 256,
+                                 "skip_steps": 1, "moe_experts_per_tile": 1}
+        )
+        stub._configure_dispatch()
+        self.assertEqual(stub.runtime_plan.callback, "libdefault_callback.so")
+        self.assertFalse(stub._callback_metadata["enabled"])
 
 
 if __name__ == "__main__":

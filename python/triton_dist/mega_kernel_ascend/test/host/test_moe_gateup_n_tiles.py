@@ -398,6 +398,31 @@ class MoeGateupNTilesTests(unittest.TestCase):
         )
         self.assertEqual((m, gateup_n, k, num_groups, workers, block_n, num_parts), (960, 2048, 6144, 256, 28, 512, 1))
 
+        if hasattr(torch, "float8_e8m0fnu"):
+            e8m0_builder = ModelBuilder(
+                memory_policy="planned",
+                hardware=HardwareProfile.pinned("950"),
+                tiling_options=TilingOptions(prune=False),
+            )
+            self.addCleanup(e8m0_builder.finalize)
+            e8m0_op_id = e8m0_builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+                ShapeTensor((960, 6144), torch.float8_e4m3fn),
+                ShapeTensor((256, 96, 128, 16, 32), torch.uint8),
+                ShapeTensor((256,), torch.int64),
+                ShapeTensor((960, 96, 2), torch.float8_e8m0fnu),
+                ShapeTensor((256, 2048, 96, 2), torch.float8_e8m0fnu),
+                ShapeTensor((257,), torch.int32),
+                ShapeTensor((256,), torch.int64),
+                ShapeTensor((960, 2048), torch.bfloat16),
+                ShapeTensor((960, 1024), torch.float8_e4m3fn),
+                ShapeTensor((960, 16, 2), torch.float8_e8m0fnu),
+                ShapeTensor((960, 1024), torch.bfloat16),
+                ShapeTensor((256,), torch.int64),
+                dispatch_workers=28,
+                block_n=512,
+            )
+            self.assertEqual(int(e8m0_builder._tiling[e8m0_op_id].tilecnt), int(builder._tiling[op_id].tilecnt))
+
         bad_w = ShapeTensor((256, 64, 128, 16, 32), torch.uint8)
         with self.assertRaises(ValueError):
             builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
@@ -432,6 +457,12 @@ class MoeGateupNTilesTests(unittest.TestCase):
                     x, w, ends, xs, ws, active, dep, gate_up,
                     ShapeTensor((960, 1024), torch.bfloat16),
                     y_scale, y_origin, ready, dispatch_workers=28, block_n=512,
+                )
+            with self.assertRaisesRegex(ValueError, "y_scale"):
+                builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+                    x, w, ends, xs, ws, active, dep, gate_up, y,
+                    ShapeTensor((960, 16, 2), torch.float16),
+                    y_origin, ready, dispatch_workers=28, block_n=512,
                 )
             with self.assertRaisesRegex(ValueError, "block_n"):
                 builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(

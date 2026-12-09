@@ -8,6 +8,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.core.registry import registry
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 from triton_dist.mega_kernel_ascend.test.ops.test_ascendc_cube_mix import (
@@ -146,7 +147,7 @@ def _run_down_rounds(
         builder.compile()
 
         op_node = builder._op_table[op_id]
-        meta["symbol"] = f"dtile_ascendc_{op_node.wire_op_name.replace('tiled_grouped_matmul_down_', 'grouped_matmul_')}"
+        meta["symbol"] = registry.get_op_mapping(op_node.op_type).native_fusion_symbol
         assert meta["symbol"] == expected_sym, f"expected {expected_sym}, got {meta['symbol']}"
         meta["logical_tasks"] = int(builder._tiling[op_id].tilecnt)
 
@@ -268,6 +269,39 @@ def run_moe_down_n_tiles_npu(device_id: int) -> None:
             msg=f"{tail_tag} bit-exact mismatch",
         )
         print(f"[PASS] {tail_tag}: tail mask + canary clean, bit-exact 0.0")
+
+    # Compact [E, K/64, N/16, 16, 32] descriptor must also encode K=1024 on NPU.
+    E_c, M_c, K_c, N_c = 256, 8, 1024, 6144
+    w_exp, codes_c, w_deq_c = _quant_w4_nz_chunked(
+        E_c, N_c, K_c, seed=707, device=device, return_deq=True,
+    )
+    w_compact = w_exp.view(-1)[: E_c * (K_c // 64) * (N_c // 16) * 16 * 32].view(
+        E_c, K_c // 64, N_c // 16, 16, 32
+    ).contiguous()
+    s_c = e8m0_view(codes_c.reshape(E_c, N_c, -1, 2)).contiguous()
+    q_c, qs_c, x_deq_c = _make_inputs(M_c, K_c, seed=808, device=device)
+    _, cum_c, act_c = _routing_case("compact_fp4", E_c, M_c, [0, 3, 7, 11, 15, 19, 23, 31], [1] * 8)
+    ref_c = _cpu_down_ref(x_deq_c, w_deq_c, cum_c, act_c, M_c, N_c)
+    out_w_c, _ = _run_down_rounds(
+        device_id=device_id, use_n_tiles=False, dispatch_workers=workers, block_n=256,
+        E=E_c, M=M_c, N=N_c, K=K_c, w=w_exp, s=s_c,
+        rounds=[("compact_fp4", q_c, qs_c, cum_c, act_c)],
+    )
+    out_n_c, _ = _run_down_rounds(
+        device_id=device_id, use_n_tiles=True, dispatch_workers=workers, block_n=256,
+        E=E_c, M=M_c, N=N_c, K=K_c, w=w_compact, s=s_c,
+        rounds=[("compact_fp4", q_c, qs_c, cum_c, act_c)],
+    )
+    torch.testing.assert_close(
+        out_n_c["compact_fp4"]["y"], out_w_c["compact_fp4"]["y"], atol=0, rtol=0,
+        msg="compact_fp4 bit-exact mismatch vs expanded whole_expert",
+    )
+    active_c = out_n_c["compact_fp4"]["active_rows"]
+    torch.testing.assert_close(
+        out_n_c["compact_fp4"]["y"][:active_c].float(), ref_c[:active_c].float(),
+        rtol=1 / 32, atol=1 / 32, msg="compact_fp4 ref mismatch",
+    )
+    print("[PASS] compact_fp4: [E,K/64,N/16,16,32] bit-exact 0.0 & ref-checked")
 
 
 def main() -> int:
