@@ -120,6 +120,23 @@ class SymmetricMemory:
         if self.world_size > 1:
             self._exchange("ready", None)
 
+    def sync_recapture(self, needs_recapture: bool, *, error: str | None = None) -> bool:
+        """Collectively decide whether any rank must discard and recapture a cached graph."""
+        if self.world_size <= 1:
+            return bool(needs_recapture)
+        payload = {"recapture": bool(needs_recapture), "error": error}
+        peers = self._exchange("recapture", payload)
+        peer_errors = [
+            item["error"] for item in peers
+            if isinstance(item, dict) and item.get("error") is not None
+        ]
+        if error is None and peer_errors:
+            raise RuntimeError(f"peer rank failed during graph replay: {peer_errors[0]}")
+        return any(
+            bool(item["recapture"]) if isinstance(item, dict) else bool(item)
+            for item in peers
+        )
+
     def initialize(self):
         if self._quarantined:
             raise RuntimeError("SHMEM completion unknown; heap retained, restart this process")

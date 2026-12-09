@@ -257,9 +257,16 @@ def workspace(name, size):
     return tensor((size,), torch.uint8, name=name)
 
 
-# Golden declares 64M BF16 elements for finalize routing.  The TD workspace
-# is an untyped byte allocation, so the equivalent capacity is 128 MiB.
-MOE_FINALIZE_WORKSPACE_BYTES = 64 * 1024 * 1024 * 2
+# Audited dtile_ascendc_moe_finalize_routing_v2.c310.o never loads or touches
+# ios_ptr[7] (userWS) across any tilingKey branch; keep a 64-byte-aligned
+# placeholder slot to preserve the ABI while reporting a 0-byte true need.
+MOE_FINALIZE_WORKSPACE_BYTES = 0
+MOE_FINALIZE_WORKSPACE_PLACEHOLDER_BYTES = 64
+
+
+def moe_finalize_routing_v2_workspace_bytes() -> int:
+    """Return true runtime workspace bytes needed by moe_finalize_routing_v2."""
+    return MOE_FINALIZE_WORKSPACE_BYTES
 
 
 class ReferenceModelBuilder(ModelBuilder):
@@ -331,8 +338,9 @@ class ReferenceModelBuilder(ModelBuilder):
         y = tensor(source.shape, torch.float8_e4m3fn)
         scale = tensor((source.shape[0],), torch.float32)
         offset = tensor(scale.shape, torch.float32)
+        # Match BlockRT's default asymmetric dynamic_quant_v2 contract (isSym=0).
         super().make_ascendc_dynamic_quant_v2(source, y, scale, offset,
-                                            is_symmetrical=1, **kwargs)
+                                            is_symmetrical=0, **kwargs)
         return y.reshape(shape), scale.reshape(shape[:-1])
 
     def make_rms_norm_dynamic_mxfp8(self, x, weight, eps, **kwargs):
@@ -528,7 +536,10 @@ class ReferenceModelBuilder(ModelBuilder):
         if skip1 is None:
             skip1 = tensor(y.shape, y.dtype, value=0)
         empty = tensor((0, x.shape[1]), x.dtype)
-        scratch = workspace("moe_finalize", MOE_FINALIZE_WORKSPACE_BYTES)
+        scratch = workspace(
+            "moe_finalize",
+            max(moe_finalize_routing_v2_workspace_bytes(), MOE_FINALIZE_WORKSPACE_PLACEHOLDER_BYTES),
+        )
         # Vendor ABI is an activation-typed scratch, with the same byte size.
         scratch = scratch.reinterpret(x.dtype) if isinstance(scratch, ShapeTensor) else scratch.view(x.dtype)
         kwargs.pop("moe_scale", None)

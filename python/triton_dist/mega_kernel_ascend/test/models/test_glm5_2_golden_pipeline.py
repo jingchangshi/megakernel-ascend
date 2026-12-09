@@ -1486,6 +1486,7 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
         reports.append(dict(kind=label, **report))
         print("[TD_PRECOMPILE_DONE] " + json.dumps(dict(rank=rank, kind=label, **report)), flush=True)
 
+    retain_storage = conditions["scope"] == "boundaries"
     rank_root = reference / f"rank_{rank}"
     for step in range(conditions["decode_steps"] + 1):
         if step:
@@ -1493,8 +1494,8 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
                                  map_location="cpu", weights_only=True)
             ids, positions = (request[name].to(device) for name in ("input_ids", "positions"))
             info = _step_info(info, rope, positions, device)
-        prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info)),
-                lambda: model.prepare_forward_graph(ids, positions, info=info))
+        prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info), retain_storage),
+                lambda: model.prepare_forward_graph(ids, positions, info=info, dump=retain_storage))
         if not conditions["mtp_steps"]:
             continue
         _, _, name = _mtp_names(step)
@@ -1507,13 +1508,13 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
             infos = tuple(_step_info(mtp_info, rope, mtp_positions + index, device)
                           for index in range(steps))
             signature = ("mtp", steps, str(mtp_ids.dtype), str(mtp_positions.dtype),
-                         tuple(_batch_key(i.index_rope_positions, i) for i in infos))
+                         tuple(_batch_key(i.index_rope_positions, i) for i in infos), retain_storage)
 
             def build():
                 indices = torch.arange(mtp_ids.numel(), dtype=torch.int64, device=device)
                 return model.prepare_mtp_sequence(
                     infos[0], mtp_ids, mtp_positions, hidden, indices, steps,
-                    next_batch_infos=infos[1:])
+                    next_batch_infos=infos[1:], dump=retain_storage)
 
             prepare(label, signature, build)
     return reports
@@ -1698,7 +1699,7 @@ def _worker(args):
             target_forward = lambda: (
                 model.forward(info, ids, positions, None, None)
                 if kind == "blockrt"
-                else model.forward(ids, positions, info=info, dump_dir=graph_dump)
+                else model.forward(ids, positions, info=info, dump=retain_storage)
             )
             if step == 0 and args.performance:
                 # Golden needs one unmeasured launch to finish graph/session
@@ -1724,6 +1725,8 @@ def _worker(args):
                            model.last_builder if kind == "td" else model._last_graph)
             performance.record(elapsed_s,
                                "prefill" if step == 0 else "decode", step, history.events[-1])
+            if kind == "td" and graph_dump is not None and step <= 1:
+                model.last_builder.write_dump_artifacts(graph_dump)
             hidden = model.last_hidden_states if kind == "blockrt" else model.last_outputs["final_hidden"]
             outputs[prefix + "logits"] = logits.detach().cpu().clone()
             outputs[prefix + "final_hidden"] = hidden.detach().cpu().clone()
@@ -1737,6 +1740,20 @@ def _worker(args):
                 graph = model.last_builder if kind == "td" else model._last_graph
                 outputs.update({prefix + name: value.detach().cpu().clone()
                                 for name, value in _normalization_boundaries(kind, graph).items()})
+            if conditions["decode_steps"] > 0:
+                kv_len = int(info.kv_seq_len[0].item())
+                for layer_idx, k_cache in enumerate(info.k_cache):
+                    if k_cache is None:
+                        continue
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.kv_cache_valid_bytes"] = (
+                        k_cache.view(torch.uint8).reshape(-1, k_cache.shape[-1])[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_valid_bytes"] = (
+                        info.index_k_buffer[layer_idx].view(torch.uint8)[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_scale_valid"] = (
+                        info.index_k_scale_buffer[layer_idx][:kv_len].detach().cpu().clone()
+                    )
             if conditions["mtp_steps"]:
                 _, _, request_name = _mtp_names(step)
                 mtp_request = (_mtp_request(ids, positions, hidden, logits)

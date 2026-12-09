@@ -129,16 +129,21 @@ class WeightLoader:
                                     ".mlp.shared_experts." in key) else ordinary
                 target[key] = value
             raw = {**sliced, **shard_weights(ordinary, self.model_args)}
-        selected = {
+            sliced.clear()
+            ordinary.clear()
+            del sliced, ordinary
+        result = dict(raw) if self.include_mtp else {
             key: value for key, value in raw.items()
             if not key.startswith("model.layers.") or any(
                 key.startswith(f"model.layers.{layer_id}.")
                 for layer_id in range(self.model_args.num_hidden_layers)
             )
         }
-        result = dict(raw) if self.include_mtp else selected
         if fuse_moe:
             self._fuse_moe(result, raw, device="cpu")
+        if not self.include_mtp:
+            raw.clear()
+        del raw
         normalize_projection_keys(result, self.model_args, include_mtp=self.include_mtp)
         if tp_size > 1:
             import torch
@@ -165,7 +170,11 @@ class WeightLoader:
                     subset = {prefix + name: result[prefix + name]
                               for name in names if prefix + name in result}
                     result.update(shard_weights(subset, self.model_args))
-        return {key: self._to_device(value, device) for key, value in result.items()}
+        moved: dict[str, Any] = {}
+        while result:
+            key, value = result.popitem()
+            moved[key] = self._to_device(value, device)
+        return moved
 
     @staticmethod
     def _to_device(value: Any, device: str) -> Any:
@@ -179,12 +188,19 @@ class WeightLoader:
 
         # Index the original keys once, including optional tensors under each expert.
         keys_by_layer = defaultdict(list)
+        raw_keys_by_layer = defaultdict(list)
         expert_ids = {str(i) for i in range(self.model_args.n_routed_experts)}
         for key in result:
             layer, marker, parameter = key.partition(".mlp.experts.")
             expert, dot, _ = parameter.partition(".")
             if dot and expert in expert_ids:
                 keys_by_layer[layer + marker].append(key)
+        if isinstance(raw, dict):
+            for key in raw:
+                layer, marker, parameter = key.partition(".mlp.experts.")
+                expert, dot, _ = parameter.partition(".")
+                if dot and expert in expert_ids:
+                    raw_keys_by_layer[layer + marker].append(key)
 
         limit = self.model_args.num_hidden_layers + (self.model_args.num_nextn_predict_layers if self.include_mtp else 0)
         for layer_id in range(limit):
@@ -225,6 +241,9 @@ class WeightLoader:
 
             for key in keys_by_layer[prefix]:
                 del result[key]
+            if isinstance(raw, dict):
+                for key in raw_keys_by_layer[prefix]:
+                    raw.pop(key, None)
 
             # Shared-expert tensors remain in ``result`` exactly as stored;
             # their operator adapter owns any later layout conversion.
@@ -274,7 +293,8 @@ def normalize_projection_keys(weights, args, *, include_mtp=False):
 def infer_mlp_quantization(weights, args, *, rank_local=False, layer_ids=None):
     """Determine BF16/W8/W4 per module from data dtype and physical byte count."""
     import torch
-    plan = {}
+    existing = getattr(args, "mlp_quantization_plan", None)
+    plan = dict(existing) if (layer_ids is not None and isinstance(existing, dict)) else {}
     limit = args.num_hidden_layers + args.num_nextn_predict_layers
     selected_layers = range(limit) if layer_ids is None else layer_ids
     for layer in selected_layers:
