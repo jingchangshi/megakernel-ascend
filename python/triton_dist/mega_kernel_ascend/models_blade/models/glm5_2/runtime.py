@@ -66,10 +66,15 @@ class RuntimePlan:
     moe_down_block_n: int | None = None
     moe_gateup_work_domain: str | None = None
     moe_gateup_block_n: int | None = None
+    execution_backend: str = "aicpu"
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
             raise ValueError("manual fusion_groups require static_fusion=False")
+        if self.execution_backend not in ("aicpu", "decentralized"):
+            raise ValueError(
+                f"execution_backend must be 'aicpu' or 'decentralized', got {self.execution_backend!r}"
+            )
         if self.matmul_max_tiles is not None:
             from ...tiling.ops.ascendc._matmul_budget import validate_matmul_tile_budget
             val = validate_matmul_tile_budget(
@@ -88,7 +93,11 @@ class RuntimePlan:
         uses_explicit_non_skip = (
             self.callback is not None and not uses_skip_inactive
         )
-        auto_domain = "expert_n_tiles" if uses_explicit_non_skip else "whole_expert"
+        auto_domain = (
+            "expert_n_tiles"
+            if (self.execution_backend == "decentralized" or uses_explicit_non_skip)
+            else "whole_expert"
+        )
         domain = validate_moe_down_work_domain(
             auto_domain if self.moe_down_work_domain is None else self.moe_down_work_domain,
             name="RuntimePlan.moe_down_work_domain",
@@ -132,6 +141,7 @@ class RuntimePlan:
             int(self.skip_steps),
             int(self.moe_experts_per_tile),
             tuple(self.fusion_groups),
+            self.execution_backend,
             self.matmul_max_tiles,
             self.moe_expert_lanes,
             self.moe_down_work_domain,
@@ -144,6 +154,7 @@ class RuntimePlan:
             moe_gateup_block_n_override(),
             "1" if moe_partition_edges_enabled(getattr(self, "execution_backend", "aicpu")) else "0",
             os.environ.get("MK_MATMUL_MAX_TILES", ""),
+            os.environ.get("MK_DEC_MOE_AFFINITY", "1"),
             os.environ.get("MK_USE_MATMULA5_FP8", "0"),
             os.environ.get("MK_SFA_HEADS_PER_TILE", ""),
             os.environ.get("MK_DYNAMIC_MX_QUANT_2D_COL_SPLIT", "0"),
@@ -165,7 +176,7 @@ class RuntimePlan:
         if uses_n_tiles and has_moe:
             raise ValueError(
                 "expert_n_tiles work domain cannot use libskip_inactive_callback.so; "
-                "specify an explicit non-skip callback"
+                "use execution_backend='decentralized' or an explicit non-skip callback"
             )
         callback = ("libskip_inactive_callback.so" if has_moe
                     else "libdefault_callback.so")
@@ -234,6 +245,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
                          enable_static_fusion=self.runtime_plan.static_fusion,
+                         execution_backend=self.runtime_plan.execution_backend,
                          matmul_max_tiles=self.runtime_plan.matmul_max_tiles,
                          moe_expert_lanes=self.runtime_plan.moe_expert_lanes,
                          moe_down_work_domain=self.runtime_plan.moe_down_work_domain,
@@ -246,6 +258,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         self.export_options = dict(export_options or {})
         self._compiled = False
         self._prepared_launch = None
+        self._descriptors_verified = False
 
     def _register_op(self, op_type, io_tensors, **kwargs):
         self._retain_reinterpreted_outputs(io_tensors)
@@ -281,6 +294,9 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                 self.retain_output(self._graph._write_tensor(writers[-1]))
 
     def _configure_dispatch(self):
+        if self.runtime_plan.execution_backend == "decentralized":
+            self._callback_metadata = self.configure_inactive_expert_dispatch(False)
+            return
         self.runtime_plan = self.runtime_plan.for_graph(
             has_moe=bool(self._inactive_expert_groups))
         self._callback_metadata = self.configure_inactive_expert_dispatch(
@@ -360,24 +376,48 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             raise RuntimeError("session completion unknown; storage retained, restart this process")
         if not self._compiled:
             raise RuntimeError("compile the captured graph before running it")
-        if self._prepared_launch is not None:
-            plan, device, callback, memory = self._prepared_launch
-            if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
-                raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
-            if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
-                raise ValueError("callback_path differs from the prepared session")
-            callback_path = callback
+        if self.runtime_plan.execution_backend == "decentralized":
+            if self._prepared_launch is not None:
+                plan, device, callback, memory = self._prepared_launch
+                if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
+                    raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
+            callback_path = None
         else:
-            callback_path = self.runtime_plan.resolve_callback(callback_path)
-        # Host extension compilation/loading is part of rank readiness too.
-        # Finish it before the rendezvous, not after peers start collectives.
-        from ...driver import MegaKernelDriver
-        if self._runtime_session is None:
-            MegaKernelDriver()
-        if self._runtime_session is None and self._world_size > 1:
-            # Compilation may finish at different times on each rank. Do not
-            # start device-side collectives while a peer is still compiling.
-            self.communication.barrier()
+            if self._prepared_launch is not None:
+                plan, device, callback, memory = self._prepared_launch
+                if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
+                    raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
+                if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
+                    raise ValueError("callback_path differs from the prepared session")
+                callback_path = callback
+            else:
+                callback_path = self.runtime_plan.resolve_callback(callback_path)
+            # Host extension compilation/loading is part of rank readiness too.
+            # Finish it before the rendezvous, not after peers start collectives.
+            from ...driver import MegaKernelDriver
+            if self._runtime_session is None:
+                MegaKernelDriver()
+        session_before = self._runtime_session
+        try:
+            if self._runtime_session is None:
+                self.prepare_runtime(
+                    device_id=device_id,
+                    callback_path=callback_path,
+                    **self._callback_metadata,
+                )
+            if self._runtime_session is not session_before:
+                self._descriptors_verified = False
+            if self._world_size > 1 and not self._descriptors_verified:
+                descriptors = ()
+                if self.runtime_plan.execution_backend == "decentralized":
+                    descriptors = tuple(
+                        self._runtime_session.runtime_report().get("collective_descriptors", ())
+                    )
+                self.communication.verify_ready_descriptors(descriptors)
+                self._descriptors_verified = True
+        except BaseException:
+            self.close()
+            raise
         trace = os.environ.get("GLM52_TRACE_REPLAY") == "1"
         if trace:
             print(f"[rank{self._rank}] [TD_REPLAY_BEGIN]", flush=True)
@@ -411,6 +451,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             raise
         self._compiled = False
         self._prepared_launch = None
+        self._descriptors_verified = False
 
 
 def _tensor_signature(value):
@@ -1013,8 +1054,9 @@ class Glm52Runtime:
         """
         # Finish the driver's lazy host-extension build/load during startup,
         # without creating a native Session or allocating execution storage.
-        from ...driver import MegaKernelDriver
-        MegaKernelDriver()
+        if self.runtime_plan.execution_backend != "decentralized":
+            from ...driver import MegaKernelDriver
+            MegaKernelDriver()
         self._dispatch_frozen = True
 
     def seal_static_graphs(self, *, expected_count, mtp=False):

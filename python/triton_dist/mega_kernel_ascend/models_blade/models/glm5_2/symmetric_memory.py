@@ -137,6 +137,17 @@ class SymmetricMemory:
             for item in peers
         )
 
+    def verify_ready_descriptors(self, descriptors=()):
+        """Barrier at graph readiness and validate decentralized collective descriptors across ranks."""
+        if self.world_size <= 1:
+            return
+        from ...decentralized_graph import verify_cross_rank_collective_descriptors
+
+        peers = self._exchange("ready", list(descriptors))
+        non_empty = [peer for peer in peers if peer is not None]
+        if len(non_empty) == self.world_size and any(non_empty):
+            verify_cross_rank_collective_descriptors(non_empty)
+
     def initialize(self):
         if self._quarantined:
             raise RuntimeError("SHMEM completion unknown; heap retained, restart this process")

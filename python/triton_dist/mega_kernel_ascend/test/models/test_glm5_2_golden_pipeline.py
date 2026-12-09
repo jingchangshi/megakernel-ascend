@@ -134,6 +134,12 @@ def _parser():
     parser.add_argument("--rope-tables", type=Path, help="BF16 .pt dictionary: sin, cos, index_rope")
     parser.add_argument("--op-backends", help="JSON TD operator routing overrides; does not change Golden")
     parser.add_argument(
+        "--execution-backend",
+        choices=("aicpu", "decentralized"),
+        default=os.environ.get("BLADE_EXECUTION_BACKEND", "aicpu"),
+        help="TD execution backend (default: BLADE_EXECUTION_BACKEND or aicpu)",
+    )
+    parser.add_argument(
         "--td",
         action="append",
         default=[],
@@ -734,6 +740,7 @@ def _worker_command(args, kind, case, result, reference=None):
     if kind == "td":
         command += ["--precompile-dispatch" if args.precompile_dispatch
                     else "--no-precompile-dispatch"]
+        command += ["--execution-backend", args.execution_backend]
     if not args.performance:
         command += ["--no-performance"]
     return command
@@ -751,8 +758,16 @@ def _worker_environment(args, kind, result):
             MEGA_KERNEL_HOME=str(artifact_home),
             MEGA_KERNEL_DIR=str(runtime_home),
         )
-    elif not env.get("MEGA_KERNEL_HOME"):
-        raise RuntimeError("TD worker requires MEGA_KERNEL_HOME from its prepared TD environment")
+        runtime_ld = f"{artifact_home}{os.pathsep}{artifact_home / 'lib'}"
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = runtime_ld + (os.pathsep + prev_ld if prev_ld else "")
+    elif args.execution_backend != "decentralized":
+        td_home = env.get("MEGA_KERNEL_HOME", "").strip()
+        if not td_home:
+            raise RuntimeError("TD worker requires MEGA_KERNEL_HOME from its prepared TD environment")
+        td_ld = f"{td_home}{os.pathsep}{Path(td_home) / 'lib'}"
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = td_ld + (os.pathsep + prev_ld if prev_ld else "")
     if kind == "td":
         env["GLM52_TRACE_REPLAY"] = "1"
     inherited = env.get("PYTHONPATH", "")
@@ -1566,7 +1581,7 @@ def _worker(args):
         if conditions["scope"] == "boundaries" and not getattr(ascendmk_rt, "TENSOR_DUMP_ENABLED", False):
             raise RuntimeError("--scope boundaries requires reference built with -p A5 -t Dump")
     else:
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import Glm52Runtime
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import Glm52Runtime, RuntimePlan
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import ForwardBatchInfo
     if conditions["mtp_steps"]:
         _mtp_weight_loader(kind)
@@ -1597,6 +1612,7 @@ def _worker(args):
                 capacity=conditions["capacity"],
                 rope_tables=request["rope"],
                 op_backends=json.loads(args.op_backends) if args.op_backends else None,
+                runtime_plan=RuntimePlan(execution_backend=args.execution_backend),
                 export_root=output / "exports",
             )
         batch_request = {
@@ -1649,6 +1665,7 @@ def _worker(args):
         replay_inputs = _ReplayInputs()
         mtp_replay = _ReplayInputs()
         history = _LaunchHistory(kind, rank, output)
+        session_trace = []
         # Keep TD reference requests in memory so disk I/O does not occur in
         # the decode/MTP hot loop. Requests are persisted after inference.
         reference_decode = {}
@@ -1754,6 +1771,21 @@ def _worker(args):
                     outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_scale_valid"] = (
                         info.index_k_scale_buffer[layer_idx][:kv_len].detach().cpu().clone()
                     )
+            if kind == "td" and args.execution_backend == "decentralized":
+                active_experts_by_layer = {}
+                for layer_idx in range(conditions["layers"]):
+                    counts_key = prefix + f"model.layers.{layer_idx}.mlp.experts.counts"
+                    if counts_key in outputs:
+                        cum = outputs[counts_key].to(torch.int64).flatten()
+                        diffs = cum - torch.cat([torch.zeros((1,), dtype=torch.int64), cum[:-1]])
+                        active_experts_by_layer[str(layer_idx)] = int((diffs > 0).sum().item())
+                session_trace.append({
+                    "step": step,
+                    "phase": "prefill" if step == 0 else "decode",
+                    "kv_len": int(info.kv_seq_len[0].item()),
+                    "runtime_report": model.last_builder.runtime_report(),
+                    "active_experts_by_layer": active_experts_by_layer,
+                })
             if conditions["mtp_steps"]:
                 _, _, request_name = _mtp_names(step)
                 mtp_request = (_mtp_request(ids, positions, hidden, logits)
@@ -1771,7 +1803,33 @@ def _worker(args):
         for name, payload in pending_requests.items():
             torch.save(payload, output / name)
         history.finish(conditions)
+        if kind == "td" and args.execution_backend == "decentralized":
+            _json(output / "decentralized_session_trace.json", session_trace)
         _save_outputs(output, key, rank, outputs, requests)
+        if kind == "td" and args.execution_backend == "decentralized":
+            forbidden = (
+                "libaicpu_manager",
+                "libmega",
+                "libdefault_callback",
+                "libskip_inactive_callback",
+                "libprint_callback",
+            )
+            maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace")
+            matched = sorted({
+                line.strip().split()[-1]
+                for line in maps_text.splitlines()
+                if any(tok in line for tok in forbidden)
+            })
+            _json(output / "process_maps_audit.json", {
+                "pid": os.getpid(),
+                "execution_backend": args.execution_backend,
+                "forbidden_patterns": list(forbidden),
+                "forbidden_matches": matched,
+                "clean": len(matched) == 0,
+            })
+            if matched:
+                raise RuntimeError(f"Decentralized TD worker loaded forbidden AICPU/callback libs: {matched}")
+            print(f"[PROC_MAPS_AUDIT] rank={rank} clean=true forbidden_matches=0", flush=True)
         print(f"[OUTPUT_DONE] kind={kind} rank={rank} tensors={len(outputs)} output={output}", flush=True)
     finally:
         # Persist partial timings on failure too. Peak allocator stats include

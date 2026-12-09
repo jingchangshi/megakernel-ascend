@@ -6,7 +6,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace as _dataclass_replace
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal, Mapping, Optional, Sequence, Set, Tuple
 import logging
 import math
 import os
@@ -299,9 +299,14 @@ class ModelBuilder:
         enable_static_fusion: bool = False,
         tensor_allocator: Optional[Callable[..., torch.Tensor]] = None,
         matmul_max_tiles: Optional[int] = None,
+        execution_backend: Literal["aicpu", "decentralized"] = "aicpu",
     ):
         if memory_policy not in ("external", "planned"):
             raise ValueError("memory_policy must be 'external' or 'planned'")
+        if execution_backend not in ("aicpu", "decentralized"):
+            raise ValueError(
+                f"execution_backend must be 'aicpu' or 'decentralized', got {execution_backend!r}"
+            )
         if memory_policy == "planned" and not auto_declare:
             raise ValueError("planned memory requires auto_declare=True")
         if type(enable_static_fusion) is not bool:
@@ -311,6 +316,9 @@ class ModelBuilder:
         if not 0 <= rank < world_size:
             raise ValueError("requires 0 <= rank < world_size")
         self._memory_policy = memory_policy
+        self._execution_backend = execution_backend
+        self._decentralized_catalog = None
+        self._decentralized_kernel = None
         # Capture this once: an existing graph must never change its kernel ABI.
         self._ascendc_collective_impl = os.environ.get("MK_ASCENDC_COLLECTIVE_IMPL", "source")
         if self._ascendc_collective_impl not in ("planned", "source"):
@@ -1658,18 +1666,21 @@ class ModelBuilder:
         if local.ndim != 2:
             raise ValueError(f"all_gather local must be 2D, got {tuple(local.shape)}")
         if self._memory_policy == "planned":
+            from .tiling.ops.all_gather import all_gather_sync_words
+
             m, n = map(int, local.shape)
             stage_shmem = self._comm_tensor(
                 stage_shmem, "all_gather_stage", MemoryPool.ShmemRecyclable,
                 shape=(world_size * m * n,), dtype=local.dtype,
                 device=local.device)
-            # The Triton kernel needs (world_size + tilecnt) * 16 words.
-            # Reserve for the full resident budget so any candidate tiling fits.
+            # Reserve READ_DONE_ACK + per-rank ready + per-tile generation slots.
             budget = max(1, int(self._intended_block_dim))
-            sync_words = max(256, (world_size + budget) * 16)
+            sync_words = max(256, all_gather_sync_words(world_size, budget))
             sync_shmem = self._comm_tensor(
                 sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
                 shape=(sync_words,), dtype=torch.int32, device=local.device)
+        from .tiling.ops.all_gather import all_gather_sync_words
+
         if stage_shmem is None or sync_shmem is None:
             raise ValueError("external all_gather requires caller-allocated stage and sync workspaces")
         m, n = map(int, local.shape)
@@ -1698,10 +1709,12 @@ class ModelBuilder:
         assert (
             sync_shmem.dtype == torch.int32
         ), f"sync_shmem must be int32, got {sync_shmem.dtype}"
-        assert sync_shmem.numel() >= (world_size + min_tilecnt) * 16, (
-            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
-            f"{(world_size + min_tilecnt) * 16} words, got {sync_shmem.numel()}"
-        )
+        need_min = all_gather_sync_words(world_size, min_tilecnt)
+        if sync_shmem.numel() < need_min:
+            raise ValueError(
+                f"sync_shmem needs >= (2 * world_size + tilecnt) * 16 = "
+                f"{need_min} words, got {sync_shmem.numel()}"
+            )
         assert (
             local.is_contiguous()
             and output.is_contiguous()
@@ -1717,8 +1730,8 @@ class ModelBuilder:
             f"{local.device}, {output.device}, {stage_shmem.device}, "
             f"{sync_shmem.device}"
         )
-        self._claim_comm_workspace(stage_shmem, "all_gather stage_shmem")
-        self._claim_comm_workspace(sync_shmem, "all_gather sync_shmem")
+        self._claim_comm_workspace(stage_shmem, "all_gather stage_shmem", commit=False)
+        self._claim_comm_workspace(sync_shmem, "all_gather sync_shmem", commit=False)
         op_id = self._register_op(
             "all_gather",
             [[local, stage_shmem, sync_shmem], [output]],
@@ -1733,14 +1746,19 @@ class ModelBuilder:
             extra_params={"rank": rank, "world_size": world_size},
         )
         tilecnt = self.tiling_table()[op_id].tilecnt
-        assert sync_shmem.numel() >= (world_size + tilecnt) * 16, (
-            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
-            f"{(world_size + tilecnt) * 16} words for resolved "
-            f"tilecnt={tilecnt}, got {sync_shmem.numel()}"
-        )
+        need = all_gather_sync_words(world_size, tilecnt)
+        if sync_shmem.numel() < need:
+            raise ValueError(
+                f"sync_shmem needs >= (2 * world_size + tilecnt) * 16 = "
+                f"{need} words for resolved tilecnt={tilecnt}, got {sync_shmem.numel()}"
+            )
+        if not (isinstance(stage_shmem, TensorRef) and self._memory_policy == "planned"):
+            self._claim_comm_workspace(stage_shmem, "all_gather stage_shmem")
+        if not (isinstance(sync_shmem, TensorRef) and self._memory_policy == "planned"):
+            self._claim_comm_workspace(sync_shmem, "all_gather sync_shmem")
         return op_id
 
-    def _claim_comm_workspace(self, buf: torch.Tensor, what: str) -> None:
+    def _claim_comm_workspace(self, buf: torch.Tensor, what: str, *, commit: bool = True) -> None:
         """Reject overlapping views of a collective's symmetric workspace."""
         if isinstance(buf, TensorRef) and self._memory_policy == "planned":
             if int(buf.pool_hint) == 3:
@@ -1755,7 +1773,8 @@ class ModelBuilder:
                 raise ValueError(
                     f"{what} overlaps a workspace already used by a collective "
                     "in this graph. Pass a distinct, non-overlapping buffer.")
-        self._comm_workspace_ranges.append((buf.device, start, end))
+        if commit:
+            self._comm_workspace_ranges.append((buf.device, start, end))
 
     def make_select_v2(
         self,
@@ -6131,7 +6150,7 @@ class ModelBuilder:
                 f"budget is {budget}; increase block_size to at most {budget} tiles")
         stage_shmem = self._comm_tensor(stage_shmem, "allreduce_stage", MemoryPool.ShmemRecyclable,
                                        shape=(n,), dtype=input.dtype, device=input.device)
-        sync_words = max(256, tilecnt * (self._world_size + 1) * 16)
+        sync_words = max(256, tilecnt * (2 * self._world_size + 1) * 16)
         sync_shmem = self._comm_tensor(sync_shmem, "allreduce_sync", MemoryPool.ShmemPersistent,
                                       shape=(sync_words,), dtype=torch.int32, device=input.device)
         assert stage_shmem.dtype == torch.bfloat16, f"stage_shmem must be bf16, got {stage_shmem.dtype}"
@@ -6170,7 +6189,7 @@ class ModelBuilder:
         symmetric bf16 tensor of at least ``world_size * numel(input)``
         elements: every card ends up holding every rank's copy (the price of
         a remote-free reduce). ``sync_shmem`` is a symmetric int32 area of at
-        least ``(world_size + 1) * tilecnt * 16`` words in window-major
+        least ``(2 * world_size + 1) * tilecnt * 16`` words in window-major
         layout: slot ``(window j, source rank r)`` is a monotonic ADD counter
         (after round k it holds k) and the tail holds one generation epoch
         per window. Zero it before the first launch and serialize rounds
@@ -6208,9 +6227,9 @@ class ModelBuilder:
             f"{self._world_size * n} elements, got {stage_shmem.numel()}")
         assert sync_shmem.dtype == torch.int32, (
             f"sync_shmem must be int32, got {sync_shmem.dtype}")
-        sync_words = (self._world_size + 1) * tilecnt * 16
+        sync_words = (2 * self._world_size + 1) * tilecnt * 16
         assert sync_shmem.numel() >= sync_words, (
-            f"sync_shmem needs >= (world_size + 1) * tilecnt * 16 = "
+            f"sync_shmem needs >= (2 * world_size + 1) * tilecnt * 16 = "
             f"{sync_words} words, got {sync_shmem.numel()}")
         assert input.is_contiguous() and output.is_contiguous() and \
             stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), \
@@ -6379,6 +6398,12 @@ class ModelBuilder:
         if (getattr(self, "_compiled_intended_block_dim", None) is not None or
                 self._prepared_memory is not None or self._runtime_session is not None or self._memory_closed):
             raise RuntimeError("configure inactive expert dispatch before compile()")
+        if self._execution_backend == "decentralized":
+            # Static decentralized execution delegates dynamic inactive lanes to
+            # device kernels instead of AICPU callbacks.
+            self._inactive_experts_enabled = False
+            self._invalidate_execution_program()
+            return {}
         previous = (self._inactive_experts_enabled, self._execution_cache, self._memory_report, self._plan_entry)
         try:
             self._inactive_experts_enabled = bool(enabled)
@@ -6995,6 +7020,48 @@ class ModelBuilder:
                 raise ValueError(f"op {op_id} ({task.op_type}) has invalid execution_mode={execution_mode!r}")
             op_kernel_types.append(execution_mode)
 
+        if self._execution_backend == "decentralized":
+            from .decentralized_graph import collect_decentralized_ops
+            from .decentralized_runner import compile_decentralized_kernel
+
+            catalog = collect_decentralized_ops(program, exported_calls)
+            compiled_kernel = compile_decentralized_kernel(
+                catalog.ops,
+                launch_mode=catalog.launch_mode,
+                slot_stride=16,
+                use_dcci=True,
+                emit_mix_sync=True,
+                enable_instrumentation=False,
+                target=mega_target(),
+                require_cached=getattr(self, "_require_cached_dispatch", False),
+            )
+            self._dsl_src = compiled_kernel.source
+            self._megakernel_o_path = compiled_kernel.npubin_path
+            self._compiled_mix_mode = compiled_kernel.mix_mode
+            if self._mix_mode is not None and self._mix_mode != self._compiled_mix_mode:
+                _LOGGER.warning(
+                    "mix_mode hint %r does not match the compiled kernel (%r); the "
+                    "launch width was derived from the hint, so it may not match the "
+                    "cores this kernel actually uses.",
+                    self._mix_mode, self._compiled_mix_mode)
+            self._blade_kernel_type = _BLADE_KERNEL_TYPE.get(self._compiled_mix_mode, 1)
+            self._compiled_op_kernel_types = tuple(op_kernel_types)
+            self._compiled_tiling = program._tiling_signature()
+            self._compiled_dispatch = program._dispatch_signature()
+            self._compiled_intended_block_dim = self._intended_block_dim
+            self._decentralized_catalog = catalog
+            self._decentralized_kernel = compiled_kernel
+            fusion_report = dict(groups=0, hits=0, compiles=0, inline_groups=0, artifacts=[])
+            self._compilation_report = dict(
+                fusion=fusion_report,
+                whole_graph=dict(
+                    cache_hit=compiled_kernel.dispatch_cache_hit,
+                    dispatch_cache_hit=compiled_kernel.dispatch_cache_hit,
+                    object_file=compiled_kernel.npubin_path,
+                ),
+            )
+            return self._dsl_src
+
         from ..core.code_generator import pre_dispatch_enabled
         self._compiled_pre_dispatch = pre_dispatch_enabled()
         self._compiled_aicore_profile = aicore_profile_enabled()
@@ -7202,6 +7269,8 @@ class ModelBuilder:
         self._check_pre_dispatch_mode()
         program = self._execution_program()
         program._check_compiled_tiling_is_current()
+        if self._execution_backend == "decentralized":
+            return self._prepare_decentralized_runtime(program, block_dim, device_id)
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
         callback = resolve_callback(callback_path)
@@ -7309,6 +7378,120 @@ class ModelBuilder:
             None if callback_path is None else os.fspath(callback_path), callback,
             (device_id, block_dim, aicpu_block_dim, self._blade_kernel_type,
              num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups))
+
+    def _prepare_decentralized_runtime(self, program, block_dim, device_id):
+        """Build static per-worker queues and attach DecentralizedSession without AICPU."""
+        from triton_dist.mega_triton_kernel.core.op_graph import build_opgraph_from_graph
+        from .decentralized_graph import (
+            DecentralizedSession,
+            build_collective_descriptors,
+            extract_collective_order,
+            lower_tilegraph_to_tasks,
+        )
+        from .decentralized_runner import build_static_schedule, validate_static_schedule_invariants
+
+        catalog = self._decentralized_catalog
+        compiled_kernel = self._decentralized_kernel
+        if catalog is None or compiled_kernel is None:
+            raise RuntimeError("call compile() before running decentralized ModelBuilder")
+        intended = self._compiled_intended_block_dim
+        if intended is None:
+            raise RuntimeError("compiled launch metadata is missing intended_block_dim; call compile() again")
+        if block_dim is None:
+            num_core_groups = intended
+        elif int(block_dim) != intended:
+            raise ValueError(f"block_dim={block_dim} differs from compiled intended_block_dim={intended}")
+        else:
+            num_core_groups = int(block_dim)
+        if self._hardware is not None:
+            max_groups = (self._hardware.aic_count if catalog.launch_mode == "mix"
+                          else self._hardware.aiv_count)
+            if max_groups is not None and not (1 <= num_core_groups <= max_groups):
+                raise ValueError(
+                    f"num_core_groups={num_core_groups} exceeds hardware limit {max_groups} "
+                    f"for launch_mode={catalog.launch_mode!r}"
+                )
+        if self._memory_policy == "planned":
+            if self._prepared_memory is None:
+                self.prepare(device_id=device_id)
+            if getattr(self, "_shmem_heap", None) is not None:
+                self._shmem_heap._validate()
+            program._graph.validate_unchanged()
+            if program._session_structure() != self._prepared_structure or device_id != self._prepared_memory.device_id:
+                raise RuntimeError("prepared graph/tiling/device changed; rebuild the builder")
+        tensor_metadata = program._runtime_tensor_metadata(device_id)
+        runtime_signature = (
+            program._session_structure(),
+            "decentralized",
+            device_id,
+            num_core_groups,
+            self._blade_kernel_type,
+            self._compiled_op_kernel_types,
+            tuple(tensor_metadata),
+        )
+        if self._runtime_session is not None and runtime_signature != self._runtime_signature:
+            raise RuntimeError("prepared decentralized session graph/device/kernel changed; rebuild the builder")
+        if self._runtime_session is None:
+            dep_gap = program.tile_dependency_gap()
+            if dep_gap:
+                if self._memory_policy == "planned" or os.environ.get("BLADE_TILING_DISPATCH_READY") == "1":
+                    raise RuntimeError(dep_gap)
+                _LOGGER.warning("%s", dep_gap)
+            opgraph = (program._graph.export() if isinstance(program._graph, LogicalGraph)
+                       else build_opgraph_from_graph(program._graph))
+            tilegraph = program._tilegraph()
+            if self._memory_policy == "planned":
+                resolve_ptr = lambda tid: int(self.device_ptr(tid))
+                memory = self._prepared_memory
+                owners = memory.owners
+                tensor_names = {t.name: int(t.id) for t in opgraph.tensors if t.name}
+            else:
+                ext_addrs = {int(t.id): int(t.desc.external_addr) for t in opgraph.tensors}
+                resolve_ptr = lambda tid: ext_addrs[int(tid)]
+                memory = None
+                owners = self._session_owners()
+                tensor_names = {t.name: int(t.id) for t in opgraph.tensors if t.name}
+            tasks, tid_to_ios = lower_tilegraph_to_tasks(
+                program, opgraph, tilegraph, catalog, resolve_ptr,
+                num_core_groups=num_core_groups,
+                memory_report=self._memory_report if self._memory_policy == "planned" else None,
+            )
+            schedule = build_static_schedule(
+                tasks, catalog.ops,
+                num_core_groups=num_core_groups,
+                launch_mode=catalog.launch_mode,
+                completion_mode="per_role",
+                slot_stride=compiled_kernel.slot_stride,
+                device=f"npu:{device_id}",
+                include_debug=False,
+            )
+            validate_static_schedule_invariants(schedule, tasks, catalog.ops)
+            coll_order = extract_collective_order(
+                program, tasks, catalog, world_size=self._world_size,
+            )
+            coll_descriptors = build_collective_descriptors(
+                program, opgraph, tasks, catalog,
+                world_size=self._world_size,
+                memory_report=self._memory_report if self._memory_policy == "planned" else None,
+            )
+            self._runtime_session = DecentralizedSession(
+                compiled=compiled_kernel,
+                schedule=schedule,
+                device_id=device_id,
+                prepared_memory=memory,
+                tid_to_ios_positions=tid_to_ios,
+                owners=owners,
+                tensor_names=tensor_names,
+                collective_order=coll_order,
+                collective_descriptors=coll_descriptors,
+                tasks=tasks,
+            )
+            self._runtime_signature = runtime_signature
+            self._runtime_tensor_ids = self._build_runtime_tensor_ids()
+            self._runtime_bound_addrs = dict(self._runtime_tensor_ids["addresses"])
+        self._prepared_run = (
+            "decentralized", None,
+            (device_id, num_core_groups, self._blade_kernel_type))
 
     def _build_runtime_tensor_ids(self):
         """Map captured external tensors to native OpGraph tensor ids.
@@ -7439,6 +7622,16 @@ class ModelBuilder:
     def _check_prepared_launch(self, callback_path, block_dim, aicpu_block_dim, device_id,
                                num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups):
         """Check launch options without walking the frozen graph or its tensors."""
+        if self._execution_backend == "decentralized":
+            _, _, launch = self._prepared_run
+            requested_launch = (
+                device_id,
+                self._compiled_intended_block_dim if block_dim is None else int(block_dim),
+                self._blade_kernel_type,
+            )
+            if requested_launch != launch:
+                raise RuntimeError("prepared decentralized session launch configuration changed; rebuild the builder")
+            return
         self._check_pre_dispatch_mode()
         if getattr(self, "_compiled_aicore_profile", False) != aicore_profile_enabled():
             raise RuntimeError("ENABLE_PROFILE_AICORE changed after compile(); call compile() again")
@@ -7455,6 +7648,8 @@ class ModelBuilder:
             raise RuntimeError("prepared session launch configuration changed; rebuild the builder")
 
     def _check_pre_dispatch_mode(self):
+        if getattr(self, "_execution_backend", "aicpu") == "decentralized":
+            return
         from ..core.code_generator import pre_dispatch_enabled
         if getattr(self, "_compiled_pre_dispatch", False) != pre_dispatch_enabled():
             raise RuntimeError("ENABLE_PRE_DISPATCH changed after compile(); restart the process")
@@ -7491,7 +7686,12 @@ class ModelBuilder:
         prepare = self._check_prepared_launch if self._runtime_frozen else self._prepare_runtime
         prepare(callback_path, block_dim, aicpu_block_dim, device_id,
                 num_experts, skip_steps, moe_experts_per_tile, inactive_expert_groups)
-        run_profiled_session(self._runtime_session, int(stream.npu_stream))
+        stream_arg = (
+            stream
+            if getattr(self, "_execution_backend", "aicpu") == "decentralized"
+            else int(stream.npu_stream)
+        )
+        run_profiled_session(self._runtime_session, stream_arg)
         if synchronize:
             self._runtime_session.synchronize()
 
@@ -7518,7 +7718,12 @@ class ModelBuilder:
         self._check_prepared_launch(
             callback_path, None, self._prepared_run[2][2], device_id, num_experts, skip_steps,
             moe_experts_per_tile, inactive_expert_groups)
-        run_profiled_session(self._runtime_session, int(stream.npu_stream))
+        stream_arg = (
+            stream
+            if getattr(self, "_execution_backend", "aicpu") == "decentralized"
+            else int(stream.npu_stream)
+        )
+        run_profiled_session(self._runtime_session, stream_arg)
 
     def _runtime_tensor_metadata(self, device_id):
         program = self._execution_program()
@@ -7601,7 +7806,8 @@ class ModelBuilder:
             if self._runtime_signature is not None:
                 previous = list(self._runtime_signature)
                 previous[0] = self._prepared_structure
-                previous[7] = tuple(self._runtime_tensor_metadata(self._prepared_memory.device_id))
+                meta_idx = -1 if self._execution_backend == "decentralized" else 7
+                previous[meta_idx] = tuple(self._runtime_tensor_metadata(self._prepared_memory.device_id))
                 self._runtime_signature = tuple(previous)
         except BaseException:
             self._memory_closed = True
@@ -7627,7 +7833,12 @@ class ModelBuilder:
         stream = torch.npu.current_stream(device_id) if stream is None else stream
         if stream.device != torch.device(f"npu:{device_id}"):
             raise ValueError("consumer stream must belong to the graph device")
-        self._runtime_session.record_consumer(int(stream.npu_stream))
+        stream_arg = (
+            stream
+            if getattr(self, "_execution_backend", "aicpu") == "decentralized"
+            else int(stream.npu_stream)
+        )
+        self._runtime_session.record_consumer(stream_arg)
 
     def synchronize(self):
         """Wait for this builder's submitted work without releasing its session."""
@@ -7674,10 +7885,18 @@ class ModelBuilder:
         import copy
         dump_enabled = self._graph.capture.tensor_dump_enabled
         cache = getattr(self, "_graph_plan_cache", None)
-        # Stage reuse remains enabled, but the ordinary AscendC/Triton
-        # collectives do not join remote readers before returning. A fast rank
-        # can overwrite the stage while a slower peer is still reading it.
-        reuse_shmem = True
+        tasks = [
+            child for task in program._op_table.values()
+            for child in (task.fusion.tasks if getattr(task, "fusion", None) else (task,))
+        ]
+        # Disable SHMEM stage reuse whenever a multi-rank graph uses an un-acked
+        # AscendC collective, because fast ranks can overwrite stage before slow
+        # peers finish reading. TD collectives have explicit READ_DONE_ACK ordering.
+        has_unacked_collective = any(
+            child.op_type in ("ascendc_all_reduce", "ascendc_all_gather")
+            for child in tasks
+        )
+        reuse_shmem = not (self._world_size > 1 and has_unacked_collective)
         key = f"{fingerprint}/{bool(reuse)}/{os.environ.get('MK_DISABLE_MEMORY_REUSE') == '1'}/{dump_enabled}/{reuse_shmem}"
         entry = None if cache is None else cache.get(key)
         cache_hit = entry is not None
@@ -7700,8 +7919,6 @@ class ModelBuilder:
                 if heap is None:
                     raise ValueError("planned SHMEM requires bind_shmem() before prepare()")
                 protocols = []
-                tasks = [child for task in program._op_table.values()
-                         for child in (task.fusion.tasks if getattr(task, "fusion", None) else (task,))]
                 for task in tasks:
                     kind = task.op_type
                     if kind == "allreduce":
@@ -7784,6 +8001,7 @@ class ModelBuilder:
                 self._session_quarantined = True
                 raise
             self._runtime_session = None
+        self._prepared_run = None
         if self._prepared_memory is not None:
             self._prepared_memory.close()
             self._prepared_memory = None
