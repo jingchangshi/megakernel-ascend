@@ -35,7 +35,7 @@ class AscendCMoeGatingTopkRowsSpec(RowTilingSpec):
     MoeGatingTopKRegbaseTilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_moe_gating_topk.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_MOE_GATING_TOPK_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -96,7 +96,10 @@ class AscendCMoeGatingTopkRowsSpec(RowTilingSpec):
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
         """Per-core row window (perCoreRowCount rows per tile)."""
-        del role, index
+        # Bias is broadcast over experts, even when expertCount==rowCount.
+        # Shape equality alone cannot identify a token-axis tensor.
+        if role == "input" and index == 1:
+            return TileFootprint.whole(tensor)
         args = resolved.runtime.args
         shape = tuple(int(x) for x in tensor.shape)
         if not shape or shape[0] != int(args["rowCount"]):

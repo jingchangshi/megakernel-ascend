@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_rms_norm_contract, _f32_bits
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 ASCENDC_RMS_NORM_V1 = ascendc_rms_norm_contract()
 
@@ -34,7 +35,7 @@ class AscendCRmsNormRowsSpec(RowTilingSpec):
     RmsNormForwardTilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_rms_norm.rows"
-    policy_version = "v1"
+    policy_version = "v3"
     contract = ASCENDC_RMS_NORM_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -88,16 +89,45 @@ class AscendCRmsNormRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Uniform row window (blockFactor rows per tile) for the
-        token-axis tensors (x, y); gamma broadcasts, so whole there."""
+        """Map the kernel's head rows and input stride to tensor elements."""
         if role == "input" and index == _GAMMA_INPUT:
             return TileFootprint.whole(tensor)
-        rows = int(resolved.runtime.args["TILE_ROWS"])
-        shape = tuple(int(x) for x in tensor.shape)
-        return TileFootprint(
-            (int(tile_id) * rows,) + (0,) * (len(shape) - 1),
-            (rows,) + shape[1:],
-        )
+        if not tensor.is_contiguous():
+            return None
+        args = resolved.runtime.args
+        rows, cols = int(args["TILE_ROWS"]), int(args["numCol"])
+        tile = int(tile_id)
+        count = min(rows, max(0, int(args["numRow"]) - tile * rows))
+        if role == "output" and index == 0:
+            # y packs the normalized heads, even when x is packed QKV.
+            return flat_window(tensor.shape, tile * rows * cols,
+                               (tile * rows + count) * cols)
+        if role != "input" or index != 0:
+            return None
+        stride, offset = int(args["stride"]), int(args["offset"])
+        if int(args["tilingkey"]) % 10 == 1:
+            # KernelRmsNormSplitD: xBase=offset+tileId*stride,
+            # followed by row_work rows spaced by stride.
+            # The device entry advances one stride per tile even though the
+            # tiling payload may advertise a larger blockFactor. Such a
+            # multi-row footprint cannot be represented soundly as one
+            # contiguous interval; fall back to conservative dependencies.
+            if rows != 1 or count != 1:
+                return None
+            start = offset + tile * stride
+            stop = start + cols if count else start
+        else:
+            # KernelRmsNorm: tileSize tokens, blockFactor/tileSize heads
+            # per token. Head rows are contiguous; tokens use input stride.
+            tokens = int(args["tileSize"])
+            if tokens <= 0 or rows % tokens:
+                return None
+            heads = rows // tokens
+            if not heads or count % heads:
+                return None
+            start = offset + tile * stride * tokens
+            stop = start + (count // heads - 1) * stride + heads * cols if count else start
+        return flat_window(tensor.shape, start, stop)
 
 
 ASCENDC_RMS_NORM_ROWS = AscendCRmsNormRowsSpec()

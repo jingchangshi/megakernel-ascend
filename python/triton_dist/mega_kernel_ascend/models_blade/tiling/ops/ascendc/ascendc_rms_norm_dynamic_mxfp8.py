@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_rms_norm_dynamic_mxfp8_contract, _f32_bits
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 ASCENDC_RMS_NORM_DYNAMIC_MXFP8_V1 = ascendc_rms_norm_dynamic_mxfp8_contract()
 
@@ -34,7 +35,7 @@ class AscendCRmsNormDynamicMxfp8RowsSpec(RowTilingSpec):
     RmsNormDynamicMxfp8TilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_rms_norm_dynamic_mxfp8.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_RMS_NORM_DYNAMIC_MXFP8_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -79,16 +80,26 @@ class AscendCRmsNormDynamicMxfp8RowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """rowTile rows per tile (vendor rowTile=1) for the token-axis
-        tensors (x, y, scale); gamma broadcasts, so whole there."""
+        """Map packed value/scale rows into their logical tensor views."""
         if role == "input" and index == _GAMMA_INPUT:
             return TileFootprint.whole(tensor)
-        rows = int(resolved.runtime.args["TILE_ROWS"])
-        shape = tuple(int(x) for x in tensor.shape)
-        return TileFootprint(
-            (int(tile_id) * rows,) + (0,) * (len(shape) - 1),
-            (rows,) + shape[1:],
-        )
+        if not tensor.is_contiguous():
+            return None
+        args = resolved.runtime.args
+        rows, cols = int(args["TILE_ROWS"]), int(args["col"])
+        if role == "output" and index == 1:
+            # The device uses startRow*col/32, irrespective of a scale
+            # tensor view such as [M,C/32], [M,C/64,2], or [M*C/32].
+            if cols % 32:
+                return None
+            width = cols // 32
+        elif (role == "input" and index == 0) or (role == "output" and index == 0):
+            width = cols
+        else:
+            return None
+        start = int(tile_id) * rows
+        stop = min(start + rows, int(args["row"]))
+        return flat_window(tensor.shape, start * width, stop * width)
 
 
 ASCENDC_RMS_NORM_DYNAMIC_MXFP8_ROWS = AscendCRmsNormDynamicMxfp8RowsSpec()
