@@ -298,6 +298,7 @@ class ModelBuilder:
         plan_cache: Optional[GraphCache] = None,
         enable_static_fusion: bool = False,
         tensor_allocator: Optional[Callable[..., torch.Tensor]] = None,
+        matmul_max_tiles: Optional[int] = None,
     ):
         if memory_policy not in ("external", "planned"):
             raise ValueError("memory_policy must be 'external' or 'planned'")
@@ -376,6 +377,14 @@ class ModelBuilder:
         self._intended_block_dim = 24 if intended_block_dim is None else int(intended_block_dim)
         if self._intended_block_dim <= 0:
             raise ValueError("intended_block_dim must be positive")
+        if matmul_max_tiles is not None:
+            from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc._matmul_budget import (
+                validate_matmul_tile_budget,
+            )
+            matmul_max_tiles = validate_matmul_tile_budget(
+                matmul_max_tiles, name="matmul_max_tiles"
+            )
+        self._matmul_max_tiles = matmul_max_tiles
         self._compiled_mix_mode = None
         self._compiled_ops = None
         self._compiled_ops_graph = None
@@ -3777,14 +3786,93 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": int(td.M)},
             tiling_options=tiling_options, configs=configs)
 
-    def _ascendc_mm2(self, op, wire, a, b, c, **kw):
-        td = self._ascendc_tiling(wire, [a, b], [c], input_shape_overrides=kw.get("input_shape_overrides"))
-        assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous()
+    def make_ascendc_matmulA5_fp8(
+        self, a, b, scale_a, scale_b, c, layer_id=0,
+        op_name="ascendc_matmulA5_fp8", **kw
+    ):
+        """AscendC Catlass MX-FP8 NZ matmul (b [n/32,k/16,16,32], c f32)."""
+        del layer_id
+        for name, tensor in (
+            ("a", a), ("b", b), ("scale_a", scale_a), ("scale_b", scale_b), ("c", c),
+        ):
+            if not tensor.is_contiguous():
+                raise ValueError(f"matmulA5_fp8 {name} must be contiguous")
+        if a.ndim != 2 or b.ndim != 4 or c.ndim != 2:
+            raise ValueError(
+                f"matmulA5_fp8 requires 2D a/c and 4D b, got a={a.ndim}D b={b.ndim}D c={c.ndim}D"
+            )
+        if scale_a.ndim not in (2, 3) or scale_b.ndim not in (2, 3):
+            raise ValueError(
+                f"matmulA5_fp8 scales must be 2D/3D, got scale_a={scale_a.ndim}D scale_b={scale_b.ndim}D"
+            )
+        if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+            raise ValueError("matmulA5_fp8 requires float8_e4m3fn activations and weights")
+        scale_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
+        if scale_a.dtype not in scale_dtypes or scale_b.dtype not in scale_dtypes:
+            raise ValueError("matmulA5_fp8 requires uint8/e8m0 scales")
+        if c.dtype != torch.float32:
+            raise ValueError(f"matmulA5_fp8 requires float32 output, got {c.dtype}")
+        if (
+            int(b.shape[0]) * int(b.shape[3]) != int(c.shape[1])
+            or int(b.shape[1]) * int(b.shape[2]) != int(a.shape[1])
+            or int(a.shape[0]) != int(c.shape[0])
+        ):
+            raise ValueError(
+                f"matmulA5_fp8 shape mismatch: a={tuple(a.shape)} b={tuple(b.shape)} c={tuple(c.shape)}"
+            )
+        reg_kw = dict(kw)
+        extra_params = dict(reg_kw.pop("extra_params", None) or {})
+        budget_attrs = self._matmul_budget_attrs("matmulA5_fp8", extra_params)
+        if budget_attrs is not None:
+            extra_params.update(budget_attrs)
+        td = self._ascendc_tiling(
+            "matmulA5_fp8", [a, b, scale_a, scale_b], [c],
+            attrs=budget_attrs,
+            input_shape_overrides=reg_kw.get("input_shape_overrides"))
+        if extra_params:
+            reg_kw["extra_params"] = extra_params
         return self._register_op(
-            op, [[a, b], [c]], wire_op_name=kw.pop("op_name", wire),
-            tiling=kw.pop("tiling", None),
-            tiling_fields={"TILE_ROWS": int(td.M)},
-            **kw)
+            "ascendc_matmulA5_fp8", [[a, b, scale_a, scale_b], [c]],
+            wire_op_name=reg_kw.pop("op_name", op_name),
+            tiling=reg_kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.TM)}, **reg_kw)
+
+    def _matmul_budget_attrs(
+        self, wire: str, extra_params: Optional[Mapping[str, Any]] = None
+    ) -> Optional[Dict[str, int]]:
+        if wire not in ("matmulA5_fp8_transB", "matmul_lmheadA5", "matmulA5_fp8"):
+            return None
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc._matmul_budget import (
+            resolve_matmul_tile_budget,
+        )
+        merged = dict(extra_params or {})
+        if "max_tiles" not in merged and self._matmul_max_tiles is not None:
+            merged["max_tiles"] = self._matmul_max_tiles
+        budget = resolve_matmul_tile_budget(
+            self._hardware, self._intended_block_dim, merged
+        )
+        return None if budget is None else {"max_tiles": budget}
+
+    def _ascendc_mm2(self, op, wire, a, b, c, **kw):
+        reg_kw = dict(kw)
+        extra_params = dict(reg_kw.pop("extra_params", None) or {})
+        budget_attrs = self._matmul_budget_attrs(wire, extra_params)
+        if budget_attrs is not None:
+            extra_params.update(budget_attrs)
+        td = self._ascendc_tiling(
+            wire,
+            [a, b],
+            [c],
+            attrs=budget_attrs,
+            input_shape_overrides=reg_kw.get("input_shape_overrides"),
+        )
+        assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous()
+        if extra_params:
+            reg_kw["extra_params"] = extra_params
+        return self._register_op(
+            op, [[a, b], [c]], wire_op_name=reg_kw.pop("op_name", wire),
+            tiling=reg_kw.pop("tiling", None), tiling_fields={"TILE_ROWS": int(td.TM)},
+            **reg_kw)
 
     def make_ascendc_matmul(self, a, b, c, **kw):
         """AscendC bf16 matmul (a [M,K], b [K,N], c [M,N] bf16)."""
@@ -3803,15 +3891,23 @@ class ModelBuilder:
     def make_ascendc_matmul_mxfp8_colmajor(self, a, b, scale_a, scale_b, c,
                                            **kw):
         """AscendC MX-FP8 transB matmul (b [N,K] column-major, c bf16)."""
+        reg_kw = dict(kw)
+        extra_params = dict(reg_kw.pop("extra_params", None) or {})
+        budget_attrs = self._matmul_budget_attrs("matmulA5_fp8_transB", extra_params)
+        if budget_attrs is not None:
+            extra_params.update(budget_attrs)
         td = self._ascendc_tiling(
             "matmulA5_fp8_transB", [a, b, scale_a, scale_b], [c],
-            input_shape_overrides=kw.get("input_shape_overrides"))
+            attrs=budget_attrs,
+            input_shape_overrides=reg_kw.get("input_shape_overrides"))
         assert all(t.is_contiguous() for t in (a, b, scale_a, scale_b, c))
+        if extra_params:
+            reg_kw["extra_params"] = extra_params
         return self._register_op(
             "ascendc_matmulA5_fp8_transB", [[a, b, scale_a, scale_b], [c]],
-            wire_op_name=kw.pop("op_name", "matmulA5_fp8_transB"),
-            tiling=kw.pop("tiling", None),
-            tiling_fields={"TILE_ROWS": int(td.M)}, **kw)
+            wire_op_name=reg_kw.pop("op_name", "matmulA5_fp8_transB"),
+            tiling=reg_kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.TM)}, **reg_kw)
 
     def make_ascendc_matmul_transpose(self, a, b, y, layer_id=0,
                                       op_name="ascendc_matmul_transpose",

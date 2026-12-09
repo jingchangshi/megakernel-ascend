@@ -393,7 +393,17 @@ class ReferenceModelBuilder(ModelBuilder):
         return super().make_ascendc_matmul_lmhead(x, weight, output, **kwargs)
 
     def make_matmul_mxfp8(self, x, weight, xs, ws, output, **kwargs):
-        return super().make_ascendc_matmul_mxfp8(
+        method = (
+            super().make_ascendc_matmulA5_fp8
+            if os.environ.get("MK_USE_MATMULA5_FP8", "0") == "1"
+            else super().make_ascendc_matmul_mxfp8
+        )
+        return method(
+            x, weight, xs.reshape(x.shape[0], -1),
+            ws.reshape(output.shape[1], -1), output, **kwargs)
+
+    def make_matmulA5_fp8(self, x, weight, xs, ws, output, **kwargs):
+        return super().make_ascendc_matmulA5_fp8(
             x, weight, xs.reshape(x.shape[0], -1),
             ws.reshape(output.shape[1], -1), output, **kwargs)
 

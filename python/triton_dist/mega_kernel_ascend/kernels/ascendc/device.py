@@ -54,6 +54,7 @@ CORE_TYPE = {
     # __DAV_CUBE__ wrappers -- aic / mix.aic halves only.
     "dtile_ascendc_matmulA5": "cube",
     "dtile_ascendc_matmulA5_f32_bf16": "cube",
+    "dtile_ascendc_matmulA5_fp8": "cube",
     "dtile_ascendc_matmulA5_fp8_transB": "cube",
     "dtile_ascendc_matmul_lmheadA5": "cube",
     "dtile_ascendc_matmul_mxfp8": "cube",
@@ -246,6 +247,7 @@ scatter_update_scalar = _extern_op("dtile_ascendc_scatter_update_scalar")
 
 
 matmul_mxfp8 = _extern_op("dtile_ascendc_matmul_mxfp8")
+matmulA5_fp8 = _extern_op("dtile_ascendc_matmulA5_fp8")
 matmulA5 = _extern_op("dtile_ascendc_matmulA5")
 matmul_lmheadA5 = _extern_op("dtile_ascendc_matmul_lmheadA5")
 matmulA5_f32_bf16 = _extern_op("dtile_ascendc_matmulA5_f32_bf16")
@@ -287,6 +289,7 @@ __all__ = [
     "arg_max_v2",
     "scatter_update_scalar",
     "matmul_mxfp8",
+    "matmulA5_fp8",
     "matmulA5",
     "matmul_lmheadA5",
     "matmulA5_f32_bf16",
