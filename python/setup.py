@@ -12,6 +12,7 @@ import subprocess
 import sys
 import sysconfig
 import tarfile
+import tempfile
 import zipfile
 import urllib.request
 from io import BytesIO
@@ -144,24 +145,21 @@ def _check_system_glibcxx_3_4_30():
             return False
 
 
-def prepare_ascend_npu_ir(TA_dir):
-    """Use the NPU-IR gitlink shipped with this triton-ascend revision.
+ASCEND_NPU_IR_PATH = "third_party/ascend/AscendNPU-IR"
 
-    Run even when the Triton patch stack is already applied, so existing
-    builds recover from older setup.py versions that overrode the gitlink.
-    Do not force checkout: local dependency edits must be preserved.
-    """
-    subprocess.check_call(
-        [
-            "git",
-            "submodule",
-            "update",
-            "--init",
-            "--checkout",
-            "third_party/ascend/AscendNPU-IR",
-        ],
-        cwd=TA_dir,
-    )
+
+def prepare_ascend_npu_ir(TA_dir, TA_patch):
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "index"
+        env = dict(os.environ, GIT_INDEX_FILE=str(index))
+        # Git's fake ancestor of a reversed patch contains the new gitlink.
+        if TA_patch.stat().st_size:
+            subprocess.check_call(["git", "apply", "--reverse", f"--include={ASCEND_NPU_IR_PATH}",
+                                   f"--build-fake-ancestor={index}", TA_patch], cwd=TA_dir, env=env)
+        if not subprocess.check_output(["git", "ls-files"], cwd=TA_dir, env=env):
+            subprocess.check_call(["git", "read-tree", "HEAD"], cwd=TA_dir, env=env)
+        subprocess.check_call(["git", "submodule", "update", "--init", "--checkout", ASCEND_NPU_IR_PATH],
+                              cwd=TA_dir, env=env)
 
 
 def apply_upstream_ascend_patches(TA_dir):
@@ -271,8 +269,8 @@ class BackendInstaller:
 
             if backend_name == "ascend":
                 TA_dir = Path().resolve().parent / "3rdparty/triton-ascend"
-                prepare_ascend_npu_ir(TA_dir)
                 TA_patch = TA_dir / "../triton-ascend.patch"
+                prepare_ascend_npu_ir(TA_dir, TA_patch)
                 TA_dirty = subprocess.call(
                     [
                         "git",
@@ -280,6 +278,7 @@ class BackendInstaller:
                         "--quiet",
                         "HEAD",
                         "--",
+                        f":(exclude){ASCEND_NPU_IR_PATH}",
                     ],
                     cwd=TA_dir,
                 )
@@ -336,7 +335,6 @@ class BackendInstaller:
                                     "update",
                                     "--init",
                                     "--depth=1",
-                                    "--force",
                                 ],
                                 cwd=TA_dir,
                             )
