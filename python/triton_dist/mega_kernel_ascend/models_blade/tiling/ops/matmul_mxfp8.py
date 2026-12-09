@@ -410,11 +410,9 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         bm, bn, bk = 16, 128, min(k, 512)
         tm, tn = 16, 384
         if n == 512:
-            tn = 256
-        if m == 120 and (n, k) == (6144, 2048):
-            bm, bn, bk, tm, tn = 128, 16, 256, 128, 48
-        elif m == 120 and (n, k) == (512, 6144):
-            bm, bn, bk, tm, tn = 64, 64, 512, 128, 64
+            # Match the TD AscendC provider's 16x128 spatial windows.
+            # Merged 128-row windows kept fewer tasks than that provider.
+            tn = 128 if m == 120 else 256
         block = {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn,
                  "BLOCK_SIZE_K": bk, "L1_BLOCK_SIZE_K": bk}
         geometry = {"TILE_M": tm, "TILE_N": tn}
@@ -711,7 +709,7 @@ MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(
     output_dtype="bfloat16",
     fixed_inner_block=_MXFP8_COLMAJOR_INNER_BLOCK,
     default_configs=(),
-    policy_version="mxfp8.colmajor-native-traversal.v8-operator-defaults",
+    policy_version="mxfp8.colmajor-native-traversal.v9-native-provider-tiles",
 )
 
 TILING_SPECS = (MATMUL_MXFP8, MATMUL_MXFP8_COLMAJOR)

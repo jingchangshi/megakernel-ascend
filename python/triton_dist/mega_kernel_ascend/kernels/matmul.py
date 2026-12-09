@@ -182,13 +182,7 @@ def matmul_lmhead_compute(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    """LM-head N tile with a small-M cube block.
-
-    LM-head decode commonly has only a handful of rows while the vocabulary
-    dimension is large. Keep the compiled M block small and walk the runtime
-    M extent inside each N tile; this avoids doing a 128-row cube operation
-    whose masked rows are discarded for every vocabulary tile.
-    """
+    """One independent M/N vocabulary window, including masked edge blocks."""
     with al.scope(core_mode="cube"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
         M = tl.load(arg_ptr + 0)
@@ -196,16 +190,21 @@ def matmul_lmhead_compute(
         K = tl.load(arg_ptr + 2)
         TILE_M = tl.load(arg_ptr + 3)
         TILE_N = tl.load(arg_ptr + 4)
+        NUM_TILES_N = tl.load(arg_ptr + 5)
         a_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
         b_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
         c_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
 
-        for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
-            offs_m = m_inner + tl.arange(0, BLOCK_SIZE_M)
-            m_mask = offs_m < M
-            for n_inner in tl.range(0, TILE_N, BLOCK_SIZE_N):
-                offs_n = tileid * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
-                n_mask = (offs_n < N) & (offs_n < (tileid + 1) * TILE_N)
+        pid_m = tileid // NUM_TILES_N
+        pid_n = tileid % NUM_TILES_N
+        active_m = tl.minimum(TILE_M, M - pid_m * TILE_M)
+        active_n = tl.minimum(TILE_N, N - pid_n * TILE_N)
+        for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
+            offs_m = pid_m * TILE_M + m_inner + tl.arange(0, BLOCK_SIZE_M)
+            m_mask = (offs_m < M) & (offs_m < (pid_m + 1) * TILE_M)
+            for n_inner in tl.range(0, active_n, BLOCK_SIZE_N):
+                offs_n = pid_n * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
+                n_mask = (offs_n < N) & (offs_n < (pid_n + 1) * TILE_N)
                 accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
                 for k in tl.range(0, K, BLOCK_SIZE_K):
                     offs_k = k + tl.arange(0, BLOCK_SIZE_K)
