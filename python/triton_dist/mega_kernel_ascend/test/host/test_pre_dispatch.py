@@ -1,5 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Host checks for the TD pre-dispatch protocol and mode selection."""
+import inspect
 import os
 import unittest
 from unittest.mock import patch
@@ -28,24 +29,32 @@ class PreDispatchProtocolTest(unittest.TestCase):
         source = self.source(False)
         self.assertNotIn("mk_sync_wait", source)
         self.assertNotIn("notify_downstream", source)
+        self.assertNotIn("dc_preload", source)
         self.assertEqual(source.count("lctx.notify_cond("), 1)
         self.assertIn("COND_STEP_COMPLETION_ONLY", source)
 
-    def test_enabled_orders_wait_early_and_completion(self):
+    def test_enabled_orders_prefetch_snapshot_wait_early_and_completion(self):
         source = self.source(True)
+        ring_snapshot = source.index("depend_info = ring.depend_info")
+        prefetch_guard = source.index("if depend_info != 0:")
+        prefetch_call = source.index("dl.ascend.dc_preload(depend_info, 0)")
         wait = source.index("mk_sync_wait(counters")
         pre = source.index("if pre_notify:")
-        complete = source.index("notify_downstream(depend_info")
+        complete = source.index("notify_downstream(depend_info", pre)
+        final_cond = source.index("COND_STEP_PRE_NOTIFY_AND_COMPLETION", complete)
+        self.assertLess(ring_snapshot, prefetch_guard)
+        self.assertLess(prefetch_guard, prefetch_call)
+        self.assertLess(prefetch_call, wait)
         self.assertLess(wait, pre)
         self.assertLess(pre, complete)
-        self.assertIn("COND_STEP_PRE_NOTIFY_AND_COMPLETION", source)
+        self.assertLess(complete, final_cond)
         self.assertEqual(source.count("lctx.notify_cond("), 3)
 
     def test_profile_ends_before_completion(self):
         source = self.source(True, profile=True)
         profile_end = source.index("profile_end(profile_metrics")
-        complete = source.index("notify_downstream(depend_info")
-        finish = source.index("profile_finish(profile_metrics")
+        complete = source.index("notify_downstream(depend_info", profile_end)
+        finish = source.index("profile_finish(profile_metrics", complete)
         self.assertLess(profile_end, complete)
         self.assertLess(complete, finish)
 
@@ -64,6 +73,12 @@ class PreDispatchProtocolTest(unittest.TestCase):
         with patch.dict(os.environ, ENABLE_PRE_DISPATCH="ON"):
             with self.assertRaisesRegex(RuntimeError, "changed after compile"):
                 builder._check_pre_dispatch_mode()
+
+    def test_aicpu_block_dim_defaults_to_two(self):
+        from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+        for method in (ModelBuilder.prepare_runtime, ModelBuilder.run):
+            sig = inspect.signature(method)
+            self.assertEqual(sig.parameters["aicpu_block_dim"].default, 2)
 
 
 if __name__ == "__main__":

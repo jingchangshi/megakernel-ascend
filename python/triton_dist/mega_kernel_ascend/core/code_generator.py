@@ -112,14 +112,12 @@ $PREDISPATCH_INIT
             if op_id == QUIT_OPCODE:
                 running = False
             else:
-                # Read the dispatch fields from the ring TaskEle; args come
-                # from TaskEle.data (or the op's tiling region when data==0).
+                # Snapshot all ring fields before any pre-notify can allow
+                # pre-dispatch of a later task into the ring.
+$PREDISPATCH_PREFETCH
                 tileid = ((header >> 32) & 0xFFFF).to(tl.int32)
                 tilecnt = ((header >> 16) & 0xFFFF).to(tl.int32)
                 dispatch_type = ring.get_dispatch_type()
-
-                # === wait_deps wrapper===
-$PREDISPATCH_WAIT
 
                 ios = ctxData + ring.args_offset()
                 data = ring.get_data()
@@ -128,6 +126,9 @@ $PREDISPATCH_WAIT
                     args = data
                 else:
                     args = (ctxData + ring.tiling_offset()).to(tl.uint64)
+
+                # === wait_deps wrapper ===
+$PREDISPATCH_WAIT
 
                 # Invalidate this core's entire data cache before reading any
                 # op input, so recycled-pool scalar reads never hit stale lines.
@@ -175,38 +176,40 @@ def _pre_dispatch_init(enabled: bool) -> str:
     return "    counters = ctx.counters_base()" if enabled else ""
 
 
+def _pre_dispatch_prefetch(enabled: bool) -> str:
+    if not enabled:
+        return ""
+    return textwrap.indent(textwrap.dedent(f"""        depend_info = ring.depend_info()
+        if depend_info != 0:
+            dl.ascend.dc_preload(depend_info, 0)
+        launch_meta = ring.launch_meta()
+        sync_meta = (launch_meta >> 32).to(tl.uint32)
+        pre_notify = (depend_info != 0) & ((sync_meta & {TASK_SYNC_NEXT_SKIP_MASK}) == 0)"""), "                ")
+
+
 def _mk_sync_wait(enabled: bool) -> str:
     if not enabled:
         return ""
-    return textwrap.indent(textwrap.dedent(f"""        # === pre-dispatch dependency ready ===
-        depend_info = ring.depend_info()
-        launch_meta = ring.launch_meta()
-        sync_meta = (launch_meta >> 32).to(tl.uint32)
-        pre_notify = (depend_info != 0) & ((sync_meta & {TASK_SYNC_NEXT_SKIP_MASK}) == 0)
+    return textwrap.indent(textwrap.dedent("""        # === pre-dispatch dependency ready ===
         mk_sync_wait(counters, depend_info, sync_meta)
         if pre_notify:
-            lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
-    """), "                ")
+            lctx.notify_cond(COND_STEP_COMPLETION_ONLY)"""), "                ")
 
 
 def _completion_code(pre_dispatch: bool) -> str:
     if pre_dispatch:
-        return textwrap.indent(textwrap.dedent(f"""            # NotifyScheduler: publish tile completion to AICPU first, so the
-            # scheduler can overlap the next tile with downstream publication.
-            # A pre-dispatch tile advances COND by two in total: pre_notify
-            # (dependency-ready) already sent +1 above, so completion adds the
-            # remaining +1; without pre_notify, completion sends +2 at once.
+        return textwrap.indent(textwrap.dedent(f"""            # PublishTile -> notifyDownstream: release downstream data counters
+            # before signaling final completion to AICPU so downstream releases
+            # are visible first.
+            dep_count = (sync_meta >> {TASK_SYNC_DEP_COUNT_SHIFT}) & {TASK_SYNC_DEP_COUNT_MASK}
+            notify_downstream(depend_info, dep_count, counters)
+
+            # NotifyScheduler: a pre-dispatch tile advances COND by two total
+            # (pre_notify sent +1 above, completion adds +1; otherwise +2).
             if pre_notify:
                 lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
             else:
-                lctx.notify_cond(COND_STEP_PRE_NOTIFY_AND_COMPLETION)
-
-            # PublishTile -> notifyDownstream: release downstream data counters.
-            # Successors may already be dispatched; they spin in mk_sync_wait
-            # until these counters reach zero.
-            dep_count = (sync_meta >> {TASK_SYNC_DEP_COUNT_SHIFT}) & {TASK_SYNC_DEP_COUNT_MASK}
-            notify_downstream(depend_info, dep_count, counters)
-        """), "                ")
+                lctx.notify_cond(COND_STEP_PRE_NOTIFY_AND_COMPLETION)"""), "                ")
     return textwrap.indent(textwrap.dedent("""        # A5 transport: advance this core's HBM cond slot
         lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
     """), "                ")
@@ -356,6 +359,7 @@ def make_mega_kernel_src(op_table: Union[OpTable, list], fusion_entries=None, *,
         DEVICE_IMPORTS=_device_imports(pre_dispatch, profile),
         PROFILE_INIT=_profile_init(profile),
         PREDISPATCH_INIT=_pre_dispatch_init(pre_dispatch),
+        PREDISPATCH_PREFETCH=_pre_dispatch_prefetch(pre_dispatch),
         PREDISPATCH_WAIT=_mk_sync_wait(pre_dispatch),
         PROFILE_BEGIN=_profile_begin(profile),
         DISPATCH_CODE=textwrap.indent(

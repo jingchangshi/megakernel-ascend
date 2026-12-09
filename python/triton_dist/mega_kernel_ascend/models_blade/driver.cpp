@@ -50,6 +50,11 @@ static bool aicore_profiling_enabled() {
     return enabled && (!strcasecmp(enabled, "on") || !strcasecmp(enabled, "true") || !strcmp(enabled, "1"));
 }
 
+static bool mk_driver_verbose() {
+    const char *enabled = std::getenv("MK_DRIVER_VERBOSE");
+    return enabled && (!strcasecmp(enabled, "on") || !strcasecmp(enabled, "true") || !strcmp(enabled, "1"));
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // GraphContext + globals
 // ════════════════════════════════════════════════════════════════════════════
@@ -155,16 +160,27 @@ static_assert(offsetof(AicCtx, countersBase) == 72, "AicCtx ABI drift");
 // OpCtx is aligned(64), so the flexible opCtx[] member lands on the next
 // 64B boundary after countersBase (72+8=80 -> 128).
 static_assert(offsetof(AicCtx, opCtx) == 128, "AicCtx ABI drift");
+static_assert(offsetof(AicLocal, condAddr) == 24, "AicLocal.condAddr ABI drift");
+static_assert(offsetof(AicLocal, ring) == 64, "AicLocal.ring ABI drift");
 static_assert(sizeof(AicLocal) == 64 + TASK_RING_SIZE * 64, "AicLocal ABI drift");
+static_assert(sizeof(CounterSyncInfo) == 64, "CounterSyncInfo ABI drift");
 static_assert(sizeof(triton_dist::HostCounterSyncInfo) == sizeof(CounterSyncInfo), "counter ABI drift");
 #define CHECK_COUNTER_FIELD(field) static_assert(offsetof(triton_dist::HostCounterSyncInfo, field) == offsetof(CounterSyncInfo, field), "counter ABI drift: " #field)
 CHECK_COUNTER_FIELD(myCount);
 CHECK_COUNTER_FIELD(myCounter);
 CHECK_COUNTER_FIELD(depCount);
 CHECK_COUNTER_FIELD(skipPreDispatch);
+CHECK_COUNTER_FIELD(inlineSync);
 CHECK_COUNTER_FIELD(nextTileSkipPreDispatch);
 CHECK_COUNTER_FIELD(depListOffset);
 #undef CHECK_COUNTER_FIELD
+#ifdef ENABLE_PLATFORM_A5
+static_assert(offsetof(AicpuCtxArgs, condRegion) == 1024, "AicpuCtxArgs.condRegion ABI drift");
+static_assert(offsetof(AicpuCtxArgs, graphId) == 1032, "AicpuCtxArgs.graphId ABI drift");
+static_assert(offsetof(AicpuCtxArgs, profileEvents) == 1040, "AicpuCtxArgs.profileEvents ABI drift");
+static_assert(offsetof(AicpuCtxArgs, profileCounts) == 1048, "AicpuCtxArgs.profileCounts ABI drift");
+static_assert(offsetof(AicpuCtxArgs, kernel_type) == 1056, "AicpuCtxArgs.kernel_type ABI drift");
+#endif
 
 static uint32_t get_device_count()
 {
@@ -265,9 +281,9 @@ int get_register_base_addr_dav3510(int32_t deviceId, uint32_t physicalId, std::v
     regs.resize(max_index);
     for (uint32_t coreIndex = 0; coreIndex < max_core; coreIndex++) {
         mapInfo.res_id = coreIndex;
-        unsigned long mapAddr;
+        unsigned long mapAddr = 0;
         unsigned int len = 0x300000;
-        if (halFunc(devId, &mapInfo, &mapAddr, &len)) return -1;
+        if (halFunc(devId, &mapInfo, &mapAddr, &len) || mapAddr == 0 || len < 0x300000) return -1;
         uint32_t dieIdx = coreIndex / aicore_per_die;
         uint32_t localIdx = coreIndex % aicore_per_die;
         uint32_t dieBase = dieIdx * sub_core_per_die;
@@ -333,7 +349,9 @@ static int mega_launch_aicore(const GraphContext &env, uint32_t blockDim) {
     void *syncBlockLock = env.device->syncBlockLock;
     MK_ASSERT(0 == aclrtMemsetAsync(syncBlockLock, sizeof(int64_t), 0,
         sizeof(int64_t), env.device->aicStream));
-    printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
+    if (mk_driver_verbose()) {
+        printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
+    }
     struct {
         void *syncBlockLock;
         void *workspace;
@@ -513,8 +531,10 @@ static int setup_cb_data(GraphContext &env, void *cbData, size_t cbDataSize) {
     if (cbData != nullptr && !env.cbDataCopied) {
         env.cbDependScoreBoardOffset = *((uint64_t*)cbData);
         env.cbDependScoreBoardSize = (*((uint64_t*)cbData + 1)) * 64;
-        printf("[setup_cb_data] scoreboard offset=%llu size=%llu\n",
-            env.cbDependScoreBoardOffset, env.cbDependScoreBoardSize);
+        if (mk_driver_verbose()) {
+            printf("[setup_cb_data] scoreboard offset=%llu size=%llu\n",
+                env.cbDependScoreBoardOffset, env.cbDependScoreBoardSize);
+        }
         if (cbDataSize > env.cbDataCapacity) {
             void *next = nullptr;
             MK_ASSERT(0 == aclrtMalloc(&next, cbDataSize, ACL_MEM_MALLOC_HUGE_FIRST));
@@ -524,7 +544,9 @@ static int setup_cb_data(GraphContext &env, void *cbData, size_t cbDataSize) {
                 return ret;
             }
             env.cbData = next;
-            printf("[setup_cb_data] Reallocated cbData to %zu bytes\n", cbDataSize);
+            if (mk_driver_verbose()) {
+                printf("[setup_cb_data] Reallocated cbData to %zu bytes\n", cbDataSize);
+            }
             env.cbDataCapacity = cbDataSize;
         }
         auto *host = static_cast<char *>(env.device->staging->data) + MEGA_MAX_AIC_CTX_SIZE;
@@ -676,13 +698,17 @@ static int mega_launch_aicpu(const GraphContext &env, uint32_t aicpuBlockDim, ac
 #endif
 
 #ifdef ENABLE_PLATFORM_A5
-    printf("ENABLE_PLATFORM_A5 \n");
+    if (mk_driver_verbose()) {
+        printf("ENABLE_PLATFORM_A5 \n");
+    }
     auto &regs = env.device->registers;
     if (!env.device->registersCached) {
         if (get_register_base_addr_dav3510(static_cast<int32_t>(env.device->devId), env.device->physicalId, regs)) return -1;
         env.device->registersCached = true;
     }
-    printf("regs.size() = %d \n", (int)regs.size());
+    if (mk_driver_verbose()) {
+        printf("regs.size() = %d \n", (int)regs.size());
+    }
     if (0 < regs.size() && regs.size() <= DAV_3510::MAX_CORE * 3) {
         for (int i = 0; i < (int)regs.size(); ++i) {
             args.regsAddr[i] = regs[i];
@@ -832,8 +858,10 @@ static void bind_op_handles(std::vector<triton_dist::OpHandle> &opHandles,
         handle.kernel_type = static_cast<MK_KernelType>(kt | TRITON_FLAG);
         // Filled from the source per-tile aggregation after building CbCtx.
         handle.unifiedSyncMeta = SYNC_META_SENTINEL;
-        printf("[bind] op%d %-16s kernel_type=0x%x\n",
-               op.id, op.type.c_str(), kt | TRITON_FLAG);
+        if (mk_driver_verbose()) {
+            printf("[bind] op%d %-16s kernel_type=0x%x\n",
+                   op.id, op.type.c_str(), kt | TRITON_FLAG);
+        }
         size_t ioIdx = 0;
         // Existing TD kernels keep their original slots when capture moves a
         // scratch input/output into the semantic workspace list.
@@ -2228,4 +2256,91 @@ PYBIND11_MODULE(megakernel_driver, m) {
        py::arg("moe_experts_per_tile") = 1,
        py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
        py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{}, py::arg("callback_context") = -1);
+
+    m.def("query_aicpu_build_info", [](int32_t device_id) {
+        struct BuildInfoProbeArgs {
+            char kernelName[64];
+            char soName[64];
+            uint64_t outHbmAddr;
+            uint32_t outCapacity;
+            uint32_t reserved;
+        };
+        struct BuildInfoProbeResult {
+            uint64_t magic;
+            uint32_t version;
+            uint32_t buildIdLen;
+            uint8_t buildId[32];
+            char buildTag[64];
+            uint32_t preDispatchEnabled;
+            uint32_t reserved;
+        };
+
+        DeviceScope scope(device_id);
+        aclrtStream stream = nullptr;
+        MK_ASSERT(0 == aclrtCreateStream(&stream));
+        void *outDev = nullptr;
+        int allocRet = aclrtMalloc(&outDev, sizeof(BuildInfoProbeResult), ACL_MEM_MALLOC_HUGE_FIRST);
+        if (allocRet != 0) {
+            aclrtDestroyStream(stream);
+            throw std::runtime_error("aclrtMalloc failed in query_aicpu_build_info: " + std::to_string(allocRet));
+        }
+        int memsetRet = aclrtMemset(outDev, sizeof(BuildInfoProbeResult), 0, sizeof(BuildInfoProbeResult));
+        if (memsetRet != 0) {
+            aclrtFree(outDev);
+            aclrtDestroyStream(stream);
+            throw std::runtime_error("aclrtMemset failed in query_aicpu_build_info: " + std::to_string(memsetRet));
+        }
+
+        BuildInfoProbeArgs args{};
+        std::snprintf(args.kernelName, sizeof(args.kernelName), "%s", "mkQueryBuildInfo");
+        std::snprintf(args.soName, sizeof(args.soName), "%s", "libaicpu_manager.so");
+        args.outHbmAddr = reinterpret_cast<uint64_t>(outDev);
+        args.outCapacity = sizeof(BuildInfoProbeResult);
+
+        rtAicpuArgsEx_t rtArgs{};
+        rtArgs.args = &args;
+        rtArgs.argsSize = sizeof(args);
+        rtArgs.kernelNameAddrOffset = offsetof(BuildInfoProbeArgs, kernelName);
+        rtArgs.soNameAddrOffset = offsetof(BuildInfoProbeArgs, soName);
+
+        int launchRet = rtAicpuKernelLaunchExWithArgs(
+            rtKernelType_t::KERNEL_TYPE_AICPU_KFC, "LOADCB_AICPU", 1, &rtArgs, nullptr,
+            reinterpret_cast<rtStream_t>(stream), 0);
+        int syncRet = (launchRet == 0) ? aclrtSynchronizeStream(stream) : launchRet;
+        BuildInfoProbeResult host{};
+        int copyRet = (syncRet == 0)
+            ? aclrtMemcpy(&host, sizeof(host), outDev, sizeof(host), ACL_MEMCPY_DEVICE_TO_HOST)
+            : syncRet;
+        if (launchRet == 0 && syncRet != 0) {
+            // Stream completion is unknown; retain outDev and stream so an
+            // in-flight AICPU probe cannot write to freed device memory.
+            throw std::runtime_error(
+                "mkQueryBuildInfo probe failed launch=" + std::to_string(launchRet) +
+                " sync=" + std::to_string(syncRet) + " copy=" + std::to_string(copyRet));
+        }
+        aclrtFree(outDev);
+        aclrtDestroyStream(stream);
+        if (launchRet != 0 || copyRet != 0) {
+            throw std::runtime_error(
+                "mkQueryBuildInfo probe failed launch=" + std::to_string(launchRet) +
+                " sync=" + std::to_string(syncRet) + " copy=" + std::to_string(copyRet));
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string buildIdHex;
+        const uint32_t len = std::min<uint32_t>(host.buildIdLen, 32U);
+        buildIdHex.reserve(len * 2);
+        for (uint32_t i = 0; i < len; ++i) {
+            buildIdHex.push_back(kHex[(host.buildId[i] >> 4) & 0xF]);
+            buildIdHex.push_back(kHex[host.buildId[i] & 0xF]);
+        }
+        host.buildTag[sizeof(host.buildTag) - 1] = '\0';
+        py::dict result;
+        result["magic"] = host.magic;
+        result["version"] = host.version;
+        result["build_id_len"] = host.buildIdLen;
+        result["build_id_hex"] = buildIdHex;
+        result["build_tag"] = std::string(host.buildTag);
+        result["pre_dispatch_enabled"] = (host.preDispatchEnabled != 0);
+        return result;
+    }, py::arg("device_id") = 0);
 }

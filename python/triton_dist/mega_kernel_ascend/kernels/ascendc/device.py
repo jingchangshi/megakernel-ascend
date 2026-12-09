@@ -12,6 +12,7 @@ CORE_TYPE = {
     # Pre-dispatch protocol runs on every worker half.
     "dtile_mk_sync_wait": "cube_or_vector",
     "dtile_notify_downstream": "cube_or_vector",
+    "dtile_dc_preload": "cube_or_vector",
     # Per-worker diagnostics must execute on both halves of a mixed kernel.
     "dtile_profile_begin": "cube_or_vector",
     "dtile_profile_end": "cube_or_vector",

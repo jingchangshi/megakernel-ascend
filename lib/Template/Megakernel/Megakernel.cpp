@@ -56,6 +56,11 @@ dtile_atomic_add_s32(__gm__ int32_t *ptr, int32_t val) {
     atomicAdd(ptr, val);
 }
 
+static __aicore__ __attribute__((always_inline)) void
+dtile_dc_preload(__gm__ uint64_t *ptr, int64_t offset) {
+    dc_preload(ptr, offset);
+}
+
 // --- MLIR C interface wrappers ---
 
 #ifdef __cplusplus
@@ -111,6 +116,13 @@ _mlir_ciface_dtile_set_status(uint64_t addr, int32_t val) {
 __aicore__ __attribute__((always_inline)) void
 _mlir_ciface_dtile_atomic_add_s32(uint64_t addr, int32_t val) {
     dtile_atomic_add_s32(reinterpret_cast<__gm__ int32_t *>(addr), val);
+}
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_dc_preload(uint64_t addr, int64_t offset) {
+    if (addr != 0) {
+        dtile_dc_preload(reinterpret_cast<__gm__ uint64_t *>(addr), offset);
+    }
 }
 
 // --- st_dev / ld_dev ---
