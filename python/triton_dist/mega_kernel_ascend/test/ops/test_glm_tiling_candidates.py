@@ -13,7 +13,11 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_rope import M
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import MATMUL_MXFP8_COLMAJOR
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.scatter_update import SCATTER_UPDATE
 from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import generate_candidates
-from triton_dist.mega_kernel_ascend.models_blade.tiling.types import TilingProblem
+from triton_dist.mega_kernel_ascend.models_blade.tiling.types import (
+    TilingProblem,
+    resolve_tiling,
+    validate_resolved_tiling,
+)
 
 
 def empty(shape, dtype=torch.bfloat16):
@@ -144,7 +148,8 @@ class GlmTilingCandidateTests(unittest.TestCase):
                     tensor(x.shape, torch.bfloat16), tensor(x.shape, torch.bfloat16),
                     tensor((m, 1), torch.float32))
                 self.assertEqual(builder.tiling_table()[op].tilecnt, norm_count)
-                for n, count in ((32, (m+15)//16), (128, 8)):
+                for n, count in ((32, 16 if m == 120 else (m+15)//16),
+                                 (128, 32 if m == 120 else 8)):
                     builder.make_matmul_colmajor(x, tensor((n, 6144), torch.bfloat16),
                         tensor((m, n), torch.bfloat16))
                     self.assertEqual(list(builder.tiling_table().values())[-1].tilecnt, count)
@@ -156,11 +161,11 @@ class GlmTilingCandidateTests(unittest.TestCase):
                         tensor((m, k//32), torch.uint8), tensor((n, k//32), torch.uint8),
                         tensor((m, n), torch.bfloat16))
                     self.assertEqual(builder.tiling_table()[op].tilecnt,
-                                     8 if count is None else ((m+15)//16)*count)
+                                     (32 if m == 120 else 8) if count is None else ((m+15)//16)*count)
                     if m == 120 and (n,k) in ((6144,2048),(512,6144)):
                         selected = builder.tiling_table()[op]
-                        self.assertEqual(selected.tile_geometry['TILE_M'],128)
-                        self.assertEqual(selected.tile_geometry['TILE_N'],48 if n==6144 else 64)
+                        self.assertEqual(selected.tile_geometry['TILE_M'],16)
+                        self.assertEqual(selected.tile_geometry['TILE_N'],384 if n==6144 else 128)
                 builder.make_matmul_rope(tensor((m, 2048), torch.float32),
                     tensor((8, 192, 512), torch.bfloat16), tensor((m, 64), torch.bfloat16),
                     tensor((m, 64), torch.bfloat16))
@@ -295,12 +300,82 @@ class GlmTilingCandidateTests(unittest.TestCase):
                     self.assertGreater(spec.resolve(fallback, spec.baseline(
                         fallback, TilingRequest())).tilecnt, 0)
 
-    def test_lmhead_contract_and_default_config_remain_unchanged(self):
-        p = problem(MATMUL_N, (empty((8, 6144)), empty((19360, 6144))), (empty((8, 19360)),))
-        selection = MATMUL_N.baseline(p, TilingRequest(tile_geometry=dict(MATMUL_N.default_configs[0])))
-        self.assertEqual(MATMUL_N.resolve(p, selection).tilecnt, 152)
-        self.assertEqual(dict(selection.inner_block), {'BLOCK_SIZE_M': 16, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 512})
-        self.assertEqual(MATMUL_N.contract.tile_geometry_fields, frozenset({'TILE_N'}))
+    def test_lmhead_prefill_has_independent_native_mn_tasks(self):
+        from types import SimpleNamespace
+        for m, n, expected in ((8, 19360, 32), (120, 19360, 256), (18, 257, 18)):
+            p = problem(MATMUL_N, (empty((m, 6144)), empty((n, 6144))), (empty((m, n)),))
+            selection = MATMUL_N.baseline(p, TilingRequest())
+            runtime = MATMUL_N.resolve(p, selection)
+            self.assertEqual(runtime.tilecnt, expected)
+            coverage = torch.zeros((m, n), dtype=torch.int32)
+            resolved = SimpleNamespace(runtime=runtime)
+            for tile in range(runtime.tilecnt):
+                footprint = MATMUL_N.tile_footprint(resolved, tile, p.outputs[0], role='output')
+                row, col = footprint.start_indices
+                tm, tn = footprint.sizes
+                coverage[row:row+tm, col:col+tn] += 1
+                weight = MATMUL_N.tile_footprint(resolved, tile, p.inputs[1], index=1)
+                self.assertEqual(weight.start_indices, (col, 0))
+            self.assertTrue(bool((coverage == 1).all()))
+
+    def test_lmhead_empty_m_uses_framework_zero_tile_rejection(self):
+        p = problem(MATMUL_N, (empty((0, 6144)), empty((19360, 6144))),
+                    (empty((0, 19360)),))
+        request = TilingRequest()
+        selection = MATMUL_N.baseline(p, request)
+        geometries = MATMUL_N.generate_tile_geometries(
+            p, MATMUL_N.fixed_inner_block, request)
+        self.assertTrue(geometries)
+        self.assertGreater(selection.tile_geometry["TILE_M"], 0)
+
+        resolved = resolve_tiling(MATMUL_N, p, request)
+        self.assertEqual(resolved.tilecnt, 0)
+        with self.assertRaisesRegex(ValueError, r"tilecnt=0.*positive integer"):
+            validate_resolved_tiling(
+                "matmul_lmhead", MATMUL_N, resolved,
+                MATMUL_N.contract,
+            )
+
+    def test_lmhead_explicit_n_pin_and_runtime_abi(self):
+        p = problem(MATMUL_N, (empty((120, 6144)), empty((19360, 6144))), (empty((120, 19360)),))
+        selection = MATMUL_N.baseline(p, TilingRequest(tile_geometry={'TILE_N': 128}))
+        runtime = MATMUL_N.resolve(p, selection)
+        self.assertEqual(runtime.tilecnt, 8 * 152)
+        self.assertEqual(runtime.args['TILE_M'], 16)
+        self.assertEqual(MATMUL_N.contract.packed_size, 24)
+
+    def test_120_prefill_matches_ascendc_provider_for_each_projection(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import tensor
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+        from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
+        cases = (
+            ('matmul_colmajor', 32, 6144, 16),
+            ('matmul_colmajor', 128, 6144, 32),
+            ('matmul_lmhead', 19360, 6144, 256),
+            ('matmul_mxfp8_colmajor', 4096, 2048, 88),
+            ('matmul_mxfp8_colmajor', 6144, 2048, 128),
+            ('matmul_mxfp8_colmajor', 3072, 6144, 64),
+            ('matmul_mxfp8_colmajor', 6144, 1536, 128),
+            ('matmul_mxfp8_colmajor', 6144, 256, 128),
+            ('matmul_mxfp8_colmajor', 512, 6144, 32),
+        )
+        for op, n, k, expected in cases:
+            counts = []
+            for route in ('ascendc', 'td'):
+                builder = RuntimeProviderBuilder(hardware=HardwareProfile.pinned('950'),
+                    tiling_options=TilingOptions(autotune=False), auto_declare=True,
+                    op_backends={op: route})
+                try:
+                    dtype = torch.float8_e4m3fn if 'mxfp8' in op else torch.bfloat16
+                    inputs = [tensor((120, k), dtype), tensor((n, k), dtype)]
+                    if 'mxfp8' in op:
+                        inputs += [tensor((120, k//32), torch.uint8), tensor((n, k//32), torch.uint8)]
+                    getattr(builder, 'make_' + op)(*inputs, tensor((120, n), torch.bfloat16))
+                    counts.append(builder.tiling_table()[0].tilecnt)
+                finally:
+                    builder.finalize()
+            with self.subTest(op=op, n=n, k=k):
+                self.assertEqual(counts, [expected, expected])
 
 
 if __name__ == '__main__':
