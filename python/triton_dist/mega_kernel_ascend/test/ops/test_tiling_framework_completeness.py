@@ -438,11 +438,11 @@ def test_runtime_derivation_matches_each_contract_family():
                 "M": 32,
                 "N": 257,
                 "K": 192,
-                "TILE_M": 32,
+                "TILE_M": 16,
                 "TILE_N": 256,
                 "NUM_TILES_N": 2,
             }
-            expected_tilecnt = 2
+            expected_tilecnt = 4
         elif key == "matmul_transpose.batched.mn":
             request = TilingRequest(
                 tile_geometry={"TILE_M": 128, "TILE_N": 256})

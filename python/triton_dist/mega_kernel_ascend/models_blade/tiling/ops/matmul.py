@@ -41,7 +41,7 @@ def _matching_blocks(request, contract, candidates):
 
 MATMUL_MN_KN_V1 = matmul_contract()
 MATMUL_MN_NK_V1 = matmul_contract()
-MATMUL_N_V1 = matmul_contract(n_only=True)
+MATMUL_N_V1 = matmul_contract()
 _MATMUL_GEOMETRIES = (
     (64, 128), (128, 128), (64, 256), (128, 256),
     (256, 256), (64, 64), (128, 64),
@@ -234,13 +234,15 @@ class MatmulColmajorSpec(MatmulMNSpec):
     """Use narrow parallel Cube tiles for small-token indexer projections."""
 
     def _recorded_selection(self, problem):
-        """Return an operator-owned measured A5 configuration, if applicable."""
+        """Use native spatial windows with operator-owned A5 load blocks."""
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
         if m not in (50, 120) or k != 6144 or n not in (32, 128):
             return None
-        bn = 32 if n == 32 else (64 if m == 50 else 128)
+        # The Golden route here is the TD AscendC provider, whose native
+        # tiler uses its default 32-worker budget (no blockrt model hints).
+        bn = (16 if n == 32 else 32) if m == 120 else (32 if n == 32 else 64)
         block = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn,
-                 "BLOCK_SIZE_K": 1024 if n == 32 else 512}
+                 "BLOCK_SIZE_K": 1024 if n == 32 or m == 120 else 512}
         geometry = {"TILE_M": 16, "TILE_N": bn}
         if problem.hardware is None or (problem.hardware.ub_bytes or 0) < 512 * 1024:
             return None
@@ -323,55 +325,84 @@ class MatmulColmajorSpec(MatmulMNSpec):
 
 @dataclass(frozen=True)
 class MatmulNSpec(MatmulMNSpec):
-    """N-only tile-id decomposition used by the LM-head kernel."""
+    """Independent M/N windows for the column-major vocabulary projection."""
+
+    def generate_inner_blocks(self, problem, request):
+        candidates = [self.fixed_inner_block]
+        if request.inner_block:
+            candidates.extend(
+                {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk}
+                for bn, bk in ((64, 1024), (128, 256), (256, 256)))
+        if problem.hardware is not None:
+            candidates = [block for block in candidates if fits_hardware(
+                problem.hardware, self.estimate_resources(problem, block))[0]]
+        return _matching_blocks(request, self.contract, candidates)
+
+    def baseline(self, problem, request):
+        inner = self.generate_inner_blocks(problem, request)[0]
+        return fixed_selection(request, self.contract, inner, self._default_geometry(problem))
 
     def _default_geometry(self, problem):
-        """Balance vocabulary windows across the compiled launch width."""
-        n = int(problem.inputs[1].shape[0])
-        block_n = int(self.fixed_inner_block["BLOCK_SIZE_N"])
-        cores = max(int(problem.intended_block_dim), 1)
-        return {"TILE_N": cdiv(n, cores * block_n) * block_n}
+        """Match the native column-major tiler's physical Cube windows."""
+        m, n, _ = _matmul_shapes(self.key, self.weight_layout, problem)
+        cores = 32
+        align_n = 16 if n <= 64 * cores else 32
+        m_tiles = max(cdiv(m, 16), 1)
+        n_tiles = max(cores // m_tiles, 1)
+        tile_n = cdiv(cdiv(n, n_tiles), align_n) * align_n
+        supported = (16, 32, 64, 128, 192, 256, 320, 608)
+        tile_n = max(value for value in supported if value <= max(tile_n, 16))
+        return {"TILE_M": 16, "TILE_N": min(tile_n, n)}
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        _, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        if not request.tile_geometry and n >= 4096 and k >= 2048:
+            return (self._default_geometry(problem),)
+        return super().generate_tile_geometries(problem, inner_block, request)
 
     def _geometry_candidates(self, problem, inner_block):
-        """Return ordered N-only tile candidates for LM-head dispatch."""
+        """Return independent MN windows, including the native N tail."""
         del inner_block
         balanced = self._default_geometry(problem)["TILE_N"]
-        return ({"TILE_N": value} for value in (128, 256, 512, 1024, balanced))
+        return ({"TILE_M": 16, "TILE_N": value}
+                for value in dict.fromkeys((128, 256, 512, 1024, balanced)))
 
     def resolve(self, problem, selection):
-        """Validate the N-only geometry and derive its runtime arguments."""
+        """Validate the MN geometry and derive its runtime arguments."""
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
-        bn = int(selection.inner_block["BLOCK_SIZE_N"])
+        tile_m = int(selection.tile_geometry["TILE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
-        if tile_n <= 0 or tile_n % bn:
-            raise ValueError(
-                f"TILE_N must be a positive multiple of "
-                f"BLOCK_SIZE_N={bn}, got {tile_n}")
+        if tile_m <= 0 or tile_n <= 0:
+            raise ValueError("TILE_M and TILE_N must be positive")
+        # Native N=608 windows need a masked final inner block. The kernel
+        # masks both logical tensor tails and the owning outer tile boundary.
         num_tiles_n = cdiv(n, tile_n)
         return RuntimeTiling(
             args={
-                "M": m, "N": n, "K": k, "TILE_M": m,
+                "M": m, "N": n, "K": k, "TILE_M": tile_m,
                 "TILE_N": tile_n, "NUM_TILES_N": num_tiles_n,
             },
-            tilecnt=num_tiles_n,
+            tilecnt=cdiv(m, tile_m) * num_tiles_n,
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Account for each compiled M block inside the single M window."""
+        """Account for padded inner blocks within each outer MN window."""
         del runtime
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
         block_m = int(selection.inner_block["BLOCK_SIZE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
-        padded_m = cdiv(m, block_m) * block_m
-        padded_n = cdiv(n, tile_n) * tile_n
+        tile_m = int(selection.tile_geometry["TILE_M"])
+        padded_m = cdiv(m, tile_m) * cdiv(tile_m, block_m) * block_m
+        block_n = int(selection.inner_block["BLOCK_SIZE_N"])
+        padded_n = cdiv(n, tile_n) * cdiv(tile_n, block_n) * block_n
         padded_k = cdiv(k, block_k) * block_k
         logical = m * n * k
         executed = padded_m * padded_n * padded_k
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
-            tile_volume=m * tile_n * block_k,
+            tile_volume=tile_m * tile_n * block_k,
             padding=executed - logical,
         )
 
@@ -389,18 +420,20 @@ class MatmulNSpec(MatmulMNSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Map an N-only tile id to LM-head matrix windows."""
+        """Map an MN tile to matching activation, weight, and output windows."""
+        tile_m = int(resolved.runtime.args["TILE_M"])
         tile_n = int(resolved.runtime.args["TILE_N"])
+        m_idx, n_idx = divmod(int(tile_id), int(resolved.runtime.args["NUM_TILES_N"]))
         shape = tuple(int(x) for x in tensor.shape)
         if len(shape) != 2:
             return TileFootprint.whole(tensor)
         if role == "output":
             return TileFootprint(
-                (0, int(tile_id) * tile_n), (shape[0], tile_n))
+                (m_idx * tile_m, n_idx * tile_n), (tile_m, tile_n))
         if index == 0:
-            return TileFootprint.whole(tensor)
+            return TileFootprint((m_idx * tile_m, 0), (tile_m, shape[1]))
         return TileFootprint(
-            (0, int(tile_id) * tile_n), (shape[0], tile_n))
+            (n_idx * tile_n, 0), (tile_n, shape[1]))
 
 
 @dataclass(frozen=True)
@@ -596,7 +629,7 @@ MATMUL_MN_NK = MatmulColmajorSpec(
         "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128,
     },
     default_configs=(),
-    policy_version="colmajor-candidates.v6-operator-defaults",
+    policy_version="colmajor-candidates.v7-native-provider-tiles",
 )
 MATMUL_MN_NK_FC1 = MatmulMNSpec(
     key="matmul.mn.nk.fc1",
@@ -625,8 +658,8 @@ MATMUL_N = MatmulNSpec(
         # aligned shape while avoiding masked 128-row accumulation.
         "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 512,
     },
-    default_configs=({"TILE_N": 128},),
-    policy_version="lmhead-small-m-large-k.v4",
+    default_configs=(),
+    policy_version="lmhead-native-mn.v5",
 )
 
 TILING_SPECS = (
