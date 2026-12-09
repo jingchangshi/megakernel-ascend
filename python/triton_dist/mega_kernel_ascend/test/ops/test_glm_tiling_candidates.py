@@ -90,18 +90,84 @@ class GlmTilingCandidateTests(unittest.TestCase):
             selection=MATMUL_MXFP8_COLMAJOR.baseline(p,TilingRequest(inner_block=block,tile_geometry=geometry))
             self.assertEqual(MATMUL_MXFP8_COLMAJOR.resolve(p,selection).tilecnt,count)
 
-    def test_plain_mxfp8_keeps_its_fixed_nz_candidates(self):
+    def test_plain_mxfp8_nz_candidates_align_prefill_tasks(self):
         from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import MATMUL_MXFP8
-        for k in (256, 2048):
-            m, n = 120, 576
+        for n, k, expected_tiles in ((2048, 6144, 16), (2048, 2048, 16), (576, 6144, 5)):
+            m = 120
             p = problem(MATMUL_MXFP8,
                 (empty((m, k), torch.float8_e4m3fn), empty((n//32, k//16, 16, 32), torch.float8_e4m3fn),
                  empty((m, k//32), torch.uint8), empty((n, k//32), torch.uint8)),
                 (empty((m, n), torch.float32),))
             blocks = MATMUL_MXFP8.generate_inner_blocks(p, TilingRequest())
-            self.assertEqual(len(blocks), 1)
+            self.assertGreater(len(blocks), 1)
+            self.assertEqual(len(blocks), len({tuple(sorted(b.items())) for b in blocks}))
             self.assertEqual(dict(blocks[0]), MATMUL_MXFP8._inner_block(p))
+            selection = MATMUL_MXFP8.baseline(p, TilingRequest())
+            self.assertEqual(MATMUL_MXFP8.resolve(p, selection).tilecnt, expected_tiles)
+            for block in blocks:
+                pinned = MATMUL_MXFP8.baseline(p, TilingRequest(inner_block=block))
+                MATMUL_MXFP8.resolve(p, pinned)
             self.assertEqual(MATMUL_MXFP8.output_dtype, 'float32')
+
+    def test_plain_mxfp8_preserves_explicit_blocks_and_k_tail(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import MATMUL_MXFP8
+        for m, n, k, block, geometry, expected in (
+            (20, 2048, 6144,
+             dict(BLOCK_SIZE_M=32, BLOCK_SIZE_N=128, BLOCK_SIZE_K=512, L1_BLOCK_SIZE_K=1536),
+             dict(TILE_M=32, TILE_N=128), 16),
+            (257, 288, 320,
+             dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=128, BLOCK_SIZE_K=256, L1_BLOCK_SIZE_K=256),
+             dict(TILE_M=16, TILE_N=128), 51),
+            (120, 2048, 6144,
+             dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=64, BLOCK_SIZE_K=512, L1_BLOCK_SIZE_K=2048),
+             dict(TILE_M=16, TILE_N=64), 256),
+        ):
+            p = problem(MATMUL_MXFP8,
+                (empty((m, k), torch.float8_e4m3fn), empty((n//32, k//16, 16, 32), torch.float8_e4m3fn),
+                 empty((m, k//32), torch.uint8), empty((n, k//32), torch.uint8)),
+                (empty((m, n), torch.float32),))
+            request = TilingRequest(inner_block=block, tile_geometry=geometry)
+            selected = MATMUL_MXFP8.baseline(p, request)
+            self.assertEqual(dict(selected.inner_block), block)
+            self.assertEqual(MATMUL_MXFP8.resolve(p, selected).tilecnt, expected)
+
+    def test_plain_mxfp8_builder_paths_keep_native_prefill_tasks(self):
+        from triton_dist.mega_kernel_ascend.models_blade import TilingOptions
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import tensor
+        from itertools import product
+        for m, options in product((20, 120),
+                (TilingOptions(), TilingOptions(prune=True), TilingOptions(autotune=False))):
+            builder = RuntimeProviderBuilder(hardware=HardwareProfile.pinned('950'),
+                tiling_options=options, auto_declare=True, op_backends={'matmul_mxfp8': 'td'})
+            try:
+                for n, k, count in ((2048, 6144, 16), (2048, 2048, 16), (576, 6144, 5)):
+                    op = builder.make_matmul_mxfp8(
+                        tensor((m, k), torch.float8_e4m3fn), tensor((n//32, k//16, 16, 32), torch.float8_e4m3fn),
+                        tensor((m, k//32), torch.uint8), tensor((n, k//32), torch.uint8),
+                        tensor((m, n), torch.float32))
+                    selected = builder.tiling_table()[op]
+                    self.assertEqual(selected.tilecnt, count)
+                    self.assertEqual(selected.inner_block['BLOCK_SIZE_M'], 32 if m == 20 else 128)
+                    expected_k = (1536 if k == 6144 else 2048) if m == 20 else 512
+                    self.assertEqual(selected.inner_block['L1_BLOCK_SIZE_K'], expected_k)
+            finally:
+                builder.finalize()
+
+    def test_plain_mxfp8_native_k_windows_fit_l1(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import MATMUL_MXFP8
+        for k, l1_k, slots in ((6144, 1536, 2), (2048, 2048, 1), (320, 320, 1)):
+            m, n = 20, 2048
+            p = problem(MATMUL_MXFP8,
+                (empty((m, k), torch.float8_e4m3fn), empty((n//32, k//16, 16, 32), torch.float8_e4m3fn),
+                 empty((m, k//32), torch.uint8), empty((n, k//32), torch.uint8)),
+                (empty((m, n), torch.float32),))
+            selected = MATMUL_MXFP8.baseline(p, TilingRequest())
+            resources = MATMUL_MXFP8.estimate_resources(p, selected.inner_block)
+            self.assertEqual(selected.inner_block['L1_BLOCK_SIZE_K'], l1_k)
+            self.assertEqual(resources.l1_bytes, (32 + 128) * (l1_k + l1_k//32) * slots)
+            self.assertLessEqual(resources.l1_bytes, p.hardware.l1_bytes)
+            self.assertEqual(MATMUL_MXFP8.resolve(p, selected).tilecnt, 16)
 
     def test_colmajor_wide_k_candidates_reserve_l0_storage(self):
         p = problem(MATMUL_MN_NK, (empty((120, 6144)), empty((128, 6144))), (empty((120, 128)),))
