@@ -152,7 +152,7 @@ class GroupedMatmulModelTests(unittest.TestCase):
             down_op = len(builder._graph._nodes) - 1
             builder.register_inactive_expert_group(routing_op, up_op, down_op)
             gathered = builder.make_all_gather(down)
-            stage, flags = builder._op_table[max(builder._op_table)].io_tensors[1][1:]
+            stage, flags = builder._op_table[max(builder._op_table)].io_tensors[0][1:]
             self.assertIsInstance(stage, TensorRef)
             self.assertIsInstance(flags, TensorRef)
 
