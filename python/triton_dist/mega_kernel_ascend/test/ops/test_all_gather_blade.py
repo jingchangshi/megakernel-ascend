@@ -44,7 +44,7 @@ def main():
     local = torch.randn(M, N, dtype=torch.bfloat16, device="npu")
     out = torch.empty(M, N, dtype=torch.bfloat16, device="npu")
     stage = torch.empty(M * N, dtype=torch.bfloat16, device="npu")
-    sync = torch.zeros(16 + 16, dtype=torch.int32, device="npu")
+    sync = torch.zeros(4 * 16, dtype=torch.int32, device="npu")
 
     builder = ModelBuilder(rank=0, world_size=1)
     builder.make_all_gather(local, out, stage, sync, TILE_ROWS=TILE_ROWS)

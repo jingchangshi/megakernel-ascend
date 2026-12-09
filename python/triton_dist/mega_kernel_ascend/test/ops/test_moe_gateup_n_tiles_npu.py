@@ -8,7 +8,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
-from triton_dist.mega_kernel_ascend.core.registry import registry
+from triton_dist.mega_kernel_ascend.models_blade.compiler import ensure_mega_backend_registered
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 from triton_dist.mega_kernel_ascend.test.ops.test_ascendc_cube_mix import (
@@ -143,12 +143,13 @@ def _run_gateup_rounds(
         memory_policy="external",
         hardware=hw,
         tiling_options=TilingOptions(prune=False),
+        execution_backend="decentralized",
     )
     outputs = {}
     meta = {}
     try:
         if use_n_tiles:
-            op_id = builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+            builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
                 q_buf, w, cum_buf, qs_buf, s, act_buf, dep_buf,
                 gu_buf, y_buf, ys_buf, yo_buf, ready_buf,
                 dispatch_workers=dispatch_workers, block_n=block_n,
@@ -156,7 +157,7 @@ def _run_gateup_rounds(
             )
             expected_sym = "dtile_ascendc_grouped_matmul_w4a8_swiglu_n_tiles"
         else:
-            op_id = builder.make_ascendc_grouped_matmul_gateup_swiglu_quant(
+            builder.make_ascendc_grouped_matmul_gateup_swiglu_quant(
                 q_buf, w, cum_buf, qs_buf, s, act_buf, dep_buf,
                 gu_buf, y_buf, ys_buf, yo_buf, ready_buf,
                 expert_tile_count=dispatch_workers,
@@ -164,9 +165,10 @@ def _run_gateup_rounds(
             expected_sym = "dtile_ascendc_grouped_matmul_w4a8_swiglu"
         builder.compile()
 
-        op_node = builder._op_table[op_id]
-        meta["symbol"] = registry.get_op_mapping(op_node.op_type).native_fusion_symbol
-        meta["logical_tasks"] = int(builder._tiling[op_id].tilecnt)
+        catalog = builder._decentralized_catalog
+        syms = [op.ascendc_symbol for op in catalog.ops]
+        assert syms == [expected_sym], f"expected [{expected_sym}], got {syms}"
+        meta["symbol"] = syms[0]
 
         for r_idx, (label, q_r, qs_r, cum_r, act_r) in enumerate(rounds):
             q_buf.copy_(q_r)
@@ -178,13 +180,10 @@ def _run_gateup_rounds(
                 y_arena.fill_(sentinel_u8)
                 ys_arena.fill_(sentinel_u8)
                 yo_arena.fill_(sentinel_bf16)
-            builder.run(
-                device_id=device_id,
-                synchronize=True,
-                callback_path="libdefault_callback.so",
-                aicpu_block_dim=1,
-            )
+            builder.run(device_id=device_id, synchronize=True)
             torch.npu.synchronize()
+            if r_idx == 0:
+                meta["logical_tasks"] = len(builder._runtime_session._tasks)
 
             if guard_elems > 0:
                 torch.testing.assert_close(
@@ -220,12 +219,12 @@ def _run_gateup_rounds(
             }
     finally:
         builder.finalize()
-    assert meta["symbol"] == expected_sym
     return outputs, meta
 
 
 def run_moe_gateup_n_tiles_npu(device_id: int) -> None:
     torch.npu.set_device(device_id)
+    ensure_mega_backend_registered()
     device = torch.device(f"npu:{device_id}")
     hw = HardwareProfile.pinned("950")
     workers = hw.aic_count
@@ -240,6 +239,8 @@ def run_moe_gateup_n_tiles_npu(device_id: int) -> None:
         )
         s = e8m0_view(codes.reshape(E, N_gu, -1, 2)).contiguous()
 
+        # Standard topk=8 bands + empty drain + 32 concurrent-row y_scale stress rounds
+        # (active=1 with rows=8 AND rows=1 hammers sub-32B DataCopyPad yScale writes across cores).
         cases = [
             _routing_case("std_unique_band_0_7", E, M, [0, 1, 2, 3, 4, 5, 6, 7], [1] * 8),
             _routing_case("std_unique_band_248_255", E, M, [248, 249, 250, 251, 252, 253, 254, 255], [1] * 8),

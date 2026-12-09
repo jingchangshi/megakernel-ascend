@@ -8,6 +8,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.models_blade.compiler import ensure_mega_backend_registered
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 from triton_dist.mega_kernel_ascend.test.ops.test_ascendc_cube_mix import (
@@ -16,57 +17,9 @@ from triton_dist.mega_kernel_ascend.test.ops.test_ascendc_cube_mix import (
     mx_quant,
     quant_w4_nz,
 )
-
-
-def _cpu_moe_chain_ref(
-    *,
-    expanded_x_fp8: torch.Tensor,
-    scale_a: torch.Tensor,
-    routing_cpu: torch.Tensor,
-    topk_w: torch.Tensor,
-    up_deq_cpu: torch.Tensor,
-    down_deq_cpu: torch.Tensor,
-    skip1: torch.Tensor,
-    row_idx_cpu: torch.Tensor,
-    cumulative_cpu: torch.Tensor,
-    active_cpu: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute independent CPU reference for grouped gateup+swiglu+down+finalize from exact sort."""
-    total = routing_cpu.numel()
-    a_up = mx_dequant(
-        expanded_x_fp8.cpu(),
-        scale_a.cpu().view(torch.uint8).reshape(total, -1),
-    )
-
-    ends = cumulative_cpu.tolist()
-    act_cnt = int(active_cpu[0])
-    gate_up = torch.zeros((total, up_deq_cpu.shape[1]), dtype=torch.float32)
-    for exp_id in active_cpu[1:act_cnt + 1].tolist():
-        s0 = ends[exp_id - 1] if exp_id else 0
-        s1 = ends[exp_id]
-        gate_up[s0:s1] = a_up[s0:s1] @ up_deq_cpu[exp_id].t()
-
-    gate, up = gate_up.to(torch.bfloat16).float().chunk(2, -1)
-    swiglu = (gate / (1.0 + torch.exp(-gate)) * up).to(torch.bfloat16)
-    inter_q, inter_qs = mx_quant(swiglu.float())
-    a_dn = mx_dequant(inter_q, inter_qs)
-
-    down_ref = torch.zeros((total, down_deq_cpu.shape[1]), dtype=torch.float32)
-    for exp_id in active_cpu[1:act_cnt + 1].tolist():
-        s0 = ends[exp_id - 1] if exp_id else 0
-        s1 = ends[exp_id]
-        down_ref[s0:s1] = a_dn[s0:s1] @ down_deq_cpu[exp_id].t()
-    down_bf16 = down_ref.to(torch.bfloat16)
-
-    n_tokens, topk = routing_cpu.shape
-    rows = row_idx_cpu.to(torch.int64).view(topk, n_tokens).t()
-    acc = torch.zeros((n_tokens, down_deq_cpu.shape[1]), dtype=torch.float32)
-    for k in range(topk):
-        acc += topk_w.cpu()[:, k:k + 1] * down_bf16[rows[:, k]].float()
-    routed_bf16 = acc.to(torch.bfloat16).float()
-    scaled_bf16 = (routed_bf16 * 2.5).to(torch.bfloat16).float()
-    final_ref = (skip1.cpu().to(torch.bfloat16).float() + scaled_bf16).to(torch.bfloat16)
-    return down_bf16, final_ref
+from triton_dist.mega_kernel_ascend.test.ops.test_moe_cross_round_replay_npu import (
+    _cpu_moe_chain_ref,
+)
 
 
 def _build_routing_matrix(T: int, K: int, E: int, active: int, *, skewed: bool = False, offset: int = 0) -> torch.Tensor:
@@ -74,6 +27,7 @@ def _build_routing_matrix(T: int, K: int, E: int, active: int, *, skewed: bool =
     total = T * K
     assert 1 <= active <= min(total, E)
     selected = [(offset + i * 7) % E for i in range(E)][:E]
+    # Deduplicate in order when step and E share a factor (7 is coprime to 256, so unique).
     unique_ids = []
     seen = set()
     for val in selected:
@@ -85,6 +39,7 @@ def _build_routing_matrix(T: int, K: int, E: int, active: int, *, skewed: bool =
     if not skewed or active == 1:
         vals = [unique_ids[i % active] for i in range(total)]
     else:
+        # Concentrate remaining rows into expert 0 while giving each remaining active expert 1 row.
         hot_rows = total - (active - 1)
         vals = [unique_ids[0]] * hot_rows + unique_ids[1:]
     mat = torch.tensor(vals, dtype=torch.int32).reshape(T, K)
@@ -95,6 +50,7 @@ def _build_routing_matrix(T: int, K: int, E: int, active: int, *, skewed: bool =
 def _run_moe_chain_case(
     *,
     device_id: int,
+    backend: str,
     lanes: int,
     T: int,
     K: int,
@@ -143,6 +99,7 @@ def _run_moe_chain_case(
         memory_policy="external",
         hardware=hw,
         tiling_options=TilingOptions(prune=False),
+        execution_backend=backend,
     )
     results: dict[str, dict[str, torch.Tensor]] = {}
     try:
@@ -150,7 +107,7 @@ def _run_moe_chain_case(
             expert_idx, order, inverse, cumulative, active,
         )
         init_op = builder.make_ascendc_moe_init_routing_v3(
-            x_in, expert_idx, inverse, order, expanded, exp_scale, num_experts=E,
+            x_in, expert_idx, inverse, order, expanded, exp_scale, E,
         )
         if unfused:
             # Reuse grouped_matmul_down for gate_up projection to match the
@@ -182,26 +139,31 @@ def _run_moe_chain_case(
             round_routed_before_skip=1,
         )
 
-        builder.register_inactive_expert_group(init_op, up_op, down_op)
-        cb_meta = builder.configure_inactive_expert_dispatch(True)
-        assert cb_meta["moe_experts_per_tile"] == lanes, (
-            f"expected moe_experts_per_tile={lanes}, got {cb_meta}"
-        )
-        run_kwargs: dict = {
-            "device_id": device_id,
-            "synchronize": True,
-            "callback_path": "libskip_inactive_callback.so",
-            "aicpu_block_dim": 1,
-            "num_experts": cb_meta["num_experts"],
-            "skip_steps": cb_meta["skip_steps"],
-            "moe_experts_per_tile": cb_meta["moe_experts_per_tile"],
-            "inactive_expert_groups": cb_meta["inactive_expert_groups"],
-        }
+        run_kwargs: dict = {"device_id": device_id, "synchronize": True}
+        if backend == "aicpu":
+            builder.register_inactive_expert_group(init_op, up_op, down_op)
+            cb_meta = builder.configure_inactive_expert_dispatch(True)
+            assert cb_meta["moe_experts_per_tile"] == lanes, (
+                f"expected moe_experts_per_tile={lanes}, got {cb_meta}"
+            )
+            run_kwargs.update(
+                callback_path="libskip_inactive_callback.so",
+                aicpu_block_dim=1,
+                num_experts=cb_meta["num_experts"],
+                skip_steps=cb_meta["skip_steps"],
+                moe_experts_per_tile=cb_meta["moe_experts_per_tile"],
+                inactive_expert_groups=cb_meta["inactive_expert_groups"],
+            )
+        else:
+            for op_id in range(up_op, down_op + 1):
+                assert int(builder._tiling[op_id].tilecnt) == lanes
 
         builder.compile()
 
         for label, routing_cpu in routings:
             expert_idx.copy_(routing_cpu.to(device))
+            # Deliberately do NOT zero down_out / final_out / q / gate_up across rounds
+            # except when verifying active slice monotonicity directly below.
             builder.run(**run_kwargs)
 
             flat = routing_cpu.flatten().to(torch.int64)
@@ -322,34 +284,44 @@ def run_moe_expert_lanes_npu(device_id: int) -> None:
         topk_w = torch.full((T, K), 1.0 / K, dtype=torch.float32, device=device).contiguous()
 
         runs = {}
-        for lanes in (32, 28):
-            runs[lanes] = _run_moe_chain_case(
-                device_id=device_id,
-                lanes=lanes,
-                T=T,
-                K=K,
-                E=E,
-                H=H,
-                M_E=M_E,
-                x_in=x_in,
-                skip1=skip1,
-                topk_w=topk_w,
-                up_w=up_w,
-                up_s=up_s,
-                down_w=down_w,
-                down_s=down_s,
-                up_deq_cpu=up_deq_cpu,
-                down_deq_cpu=down_deq_cpu,
-                routings=routings,
-                unfused=unfused,
-            )
+        for backend in ("decentralized", "aicpu"):
+            for lanes in (32, 28):
+                runs[(backend, lanes)] = _run_moe_chain_case(
+                    device_id=device_id,
+                    backend=backend,
+                    lanes=lanes,
+                    T=T,
+                    K=K,
+                    E=E,
+                    H=H,
+                    M_E=M_E,
+                    x_in=x_in,
+                    skip1=skip1,
+                    topk_w=topk_w,
+                    up_w=up_w,
+                    up_s=up_s,
+                    down_w=down_w,
+                    down_s=down_s,
+                    up_deq_cpu=up_deq_cpu,
+                    down_deq_cpu=down_deq_cpu,
+                    routings=routings,
+                    unfused=unfused,
+                )
 
         _assert_bit_exact_suite(
-            f"aicpu28(T={T},unfused={unfused})", runs[28],
-            f"aicpu32(T={T},unfused={unfused})", runs[32],
+            f"dec28(T={T},unfused={unfused})", runs[("decentralized", 28)],
+            f"dec32(T={T},unfused={unfused})", runs[("decentralized", 32)],
+        )
+        _assert_bit_exact_suite(
+            f"dec28(T={T},unfused={unfused})", runs[("decentralized", 28)],
+            f"aicpu28(T={T},unfused={unfused})", runs[("aicpu", 28)],
+        )
+        _assert_bit_exact_suite(
+            f"aicpu28(T={T},unfused={unfused})", runs[("aicpu", 28)],
+            f"aicpu32(T={T},unfused={unfused})", runs[("aicpu", 32)],
         )
         print(
-            f"[PASS] MoE lane bit-exact parity (28 vs 32): "
+            f"[PASS] MoE lane bit-exact parity (28 vs 32, dec vs aicpu): "
             f"T={T}, unfused={unfused}, cases={[name for name, _ in routings]}",
             flush=True,
         )
@@ -360,6 +332,7 @@ def main() -> int:
     parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     args = parser.parse_args()
     torch.npu.set_device(args.device)
+    ensure_mega_backend_registered()
     run_moe_expert_lanes_npu(args.device)
     print("[PASS] test_moe_expert_lanes_npu")
     return 0

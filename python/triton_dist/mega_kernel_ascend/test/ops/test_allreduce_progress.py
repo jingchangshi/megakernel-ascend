@@ -41,7 +41,7 @@ def _worker(rank, world_size):
     stage = ash.aclshmem_create_tensor(
         [world_size * N], dtype=torch.bfloat16, device_id=rank)
     sync = ash.aclshmem_create_tensor(
-        [(world_size + 1) * TILE_COUNT * 16], dtype=torch.int32, device_id=rank)
+        [(2 * world_size + 1) * TILE_COUNT * 16], dtype=torch.int32, device_id=rank)
     sync.zero_()
     torch.npu.synchronize()
     builder = ModelBuilder(rank=rank, world_size=world_size,

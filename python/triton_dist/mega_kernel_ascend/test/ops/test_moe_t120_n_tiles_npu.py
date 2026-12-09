@@ -8,6 +8,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.models_blade.compiler import ensure_mega_backend_registered
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile
 from triton_dist.mega_kernel_ascend.test.ops.test_ascendc_cube_mix import e8m0_view
 from triton_dist.mega_kernel_ascend.test.ops.test_moe_down_n_tiles_npu import (
@@ -404,6 +405,7 @@ def _verify_down_t120(device_id: int, device: torch.device, workers: int) -> Non
 
 def run_moe_t120_n_tiles_npu(device_id: int) -> None:
     torch.npu.set_device(device_id)
+    ensure_mega_backend_registered()
     device = torch.device(f"npu:{device_id}")
     hw = HardwareProfile.pinned("950")
     workers = hw.aic_count

@@ -39,6 +39,7 @@ def _run_fp8_transb(
         auto_declare=True,
         hardware=HardwareProfile.pinned("950"),
         intended_block_dim=intended_block_dim,
+        execution_backend="decentralized",
         matmul_max_tiles=max_tiles,
     )
     try:
@@ -76,6 +77,7 @@ def _run_lmhead(
         auto_declare=True,
         hardware=HardwareProfile.pinned("950"),
         intended_block_dim=intended_block_dim,
+        execution_backend="decentralized",
         matmul_max_tiles=max_tiles,
     )
     try:

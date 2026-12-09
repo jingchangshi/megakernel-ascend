@@ -8,7 +8,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
-from triton_dist.mega_kernel_ascend.core.registry import registry
+from triton_dist.mega_kernel_ascend.models_blade.compiler import ensure_mega_backend_registered
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 from triton_dist.mega_kernel_ascend.test.ops.test_ascendc_cube_mix import (
@@ -126,6 +126,7 @@ def _run_down_rounds(
         memory_policy="external",
         hardware=hw,
         tiling_options=TilingOptions(prune=False),
+        execution_backend="decentralized",
     )
     outputs = {}
     meta = {}
@@ -143,13 +144,13 @@ def _run_down_rounds(
                 expert_tile_count=dispatch_workers,
             )
             expected_sym = "dtile_ascendc_grouped_matmul_w4a8"
-        assert int(builder._tiling[op_id].tilecnt) == dispatch_workers
         builder.compile()
 
-        op_node = builder._op_table[op_id]
-        meta["symbol"] = registry.get_op_mapping(op_node.op_type).native_fusion_symbol
-        assert meta["symbol"] == expected_sym, f"expected {expected_sym}, got {meta['symbol']}"
-        meta["logical_tasks"] = int(builder._tiling[op_id].tilecnt)
+        catalog = builder._decentralized_catalog
+        syms = [op.ascendc_symbol for op in catalog.ops]
+        assert syms == [expected_sym], f"expected [{expected_sym}], got {syms}"
+        meta["symbol"] = syms[0]
+        meta["npubin_path"] = str(builder._megakernel_o_path)
 
         for round_idx, (label, q_r, qs_r, cum_r, act_r) in enumerate(rounds):
             q_buf.copy_(q_r)
@@ -158,13 +159,12 @@ def _run_down_rounds(
             act_buf.copy_(act_r.to(device))
             if round_idx == 0:
                 arena.fill_(sentinel_val)
-            builder.run(
-                device_id=device_id,
-                synchronize=True,
-                callback_path="libdefault_callback.so",
-                aicpu_block_dim=1,
-            )
+            builder.run(device_id=device_id, synchronize=True)
             torch.npu.synchronize()
+            if round_idx == 0:
+                session = builder._runtime_session
+                assert len(session._tasks) == dispatch_workers
+                meta["logical_tasks"] = len(session._tasks)
 
             if guard_elems > 0:
                 prefix = arena[:guard_elems].cpu()
@@ -186,10 +186,12 @@ def _run_down_rounds(
 
 def run_moe_down_n_tiles_npu(device_id: int) -> None:
     torch.npu.set_device(device_id)
+    ensure_mega_backend_registered()
     device = torch.device(f"npu:{device_id}")
     hw = HardwareProfile.pinned("950")
     workers = hw.aic_count
 
+    # 1. Real Decode T=1 model shapes: TP2 (K=1024, N=6144) and TP1 (K=2048, N=6144), E=256
     for shape_tag, E, M, K, N in (
         ("TP2_K1024_N6144", 256, 8, 1024, 6144),
         ("TP1_K2048_N6144", 256, 8, 2048, 6144),
@@ -199,6 +201,7 @@ def run_moe_down_n_tiles_npu(device_id: int) -> None:
         )
         s = e8m0_view(codes.reshape(E, N, -1, 2)).contiguous()
 
+        # Standard topk=8 unique experts across bands + duplicate-route & empty boundary cases + cross-round replay
         cases = [
             _routing_case("std_unique_band_0_7", E, M, [0, 1, 2, 3, 4, 5, 6, 7], [1] * 8),
             _routing_case("boundary_dup_act1_4empty_workers", E, M, [19], [8]),
@@ -227,6 +230,7 @@ def run_moe_down_n_tiles_npu(device_id: int) -> None:
         assert meta_whole["symbol"] == "dtile_ascendc_grouped_matmul_w4a8"
         assert meta_ntiles["symbol"] == "dtile_ascendc_grouped_matmul_w4a8_n_tiles"
         assert meta_whole["logical_tasks"] == workers and meta_ntiles["logical_tasks"] == workers
+        assert meta_whole["npubin_path"] != meta_ntiles["npubin_path"]
 
         for label, _, _, _, _ in rounds:
             y_w = out_whole[label]["y"]
@@ -246,6 +250,7 @@ def run_moe_down_n_tiles_npu(device_id: int) -> None:
         del w, codes, s, w_deq_cpu, out_whole, out_ntiles
         torch.npu.empty_cache()
 
+    # 2. Tail-block + sentinel output canary cases (N not a multiple of block_n=256)
     for tail_tag, N_tail in (("tail_640_rem128", 640), ("tail_272_rem16", 272)):
         E, M, K = 32, 8, 1024
         w_t, codes_t, _ = _quant_w4_nz_chunked(

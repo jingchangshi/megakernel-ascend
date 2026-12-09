@@ -128,7 +128,7 @@ def _worker(rank, world_size, args):
             stage = ash.aclshmem_create_tensor(
                 [world_size * n], dtype=dtype, device_id=rank)
             sync = ash.aclshmem_create_tensor(
-                [(world_size + 1) * tilecnt * 16], dtype=torch.int32, device_id=rank)
+                [(2 * world_size + 1) * tilecnt * 16], dtype=torch.int32, device_id=rank)
             buffers.extend((stage, sync))
             sync.zero_()
             builder.make_allreduce(x, y, stage, sync, block_size=block)

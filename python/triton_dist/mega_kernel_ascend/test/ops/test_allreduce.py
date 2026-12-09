@@ -75,7 +75,7 @@ def _worker(rank, world_size):
         [1, world_size * hidden_size], dtype=torch.bfloat16, device_id=rank)
     tilecnt = (hidden_size + BLOCK_SIZE - 1) // BLOCK_SIZE
     sync = ash.aclshmem_create_tensor(
-        [(world_size + 1) * tilecnt * 16], dtype=torch.int32, device_id=rank)
+        [(2 * world_size + 1) * tilecnt * 16], dtype=torch.int32, device_id=rank)
     sync.zero_()
     torch.npu.synchronize()   # counters must read 0 before the first launch
     gemm_weight = torch.rand(intermediate_size, hidden_size, dtype=torch.bfloat16,

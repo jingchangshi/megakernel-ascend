@@ -31,7 +31,7 @@ def make_tensors(m=M, n=N, world_size=WORLD_SIZE, dtype=torch.bfloat16, tile_row
     # Oversized when TILE_ROWS is unpinned so prune=True can still split.
     rows = 1 if tile_rows is None else tile_rows
     tilecnt = (m + rows - 1) // rows
-    sync = torch.zeros((world_size + tilecnt) * SYNC_STRIDE, dtype=torch.int32)
+    sync = torch.zeros((2 * world_size + tilecnt) * SYNC_STRIDE, dtype=torch.int32)
     return local, out, stage, sync
 
 
@@ -114,9 +114,9 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(builder.tiling_report()[op_id].origin, "builtin")
 
     def test_unpinned_default_accepts_one_tile_sync(self):
-        """Default path is one tile: (world_size + 1) * 16 words is enough."""
+        """Default path is one tile: (2 * world_size + 1) * 16 words is enough."""
         local, out, stage, _ = make_tensors()
-        sync = torch.zeros((WORLD_SIZE + 1) * SYNC_STRIDE, dtype=torch.int32)
+        sync = torch.zeros((2 * WORLD_SIZE + 1) * SYNC_STRIDE, dtype=torch.int32)
         builder = self.make_builder()
         op_id = builder.make_all_gather(
             local,
@@ -126,7 +126,7 @@ class AllGatherAutoTilingTests(unittest.TestCase):
             tiling_options=TilingOptions(prune=False),
         )
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
-        self.assertEqual(sync.numel(), 80)
+        self.assertEqual(sync.numel(), 144)
 
     def test_multi_rank_can_split_rows(self):
         builder = self.make_builder()
@@ -304,7 +304,7 @@ class PlannedAllGatherTilingTests(unittest.TestCase):
         builder = self.make_builder()
         local, out, _, _ = make_tensors()
         short_flags = builder.intermediate(
-            "short_flags", shape=((WORLD_SIZE + 1) * SYNC_STRIDE,),
+            "short_flags", shape=((2 * WORLD_SIZE + 1) * SYNC_STRIDE,),
             dtype=torch.int32, device="cpu", pool_hint=MemoryPool.ShmemPersistent,
         )
         with self.assertRaisesRegex(ValueError, "sync_shmem needs >="):
@@ -320,7 +320,7 @@ class PlannedAllGatherTilingTests(unittest.TestCase):
         self.assertEqual(stage.numel(), WORLD_SIZE * local.numel())
         self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
         self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
-        self.assertGreaterEqual(sync.numel(), (WORLD_SIZE + 16) * SYNC_STRIDE)
+        self.assertGreaterEqual(sync.numel(), (2 * WORLD_SIZE + 16) * SYNC_STRIDE)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 16)
         self.assertEqual(
             builder._tile_footprint(op_id, 0, local, role="input", index=0),
@@ -359,7 +359,7 @@ class AllGatherAdapterTests(unittest.TestCase):
         self.assertEqual(tuple(output.shape), (m, world_size * n))
         self.assertEqual(stage.numel(), world_size * local.numel())
         self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
-        self.assertGreaterEqual(sync.numel(), (world_size + 1) * SYNC_STRIDE)
+        self.assertGreaterEqual(sync.numel(), (2 * WORLD_SIZE + 1) * SYNC_STRIDE)
         self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
         self.assertEqual(
