@@ -12,7 +12,7 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 
 
 # M is irregular and N is NZ-aligned but not tile-aligned, so both outer tile
-# axes and their tails are exercised. K is NZ-aligned and spans five blocks.
+# axes and their tails are exercised. K has one full block and a 64-wide tail.
 # The fixed geometry dispatches 17 x 3 = 51 tiles.
 M, K, N = 257, 320, 288
 BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 16, 128, 256
