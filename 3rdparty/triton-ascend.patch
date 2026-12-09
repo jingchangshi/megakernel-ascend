@@ -2260,3 +2260,10 @@ index 154b98203..30ff7507e 100644
  @pytest.mark.parametrize("dtype", ["i1", "i8", "i32", "i64", "f16", "bf16", "f32"])
  def test_scalar_types(tmp_path, dtype):
      if dtype == "i1":
+diff --git a/third_party/ascend/AscendNPU-IR b/third_party/ascend/AscendNPU-IR
+index 4dae2d0b0a45fad8206dd27b35a6a1c62b27a9b5..f3bb3813281110a89845a8595cc76dde2257cc6f 160000
+--- a/third_party/ascend/AscendNPU-IR
++++ b/third_party/ascend/AscendNPU-IR
+@@ -1 +1 @@
+-Subproject commit 4dae2d0b0a45fad8206dd27b35a6a1c62b27a9b5
++Subproject commit f3bb3813281110a89845a8595cc76dde2257cc6f
