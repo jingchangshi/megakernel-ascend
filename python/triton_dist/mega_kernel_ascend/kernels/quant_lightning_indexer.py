@@ -55,8 +55,29 @@ def _qli_tla_ub(buf, _semantic=None):
 
 
 @triton.jit
-def _qli_select(keys, first, old_ids, new_ids, new_codes, history, start, available,
-                count, zero, COMPACT: tl.constexpr, MERGING: tl.constexpr, FINAL: tl.constexpr):
+def _qli_stage_merge(scores, keys, old_codes, history_count, start, end, zero, COMPACT: tl.constexpr):
+    CODE: tl.constexpr = tl.uint16 if COMPACT else tl.uint32
+    history = tl.cdiv(history_count, 256) * 256
+    lanes = tl.arange(0, 256) + zero
+    for block in tl.range(0, history, 256):
+        previous = tl.gather(bl.to_tensor(old_codes), block + lanes, 0)
+        dst = bl.subview(keys, (block // 16, 0), (16, 16), (1, 1))
+        values = tl.where(block + lanes < history_count, previous, 0).to(CODE)
+        al.copy(bl.to_buffer(tl.reshape(values, (16, 16)), al.ascend_address_space.UB), dst)
+    for block in tl.range(0, end - start, 256):
+        offsets = start + block + lanes
+        values = tl.load(scores + offsets, offsets < end, other=0)
+        if COMPACT:
+            vals = values
+        else:
+            vals = tl.where(offsets < end, _qli_score_codes(values, False), 0)
+        dst = bl.subview(keys, ((history + block) // 16, 0), (16, 16), (1, 1))
+        al.copy(bl.to_buffer(tl.reshape(vals.to(CODE), (16, 16)), al.ascend_address_space.UB), dst)
+    return history
+
+
+@triton.jit
+def _qli_threshold(keys, first, available, count, zero, COMPACT: tl.constexpr):
     lanes = tl.arange(0, 256) + zero
     threshold = zero.to(tl.uint32)
     remaining = count
@@ -78,6 +99,21 @@ def _qli_select(keys, first, old_ids, new_ids, new_codes, history, start, availa
         bucket, before = _qli_histogram_bin(counts, tl.maximum(1, remaining), zero)
         threshold |= (255 - bucket).to(tl.uint32) << (8 * byte)
         remaining -= before
+    return threshold, eligible
+
+
+@triton.jit
+def _qli_collect(scores, output, keys, first, old_ids, old_codes, new_ids, new_codes,
+                 history_count, start, end, count, zero, COMPACT: tl.constexpr,
+                 MERGING: tl.constexpr, FINAL: tl.constexpr):
+    # Keep the GM transfer and the TLA SIMD collection in the same JIT helper.
+    if MERGING:
+        history = _qli_stage_merge(scores, keys, old_codes, history_count, start, end, zero, COMPACT)
+        available = history + end - start
+    else:
+        history = zero
+        available = end
+    threshold, eligible = _qli_threshold(keys, first, available, count, zero, COMPACT)
 
     # A register contains 64 indices. Select both streams with the same mask.
     # Only intermediate merges carry score codes forward to the next chunk.
@@ -138,31 +174,11 @@ def _qli_select(keys, first, old_ids, new_ids, new_codes, history, start, availa
                     written = tl.minimum(eligible, written + tla.load_scalar(tally))
     with tla.scope.simd():
         tla.simd.membar("VST_VLD")
+    if FINAL:
+        lanes = tl.arange(0, new_ids.shape[0])
+        ids = bl.to_tensor(new_ids)
+        tl.store(output + lanes, tl.where(lanes < written, ids, 0x7fffffff), mask=lanes < count)
     return written
-
-
-@triton.jit
-def _qli_merge(scores, keys, old_ids, old_codes, new_ids, new_codes, history_count,
-               start, end, count, zero, COMPACT: tl.constexpr, FINAL: tl.constexpr):
-    CODE: tl.constexpr = tl.uint16 if COMPACT else tl.uint32
-    history = tl.cdiv(history_count, 256) * 256
-    lanes = tl.arange(0, 256) + zero
-    for block in tl.range(0, history, 256):
-        previous = tl.gather(bl.to_tensor(old_codes), block + lanes, 0)
-        dst = bl.subview(keys, (block // 16, 0), (16, 16), (1, 1))
-        values = tl.where(block + lanes < history_count, previous, 0).to(CODE)
-        al.copy(bl.to_buffer(tl.reshape(values, (16, 16)), al.ascend_address_space.UB), dst)
-    for block in tl.range(0, end - start, 256):
-        offsets = start + block + lanes
-        values = tl.load(scores + offsets, offsets < end, other=0)
-        if COMPACT:
-            vals = values
-        else:
-            vals = tl.where(offsets < end, _qli_score_codes(values, False), 0)
-        dst = bl.subview(keys, ((history + block) // 16, 0), (16, 16), (1, 1))
-        al.copy(bl.to_buffer(tl.reshape(vals.to(CODE), (16, 16)), al.ascend_address_space.UB), dst)
-    return _qli_select(keys, zero, old_ids, new_ids, new_codes, history, start,
-                       history + end - start, count, zero, COMPACT, True, FINAL)
 
 
 @triton.jit
@@ -171,9 +187,8 @@ def _qli_topk(scores, local_codes, local_row, output, visible, count, zero, KEEP
     ids_b = bl.alloc(tl.int32, [KEEP], al.ascend_address_space.UB)
     if LOCAL_CAP:
         # These keys were encoded at score production. No staging or merge history.
-        kept = _qli_select(local_codes, local_row * LOCAL_CAP, ids_b, ids_b, ids_b, zero, zero,
-                           visible, count, zero, True, False, True)
-        ids = bl.to_tensor(ids_b)
+        _qli_collect(scores, output, local_codes, local_row * LOCAL_CAP, ids_b, None, ids_b, ids_b,
+                    zero, zero, visible, count, zero, True, False, True)
     else:
         CHUNK: tl.constexpr = 16384 if COMPACT else 6144
         CODE: tl.constexpr = tl.uint16 if COMPACT else tl.uint32
@@ -188,21 +203,17 @@ def _qli_topk(scores, local_codes, local_row, output, visible, count, zero, KEEP
         final_start = ((visible - 1) // CHUNK) * CHUNK
         for start in tl.range(0, final_start, CHUNK):
             if (start // CHUNK) % 2 == 0:
-                history_count = _qli_merge(scores, keys, ids_a, codes_a, ids_b, codes_b, history_count,
-                                           start, start + CHUNK, count, zero, COMPACT, False)
+                history_count = _qli_collect(scores, output, keys, zero, ids_a, codes_a, ids_b, codes_b,
+                                            history_count, start, start + CHUNK, count, zero, COMPACT, True, False)
             else:
-                history_count = _qli_merge(scores, keys, ids_b, codes_b, ids_a, codes_a, history_count,
-                                           start, start + CHUNK, count, zero, COMPACT, False)
+                history_count = _qli_collect(scores, output, keys, zero, ids_b, codes_b, ids_a, codes_a,
+                                            history_count, start, start + CHUNK, count, zero, COMPACT, True, False)
         if (final_start // CHUNK) % 2 == 0:
-            kept = _qli_merge(scores, keys, ids_a, codes_a, ids_b, codes_b, history_count,
-                              final_start, visible, count, zero, COMPACT, True)
-            ids = bl.to_tensor(ids_b)
+            _qli_collect(scores, output, keys, zero, ids_a, codes_a, ids_b, codes_b,
+                        history_count, final_start, visible, count, zero, COMPACT, True, True)
         else:
-            kept = _qli_merge(scores, keys, ids_b, codes_b, ids_a, codes_a, history_count,
-                              final_start, visible, count, zero, COMPACT, True)
-            ids = bl.to_tensor(ids_a)
-    lanes = tl.arange(0, KEEP)
-    tl.store(output + lanes, tl.where(lanes < kept, ids, 0x7fffffff), mask=lanes < count)
+            _qli_collect(scores, output, keys, zero, ids_b, codes_b, ids_a, codes_a,
+                        history_count, final_start, visible, count, zero, COMPACT, True, True)
 
 
 @triton.jit
