@@ -55,72 +55,6 @@ def _qli_tla_ub(buf, _semantic=None):
 
 
 @triton.jit
-def _qli_collect(codes_buf, first, history_ids, next_ids, next_codes, history, start,
-                 available, cutoff, count, zero, COMPACT: tl.constexpr,
-                 MERGING: tl.constexpr, FINAL: tl.constexpr):
-    # A register contains 64 indices. Select both streams with the same mask.
-    # Only intermediate merges carry score codes forward to the next chunk.
-    codes = tla.reshape(_qli_tla_ub(codes_buf), (codes_buf.shape[0] * 16,))
-    old_ids = _qli_tla_ub(history_ids)
-    dst_ids = _qli_tla_ub(next_ids)
-    dst_codes = _qli_tla_ub(next_codes)
-    tally = tla.alloc((1,), tl.int32, space="ub")
-    written = zero
-    for phase in tl.static_range(2):
-        for part in tl.static_range(2 if MERGING else 1):
-            if MERGING and part == 0:
-                begin, end = zero, history
-            else:
-                begin, end = history, available
-            for pos in tl.range(begin, end, 64):
-                if written < count:
-                    with tla.scope.simd():
-                        if COMPACT:
-                            half = tla.simd.vlds(codes[first + pos], dist="UNPK_B16")
-                            vals = tla.simd.vunpack(half, tl.uint32, part=tla.simd.PART.EVEN)
-                        else:
-                            vals = tla.simd.vlds(codes[first + pos])
-                        valid = tla.simd.tail_mask(tl.minimum(64, available - pos))
-                        valid = tla.simd.vcmps(vals, 0, valid, op=tla.simd.CMP.NE)
-                        if phase == 0:
-                            hits = tla.simd.vcmps(vals, cutoff, valid, op=tla.simd.CMP.UGT)
-                        else:
-                            hits = tla.simd.vcmps(vals, cutoff, valid, op=tla.simd.CMP.EQ)
-                        if MERGING and part == 0:
-                            indices = tla.simd.vlds(old_ids[pos])
-                        else:
-                            indices = tla.simd.vci(start + pos - history)
-                        size = tla.simd.vcadd(tla.simd.vdup(1, tl.int32), hits)
-                        # A normal UB vector store needs an aligned address. Rotate the
-                        # packed lanes into the two aligned registers touched by this append.
-                        base = (written // 64) * 64
-                        offset = written - base
-                        lane = tla.simd.vci(-offset)
-                        source = tla.simd.vand(lane, tla.simd.vdup(63, tl.int32))
-                        order = tla.simd.vbitcast(source, "uint32")
-                        packed_ids = tla.simd.vselr(tla.simd.vsqz(indices, hits), order)
-                        if not FINAL:
-                            packed_codes = tla.simd.vselr(tla.simd.vsqz(vals, hits), order)
-                        in_range = tla.simd.vcmp(source, tla.simd.vdupv(size), op=tla.simd.CMP.LT)
-                        active = tla.simd.vcmps(source, count - written, in_range, op=tla.simd.CMP.LT)
-                        first_mask = tla.simd.vcmps(lane, 0, active, op=tla.simd.CMP.GE)
-                        tla.simd.vsts(dst_ids[base], packed_ids, mask=first_mask)
-                        if not FINAL:
-                            tla.simd.vsts(dst_codes[base], packed_codes, mask=first_mask)
-                        if base + 64 < count:
-                            next_mask = tla.simd.vcmps(lane, 0, active, op=tla.simd.CMP.LT)
-                            tla.simd.vsts(dst_ids[base + 64], packed_ids, mask=next_mask)
-                            if not FINAL:
-                                tla.simd.vsts(dst_codes[base + 64], packed_codes, mask=next_mask)
-                        tla.simd.vsts(tally[0], size, dist="ONEPT_B32")
-                        tla.simd.membar("VST_LD")
-                    written = tl.minimum(count, written + tla.load_scalar(tally))
-    with tla.scope.simd():
-        tla.simd.membar("VST_VLD")
-    return written
-
-
-@triton.jit
 def _qli_select(keys, first, old_ids, new_ids, new_codes, history, start, available,
                 count, zero, COMPACT: tl.constexpr, MERGING: tl.constexpr, FINAL: tl.constexpr):
     lanes = tl.arange(0, 256) + zero
@@ -144,8 +78,66 @@ def _qli_select(keys, first, old_ids, new_ids, new_codes, history, start, availa
         bucket, before = _qli_histogram_bin(counts, tl.maximum(1, remaining), zero)
         threshold |= (255 - bucket).to(tl.uint32) << (8 * byte)
         remaining -= before
-    written = _qli_collect(keys, first, old_ids, new_ids, new_codes, history, start,
-                           available, threshold, eligible, zero, COMPACT, MERGING, FINAL)
+
+    # A register contains 64 indices. Select both streams with the same mask.
+    # Only intermediate merges carry score codes forward to the next chunk.
+    codes = tla.reshape(_qli_tla_ub(keys), (keys.shape[0] * 16,))
+    old_ids = _qli_tla_ub(old_ids)
+    dst_ids = _qli_tla_ub(new_ids)
+    dst_codes = _qli_tla_ub(new_codes)
+    tally = tla.alloc((1,), tl.int32, space="ub")
+    written = zero
+    for phase in tl.static_range(2):
+        for part in tl.static_range(2 if MERGING else 1):
+            if MERGING and part == 0:
+                begin, end = zero, history
+            else:
+                begin, end = history, available
+            for pos in tl.range(begin, end, 64):
+                if written < eligible:
+                    with tla.scope.simd():
+                        if COMPACT:
+                            half = tla.simd.vlds(codes[first + pos], dist="UNPK_B16")
+                            vals = tla.simd.vunpack(half, tl.uint32, part=tla.simd.PART.EVEN)
+                        else:
+                            vals = tla.simd.vlds(codes[first + pos])
+                        valid = tla.simd.tail_mask(tl.minimum(64, available - pos))
+                        valid = tla.simd.vcmps(vals, 0, valid, op=tla.simd.CMP.NE)
+                        if phase == 0:
+                            hits = tla.simd.vcmps(vals, threshold, valid, op=tla.simd.CMP.UGT)
+                        else:
+                            hits = tla.simd.vcmps(vals, threshold, valid, op=tla.simd.CMP.EQ)
+                        if MERGING and part == 0:
+                            indices = tla.simd.vlds(old_ids[pos])
+                        else:
+                            indices = tla.simd.vci(start + pos - history)
+                        size = tla.simd.vcadd(tla.simd.vdup(1, tl.int32), hits)
+                        # A normal UB vector store needs an aligned address. Rotate the
+                        # packed lanes into the two aligned registers touched by this append.
+                        base = (written // 64) * 64
+                        offset = written - base
+                        lane = tla.simd.vci(-offset)
+                        source = tla.simd.vand(lane, tla.simd.vdup(63, tl.int32))
+                        order = tla.simd.vbitcast(source, "uint32")
+                        packed_ids = tla.simd.vselr(tla.simd.vsqz(indices, hits), order)
+                        if not FINAL:
+                            packed_codes = tla.simd.vselr(tla.simd.vsqz(vals, hits), order)
+                        in_range = tla.simd.vcmp(source, tla.simd.vdupv(size), op=tla.simd.CMP.LT)
+                        active = tla.simd.vcmps(source, eligible - written, in_range, op=tla.simd.CMP.LT)
+                        first_mask = tla.simd.vcmps(lane, 0, active, op=tla.simd.CMP.GE)
+                        tla.simd.vsts(dst_ids[base], packed_ids, mask=first_mask)
+                        if not FINAL:
+                            tla.simd.vsts(dst_codes[base], packed_codes, mask=first_mask)
+                        if base + 64 < eligible:
+                            next_mask = tla.simd.vcmps(lane, 0, active, op=tla.simd.CMP.LT)
+                            tla.simd.vsts(dst_ids[base + 64], packed_ids, mask=next_mask)
+                            if not FINAL:
+                                tla.simd.vsts(dst_codes[base + 64], packed_codes, mask=next_mask)
+                        tla.simd.vsts(tally[0], size, dist="ONEPT_B32")
+                        tla.simd.membar("VST_LD")
+                    written = tl.minimum(eligible, written + tla.load_scalar(tally))
+    with tla.scope.simd():
+        tla.simd.membar("VST_VLD")
     return written
 
 
