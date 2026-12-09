@@ -74,20 +74,19 @@ def catlass_matmul_footprint(resolved, tile_id, tensor, *, role, index,
         # Each exact-TN branch uses Shape<16, TN, TK>; TM may be a tail.
         bm, bn = 16, int(a["TN"])
         direction = 0 if m > n else 1
-    elif variant == "f32_bf16":
-        # tiled_matmulA5_f32_bf16_impl uses RowMajorBlockScheduler.
-        bm, bn = 16, int(a["TN"])
-    elif variant == "columnmajor" and m <= 16:
+    elif variant in ("rowmajor", "columnmajor", "f32_bf16"):
+        # The current matmulA5 entry points all use M=16 and
+        # RowMajorBlockScheduler. Use the vendor-returned TN so the host
+        # grid and this footprint share exactly the same decomposition. For
+        # M<=16 the kernel still uses one masked M block, so bm=16 remains
+        # equivalent to the returned TM for the accessed range.
         bm = 16
-        if n <= 512 and (k >= 2048 or k <= 512):
-            bn = 16
-        elif n == 6144 and k == 6144:
-            bn = 192
-        elif n == 19360 and k == 6144:
-            bn = 304
+        bn = int(a["TN"])
+        if bn <= 0:
+            bn = 128  # N<16 tail dispatched through L1ConfigN128.
     window = catlass_window(m, n, bm, bn, int(resolved.tilecnt),
                             int(tile_id), direction, batches,
-                            row_major=variant == "f32_bf16")
+                            row_major=variant in ("rowmajor", "columnmajor", "f32_bf16"))
     batch, row, col = window.start_indices
     nb, nr, nc = window.sizes
     shape = tuple(int(v) for v in tensor.shape)

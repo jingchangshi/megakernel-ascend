@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_layer_norm_v4_a5_contract, _f32_bits
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 ASCENDC_LAYER_NORM_V4_A5_V1 = ascendc_layer_norm_v4_a5_contract()
 
@@ -36,7 +37,7 @@ class AscendCLayerNormV4A5RowsSpec(RowTilingSpec):
     LayerNormV4A5TilingData (vendor-tiling passthrough)."""
 
     key = "ascendc_layer_norm_v4_a5.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_LAYER_NORM_V4_A5_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -96,12 +97,21 @@ class AscendCLayerNormV4A5RowsSpec(RowTilingSpec):
         if role == "input" and index in (_NORMALIZED_SHAPE_INPUT,
                                          _GAMMA_INPUT, _BETA_INPUT):
             return TileFootprint.whole(tensor)
-        rows = int(resolved.runtime.args["aBlockFactor"])
-        shape = tuple(int(x) for x in tensor.shape)
-        return TileFootprint(
-            (int(tile_id) * rows,) + (0,) * (len(shape) - 1),
-            (rows,) + shape[1:],
-        )
+        if not tensor.is_contiguous():
+            return None
+        args = resolved.runtime.args
+        rows = int(args["aBlockFactor"])
+        start = int(tile_id) * rows
+        stop = min(start + rows, int(args["a"]))
+        # a flattens every leading non-normalized dimension, not only
+        # tensor dim 0. Statistics store one element per flattened row.
+        if (role == "input" and index == 0) or (role == "output" and index == 0):
+            width = int(args["r"])
+        elif role == "output" and index in (1, 2):
+            width = 1
+        else:
+            return None
+        return flat_window(tensor.shape, start * width, stop * width)
 
 
 ASCENDC_LAYER_NORM_V4_A5_ROWS = AscendCLayerNormV4A5RowsSpec()
