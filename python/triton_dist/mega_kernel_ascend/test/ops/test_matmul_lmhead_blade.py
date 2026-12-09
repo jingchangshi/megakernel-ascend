@@ -31,10 +31,10 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         "BLOCK_SIZE_N": BLOCK_SIZE_N,
         "BLOCK_SIZE_K": BLOCK_SIZE_K,
     }
-    assert resolved.tile_geometry == {"TILE_N": TILE_N}
-    assert resolved.tilecnt == (N + TILE_N - 1) // TILE_N
+    assert resolved.tile_geometry == {"TILE_M": 16, "TILE_N": TILE_N}
+    assert resolved.tilecnt == ((M + 15) // 16) * ((N + TILE_N - 1) // TILE_N)
     assert struct.unpack("<6i", resolved.packed_args) == (
-        M, N, K, M, TILE_N, resolved.tilecnt)
+        M, N, K, 16, TILE_N, (N + TILE_N - 1) // TILE_N)
 
 
 def main():
