@@ -21,6 +21,7 @@ from ...types import (
 from .._base import RowTilingSpec
 from ._contracts import ascendc_concat_d_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
+from ._footprints import flat_window
 
 ASCENDC_CONCAT_D_V1 = ascendc_concat_d_contract()
 
@@ -31,7 +32,7 @@ class AscendCConcatDRowsSpec(RowTilingSpec):
     ConcatOpTilingData (vendor-tiling passthrough, 2-D schema)."""
 
     key = "ascendc_concat_d.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ASCENDC_CONCAT_D_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -79,16 +80,20 @@ class AscendCConcatDRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """x1/x2 {dim m, all}, y tile {m, yCol} (schema windows):
-        one dim-0 row-window formula covers all three tensors."""
-        del role, index
+        """KernelConcatD flattens the prefix and copies complete rows."""
+        if not tensor.is_contiguous():
+            return None
         args = resolved.runtime.args
         rows = int(args["TILE_ROWS"])
-        shape = tuple(int(v) for v in tensor.shape)
-        return TileFootprint(
-            (int(tile_id) * rows,) + (0,) * (len(shape) - 1),
-            (rows,) + shape[1:],
-        )
+        if role == "input" and index in (0, 1):
+            width = int(args["x1Col"] if index == 0 else args["x2Col"])
+        elif role == "output" and index == 0:
+            width = int(args["yCol"])
+        else:
+            return None
+        start = int(tile_id) * rows
+        stop = min(start + rows, int(args["totalRows"]))
+        return flat_window(tensor.shape, start * width, stop * width)
 
 
 ASCENDC_CONCAT_D_ROWS = AscendCConcatDRowsSpec()
