@@ -55,10 +55,10 @@ python tools/glm52_benchmark/glm52_benchmark.py \
 runtime 提交、脚本内容和固定 workload 配置组成；下一次启动时，哈希一致且阶段
 完整的 workload 直接复用，其他阶段单独重跑。可用 `--td-commit` 和
 `--ascendc-commit` 显式提供无法从 Git checkout 自动解析的提交号。
-按 `perf` 的提交组织，默认 `TD commit` 记录当前 checkout 的父提交 `HEAD^`，
-benchmark checkout 的 `HEAD` 另保存在内部身份中。脚本复制到其他 checkout 使用时，
-应通过 `--td-commit`（或 `TD_COMMIT` 环境变量）显式指定实际被测源码版本；没有父提交时
-必须显式指定。离线分析继续沿用采集时记录的提交，不用当前分支覆盖历史版本。
+benchmark 已合入主仓，默认 `TD commit` 记录被测 TD checkout 的当前提交 `HEAD`，
+不再使用父提交。脚本在仓库外运行时，以 `--repo-root` 指定的 TD checkout 为准；
+也可通过 `--td-commit`（或 `TD_COMMIT` 环境变量）显式指定实际被测源码版本。
+离线分析继续沿用采集时记录的提交，不用当前分支覆盖历史版本。
 
 如果输出目录已有 `suite.json`，脚本会校验整体 benchmark 哈希。提交、runtime、
 脚本或请求配置变化会清理旧阶段并从头建立新的身份；目录存在但不是本工具的
