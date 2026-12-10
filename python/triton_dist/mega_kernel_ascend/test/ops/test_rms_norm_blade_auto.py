@@ -4,6 +4,7 @@
 Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_rms_norm_blade_auto
 """
 
+from dataclasses import replace
 from pathlib import Path
 import struct
 import tempfile
@@ -18,6 +19,7 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     TilingOptions,
     TilingRequest,
 )
+from triton_dist.mega_kernel_ascend.models_blade.tiling.types import TileFootprint, cdiv
 from triton_dist.mega_kernel_ascend.test.ops.test_rms_norm_blade import (
     make_case,
     register_case,
@@ -25,7 +27,7 @@ from triton_dist.mega_kernel_ascend.test.ops.test_rms_norm_blade import (
 
 OPERATOR = "rms_norm"
 SAMPLE = "rms_tail"
-PINS = {"BLOCK_N": 128}
+PINS = {"BLOCK_N": 257}
 STAGES = 1
 
 
@@ -56,7 +58,7 @@ class AutoTilingTests(unittest.TestCase):
                 decision = builder.tiling_report()[op_id]
                 self.assertIsNone(decision.fallback_reason)
                 if prune:
-                    self.assertGreater(decision.candidate_count, 1)
+                    self.assertEqual(decision.candidate_count, 1)
                 self.assertFalse(builder.tile_dependency_gap())
                 self.assertEqual(len(builder._op_table), STAGES)
                 self.assertTrue(builder.build_opgraph())
@@ -96,7 +98,7 @@ class AutoTilingTests(unittest.TestCase):
             self.assertEqual(builder._pack_tiling_data(), replay._pack_tiling_data())
 
     @patch(NPU_GUARD)
-    def test_layout_payload_and_cache_use_gamma_extent(self, _npu_guard):
+    def test_layout_payload_and_footprint_use_gamma_extent(self, _npu_guard):
         for case, expected in (
             ("rms_offset", (3, 33, 69, 5, 1)),
             ("rms_stride", (4, 65, 80, 7, 1)),
@@ -109,62 +111,71 @@ class AutoTilingTests(unittest.TestCase):
                 builder = self.make_builder()
                 oid = register_case(builder, ins, outs, attrs)
                 resolved = builder.tiling_table()[oid]
-                m, n, rows, stride, offset, heads = struct.unpack("<6i", resolved.packed_args)
+                m, n, stride, _, rows, _, _, _, _, _, offset, _ = struct.unpack("<12I", resolved.packed_args)
+                heads = attrs.get("num_heads") or 1
                 self.assertEqual((m, n, stride, offset, heads), expected)
                 self.assertGreater(rows, 0)
                 source = builder._code_generator.generate_code(builder._op_table)
-                self.assertIn("CACHE_N=True", source)
+                self.assertIn(f"BLOCK_N={n}", source)
                 self.assertEqual(len(builder._op_table), 1)
                 # Decode addresses independently of the host layout helper.
                 addresses = [offset + (r // heads) * stride + (r % heads) * n + c for r in range(m) for c in range(n)]
+                spec = builder._tiling_specs[oid]
+                self.assertEqual(resolved.inner_block["HEADS"], heads)
+                plans = [resolved]
+                if case == "rms_heads":
+                    # Exercise a tile crossing tokens and a short final tile,
+                    # independently of the current vendor tiler's row count.
+                    geometry = {"TILE_ROWS": 4}
+                    plans.append(replace(
+                        resolved, selection=replace(resolved.selection, tile_geometry=geometry),
+                        runtime=replace(resolved.runtime, args={**resolved.runtime.args, **geometry},
+                                        tilecnt=cdiv(m, 4)),
+                    ))
+                for plan in plans:
+                    tile_rows = plan.runtime.args["TILE_ROWS"]
+                    for tile in range(plan.tilecnt):
+                        with self.subTest(tile_rows=tile_rows, tile=tile):
+                            start = tile * tile_rows
+                            stop = min(start + tile_rows, m)
+                            expected = TileFootprint.from_flat_interval(
+                                ins["input"].shape, addresses[start * n], addresses[stop * n - 1] + 1)
+                            self.assertEqual(spec.tile_footprint(plan, tile, ins["input"], index=0), expected)
                 self.assertEqual(len(addresses), len(set(addresses)))
                 self.assertLess(max(addresses), ins["input"].numel())
 
     @patch(NPU_GUARD)
     def test_logical_tile_count_covers_rows_with_small_launch_width(self, _npu_guard):
-        for m, rows in ((1, 8), (16, 8), (53, 8)):
-            with self.subTest(m=m, rows=rows):
-                builder = self.make_builder(intended_block_dim=2)
-                oid = builder.make_rms_norm(torch.empty(m, 17), torch.empty(17), torch.empty(m, 17), TILE_ROWS=rows)
-                resolved = builder.tiling_table()[oid]
-                pm, _, pr, *_ = struct.unpack("<6i", resolved.packed_args)
-                self.assertEqual((pm, pr), (m, rows))
-                self.assertEqual(resolved.tilecnt, (m + rows - 1) // rows)
-                tiles = [node.tile_id for node in builder._tilegraph().nodes if node.op_id == oid]
-                self.assertEqual(tiles, list(range(resolved.tilecnt)))
-                covered = [r for tile in tiles for r in range(tile * pr, min((tile + 1) * pr, pm))]
-                self.assertEqual(covered, list(range(m)))
-                if m == 53:
-                    self.assertGreater(resolved.tilecnt, 2)
+        m = 53
+        builder = self.make_builder(intended_block_dim=2)
+        oid = builder.make_rms_norm(torch.empty(m, 17), torch.empty(17), torch.empty(m, 17))
+        resolved = builder.tiling_table()[oid]
+        self.assertEqual(resolved.tilecnt, m)
+        self.assertEqual(resolved.runtime.args["TILE_ROWS"], 1)
+        self.assertEqual([node.tile_id for node in builder._tilegraph().nodes if node.op_id == oid], list(range(m)))
 
     @patch(NPU_GUARD)
-    def test_cache_boundary_is_derived_from_normalization_size(self, _npu_guard):
-        for n, expected in ((127, True), (128, True), (129, False)):
-            with self.subTest(n=n):
+    def test_dense_row_and_split_d_match_ascendc(self, _npu_guard):
+        for m, n, key in ((8, 6144, 30), (120, 6144, 30), (8, 12288, 30), (8, 12320, 31), (2, 32768, 31)):
+            with self.subTest(m=m, n=n):
                 builder = self.make_builder()
-                oid = builder.make_rms_norm(
-                    torch.empty(3, n),
-                    torch.empty(n),
-                    torch.empty(3, n),
-                    tiling=TilingRequest(inner_block={"BLOCK_N": 128}),
-                )
-                self.assertEqual(builder.tiling_table()[oid].runtime.args["N"], n)
-                from triton_dist.mega_kernel_ascend.models_blade.tasks.norm import codegen_rms_norm
+                x = torch.empty(m, n, dtype=torch.bfloat16)
+                gamma = torch.empty(n, dtype=x.dtype)
+                td = builder.make_rms_norm(x, gamma, torch.empty_like(x), rms_eps=1e-5)
+                ac = builder.make_ascendc_rms_norm(x, gamma, torch.empty_like(x), rms_eps=1e-5)
+                actual, native = (builder.tiling_table()[i] for i in (td, ac))
+                self.assertEqual(actual.runtime.args["tilingkey"], key)
+                self.assertEqual(actual.packed_args, native.packed_args)
+                self.assertEqual(actual.tilecnt, native.tilecnt)
+                self.assertEqual(actual.inner_block["BLOCK_N"], min(n, native.runtime.args["ubFactor"]))
 
-                self.assertIn(f"CACHE_N={expected}", codegen_rms_norm(builder._op_table[oid]))
-                # The physical backing row is wider than BLOCK_N, while each
-                # normalized head still fits: CACHE_N must use gamma's extent.
-                head_builder = self.make_builder()
-                hid = head_builder.make_rms_norm(
-                    torch.empty(3, 1024),
-                    torch.empty(n),
-                    torch.empty(3, 2, n),
-                    offset=32,
-                    head_dim=n,
-                    num_heads=2,
-                    tiling=TilingRequest(inner_block={"BLOCK_N": 128}),
-                )
-                self.assertIn(f"CACHE_N={expected}", codegen_rms_norm(head_builder._op_table[hid]))
+    @patch(NPU_GUARD)
+    def test_conflicting_pins_fail_before_registration(self, _npu_guard):
+        for pin in (TilingRequest(inner_block={"BLOCK_N": 128}), TilingRequest(tile_geometry={"TILE_ROWS": 8})):
+            builder = self.make_builder()
+            with self.assertRaises(ValueError):
+                register_case(builder, self.inputs, self.outputs, self.attrs, tiling=pin)
+            self.assertFalse(builder._op_table)
 
     @patch(NPU_GUARD)
     def test_bad_layouts_do_not_register(self, _npu_guard):
@@ -230,8 +241,8 @@ class AutoTilingTests(unittest.TestCase):
             [torch.empty(3, 17)],
             attrs={"epsilon": 1e-6, "write_rstd": False},
         )
-        m, n, rows, stride, offset, heads = struct.unpack("<6i", builder.tiling_table()[oid].packed_args)
-        self.assertEqual((m, n, stride, offset, heads), (3, 17, 17, 0, 1))
+        m, n, stride, _, rows, _, _, _, _, _, offset, _ = struct.unpack("<12I", builder.tiling_table()[oid].packed_args)
+        self.assertEqual((m, n, stride, offset), (3, 17, 17, 0))
         self.assertGreater(rows, 0)
 
 
