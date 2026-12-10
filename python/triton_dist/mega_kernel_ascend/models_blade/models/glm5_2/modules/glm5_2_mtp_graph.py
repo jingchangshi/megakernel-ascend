@@ -12,12 +12,18 @@ class Glm52MTPGraphCacheKey:
     first_num_tokens: int
     num_spec_steps: int
     num_mtp_layers: int
-    first_batch_info_hash: tuple
-    next_batch_infos_hash: tuple
+    first_batch_info_hash: int
+    next_batch_infos_hash: int
     return_step_logits: bool
 
     def hash(self):
-        return hash(self)
+        value = 0
+        for item in (self.batch_size, self.first_num_tokens, self.num_spec_steps,
+                     self.num_mtp_layers, self.first_batch_info_hash,
+                     self.next_batch_infos_hash, int(self.return_step_logits)):
+            value ^= int(item) + 0x9E3779B97F4A7C15 + (value << 6) + (value >> 2)
+            value &= 0xFFFFFFFFFFFFFFFF
+        return value
 
 
 class Glm52MTPGraphRunner:
@@ -33,33 +39,12 @@ class Glm52MTPGraphRunner:
         self.proposer, self.runtime = proposer, runtime
         self.device_id = (runtime.context.device.index or 0) if device_id is None else device_id
         self.graph_cache = ModelCache(cache_capacity)
-        self._replay_inputs = {}
-        self._replay_binding_signatures = {}
-        # Latest local binding per collective graph, also used when sealing.
-        self._collective_keys = {}
 
     def clear(self):
+        if any(entry.builder is self.runtime.last_builder for entry in self.graph_cache.entries.values()):
+            self.runtime.last_outputs, self.runtime.last_builder = {}, None
         self.graph_cache.clear()
-        self._clear_replay_state()
-
-    def close(self):
-        self.graph_cache.close()
-        self._clear_replay_state()
-
-    def _clear_replay_state(self):
-        self._replay_inputs.clear()
-        self._replay_binding_signatures.clear()
-        self._collective_keys.clear()
-        if self.runtime.args.tp_size > 1:
-            self.runtime.communication.invalidate_graph_cache_keys()
-
-    @staticmethod
-    def _layout_key(key):
-        """Return MTP graph layout without rank-local KV bindings."""
-        step_keys = (key.first_batch_info_hash, *key.next_batch_infos_hash)
-        return (key.batch_size, key.first_num_tokens, key.num_spec_steps,
-                key.num_mtp_layers, tuple(step[:-1] for step in step_keys),
-                key.return_step_logits)
+        self.proposer = None
 
     @staticmethod
     def _step_infos(first_batch_info, next_batch_infos, num_spec_steps):
@@ -80,14 +65,16 @@ class Glm52MTPGraphRunner:
         with context.capture(builder, dump=dump):
             if symbolic_buffers:
                 draft = context.tensor((num_spec_steps, token_indices_to_sample.numel()), torch.int32)
-                later = context.tensor((token_indices_to_sample.numel(),), torch.int64)
+                later = (context.tensor((token_indices_to_sample.numel(),), torch.int64)
+                         if num_spec_steps > 1 else None)
             else:
                 # Preserve the execution path's caller-visible draft buffer,
                 # including its unwritten placeholder in hidden-only mode.
                 draft = torch.empty((num_spec_steps, token_indices_to_sample.numel()),
                                     dtype=torch.int32, device=input_ids.device)
-                later = torch.arange(token_indices_to_sample.numel(), dtype=torch.int64,
-                                     device=input_ids.device)
+                later = (torch.arange(token_indices_to_sample.numel(), dtype=torch.int64,
+                                      device=input_ids.device)
+                         if num_spec_steps > 1 else None)
             from .glm5_2_mtp import Glm52MTPModel, Glm52SGLangMTPProposer
             mtp_model = Glm52MTPModel(builder, self.runtime.mtp_args)
             proposer = Glm52SGLangMTPProposer(mtp_model, mtp_model.embedding)
@@ -101,87 +88,40 @@ class Glm52MTPGraphRunner:
 
     def prepare(self, first_batch_info, input_ids, positions,
                 target_hidden_states, token_indices_to_sample, num_spec_steps,
-                *, next_batch_infos=None, return_step_logits=False, position_zero=None):
-        """Capture and compile the MTP Session without submitting it."""
-        self.forward(
+                *, next_batch_infos=None, return_step_logits=False, position_zero=None,
+                dump_dir=None):
+        """Prepare the same executable graph used by forward, without launching."""
+        return self.forward(
             first_batch_info, input_ids, positions, target_hidden_states,
-            token_indices_to_sample, num_spec_steps,
-            next_batch_infos=next_batch_infos,
-            return_step_logits=return_step_logits,
-            position_zero=position_zero,
-            _prepare_only=True,
-        )
-        return {"prepared": True}
+            token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
+            return_step_logits=return_step_logits, position_zero=position_zero,
+            dump_dir=dump_dir, _prepare_only=True)
 
     def forward(self, first_batch_info, input_ids, positions,
                  target_hidden_states, token_indices_to_sample,
                  num_spec_steps, *, next_batch_infos=None,
                  return_step_logits=False, dump_dir=None, callback_path=None,
                  position_zero=None, _prepare_only=False):
-        from ..runtime import (GraphEntry, external_signature, graph_cache_key,
-                               _cache_binding_pairs, _tensor_signature, _ReplayPlan)
+        """Replay fixed inputs. TP ranks must capture and invalidate together."""
+        from ..runtime import GraphEntry
+
         infos = self._step_infos(first_batch_info, next_batch_infos, num_spec_steps)
-        key_builder = getattr(self.runtime, "_graph_cache_key", graph_cache_key)
-        local_key = Glm52MTPGraphCacheKey(
+        # Match Golden's MTP cache identity exactly. Input tensors and batch
+        # metadata are fixed caller-owned buffers for a cached graph; they are
+        # not additional cache-key fields.
+        key = Glm52MTPGraphCacheKey(
             token_indices_to_sample.numel(), input_ids.numel(), num_spec_steps,
             int(self.runtime.mtp_args.num_nextn_predict_layers),
-            key_builder(input_ids, first_batch_info),
-            tuple(key_builder(info.index_rope_positions, info)
-                  for info in infos[1:]),
+            0,
+            len(next_batch_infos or ()),
             bool(return_step_logits))
-        key = self._collective_keys.get(local_key)
-        collective_layout = collective_binding = None
-        if self.runtime.args.tp_size > 1:
-            step_keys = (local_key.first_batch_info_hash, *local_key.next_batch_infos_hash)
-            collective_layout = ("mtp", local_key.batch_size, local_key.first_num_tokens,
-                                 local_key.num_spec_steps, local_key.num_mtp_layers,
-                                 tuple(step[:-1] for step in step_keys),
-                                 local_key.return_step_logits)
-            collective_binding = tuple(step[-1] for step in step_keys)
-            key = self.graph_cache.static_graph_key(local_key)
-            if key is None:
-                key = self.runtime.communication.graph_cache_key(
-                    collective_layout, collective_binding, self.graph_cache)
-        else:
-            key = self._layout_key(local_key)
-        inputs = (input_ids, positions, target_hidden_states,
-                  token_indices_to_sample, position_zero, infos)
-        # Sessions bind device addresses at capture time. As in target decode,
-        # copy new requests into those buffers before replaying the same graph.
-        replay = self._replay_inputs.get(key)
-        if replay is not None:
-            fixed_inputs = replay.apply(inputs)
-            entry = self.graph_cache.entries.get(key)
-            if entry is not None:
-                old_infos = fixed_inputs[-1]
-                binding = tuple(step[-1] for step in (local_key.first_batch_info_hash,
-                                                      *local_key.next_batch_infos_hash))
-                if self._replay_binding_signatures.get(key) != binding:
-                    # Validate aliases across the whole sequence and upload
-                    # once; per-step commits would silently make the last
-                    # address win for a pool shared at capture time.
-                    pairs = [pair for old_info, new_info in zip(old_infos, infos)
-                             for pair in _cache_binding_pairs(old_info, new_info)]
-                    entry.builder.update_external_addrs(pairs, allow_unused=True)
-                    self._replay_binding_signatures[key] = binding
-            inputs = fixed_inputs
-        (input_ids, positions, target_hidden_states,
-         token_indices_to_sample, position_zero, infos) = inputs
-        first_batch_info = infos[0]
-        # The captured builder selects and validates its callback before launch;
-        # target and MTP graphs can have different expert groups.
-        # Do not recursively rebuild external signatures on a stable replay;
-        # the input contracts and current pool layouts/addresses selected the
-        # captured entry. Full input signatures remain on the capture path.
-        entry = self.graph_cache.entries.get(key)
+        entry = self.graph_cache.get(key)
         if entry is None:
-            bindings = (external_signature(input_ids, positions, first_batch_info),
-                        _tensor_signature(target_hidden_states),
-                        _tensor_signature(token_indices_to_sample),
-                        _tensor_signature(position_zero),
-                        tuple(external_signature(info.index_rope_positions,
-                                                 info.index_rope_positions, info)
-                              for info in infos[1:]))
+            self.runtime._validate_mtp_inputs(input_ids, positions, target_hidden_states)
+            if (token_indices_to_sample.ndim != 1 or
+                    token_indices_to_sample.dtype != torch.int64 or
+                    token_indices_to_sample.device != input_ids.device):
+                raise ValueError("token_indices_to_sample must be a device-local int64 vector")
             builder = self.runtime._builder()
             try:
                 context = self.runtime.context
@@ -208,60 +148,31 @@ class Glm52MTPGraphRunner:
                     if result.step_logits is not None else None,
                     builder.resolve(draft))
                 outputs = {name: builder.resolve(t) for name, t in context.outputs.items()}
-                outputs.update(draft=output, external=(draft, later, infos, input_ids,
-                               positions, target_hidden_states, token_indices_to_sample,
-                               position_zero))
-                entry = GraphEntry(builder, outputs, bindings, model=mtp_model,
-                                   collective_key=key if collective_layout is not None else None)
-                evicted_key = self.graph_cache.put(key, entry)
-                if evicted_key is not None:
-                    self._replay_inputs.pop(evicted_key, None)
-                    self._replay_binding_signatures.pop(evicted_key, None)
-                    for local, collective in tuple(self._collective_keys.items()):
-                        if collective == evicted_key:
-                            self._collective_keys.pop(local, None)
+                entry = GraphEntry(builder, outputs, model=mtp_model,
+                                   owners=(draft, later, infos, input_ids, positions,
+                                           target_hidden_states, token_indices_to_sample, position_zero, output))
+                self.graph_cache.put(key, entry)
                 self.proposer = proposer
                 # Publish only after the graph has been resolved and cached.
                 # This mirrors Runtime.forward's model lifecycle and prevents
                 # a partial capture from looking usable to MTP callers.
                 self.runtime.mtp_model = mtp_model
-                self._replay_binding_signatures[key] = tuple(
-                    step[-1] for step in (local_key.first_batch_info_hash,
-                                          *local_key.next_batch_infos_hash))
             except Exception:
-                self._replay_inputs.pop(key, None)
-                self._replay_binding_signatures.pop(key, None)
                 builder.close()
                 raise
-        if replay is None:
-            self._replay_inputs[key] = _ReplayPlan(inputs)
-        if collective_layout is not None and self.graph_cache.static_keys is None:
-            self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
-                                     if collective != key}
-            self._collective_keys[local_key] = key
-        if not _prepare_only:
-            try:
-                entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
-            except Exception as exc:
-                if self.graph_cache.static_keys is not None:
-                    raise self.graph_cache.invalidate_static("MTP graph launch failed") from exc
-                self.graph_cache.discard(key)
-                self._collective_keys = {
-                    local: collective for local, collective in self._collective_keys.items()
-                    if collective != key
-                }
-                if self.runtime.args.tp_size > 1:
-                    self.runtime.communication.invalidate_graph_cache_keys()
-                self._replay_inputs.pop(key, None)
-                self._replay_binding_signatures.pop(key, None)
-                self.runtime.last_outputs, self.runtime.last_builder = {}, None
-                self.runtime.mtp_model = None
-                raise
+        if _prepare_only:
+            return entry.builder.compilation_report()
+        try:
+            entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
+        except Exception:
+            self.graph_cache.discard(key)
+            self.runtime.last_outputs, self.runtime.last_builder = {}, None
+            self.runtime.mtp_model = None
+            raise
         self.runtime.last_builder = entry.builder
         self.runtime.mtp_model = entry.model
-        self.runtime.last_outputs = {k: v for k, v in entry.outputs.items()
-                                     if k not in ("draft", "external")}
-        return entry.outputs["draft"]
+        self.runtime.last_outputs = entry.outputs
+        return entry.owners[-1]
 
     __call__ = forward
 

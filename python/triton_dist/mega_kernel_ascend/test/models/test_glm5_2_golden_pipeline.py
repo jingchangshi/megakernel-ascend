@@ -18,8 +18,8 @@ Golden token/hidden inputs. Weights are loaded before capture; target and MTP
 keep separate KV caches and replay their own graphs/Sessions between rounds.
 This checks model calls, not SGLang's draft acceptance/rejection policy.
 One-step MTP compares hidden/positions, not draft tokens.
-TD dispatch binaries are prepared from the saved request layouts before the
-first forward, without allocating graph storage or creating Sessions. Use
+TD executable graphs, storage and Sessions are prepared from saved request
+layouts before the first forward, without executing the model. Use
 --no-precompile-dispatch to disable this startup preparation.
 Console output summarizes the first comparison failure or ALLPASS, followed
 by performance metrics by default. Use --no-performance to disable metric
@@ -123,7 +123,7 @@ def _parser():
     parser.add_argument("--decode-steps", type=int, default=0)
     parser.add_argument(
         "--precompile-dispatch", action=argparse.BooleanOptionalAction, default=True,
-        help="precompile TD dispatch binaries before inference (default: enabled); no graph storage or Sessions",
+        help="prepare TD dispatch, graph storage and Sessions before inference (default: enabled); no model execution",
     )
     parser.add_argument(
         "--mtp-steps",
@@ -963,14 +963,21 @@ def _mtp_boundaries(kind, runner, bridge, args, count):
 
 
 def _batch_key(ids, info):
-    batch = int(getattr(info, "batch_size", None) or 1)
+    import torch
+
+    batch = getattr(info, "batch_size", None)
+    if batch is None:
+        lengths = getattr(info, "q_seq_len", None)
+        if isinstance(lengths, torch.Tensor):
+            batch = lengths.numel()
+    batch = 1 if batch is None else int(batch)
     count = int(ids.shape[0])
-    return (batch, count // batch, int(info.num_blocks or 0),
+    return (batch, count // batch if batch else 0, int(info.num_blocks or 0),
             int(info.mask_type or 0), count)
 
 
 class _ReplayInputs:
-    """Caller-owned inputs for address-bound Golden and TD graph replays."""
+    """Shared caller-side staging used by Golden and TD measurements."""
 
     _CACHE_BINDING_FIELDS = frozenset((
         "k_cache", "v_cache", "index_k_buffer", "index_k_scale_buffer",
@@ -978,61 +985,25 @@ class _ReplayInputs:
 
     def __init__(self):
         self.buffers = {}
-        self.mtp_layouts = {}
-        self.binding_layouts = {}
+        self.layouts = {}
 
-    def prepare(self, ids, positions, info, *, invalidate=None, stage=True):
-        key = _batch_key(ids, info)
-        if not stage:
-            # TD owns the captured buffers and performs its own replay copy.
-            # Avoid walking the full metadata tree a second time in the caller.
-            self.buffers[key] = (ids, positions, info)
-            return ids, positions, info
-        # Only persistent KV/index pool addresses belong to the binding
-        # signature.  kv_seq_len, slot_mapping and RoPE metadata change on
-        # every decode step and must be copied into the captured buffers.
-        binding = tuple(
-            (name, self._cache_binding_layout(getattr(info, name, None)))
-            for name in self._CACHE_BINDING_FIELDS
-        )
-        if key in self.buffers and self.binding_layouts.get(key) != binding:
-            # KV/index caches are persistent graph bindings. Replaying a graph
-            # after the pool changed would write into the old pool, so retire
-            # the caller buffers before allowing the model to recapture it.
-            if invalidate is not None:
-                invalidate()
-            self.buffers.pop(key, None)
-            self.binding_layouts.pop(key, None)
-        if key in self.buffers and stage:
-            fixed_ids, fixed_positions, fixed_info = self.buffers[key]
-            ids = self._update(fixed_ids, ids)
-            positions = self._update(fixed_positions, positions)
-            info = self._update(fixed_info, info)
-        self.buffers[key] = (ids, positions, info)
-        self.binding_layouts[key] = binding
-        return ids, positions, info
+    def prepare(self, ids, positions, info, *, invalidate):
+        return self._prepare(_batch_key(ids, info), (ids, positions, info), invalidate)
 
-    def prepare_mtp(self, ids, positions, hidden, infos, steps, *, invalidate=None, stage=True):
-        # BlockRT's MTP capture key contains row counts and step count. Keep
-        # every external input (including recurrent metadata) stable for it.
-        key = ("mtp", ids.numel(), steps)
-        inputs = (ids, positions, hidden, tuple(infos))
-        if not stage:
-            self.buffers[key] = inputs
-            return inputs
+    def prepare_mtp(self, ids, positions, hidden, infos, steps, *, invalidate):
+        key = ("mtp", ids.numel(), steps, len(infos) - 1)
+        return self._prepare(key, (ids, positions, hidden, tuple(infos)), invalidate)
+
+    def _prepare(self, key, inputs, invalidate):
         layout = self._layout(inputs)
-        old_layout = self.mtp_layouts.get(key)
-        if old_layout is not None and old_layout != layout:
-            # A block-table layout or persistent-cache binding change needs a
-            # fresh Golden graph. Its MTP key does not encode those details,
-            # so use the public invalidation API instead of replaying stale
-            # bindings. Ordinary rounds with stable bindings reuse the graph.
-            if invalidate is not None:
-                invalidate()
-            self.buffers.pop(key, None)
-        if key in self.buffers and stage:
+        if key in self.buffers and self.layouts[key] != layout:
+            # The graph key can stay the same after a layout or pool change.
+            invalidate()
+            self.buffers.clear()
+            self.layouts.clear()
+        if key in self.buffers:
             inputs = self._update(self.buffers[key], inputs)
-        self.buffers[key], self.mtp_layouts[key] = inputs, layout
+        self.buffers[key], self.layouts[key] = inputs, layout
         return inputs
 
     @classmethod
@@ -1097,11 +1068,7 @@ class _ReplayInputs:
                 old = getattr(target, field.name)
                 new = getattr(source, field.name)
                 if field.name in cls._CACHE_BINDING_FIELDS:
-                    if cls._cache_binding_layout(old) != cls._cache_binding_layout(new):
-                        raise ValueError(
-                            f"persistent cache binding changed for replay field {field.name!r}")
-                    # The graph owns these addresses; only request metadata is
-                    # copied on replay.
+                    # _prepare already checked the pool bindings.
                     values[field.name] = old
                 else:
                     values[field.name] = cls._update(old, new)
@@ -1128,8 +1095,8 @@ class _LaunchHistory:
         self.invalidations.append({"after_launch": len(self.events),
                                    "reason": "target KV binding changed"})
 
-    def record(self, step, phase, key, graph):
-        event = dict(rank=self.rank, step=step, phase=phase, cache_key=key)
+    def _describe(self, graph):
+        event = {}
         identity = (id(graph),)
         if self.kind == "td":
             report = graph.runtime_report()
@@ -1143,6 +1110,17 @@ class _LaunchHistory:
             identity += tuple(event[name] for name in (
                 "graph_id", "aic_context", "aic_stream",
             ))
+        return event, identity
+
+    def prepared(self, key, graph):
+        """Remember an unlaunched Session so its first replay must reuse it."""
+        event, identity = self._describe(graph)
+        self.identities[key] = identity
+        return event
+
+    def record(self, step, phase, key, graph):
+        event, identity = self._describe(graph)
+        event.update(rank=self.rank, step=step, phase=phase, cache_key=key)
         previous = self.identities.get(key)
         if previous is not None and previous != identity:
             raise AssertionError(f"{self.kind} {phase}: cached graph/Session changed for {key}")
@@ -1317,25 +1295,26 @@ class _Performance:
         ))
 
 
-def _device_timed_call(torch, call, *, enabled=True):
+def _device_timed_call(torch, call, *, enabled=True, trace_rank=None):
     """Synchronize *call*, optionally measuring it with two NPU events."""
-    if not enabled:
-        value = call()
-        torch.npu.synchronize()
-        return value, None, None
-    event_type = getattr(torch.npu, "Event", None)
-    if event_type is None:
-        started = time.perf_counter()
-        value = call()
-        torch.npu.synchronize()
-        return value, time.perf_counter() - started, "host_fallback"
-    begin = event_type(enable_timing=True)
-    end = event_type(enable_timing=True)
-    begin.record()
+    event_type = getattr(torch.npu, "Event", None) if enabled else None
+    if event_type is not None:
+        begin = event_type(enable_timing=True)
+        end = event_type(enable_timing=True)
+        begin.record()
+    started = time.perf_counter()
     value = call()
-    end.record()
+    if event_type is not None:
+        end.record()
     torch.npu.synchronize()
-    return value, begin.elapsed_time(end) / 1000.0, "npu_event"
+    elapsed = (begin.elapsed_time(end) / 1000.0 if event_type is not None
+               else time.perf_counter() - started if enabled else None)
+    # Runtime tracing marks submission, not completion. Close the watchdog
+    # only after the same completion boundary used for Golden measurements.
+    if trace_rank is not None:
+        print(f"[rank{trace_rank}] [TD_REPLAY_END]", flush=True)
+    source = ("npu_event" if event_type is not None else "host_fallback") if enabled else None
+    return value, elapsed, source
 
 
 def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
@@ -1353,16 +1332,16 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
     fixture = {name: value.to(device).contiguous() for name, value in request.items()}
 
     def invalidate():
-        runner.clear_graph_cache()
+        if kind == "td":
+            runner.clear_mtp_graph_cache()
+        else:
+            runner.clear_graph_cache()
         history.invalidate_mtp()
 
     def prepare(ids, positions, hidden, infos, steps):
         fixed = replay.prepare_mtp(
             ids, positions, hidden, infos, steps,
-            invalidate=invalidate if kind == "blockrt" else None,
-            # Golden owns caller-side staging; TD's runtime owns the captured
-            # buffers and performs the only replay copy.
-            stage=kind == "blockrt")
+            invalidate=invalidate)
         ids, positions, hidden, infos = fixed
         key = ("mtp", ids.numel(), steps,
                tuple(_batch_key(info.index_rope_positions, info) for info in infos))
@@ -1401,6 +1380,7 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
             torch,
             lambda: runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **options),
             enabled=performance.enabled,
+            trace_rank=rank if kind == "td" else None,
         )
     graph = _mtp_graph(kind, runner, phase.hidden_states)
     history.record(step, phase_name, key, graph)
@@ -1424,6 +1404,7 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
                 "mtp_decode", infos[0], ids, positions, hidden, conditions["mtp_steps"],
                 next_batch_infos=infos[1:], **options),
             enabled=performance.enabled,
+            trace_rank=rank if kind == "td" else None,
         )
     graph = _mtp_graph(kind, runner, draft.final_hidden_states)
     history.record(step, "mtp_sequence", key, graph)
@@ -1467,11 +1448,12 @@ def _save_outputs(root, key, rank, outputs, requests):
     _json(root / "manifest.json", manifest)
 
 def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions,
-                             info, mtp_info, rope, device):
-    """Compile each request layout without running target or NextN graphs.
+                             info, mtp_info, rope, device, replay, mtp_replay, history,
+                             *, dump_root=None):
+    """Prepare each executable layout without running target or NextN graphs.
 
     Golden has already saved all inputs. Reading them here does not advance
-    either model's KV state or populate the execution/replay graph caches.
+    either model's KV state. Captures retain the caller's fixed replay buffers.
     """
     import torch
 
@@ -1488,17 +1470,29 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
 
     rank_root = reference / f"rank_{rank}"
     for step in range(conditions["decode_steps"] + 1):
+        prefix, phase_name, mtp_request_name = _mtp_names(step)
         if step:
             request = torch.load(rank_root / f"decode_{step - 1}_request.pt",
                                  map_location="cpu", weights_only=True)
             ids, positions = (request[name].to(device) for name in ("input_ids", "positions"))
             info = _step_info(info, rope, positions, device)
+        def build_target():
+            fixed_ids, fixed_positions, fixed_info = replay.prepare(
+                ids, positions, info, invalidate=model.clear_target_graph_cache)
+            dump_dir = dump_root / f"{prefix or 'prefill'}graphs" if dump_root is not None else None
+            report = model.prepare_forward_graph(
+                fixed_ids, fixed_positions, info=fixed_info, dump_dir=dump_dir)
+            # TP graph keys are host-rendezvous identities, so the local
+            # cache key is not reconstructible from the rank-local inputs.
+            entry = next(reversed(model.cache.entries.values()))
+            return dict(**report, prepared_graph=history.prepared(
+                ("target", _batch_key(fixed_ids, fixed_info)), entry.builder))
+
         prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info)),
-                lambda: model.prepare_forward_graph(ids, positions, info=info))
+                build_target)
         if not conditions["mtp_steps"]:
             continue
-        _, _, name = _mtp_names(step)
-        request = torch.load(rank_root / name, map_location="cpu", weights_only=True)
+        request = torch.load(rank_root / mtp_request_name, map_location="cpu", weights_only=True)
         for label, steps, names in (
             ("mtp_phase", 1, ("prefill_ids", "prefill_positions", "prefill_hidden")),
             ("mtp_sequence", conditions["mtp_steps"], ("input_ids", "positions", "previous_hidden_states")),
@@ -1510,10 +1504,21 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
                          tuple(_batch_key(i.index_rope_positions, i) for i in infos))
 
             def build():
-                indices = torch.arange(mtp_ids.numel(), dtype=torch.int64, device=device)
-                return model.prepare_mtp_sequence(
-                    infos[0], mtp_ids, mtp_positions, hidden, indices, steps,
-                    next_batch_infos=infos[1:])
+                fixed_ids, fixed_positions, fixed_hidden, fixed_infos = mtp_replay.prepare_mtp(
+                    mtp_ids, mtp_positions, hidden, infos, steps,
+                    invalidate=model.clear_mtp_graph_cache)
+                graph_name = phase_name if label == "mtp_phase" else label
+                dump_dir = dump_root / f"{prefix}{graph_name}_graphs" if dump_root is not None else None
+                report = model.prepare_mtp_sequence(
+                    fixed_infos[0], fixed_ids, fixed_positions, fixed_hidden,
+                    model._mtp_sample_indices(fixed_ids), steps,
+                    next_batch_infos=fixed_infos[1:], dump_dir=dump_dir)
+                # prepare() leaves the cached graph unlaunched; identify it by
+                # the output owned by that graph, just as after inference.
+                entry = next(reversed(model._mtp_runner.graph_cache.entries.values()))
+                key = ("mtp", fixed_ids.numel(), steps,
+                       tuple(_batch_key(i.index_rope_positions, i) for i in fixed_infos))
+                return dict(**report, prepared_graph=history.prepared(key, entry.builder))
 
             prepare(label, signature, build)
     return reports
@@ -1635,19 +1640,23 @@ def _worker(args):
                 draft_runner = model
                 model.mtp_load_weights(mtp_weights, model_args=mtp_args)
         performance.setup_s = time.perf_counter() - worker_started
+        # Prebuild and inference must share the same fixed caller buffers.
+        # Golden and TD use this same staging and identity protocol.
+        replay_inputs = _ReplayInputs()
+        mtp_replay = _ReplayInputs()
+        history = _LaunchHistory(kind, rank, output)
         precompile_started = time.perf_counter()
         if kind == "td" and args.precompile_dispatch:
             with torch.no_grad():
                 reports = _precompile_td_dispatches(
                     model, conditions, args.reference_case, rank, ids, positions,
-                    info, first if conditions["mtp_steps"] else None, device_rope, device)
+                    info, first if conditions["mtp_steps"] else None, device_rope, device,
+                    replay_inputs, mtp_replay, history,
+                    dump_root=output if conditions["scope"] == "boundaries" else None)
             model.freeze_dispatch()
             _json(output / "precompile.json", reports)
             print(f"[TD_PRECOMPILE_READY] rank={rank} layouts={len(reports)} frozen=true", flush=True)
         performance.precompile_s = time.perf_counter() - precompile_started
-        replay_inputs = _ReplayInputs()
-        mtp_replay = _ReplayInputs()
-        history = _LaunchHistory(kind, rank, output)
         # Keep TD reference requests in memory so disk I/O does not occur in
         # the decode/MTP hot loop. Requests are persisted after inference.
         reference_decode = {}
@@ -1667,7 +1676,9 @@ def _worker(args):
         pending_requests = {}
 
         def invalidate_target():
-            if kind == "blockrt":
+            if kind == "td":
+                model.clear_target_graph_cache()
+            else:
                 model.clear_graph_cache()
             history.invalidate_target()
 
@@ -1690,8 +1701,7 @@ def _worker(args):
                 requests.append(name)
             ids, positions, info = replay_inputs.prepare(
                 ids, positions, info,
-                invalidate=invalidate_target if kind == "blockrt" else None,
-                stage=kind == "blockrt")
+                invalidate=invalidate_target)
             print(f"[FORWARD] kind={kind} rank={rank}/{size} phase={prefix or 'prefill'}", flush=True)
             retain_storage = conditions["scope"] == "boundaries"
             graph_dump = output / f"{prefix or 'prefill'}graphs" if retain_storage else None
@@ -1706,18 +1716,15 @@ def _worker(args):
                 # the Prefill metric free of cold preparation, this keeps all TP ranks on
                 # the same prepared-graph boundary before MTP can switch it.
                 with torch.no_grad():
-                    target_forward()
-                torch.npu.synchronize()
+                    _device_timed_call(torch, target_forward, enabled=False,
+                                       trace_rank=rank if kind == "td" else None)
                 print(f"[PREFILL_PREPARED] kind={kind} rank={rank}/{size}", flush=True)
-                if kind == "td":
-                    # Balance the watchdog's regs.size() event emitted by
-                    # this preparation launch before the measured replay.
-                    print("[TD_LAUNCH_COMPLETE] phase=prefill_prepare", flush=True)
             with torch.no_grad():
                 logits, elapsed_s, _ = _device_timed_call(
                     torch,
                     target_forward,
                     enabled=performance.enabled,
+                    trace_rank=rank if kind == "td" else None,
                 )
             history.record(step, "prefill" if step == 0 else "decode",
                            ("target", _batch_key(ids, info)),
@@ -1924,15 +1931,14 @@ def _performance_summary(run, golden, size, cached, started, status):
             timing_source="torch.npu.Event on the current stream; host wall fallback is used only if the backend has no Event",
             caveat=(
                 "Prefill starts after the unmeasured cold prefill preparation; "
-                "timings also exclude host-side work outside the NPU event interval; "
+                "timings exclude caller input staging but can include stream idle time "
+                "while the host validates and submits the timed call; "
                 "not serving latency"
             ),
         ),
         golden=_aggregate_performance(golden, size),
         td=_aggregate_performance(run, size),
     )
-    _json(run / "performance.json", report)
-
     def duration(value):
         if value is None:
             return "n/a"
@@ -1960,6 +1966,23 @@ def _performance_summary(run, golden, size, cached, started, status):
         print("[PERF] external memory is not comparable; inspect external_memory.json; "
               "if Golden samples are missing, rerun with --force-golden and sampling enabled", flush=True)
     if golden_row["available"] and td_row["available"]:
+        count_alignment = {
+            "prefill": (
+                len([call for call in golden_row["calls"] if call["phase"] == "prefill"])
+                == len([call for call in td_row["calls"] if call["phase"] == "prefill"])
+            ),
+            "decode_all": (
+                len([call for call in golden_row["calls"] if call["phase"] == "decode"])
+                == len([call for call in td_row["calls"] if call["phase"] == "decode"])
+            ),
+            "decode_cached": (
+                golden_row["decode_cached"]["count"] == td_row["decode_cached"]["count"]
+            ),
+            "mtp_phase": golden_row["mtp_phase"]["count"] == td_row["mtp_phase"]["count"],
+            "mtp_sequence": golden_row["mtp_sequence"]["count"] == td_row["mtp_sequence"]["count"],
+        }
+        report["measurement"]["count_alignment"] = count_alignment
+        _json(run / "performance.json", report)
         metrics = (
             ("Prefill", golden_row["prefill_ms"], td_row["prefill_ms"], False, False),
             ("缓存命中 TPOT", golden_row["decode_cached"]["mean_ms"], td_row["decode_cached"]["mean_ms"], False, False),
@@ -2014,6 +2037,8 @@ def _performance_summary(run, golden, size, cached, started, status):
               f"misses={golden_row['decode_cache_misses']}; "
               f"TD cached_steps={td_row['decode_cached']['count']} "
               f"misses={td_row['decode_cache_misses']}", flush=True)
+        if not all(count_alignment.values()):
+            print(f"[PERF] count_alignment={json.dumps(count_alignment, sort_keys=True)}", flush=True)
     else:
         for name in ("golden", "td"):
             row = report[name]
