@@ -1648,41 +1648,25 @@ class ModelBuilder:
         shard lands in ``output[:, r * N:(r + 1) * N]``. ``stage_shmem``
         is symmetric of at least ``world_size * M * N`` elements (every
         card holds every rank's copy). ``sync_shmem`` is a symmetric
-        int32 flag area of at least ``(world_size + tilecnt) * 16``
-        words after tiling is resolved (default is one tile, so
-        ``(world_size + 1) * 16``). Per-rank ADD counters plus per-tile
-        generation epochs. Multi-rank ``tilecnt`` must fit the resident
-        AIV budget: every tile waits for ``generation * tilecnt``, so
-        extra tiles never get a core and the kernel deadlocks. Zero
-        ``sync_shmem`` before the first launch; serialize rounds with a
-        host barrier between ``run()`` calls, as allreduce does.
+        int32 flag area of at least
+        ``(2 * world_size + 1) * tilecnt * 16`` words in window-major layout
+        (default is one tile, so ``(2 * world_size + 1) * 16``): per-(tile,
+        rank) ready SET flags, per-tile generation epochs, and per-(tile,
+        peer) READ_DONE ACK flags. Multi-rank ``tilecnt`` must fit the
+        resident AIV budget so waiting tiles cannot starve peers. Zero
+        ``sync_shmem`` before the first launch; serialize rounds with a host
+        barrier between ``run()`` calls, as allreduce does.
         world_size=1 is a local copy and does not touch the workspaces.
 
         Planned mode allocates the Triton kernel's symmetric stage and
         generation/counter workspaces directly.
         """
+        from .tiling.ops.all_gather import all_gather_sync_words
+
         rank = self._rank if rank is None else int(rank)
         world_size = self._world_size if world_size is None else int(world_size)
         if local.ndim != 2:
             raise ValueError(f"all_gather local must be 2D, got {tuple(local.shape)}")
-        if self._memory_policy == "planned":
-            from .tiling.ops.all_gather import all_gather_sync_words
-
-            m, n = map(int, local.shape)
-            stage_shmem = self._comm_tensor(
-                stage_shmem, "all_gather_stage", MemoryPool.ShmemRecyclable,
-                shape=(world_size * m * n,), dtype=local.dtype,
-                device=local.device)
-            # Reserve READ_DONE_ACK + per-rank ready + per-tile generation slots.
-            budget = max(1, int(self._intended_block_dim))
-            sync_words = max(256, all_gather_sync_words(world_size, budget))
-            sync_shmem = self._comm_tensor(
-                sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
-                shape=(sync_words,), dtype=torch.int32, device=local.device)
-        from .tiling.ops.all_gather import all_gather_sync_words
-
-        if stage_shmem is None or sync_shmem is None:
-            raise ValueError("external all_gather requires caller-allocated stage and sync workspaces")
         m, n = map(int, local.shape)
         if TILE_ROWS is not None:
             tile_rows = int(TILE_ROWS)
@@ -1695,6 +1679,26 @@ class ModelBuilder:
             tile_rows = (
                 int(geom["TILE_ROWS"]) if geom and geom.get("TILE_ROWS") else None
             )
+        if self._memory_policy == "planned":
+            stage_shmem = self._comm_tensor(
+                stage_shmem, "all_gather_stage", MemoryPool.ShmemRecyclable,
+                shape=(world_size * m * n,), dtype=local.dtype,
+                device=local.device)
+            # Reserve per-(tile, rank) ready + epoch + READ_DONE_ACK slots.
+            options = tiling_options or self._tiling_options
+            if tile_rows is not None:
+                planned_tilecnt = (m + tile_rows - 1) // tile_rows
+            elif options.prune:
+                planned_tilecnt = min(m, max(1, int(self._intended_block_dim)))
+            else:
+                planned_tilecnt = 1
+            sync_words = max(256, all_gather_sync_words(world_size, planned_tilecnt))
+            sync_shmem = self._comm_tensor(
+                sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
+                shape=(sync_words,), dtype=torch.int32, device=local.device)
+
+        if stage_shmem is None or sync_shmem is None:
+            raise ValueError("external all_gather requires caller-allocated stage and sync workspaces")
         # Minimum covers the default one-tile path; resolved tilecnt is
         # checked after register().
         min_tilecnt = 1 if tile_rows is None else (m + tile_rows - 1) // tile_rows
@@ -1712,7 +1716,7 @@ class ModelBuilder:
         need_min = all_gather_sync_words(world_size, min_tilecnt)
         if sync_shmem.numel() < need_min:
             raise ValueError(
-                f"sync_shmem needs >= (2 * world_size + tilecnt) * 16 = "
+                f"sync_shmem needs >= (2 * world_size + 1) * tilecnt * 16 = "
                 f"{need_min} words, got {sync_shmem.numel()}"
             )
         assert (
@@ -1749,7 +1753,7 @@ class ModelBuilder:
         need = all_gather_sync_words(world_size, tilecnt)
         if sync_shmem.numel() < need:
             raise ValueError(
-                f"sync_shmem needs >= (2 * world_size + tilecnt) * 16 = "
+                f"sync_shmem needs >= (2 * world_size + 1) * tilecnt * 16 = "
                 f"{need} words for resolved tilecnt={tilecnt}, got {sync_shmem.numel()}"
             )
         if not (isinstance(stage_shmem, TensorRef) and self._memory_policy == "planned"):

@@ -69,7 +69,7 @@ def _worker(rank, world_size):
         [world_size * M * N], dtype=torch.bfloat16, device_id=rank
     )
     sync = ash.aclshmem_create_tensor(
-        [(2 * world_size + TILECNT) * SYNC_STRIDE], dtype=torch.int32, device_id=rank
+        [(2 * world_size + 1) * TILECNT * SYNC_STRIDE], dtype=torch.int32, device_id=rank
     )
     sync.zero_()
     torch.npu.synchronize()  # counters must read 0 before the first launch

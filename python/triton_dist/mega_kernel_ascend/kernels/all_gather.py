@@ -1,11 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# AllGather compute for Blade megakernel (parallel push + counting flags).
+# AllGather compute for Blade megakernel (parallel push + per-tile SET flags).
 #
 # Same choreography as allreduce: each tile putmem_signals its row window
-# of local[M, N] into every remote card's symmetric stage (slot = my rank).
-# Before copying each remote shard, it waits for that rank's ADD counter
-# to reach generation * tilecnt. The self shard comes directly from local.
+# of local[M, N] into every remote card's symmetric stage (per-(tile, rank)
+# ready slot). Before copying each remote shard, it waits for that peer's
+# window flag to reach generation. The self shard comes directly from local.
 # Copies land in output[M, N * WORLD_SIZE] at
 # output[:, r * N:(r + 1) * N]. No barrier_all -- cube / other AIV tiles
 # in a fused training megakernel never arrive at a world barrier.
@@ -18,10 +18,10 @@
 #         placement);
 # ios[1]: stage_shmem -- symmetric [WORLD_SIZE * M * N]: rank r's rows
 #         land at [r * M * N + ...];
-# ios[2]: sync_shmem -- symmetric int32 flags:
-#           [0 .. WORLD_SIZE * STRIDE)               per-rank ready counters
-#           [WORLD_SIZE * STRIDE .. +tilecnt*STRIDE) per-tile generation epochs
-#           [(WORLD_SIZE + tilecnt) * STRIDE ..)     per-rank READ_DONE ACK counters
+# ios[2]: sync_shmem -- symmetric int32 flags (window-major):
+#           [(j * WORLD_SIZE + r) * STRIDE]               per (window, source-rank) SET flag
+#           [(tilecnt * WORLD_SIZE + j) * STRIDE]         per-window generation epoch
+#           [(tilecnt * (WORLD_SIZE + 1) + j * W + r)*S]  per (window, peer) READ_DONE ACK flag
 # ios[3]: output -- regular [M, N * WORLD_SIZE].
 # args = int32 [M, N, TILE_ROWS]. world_size=1 is a local copy.
 
@@ -76,38 +76,38 @@ def all_gather_compute(
                     tl.store(out_ptr + offsets, values, mask=mask)
         else:
             rank = libshmem_device.my_pe()
-            epoch_ptr = sync_ptr + (WORLD_SIZE + tileid) * SYNC_FLAG_STRIDE
+            epoch_ptr = sync_ptr + (tilecnt * WORLD_SIZE + tileid) * SYNC_FLAG_STRIDE
             generation = tl.load(epoch_ptr) + 1
 
             # The local shard is copied directly from local_ptr below.
-            # Publish to remote cards only; the self counter stays unused.
-            # Each +1 lands only after the window itself.
+            # Publish to remote cards only; the self flag stays unused.
+            # Each generation SET lands only after the window itself.
             n_bytes = (
                 tl.maximum(tl.minimum(TILE_ROWS, M - row_start), 0) * N * ELEM_BYTES
             )
             src = local_ptr + row_start * N
             dest = stage_ptr + rank * shard + row_start * N
+            ready_slot = sync_ptr + (tileid * WORLD_SIZE + rank) * SYNC_FLAG_STRIDE
             for pe in range(WORLD_SIZE):
                 if pe != rank:
                     libshmem_device.putmem_signal(
                         dest,
                         src,
                         n_bytes,
-                        sync_ptr + rank * SYNC_FLAG_STRIDE,
-                        1,
-                        libshmem_device.ACLSHMEM_SIGNAL_ADD,
+                        ready_slot,
+                        generation,
+                        libshmem_device.ACLSHMEM_SIGNAL_SET,
                         pe,
                     )
 
-            target = generation * tilecnt
             # Wait only for the shard about to be read. Other senders may
             # continue publishing while this tile copies a ready shard.
             for pe in range(WORLD_SIZE):
                 if pe != rank:
                     libshmem_device.signal_wait_until(
-                        sync_ptr + pe * SYNC_FLAG_STRIDE,
+                        sync_ptr + (tileid * WORLD_SIZE + pe) * SYNC_FLAG_STRIDE,
                         libshmem_device.ACLSHMEM_CMP_GE,
-                        target,
+                        generation,
                     )
                 source_ptr = stage_ptr + pe * shard
                 if pe == rank:
@@ -126,24 +126,29 @@ def all_gather_compute(
                         values = tl.load(source_ptr + src_off, mask=mask, other=0)
                         tl.store(out_ptr + dst_off, values, mask=mask)
 
+            # Ensure all remote shard loads retire before signalling READ_DONE.
+            libshmem_device.fence()
+
             # Acknowledge remote shard reads so peers do not overwrite a
             # recycled shared stage while this rank is still copying from it.
-            ack_base = WORLD_SIZE + tilecnt
-            ack_slot = sync_ptr + (ack_base + rank) * SYNC_FLAG_STRIDE
+            ack_base = tilecnt * (WORLD_SIZE + 1)
+            ack_slot = (
+                sync_ptr + (ack_base + tileid * WORLD_SIZE + rank) * SYNC_FLAG_STRIDE
+            )
             for pe in range(WORLD_SIZE):
                 if pe != rank:
                     libshmem_device.signal_op(
                         ack_slot,
-                        1,
-                        libshmem_device.ACLSHMEM_SIGNAL_ADD,
+                        generation,
+                        libshmem_device.ACLSHMEM_SIGNAL_SET,
                         pe,
                     )
             for pe in range(WORLD_SIZE):
                 if pe != rank:
                     libshmem_device.signal_wait_until(
-                        sync_ptr + (ack_base + pe) * SYNC_FLAG_STRIDE,
+                        sync_ptr + (ack_base + tileid * WORLD_SIZE + pe) * SYNC_FLAG_STRIDE,
                         libshmem_device.ACLSHMEM_CMP_GE,
-                        target,
+                        generation,
                     )
 
             tl.store(epoch_ptr, generation)

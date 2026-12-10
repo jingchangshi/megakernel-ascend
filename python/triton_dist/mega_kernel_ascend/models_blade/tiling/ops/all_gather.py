@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Row tiling for column-concat all_gather (push + counting flags)."""
+"""Row tiling for column-concat all_gather (push + per-tile SET flags)."""
 
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -51,7 +51,7 @@ def _resident_tile_limit(problem) -> int:
 
 
 def all_gather_sync_words(world_size: int, tilecnt: int) -> int:
-    return (2 * int(world_size) + int(tilecnt)) * SYNC_FLAG_STRIDE
+    return (2 * int(world_size) + 1) * int(tilecnt) * SYNC_FLAG_STRIDE
 
 
 _sync_words = all_gather_sync_words
@@ -67,8 +67,9 @@ class AllGatherSpec(RowTilingSpec):
     default_configs = ()
     fixed_inner_block = MappingProxyType({"BLOCK_M": 32, "BLOCK_N": 256})
     # Default is one tile (TILE_ROWS=M). External multi-rank tiles wait
-    # for generation * tilecnt, so all must fit the resident AIV budget.
-    # Native planned collectives keep their separate read-completion protocol.
+    # for per-tile generation flags across all peers, so all must fit the
+    # resident AIV budget. Native planned collectives keep their separate
+    # read-completion protocol.
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)
     _include_default_candidate = True
 
@@ -163,15 +164,15 @@ class AllGatherSpec(RowTilingSpec):
             if tilecnt > limit:
                 raise ValueError(
                     "all_gather tilecnt must be <= resident AIV count "
-                    f"({limit}) when world_size>1: each tile waits for "
-                    f"generation*tilecnt, so {tilecnt} tiles deadlock. "
+                    f"({limit}) when world_size>1: waiting tiles hold their "
+                    f"cores, so {tilecnt} tiles can deadlock. "
                     "Use a larger TILE_ROWS or keep the default one-tile path."
                 )
         sync = problem.inputs[2]
         need = all_gather_sync_words(world_size, tilecnt)
         if sync.numel() < need:
             raise ValueError(
-                "all_gather sync_shmem needs >= (2 * world_size + tilecnt) * "
+                "all_gather sync_shmem needs >= (2 * world_size + 1) * tilecnt * "
                 f"{SYNC_FLAG_STRIDE} = {need} words for tilecnt={tilecnt}, "
                 f"got {sync.numel()}"
             )

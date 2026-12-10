@@ -31,7 +31,7 @@ def make_tensors(m=M, n=N, world_size=WORLD_SIZE, dtype=torch.bfloat16, tile_row
     # Oversized when TILE_ROWS is unpinned so prune=True can still split.
     rows = 1 if tile_rows is None else tile_rows
     tilecnt = (m + rows - 1) // rows
-    sync = torch.zeros((2 * world_size + tilecnt) * SYNC_STRIDE, dtype=torch.int32)
+    sync = torch.zeros((2 * world_size + 1) * tilecnt * SYNC_STRIDE, dtype=torch.int32)
     return local, out, stage, sync
 
 
@@ -320,7 +320,7 @@ class PlannedAllGatherTilingTests(unittest.TestCase):
         self.assertEqual(stage.numel(), WORLD_SIZE * local.numel())
         self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
         self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
-        self.assertGreaterEqual(sync.numel(), (2 * WORLD_SIZE + 16) * SYNC_STRIDE)
+        self.assertGreaterEqual(sync.numel(), (2 * WORLD_SIZE + 1) * 16 * SYNC_STRIDE)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 16)
         self.assertEqual(
             builder._tile_footprint(op_id, 0, local, role="input", index=0),

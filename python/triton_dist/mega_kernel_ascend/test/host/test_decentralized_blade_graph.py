@@ -912,11 +912,11 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
         import triton_dist.mega_kernel_ascend.kernels.allreduce as ar_mod
         import triton_dist.mega_kernel_ascend.kernels.all_gather as ag_mod
 
-        self.assertEqual(_sync_words(2, 4), (2 * 2 + 4) * 16)
+        self.assertEqual(_sync_words(2, 4), (2 * 2 + 1) * 4 * 16)
         ar_src = Path(ar_mod.__file__).read_text(encoding="utf-8")
         ag_src = Path(ag_mod.__file__).read_text(encoding="utf-8")
         self.assertIn("ack_base = tilecnt * (WORLD_SIZE + 1)", ar_src)
-        self.assertIn("ack_base = WORLD_SIZE + tilecnt", ag_src)
+        self.assertIn("ack_base = tilecnt * (WORLD_SIZE + 1)", ag_src)
 
         builder = ModelBuilder(
             rank=0, world_size=2, memory_policy="external",
@@ -1192,7 +1192,7 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
         from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.all_gather import all_gather_sync_words
         from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 
-        self.assertEqual(all_gather_sync_words(2, 4), (2 * 2 + 4) * 16)
+        self.assertEqual(all_gather_sync_words(2, 4), (2 * 2 + 1) * 4 * 16)
         with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
             b = ModelBuilder(
                 rank=0,

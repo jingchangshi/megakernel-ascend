@@ -9,9 +9,9 @@
 #   overlaps the Add of every other window -- no op-level fence.
 #
 # sync layout (int32 words, SYNC_FLAG_STRIDE per slot, window-major):
-#   [(j * W + r) * STRIDE]                 per (window, source-rank) ADD counter
+#   [(j * W + r) * STRIDE]                 per (window, source-rank) SET flag
 #   [(tilecnt * W + j) * STRIDE]           per-window generation epoch
-#   [(tilecnt * (W + 1) + j * W + r) * S]  per (window, peer) READ_DONE ACK counter
+#   [(tilecnt * (W + 1) + j * W + r) * S]  per (window, peer) READ_DONE ACK flag
 # Zero the area once before the first launch; rounds are serialized by the
 # caller's host barrier, as in the vendor harness.
 
@@ -67,7 +67,7 @@ def allreduce_compute(ios, args, tileid, tilecnt,
         for pe in range(WORLD_SIZE):
             if pe != rank:
                 libshmem_device.signal_op(
-                    slot, 1, libshmem_device.ACLSHMEM_SIGNAL_ADD, pe)
+                    slot, generation, libshmem_device.ACLSHMEM_SIGNAL_SET, pe)
 
         # Wait for every peer's window j to be staged.
         for r in range(WORLD_SIZE):
@@ -91,6 +91,9 @@ def allreduce_compute(ios, args, tileid, tilecnt,
                     tl.float32)
             tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=mask)
 
+        # Ensure all remote stage loads retire before signalling READ_DONE.
+        libshmem_device.fence()
+
         # Acknowledge completion of remote stage reads before peers may reuse
         # the shared stage buffer in a subsequent collective.
         ack_base = tilecnt * (WORLD_SIZE + 1)
@@ -98,7 +101,7 @@ def allreduce_compute(ios, args, tileid, tilecnt,
         for pe in range(WORLD_SIZE):
             if pe != rank:
                 libshmem_device.signal_op(
-                    ack_slot, 1, libshmem_device.ACLSHMEM_SIGNAL_ADD, pe)
+                    ack_slot, generation, libshmem_device.ACLSHMEM_SIGNAL_SET, pe)
         for r in range(WORLD_SIZE):
             if r != rank:
                 libshmem_device.signal_wait_until(
