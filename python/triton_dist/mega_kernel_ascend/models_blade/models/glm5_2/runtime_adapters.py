@@ -458,15 +458,10 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     @routed("quant_lightning_indexer")
     def make_quant_lightning_indexer(self, q, key, weights, qs, ks, sq, sk, table, topk, mode):
-        from ...tiling.ops.quant_lightning_indexer import QUANT_LIGHTNING_INDEXER
         tokens, heads, dim = q.shape
         batches = sq.numel()
         query = q.reshape(batches, -1, heads, dim)
         y = tensor((batches, tokens // batches, 1, int(topk)), torch.int32)
-        scores = tensor((batches, tokens // batches, table.shape[1] * key.shape[1]), torch.float32)
-        qk = tensor(QUANT_LIGHTNING_INDEXER.qk_workspace_shape(query),
-                    torch.int32 if q.dtype == torch.int8 else torch.float32)
-        padded = tensor(QUANT_LIGHTNING_INDEXER.score_workspace_shape(scores), torch.float32)
         ModelBuilder.make_quant_lightning_indexer(
             self,
             query,
@@ -478,9 +473,6 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             sk,
             table,
             y,
-            scores,
-            qk_workspace=qk,
-            score_workspace=padded,
             sparse_count=int(topk),
             sparse_mode=int(mode),
             key_layout="PA_BSND",

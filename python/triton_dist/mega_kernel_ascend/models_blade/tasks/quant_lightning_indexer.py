@@ -38,7 +38,8 @@ quant_lightning_indexer_compute(
     BLOCK_TOPK_KEEP={task.inner_block["BLOCK_TOPK_KEEP"]},
     QK_DTYPE={qk_dtype}, WEIGHT_DTYPE={dtype_map[weights.dtype]},
     SCALE_DTYPE={dtype_map[query_scale.dtype]}, IS_INT8={is_int8}, IS_PA={is_pa},
-    ENCODED_STRIDE={2 * int(task.io_tensors[1][3].shape[-1])}, QUERY_ROWS={query_block_rows(query)}, HEADS={int(query.shape[2])})
+    ENCODED_STRIDE={2 * int(task.io_tensors[1][3].shape[-1])}, QUERY_ROWS={query_block_rows(query)}, HEADS={int(query.shape[2])},
+    INDICES_ONLY={bool(task.extra_params.get("indices_only", False))})
 """
 
 
