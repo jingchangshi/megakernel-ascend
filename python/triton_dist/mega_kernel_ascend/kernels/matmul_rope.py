@@ -113,7 +113,47 @@ def matmul_rope_compute(
                 row_mask = (rows < M) & (rows < token_start + TILE_M)
                 active_rows = row_mask & head_mask
 
-                for n_inner in tl.range(0, MATMUL_N, BLOCK_SIZE_N):
+                # The GLM projection is exactly two Cube-N tiles wide. Keep
+                # both accumulators live so the workspace A panel is loaded
+                # once per K step instead of once for each N half.
+                if MATMUL_N == BLOCK_SIZE_N * 2:
+                    cols0 = tl.arange(0, BLOCK_SIZE_N)
+                    cols1 = BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+                    n_mask0 = cols0 < MATMUL_N
+                    n_mask1 = cols1 < MATMUL_N
+                    acc0 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                    acc1 = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+                    for k_inner in tl.range(0, MATMUL_K, BLOCK_SIZE_K):
+                        cols_k = k_inner + tl.arange(0, BLOCK_SIZE_K)
+                        k_mask = cols_k < MATMUL_K
+                        x = tl.load(
+                            workspace_ptr + rows[:, None] * NUM_HEADS * MATMUL_K
+                            + head * MATMUL_K + cols_k[None, :],
+                            mask=active_rows[:, None] & k_mask[None, :],
+                            other=0.0,
+                        )
+                        w0 = tl.load(
+                            weight_ptr + head * MATMUL_K * MATMUL_N
+                            + cols_k[:, None] * MATMUL_N + cols0[None, :],
+                            mask=head_mask & k_mask[:, None] & n_mask0[None, :],
+                            other=0.0,
+                        )
+                        w1 = tl.load(
+                            weight_ptr + head * MATMUL_K * MATMUL_N
+                            + cols_k[:, None] * MATMUL_N + cols1[None, :],
+                            mask=head_mask & k_mask[:, None] & n_mask1[None, :],
+                            other=0.0,
+                        )
+                        acc0 = tl.dot(x, w0, acc=acc0)
+                        acc1 = tl.dot(x, w1, acc=acc1)
+                    tl.extra.cann.extension.compile_hint(acc0, "matmul_at_least_once")
+                    tl.extra.cann.extension.compile_hint(acc1, "matmul_at_least_once")
+                    out0 = output_ptr + rows[:, None] * NUM_HEADS * output_head_stride + head * output_head_stride + cols0[None, :]
+                    out1 = output_ptr + rows[:, None] * NUM_HEADS * output_head_stride + head * output_head_stride + cols1[None, :]
+                    tl.store(out0, acc0.to(tl.bfloat16), mask=active_rows[:, None] & n_mask0[None, :])
+                    tl.store(out1, acc1.to(tl.bfloat16), mask=active_rows[:, None] & n_mask1[None, :])
+                else:
+                  for n_inner in tl.range(0, MATMUL_N, BLOCK_SIZE_N):
                     cols_n = n_inner + tl.arange(0, BLOCK_SIZE_N)
                     n_mask = cols_n < MATMUL_N
                     accumulator = tl.zeros(
