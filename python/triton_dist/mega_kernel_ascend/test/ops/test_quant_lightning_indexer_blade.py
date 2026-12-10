@@ -81,7 +81,7 @@ def _check_index_sets(actual, expected):
 
 def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
              key_length=None, *, sparse_count=SPARSE_COUNT, ranked_fixture=False,
-             nan_last_query=False, expect_auto=False, score_pattern=None):
+             nan_last_query=False, expect_auto=False, score_pattern=None, indices_only=False):
     torch.manual_seed(20260924)
     if ranked_fixture:
         # Constant QK makes the CPU score order depend only on key_scale.
@@ -159,7 +159,7 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
     block_table = table_cpu.npu()
     # Padding query rows must remain untouched; valid rows with no keys use -1.
     output = torch.full((B, S1, 1, sparse_count), -7, dtype=torch.int32, device="npu")
-    workspace = torch.empty(B, S1, s2, dtype=torch.float32, device="npu")
+    workspace = None if indices_only else torch.empty(B, S1, s2, dtype=torch.float32, device="npu")
 
     op_id = builder.make_quant_lightning_indexer(
         query, key, weights, query_scale, key_scale, actual_q, actual_k,
@@ -184,7 +184,7 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
     if expect_auto:
         decision = builder.tiling_report()[op_id]
         assert decision.origin == "provisional"
-        assert decision.candidate_count > 1
+        assert tile_rows == (2 if B * S1 <= 64 else 4)
         assert decision.hardware_source == "pinned"
         assert decision.rationale
     expected = _reference(
@@ -195,6 +195,17 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
 
 
 CASES = {
+    "indices_only_short_padding": dict(key_layout="PA_BSND", sparse_mode=3, qk_kind="fp8",
+                                      s2=128, query_length=1, key_length=8, sparse_count=2048,
+                                      ranked_fixture=True, indices_only=True),
+    "indices_only_causal_boundary": dict(key_layout="PA_BSND", sparse_mode=3, qk_kind="fp8",
+                                         s2=32, key_length=16, sparse_count=16, ranked_fixture=True,
+                                         indices_only=True),
+    "indices_only_streaming": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                   s2=16385, key_length=16385, sparse_count=300, ranked_fixture=True,
+                                   indices_only=True),
+    "indices_only_int8": dict(key_layout="BSND", sparse_mode=0, qk_kind="int8", s2=641,
+                              key_length=641, sparse_count=300, ranked_fixture=True, indices_only=True),
     "int8_bsnd": dict(key_layout="BSND", sparse_mode=0, qk_kind="int8", s2=8208),
     "fp8_pa_causal": dict(key_layout="PA_BSND", sparse_mode=3, qk_kind="fp8", s2=4112),
     "fp8_short_threshold_order": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
@@ -263,6 +274,7 @@ def _prefill_case(builder, batches=1, rows=8, heads=32):
         pages[:, None].npu(), output, scores, sparse_count=keep, sparse_mode=3, key_layout="PA_BSND",
     )
     tile_rows = builder.tiling_table()[op].tile_geometry["TILE_ROWS"]
+    assert tile_rows == (2 if batches * rows <= 64 else 4)
     assert builder.tiling_table()[op].tilecnt == batches * ((rows + tile_rows - 1) // tile_rows)
     expected_scores = torch.full((batches, rows, page), -7.0)
     expected_ids = torch.full((batches, rows, 1, keep), -7, dtype=torch.int32)
@@ -280,14 +292,14 @@ def _prefill_case(builder, batches=1, rows=8, heads=32):
     return output, scores, expected_ids, expected_scores
 
 
-def _paged_boundary_case(builder):
-    rows, heads, width, page, pages, keep = 8, 32, 128, 128, 18, 2048
-    actual_q, actual_k = 7, 2050
+def _paged_boundary_case(builder, *, rows=8, actual_q=7, actual_k=2050):
+    heads, width, page, pages, keep = 32, 128, 128, 18, 2048
     capacity = pages * page
     page_ids = (torch.arange(pages) * 7 + 3) % (pages + 1)
     q = torch.ones((1, rows, heads, width), dtype=torch.float8_e4m3fn)
     k = torch.ones((pages + 1, page, 1, width), dtype=torch.float8_e4m3fn)
     weights = torch.ones((1, rows, heads), dtype=torch.bfloat16)
+    weights[:, 1::2] = 2  # distinguish both rows in the paired accumulation
     qs = torch.ones((1, rows, heads))
     ks = (torch.arange((pages + 1) * page) % 5).float().view(-1, page, 1)
     ids = torch.full((1, rows, 1, keep), -7, device="npu", dtype=torch.int32)
@@ -304,7 +316,7 @@ def _paged_boundary_case(builder):
     logical_scores = (heads * width * ks[page_ids].flatten()).bfloat16().float()
     for row in range(actual_q):
         visible = actual_k - actual_q + row + 1
-        row_scores = logical_scores[:visible]
+        row_scores = logical_scores[:visible] * weights[0, row, 0].float()
         expected_scores[0, row].fill_(-float("inf"))
         expected_scores[0, row, :visible] = row_scores
         if visible < keep:
@@ -330,6 +342,7 @@ def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0):
             ("paired_prefill", _prefill_case(builder)),
             ("four_row_g24", _prefill_case(builder, batches=2, rows=35, heads=24)),
             ("paged_boundary", _paged_boundary_case(builder)),
+            ("paired_multiblock_topk", _paged_boundary_case(builder, rows=120, actual_q=120, actual_k=2049)),
         )
         # Like the abs tests, compile all dtype/layout cases into one graph
         # and launch once: the driver retains its first kernel per device.
