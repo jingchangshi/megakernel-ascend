@@ -489,7 +489,74 @@ class KvQuantSparseFlashAttentionSpec(FixedInnerBlockSpec):
         return TileFootprint.whole(tensor)
 
 
+@dataclass(frozen=True)
+class KvQuantSparseFlashAttentionStreamingSpec(KvQuantSparseFlashAttentionSpec):
+    """Use one mixed task per query token with on-chip QK, softmax and PV."""
+
+    key = "kv_quant_sparse_flash_attention.streaming_query"
+    policy_version = "streaming_qk_softmax_pv_v1"
+    fixed_inner_block = MappingProxyType({
+        **KvQuantSparseFlashAttentionSpec.fixed_inner_block,
+        # The 32 QK heads split into 16 rows per Vector worker. The 128-key
+        # QK tile also serves as the fused PV reduction dimension.
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "PV_BLOCK_K": 128,
+    })
+
+    def _default_geometry(self, problem):
+        return {
+            **KV_QUANT_SPARSE_PREPARE._default_geometry(problem),
+            "TILE_SPARSE": 128,
+        }
+
+    def estimate_resources(self, problem, inner_block):
+        cube = KV_QUANT_SPARSE_QK_CUBE.estimate_resources(problem, inner_block)
+        pv = KV_QUANT_SPARSE_PV_CUBE.estimate_resources(
+            problem, {name: inner_block["PV_" + name] for name in ("BLOCK_M", "BLOCK_N", "BLOCK_K")},
+        )
+        pm = int(inner_block["PV_BLOCK_M"])
+        pk = int(inner_block["PV_BLOCK_K"])
+        prepare = KV_QUANT_SPARSE_PREPARE.estimate_resources(problem, inner_block)
+        softmax = KV_QUANT_SPARSE_SOFTMAX.estimate_resources(problem, inner_block)
+        return ResourceEstimate(
+            engine=self.engine,
+            # Includes an FP32 score tile and running-max/running-sum state.
+            ub_bytes=prepare.ub_bytes + softmax.ub_bytes + pm * pk * 4 + 2 * pm * 4,
+            # One extra probability tile per Vector worker.
+            l1_bytes=max(cube.l1_bytes, pv.l1_bytes) + 2 * pm * pk * 2,
+            l0a_bytes=max(cube.l0a_bytes, pv.l0a_bytes),
+            l0b_bytes=max(cube.l0b_bytes, pv.l0b_bytes),
+            # Two PV accumulators remain live while QK streams.
+            l0c_bytes=cube.l0c_bytes + 2 * pv.l0c_bytes,
+            aic_parallelism_limit=cube.aic_parallelism_limit,
+            aiv_parallelism_limit=softmax.aiv_parallelism_limit,
+        )
+
+    def estimate_work(self, problem, selection, runtime):
+        b, s1, heads, count = (int(runtime.args[n]) for n in ("B", "S1", "N1", "SPARSE_COUNT"))
+        bm = int(selection.inner_block["BLOCK_M"])
+        pm, pn, pk = (int(selection.inner_block[n]) for n in ("PV_BLOCK_M", "PV_BLOCK_N", "PV_BLOCK_K"))
+        tile_sparse = int(selection.tile_geometry["TILE_SPARSE"])
+        logical = b * s1 * count * (576 + heads * (576 + 3 + 512))
+        padded_qk = cdiv(heads, bm) * bm * cdiv(count, tile_sparse) * tile_sparse * 576
+        output_blocks = cdiv(512, pn)
+        executed = b * s1 * (
+            count * 576
+            + output_blocks * (heads * count * 6 + 2 * padded_qk)
+            + cdiv(heads, pm) * pm * output_blocks * pn * cdiv(count, pk) * pk
+        )
+        return WorkEstimate(logical, executed, executed // max(runtime.tilecnt, 1), executed - logical)
+
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        # The private PV accumulator and denominator occupy separate planes.
+        if role == "output" and index == 4:
+            return TileFootprint.whole(tensor)
+        return super().tile_footprint(resolved, tile_id, tensor, role=role, index=index)
+
+
 KV_QUANT_SPARSE_FLASH_ATTENTION = KvQuantSparseFlashAttentionSpec()
+KV_QUANT_SPARSE_FLASH_ATTENTION_STREAMING = KvQuantSparseFlashAttentionStreamingSpec()
 
 TILING_SPECS = (
     KV_QUANT_SPARSE_PREPARE,
@@ -497,4 +564,5 @@ TILING_SPECS = (
     KV_QUANT_SPARSE_SOFTMAX,
     KV_QUANT_SPARSE_PV_CUBE,
     KV_QUANT_SPARSE_FLASH_ATTENTION,
+    KV_QUANT_SPARSE_FLASH_ATTENTION_STREAMING,
 )
