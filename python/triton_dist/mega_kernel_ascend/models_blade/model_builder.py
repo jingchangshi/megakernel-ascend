@@ -1548,8 +1548,9 @@ class ModelBuilder:
     ) -> int:
         """Gather every rank's local[M, N] into output[M, N * WORLD_SIZE].
 
-        ``local`` is a regular tensor -- ``putmem_signal`` pushes each
-        tile's rows, so no symmetric placement is required. Rank r's
+        ``local`` is a regular tensor -- each tile copies its rows into its
+        own symmetric stage slot and peers pull them, so no symmetric
+        placement is required of ``local``. Rank r's
         shard lands in ``output[:, r * N:(r + 1) * N]``. ``stage_shmem``
         is symmetric of at least ``world_size * M * N`` elements (every
         card holds every rank's copy). ``sync_shmem`` is a symmetric

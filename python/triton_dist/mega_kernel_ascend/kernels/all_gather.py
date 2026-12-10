@@ -1,21 +1,30 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
-# AllGather compute for Blade megakernel (parallel push + counting flags).
+# AllGather compute for Blade megakernel (local stage + remote pull +
+# counting flags).
 #
-# Same choreography as allreduce: each tile putmem_signals its row window
-# of local[M, N] into every remote card's symmetric stage (slot = my rank).
-# Before copying each remote shard, it waits for that rank's ADD counter
-# to reach generation * tilecnt. The self shard comes directly from local.
-# Copies land in output[M, N * WORLD_SIZE] at
+# Same choreography as allreduce: each tile copies its row window of
+# local[M, N] into its own slot of the symmetric stage (slot = my rank),
+# fences, then ADD-signals every peer. It then waits for each peer's
+# counter to reach generation * tilecnt and reads that peer's rows out of
+# the peer's stage with a remote->UB load. The self shard comes directly
+# from local.
+#
+# Pull instead of push is the whole point: pushing meant world_size - 1
+# shards were DMA'd into this card's HBM every tile and then read straight
+# back, so a shard cost a fabric crossing plus an HBM write plus an HBM
+# read. Staging locally costs one local write and the peers' reads land in
+# UB, so HBM traffic per rank drops from ~(world_size + 1) * M * N to
+# ~2 * M * N. Copies land in output[M, N * WORLD_SIZE] at
 # output[:, r * N:(r + 1) * N]. No barrier_all -- cube / other AIV tiles
 # in a fused training megakernel never arrive at a world barrier.
 # Multi-rank tilecnt must fit the resident AIV budget: a waiting tile
-# holds its core, so leftover tiles never push.
+# holds its core, so leftover tiles never signal.
 # Reuse requires all ranks to finish reading stage before the next launch
-# publishes into it; callers must coordinate completion across ranks.
+# stages into it; callers must coordinate completion across ranks.
 #
-# ios[0]: local -- regular [M, N] (putmem sources need no symmetric
-#         placement);
+# ios[0]: local -- regular [M, N] (copied into stage, so no symmetric
+#         placement required);
 # ios[1]: stage_shmem -- symmetric [WORLD_SIZE * M * N]: rank r's rows
 #         land at [r * M * N + ...];
 # ios[2]: sync_shmem -- symmetric int32 flags:
@@ -78,20 +87,32 @@ def all_gather_compute(
             epoch_ptr = sync_ptr + (WORLD_SIZE + tileid) * SYNC_FLAG_STRIDE
             generation = tl.load(epoch_ptr) + 1
 
-            # The local shard is copied directly from local_ptr below.
-            # Publish to remote cards only; the self counter stays unused.
-            # Each +1 lands only after the window itself.
-            n_bytes = (
-                tl.maximum(tl.minimum(TILE_ROWS, M - row_start), 0) * N * ELEM_BYTES
-            )
-            src = local_ptr + row_start * N
-            dest = stage_ptr + rank * shard + row_start * N
+            # Publish this tile's rows into our OWN symmetric slot, then let
+            # peers pull them. Nothing is pushed: with the push model every
+            # peer's DMA dirtied a peer's stage (world_size - 1 shards land in
+            # each card's HBM) and this rank read that stage straight back, so
+            # each shard crossed the fabric once but also cost an HBM write and
+            # an HBM read. Staging locally costs one local write; the peers'
+            # reads go fabric -> UB and never touch HBM.
+            my_slot = stage_ptr + rank * shard
+            for row in tl.range(0, TILE_ROWS, BLOCK_M):
+                rows = row_start + row + tl.arange(0, BLOCK_M)
+                row_mask = (
+                    (tileid < tilecnt) & (rows < M) & (rows < row_start + TILE_ROWS)
+                )
+                stage_rows = rows[:, None] * N
+                for col in tl.range(0, N, BLOCK_N):
+                    cols = col + tl.arange(0, BLOCK_N)
+                    mask = row_mask[:, None] & (cols[None, :] < N)
+                    off = stage_rows + cols[None, :]
+                    values = tl.load(local_ptr + off, mask=mask, other=0)
+                    tl.store(my_slot + off, values, mask=mask)
+
+            # Make the local slot visible before the ready signal.
+            libshmem_device.fence()
             for pe in range(WORLD_SIZE):
                 if pe != rank:
-                    libshmem_device.putmem_signal(
-                        dest,
-                        src,
-                        n_bytes,
+                    libshmem_device.signal_op(
                         sync_ptr + rank * SYNC_FLAG_STRIDE,
                         1,
                         libshmem_device.ACLSHMEM_SIGNAL_ADD,
@@ -99,8 +120,11 @@ def all_gather_compute(
                     )
 
             target = generation * tilecnt
-            # Wait only for the shard about to be read. Other senders may
-            # continue publishing while this tile copies a ready shard.
+            # Every peer's shard for these rows is copied by the same block
+            # below, so a block cannot start on peer 0 before peer WORLD-1 has
+            # landed anyway. Waiting up front keeps the peer loop inside the
+            # block loop, which computes the row/column masks and offsets once
+            # instead of once per peer.
             for pe in range(WORLD_SIZE):
                 if pe != rank:
                     libshmem_device.signal_wait_until(
@@ -108,21 +132,30 @@ def all_gather_compute(
                         libshmem_device.ACLSHMEM_CMP_GE,
                         target,
                     )
-                source_ptr = stage_ptr + pe * shard
-                if pe == rank:
-                    source_ptr = local_ptr
-                for row in tl.range(0, TILE_ROWS, BLOCK_M):
-                    rows = row_start + row + tl.arange(0, BLOCK_M)
-                    row_mask = (
-                        (tileid < tilecnt) & (rows < M) & (rows < row_start + TILE_ROWS)
-                    )
-                    for col in tl.range(0, N, BLOCK_N):
-                        cols = col + tl.arange(0, BLOCK_N)
-                        mask = row_mask[:, None] & (cols[None, :] < N)
-                        src_off = rows[:, None] * N + cols[None, :]
-                        out_cols = pe * N + cols
-                        dst_off = rows[:, None] * gathered_n + out_cols[None, :]
-                        values = tl.load(source_ptr + src_off, mask=mask, other=0)
-                        tl.store(out_ptr + dst_off, values, mask=mask)
+
+            for row in tl.range(0, TILE_ROWS, BLOCK_M):
+                rows = row_start + row + tl.arange(0, BLOCK_M)
+                row_mask = (
+                    (tileid < tilecnt) & (rows < M) & (rows < row_start + TILE_ROWS)
+                )
+                src_rows = rows[:, None] * N
+                dst_rows = rows[:, None] * gathered_n
+                for col in tl.range(0, N, BLOCK_N):
+                    cols = col + tl.arange(0, BLOCK_N)
+                    mask = row_mask[:, None] & (cols[None, :] < N)
+                    src_off = src_rows + cols[None, :]
+                    dst_off = dst_rows + cols[None, :]
+                    # The offsets above are the same for every peer, so only
+                    # the source base varies. The self shard reads local; every
+                    # other peer is read straight out of its own stage slot.
+                    for pe in range(WORLD_SIZE):
+                        if pe == rank:
+                            values = tl.load(local_ptr + src_off, mask=mask, other=0)
+                        else:
+                            remote = libshmem_device.remote_ptr(
+                                stage_ptr + pe * shard, pe
+                            )
+                            values = tl.load(remote + src_off, mask=mask, other=0)
+                        tl.store(out_ptr + dst_off + pe * N, values, mask=mask)
 
             tl.store(epoch_ptr, generation)
