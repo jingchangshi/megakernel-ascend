@@ -5254,6 +5254,10 @@ class ModelBuilder:
         block_table: Optional[torch.Tensor] = None,
         layout_kv: str = "BSND",
         block_size: int = 0,
+        streaming: Optional[bool] = None,
+        live_kv_only: bool = False,
+        direct_l1_kv: bool = False,
+        short_cube_kv: bool = False,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
     ) -> int:
@@ -5262,7 +5266,26 @@ class ModelBuilder:
         ``BSND`` stores each batch's KV records contiguously. ``PA_BSND``
         translates sparse logical token IDs through ``block_table`` before V0
         reads the packed records.
+
+        Standalone calls default to staged attention. Pass ``streaming=True``
+        for the on-chip route. The GLM Triton-D provider uses the streaming
+        options for its paged TopK rows.
+
+        ``live_kv_only`` requires valid sparse IDs followed by negative
+        padding and leaves only the live prefix of selected K/V defined.
+        ``direct_l1_kv`` skips those GM writes for rows with at most 128 live
+        keys. ``short_cube_kv`` selects compact tiles for up to 64 live keys.
         """
+        assert not direct_l1_kv or live_kv_only, "direct L1 KV requires a live TopK prefix"
+        assert not short_cube_kv or direct_l1_kv, "short Cube tiling requires direct L1 KV"
+        # GLM supplies paged TopK rows with valid IDs followed by padding.
+        glm_provider = getattr(self, "provider_policy", {}).get(
+            "kv_quant_sparse_flash_attention"
+        )
+        if (streaming is None and not live_kv_only and layout_kv == "PA_BSND"
+                and glm_provider in ("td", "auto")):
+            live_kv_only = direct_l1_kv = short_cube_kv = True
+        streaming = bool(streaming) or live_kv_only
         assert query.ndim == 4 and query.shape[-1] == 576
         batch, q_seq, heads, _ = query.shape
         assert min(batch, q_seq, heads) > 0
@@ -5304,21 +5327,86 @@ class ModelBuilder:
         assert scores.dtype == torch.float32
         assert int(sparse_mode) in (0, 3)
         assert math.isfinite(float(scale_value)) and float(scale_value) >= 0
-        tensors = (key, sparse_indices, query, actual_seq_lengths_kv, block_table,
-                   selected_k, selected_v, scores, probabilities, attention_out)
+        inputs = [key, sparse_indices, query, actual_seq_lengths_kv, block_table]
+        outputs = [selected_k, selected_v, scores, probabilities]
+        tensors = (*inputs, *outputs, attention_out)
         assert all(t.is_contiguous() for t in tensors)
         assert len({t.device for t in tensors}) == 1
-        return self._register_op(
-            "kv_quant_sparse_flash_attention",
-            [list(tensors[:5]), list(tensors[5:])],
-            tiling=tiling, tiling_options=tiling_options,
-            extra_params={
-                "scale_value": float(scale_value), "sparse_mode": int(sparse_mode),
-                "query_dtype": "bfloat16" if query.dtype == torch.bfloat16 else "float16",
-                "key_dtype": key_dtype, "layout_kv": layout_kv,
-                "block_size": int(block_size),
-            },
+        extra_params = {
+            "scale_value": float(scale_value), "sparse_mode": int(sparse_mode),
+            "query_dtype": "bfloat16" if query.dtype == torch.bfloat16 else "float16",
+            "key_dtype": key_dtype, "layout_kv": layout_kv,
+            "block_size": int(block_size),
+        }
+        if streaming:
+            # The FP32 accumulator plane precedes the per-head denominator
+            # plane so each 512-value Cube output row stays aligned.
+            pv_workspace = self._allocate_tensor(
+                (batch * q_seq * heads * (512 + 1),),
+                torch.float32,
+                query.device,
+                name="kv_sparse.streaming_pv_workspace",
+            )
+            assert pv_workspace.is_contiguous() and pv_workspace.device == query.device
+            return self._register_op(
+                "kv_quant_sparse_flash_attention_streaming",
+                [inputs, [*outputs, pv_workspace, attention_out]],
+                tiling=tiling, tiling_options=tiling_options,
+                extra_params={
+                    **extra_params,
+                    "live_kv_only": bool(live_kv_only),
+                    "direct_l1_kv": bool(direct_l1_kv),
+                    "short_cube_kv": bool(short_cube_kv),
+                },
+            )
+
+        # The fused TD path follows the AscendC reference's 128-token
+        # online softmax. It passes the FP32 running (m_new, l_new) pair
+        # and query-dtype exponent workspace as private graph outputs.
+        softmax_blocks = (count + 128 - 1) // 128
+        softmax_stats = self._allocate_tensor(
+            (batch, q_seq, heads, softmax_blocks * 2),
+            torch.float32,
+            query.device,
+            name="kv_sparse.softmax_stats",
         )
+        exp_workspace = self._allocate_tensor(
+            (batch, q_seq, heads, count),
+            query.dtype,
+            query.device,
+            name="kv_sparse.exp_workspace",
+        )
+        pv_accumulator = self._allocate_tensor(
+            (batch, q_seq, heads, 512),
+            torch.float32,
+            query.device,
+            name="kv_sparse.pv_accumulator",
+        )
+
+        workspaces = (softmax_stats, exp_workspace, pv_accumulator)
+        assert all(t.is_contiguous() and t.device == query.device for t in workspaces)
+
+        # Keep the staged PV buffers and result distinct across mixed-core phases.
+        retained_outputs = (*workspaces, attention_out)
+        for value in retained_outputs:
+            if getattr(value, "_shape_only", False):
+                value.mark_no_reuse()
+
+        if not hasattr(self, "_kv_sparse_workspace"):
+            self._kv_sparse_workspace = []
+        self._kv_sparse_workspace.extend(workspaces)
+        # Graph diagnostics and model records read the public result last.
+        op_id = self._register_op(
+            "kv_quant_sparse_flash_attention",
+            [inputs, [*outputs, *workspaces, attention_out]],
+            tiling=tiling, tiling_options=tiling_options,
+            extra_params=extra_params,
+        )
+        if self._memory_policy == "planned":
+            for value in retained_outputs:
+                if isinstance(value, torch.Tensor):
+                    self.retain_output(value)
+        return op_id
 
     def make_matmul_lmhead(
         self,
