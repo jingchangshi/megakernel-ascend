@@ -5,6 +5,7 @@ from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
 from ...kernels.kv_quant_sparse_flash_attention import (
     kv_quant_sparse_flash_attention_compute,
+    kv_quant_sparse_flash_attention_streaming_compute,
     kv_quant_sparse_prepare_compute,
     kv_quant_sparse_pv_cube_compute,
     kv_quant_sparse_qk_cube_compute,
@@ -41,8 +42,8 @@ def codegen_kv_quant_sparse_prepare(task: OpTask) -> str:
         f"BLOCK_ROPE={task.inner_block['BLOCK_ROPE']}, "
         f"QUERY_DTYPE={_query_dtype(task)}, "
         f"KV_DTYPE={_kv_dtype(task)}, KV_IS_HIFLOAT8={_kv_is_hifloat8(task)}, "
-        "KV_IS_PA=False, IO_INDICES=(0, 1, 2, 3), "
-        "BLOCK_TABLE_INDEX=4, PA_ARG_INDICES=(6, 7))\n"
+        "KV_IS_PA=False, USE_VALID_PREFIX=False, IO_INDICES=(0, 1, 2, 3), "
+        "BLOCK_TABLE_INDEX=4, PA_ARG_INDICES=(6, 7), LIVE_KV_ONLY=False)\n"
     )
 
 
@@ -53,6 +54,7 @@ def codegen_kv_quant_sparse_qk_cube(task: OpTask) -> str:
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"BLOCK_K={task.inner_block['BLOCK_K']}, "
         f"QUERY_DTYPE={_query_dtype(task)}, "
+        "SPARSE_INDICES_INDEX=-1, "
         "IO_INDICES=(0, 1, 2), ARG_INDICES=(0, 1, 2, 3, 4, 5, 6))\n"
     )
 
@@ -64,7 +66,9 @@ def codegen_kv_quant_sparse_softmax(task: OpTask) -> str:
         f"SOFTMAX_SCALE={scale!r}, "
         f"BLOCK_S={task.inner_block['BLOCK_S']}, "
         f"QUERY_DTYPE={_query_dtype(task)}, "
-        "IO_INDICES=(0, 1, 2), ARG_INDICES=(0, 1, 2, 3, 4))\n"
+        "SPARSE_INDICES_INDEX=-1, STATS_INDEX=-1, EXP_INDEX=-1, "
+        "ONLINE_STATS=False, IO_INDICES=(0, 1, 2), "
+        "ARG_INDICES=(0, 1, 2, 3, 4))\n"
     )
 
 
@@ -74,8 +78,10 @@ def codegen_kv_quant_sparse_pv_cube(task: OpTask) -> str:
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"BLOCK_K={task.inner_block['BLOCK_K']}, "
-        f"QUERY_DTYPE={_query_dtype(task)}, "
-        "IO_INDICES=(0, 1, 2), ARG_INDICES=(0, 1, 2, 3, 4, 5))\n"
+        f"QUERY_DTYPE={_query_dtype(task)}, OUTPUT_DTYPE={_query_dtype(task)}, "
+        "SPARSE_INDICES_INDEX=-1, STATS_INDEX=-1, EXP_INDEX=-1, "
+        "ONLINE_STATS=False, BLOCK_S=128, IO_INDICES=(0, 1, 2), "
+        "ARG_INDICES=(0, 1, 2, 3, 4, 5))\n"
     )
 
 
@@ -120,10 +126,10 @@ registry.register_op(
 )
 
 
-def codegen_kv_quant_sparse_flash_attention(task: OpTask) -> str:
+def _fused_attention_args(task: OpTask) -> str:
     block = task.inner_block
     return (
-        "\nkv_quant_sparse_flash_attention_compute(ios, args, tileid, tilecnt, "
+        "ios, args, tileid, tilecnt, "
         f"BLOCK_D={block['BLOCK_D']}, BLOCK_ROPE={block['BLOCK_ROPE']}, "
         f"BLOCK_M={block['BLOCK_M']}, BLOCK_N={block['BLOCK_N']}, "
         f"BLOCK_K={block['BLOCK_K']}, BLOCK_S={block['BLOCK_S']}, "
@@ -131,7 +137,20 @@ def codegen_kv_quant_sparse_flash_attention(task: OpTask) -> str:
         f"PV_BLOCK_K={block['PV_BLOCK_K']}, "
         f"SOFTMAX_SCALE={float(task.extra_params['scale_value'])!r}, "
         f"QUERY_DTYPE={_query_dtype(task)}, KV_DTYPE={_kv_dtype(task)}, "
-        f"KV_IS_HIFLOAT8={_kv_is_hifloat8(task)}, KV_IS_PA={_kv_is_pa(task)})\n"
+        f"KV_IS_HIFLOAT8={_kv_is_hifloat8(task)}, KV_IS_PA={_kv_is_pa(task)}"
+    )
+
+
+def codegen_kv_quant_sparse_flash_attention(task: OpTask) -> str:
+    return f"\nkv_quant_sparse_flash_attention_compute({_fused_attention_args(task)})\n"
+
+
+def codegen_kv_quant_sparse_flash_attention_streaming(task: OpTask) -> str:
+    return (
+        f"\nkv_quant_sparse_flash_attention_streaming_compute({_fused_attention_args(task)}, "
+        f"LIVE_KV_ONLY={task.extra_params.get('live_kv_only', False)!r}, "
+        f"DIRECT_L1_KV={task.extra_params.get('direct_l1_kv', False)!r}, "
+        f"SHORT_CUBE_KV={task.extra_params.get('short_cube_kv', False)!r})\n"
     )
 
 
@@ -145,4 +164,17 @@ registry.register_op(
     # V0/C1/V1/C2 scratch has no graph consumers; release its eager storage
     # during capture and let planned memory own it. Port 4 is attention_out.
     io_policy=OpIOPolicy(external=True, workspace_output_indices={0, 1, 2, 3}),
+)
+
+
+registry.register_op(
+    op_type="kv_quant_sparse_flash_attention_streaming",
+    compute=kv_quant_sparse_flash_attention_streaming_compute,
+    codegen_func=codegen_kv_quant_sparse_flash_attention_streaming,
+    wire_op_name="kv_quant_sparse_flash_attention",
+    device_core="mix",
+    tiling_spec_key="kv_quant_sparse_flash_attention.streaming_query",
+    io_policy=OpIOPolicy(external=True),
+    # Preserve the per-tile Vector/Cube handshake for the shared L1 buffer.
+    compiler_options={"disable_auto_inject_block_sync": True},
 )
