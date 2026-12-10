@@ -172,9 +172,12 @@ class GroupedMatmulModelTests(unittest.TestCase):
             return builder.memory_report()
 
         with patch.object(builder, "_compile_exported") as compile_kernel, \
-             patch.object(builder, "prepare", side_effect=prepare):
+             patch.object(builder, "prepare", side_effect=prepare), \
+             patch.object(builder, "_prepare_session") as session, \
+             patch.object(torch, "npu", Mock(), create=True):
             builder.compile_pipeline(outputs=(gathered,))
         compile_kernel.assert_called_once_with()
+        session.assert_called_once_with()
         self.assertTrue(builder._compiled)
         builder.communication.bind.assert_called_once_with(builder)
         self.assertEqual(builder.runtime_plan.callback, "libskip_inactive_callback.so")
@@ -184,16 +187,18 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.assertEqual(len(program._op_table), len(builder._op_table) - 1)
         self.assertEqual(callback_metadata(program)["inactive_expert_groups"],
                          ((routing_op - 1, up_op - 1, down_op - 1),))
-        expected_lanes = min(int(expanded.shape[0]), 256, 32)
+        expert_lanes = min(int(expanded.shape[0]), int(weight.shape[0]), 32)
+        self.assertEqual(builder.tiling_table()[up_op].tilecnt, expert_lanes)
+        self.assertEqual(builder.tiling_table()[down_op].tilecnt, expert_lanes)
         self.assertEqual(builder._callback_metadata, dict(
-            num_experts=256, skip_steps=1, moe_experts_per_tile=expected_lanes,
+            num_experts=256, skip_steps=1, moe_experts_per_tile=expert_lanes,
             inactive_expert_groups=((routing_op, up_op, down_op),)))
         graph = builder._tilegraph()
         chain_edges = {(graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
                        for e in graph.edges
                        if graph.nodes[e.src].op_id == up_op - 1
                        and graph.nodes[e.dst].op_id == down_op - 1}
-        self.assertEqual(chain_edges, {(lane, lane) for lane in range(expected_lanes)})
+        self.assertEqual(chain_edges, {(lane, lane) for lane in range(expert_lanes)})
 
     def test_callback_selection_uses_registered_moe_presence(self):
         self.assertEqual(RuntimePlan().for_graph(has_moe=True).callback,

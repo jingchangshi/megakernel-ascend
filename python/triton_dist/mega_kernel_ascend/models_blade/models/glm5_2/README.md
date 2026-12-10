@@ -172,8 +172,8 @@ Each worker prepares the supported layouts after loading weights and before
 accepting requests. The facades expose these APIs through `model.runtime`:
 
 ```python
-runtime.prepare_forward(prefill_ids, prefill_positions, info=prefill_info)
-runtime.prepare_forward(decode_ids, decode_positions, info=decode_info)
+runtime.prepare_forward_graph(prefill_ids, prefill_positions, info=prefill_info)
+runtime.prepare_forward_graph(decode_ids, decode_positions, info=decode_info)
 runtime.prepare_mtp_sequence(
     phase_info, phase_ids, phase_positions, phase_hidden, phase_indices, 1)
 runtime.prepare_mtp_sequence(
@@ -195,12 +195,28 @@ selected operator objects and runtime bitcode by content, so artifact paths
 do not force recompilation.
 Keep artifact directories available while using the runtime.
 
-Preparation captures disposable symbolic graphs and caches binaries without
-GraphStorage, symmetric execution workspaces, Sessions or KV writes. Inputs,
-batch metadata and KV pools are caller-owned; weights may be converted/bound.
+Graph preparation caches executable graphs, GraphStorage, communication
+workspaces and native Sessions without launching the model or writing KV.
+Inputs, batch metadata and KV pools are caller-owned; update the same captured
+buffers in place before replay. Each TP rank looks up its graph locally and
+submits the cached Session directly. The caller must request layouts in the
+same order on every rank and invalidate the same graph caches before replacing
+captured buffers or KV pools. Prebuild both prefill and the 1-token decode layout.
+MTP preparation retains the runner used by phase/sequence inference.
 One MTP step prepares hidden-only phase; multiple steps prepare greedy sequence.
+Cache identity follows the Golden Python runtime: target batch size falls back
+to `q_seq_len.numel()` when `batch_size` is absent. MTP keys contain sampled
+batch size, input token count, step/layer counts, a zero first-batch hash,
+the number of supplied later batches, and the logits flag. Neither tensor
+addresses nor batch metadata signatures enter MTP keys, on TP1 or TP8.
+Changing a captured binding/layout outside these fields requires caller-side
+cache invalidation; it does not transparently rebind a cached Session.
+Hidden-only one-step MTP allocates its draft placeholder but no later-step
+sampling indices, matching Golden.
 Different layouts may share a binary, but the three dispatch programs remain
-separate. The first execution still builds its graph/storage/Session.
+separate. Their first inference replays the prepared Session directly.
+`prepare_forward()` remains a compile-only API: it captures a disposable graph
+without allocating GraphStorage, communication workspaces or a Session.
 
 `freeze_dispatch()` loads the host driver and prohibits further preparation or
 dispatch compilation. A missing dispatch binary raises `DispatchNotPreparedError`

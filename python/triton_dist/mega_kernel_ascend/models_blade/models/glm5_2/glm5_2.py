@@ -44,8 +44,6 @@ class Glm52MTPMegaKernel:
         mapped = prepare_mtp_weights(weight_dict, self.model_args)
         # Discard all address-bound graphs before replacing parameter storage.
         if self.runtime is not None:
-            if self.runtime._mtp_runner is not None:
-                self.runtime._mtp_runner.graph_cache.require_mutable()
             self.runtime.close()
             self.runtime = None
         self.runtime = Glm52Runtime(
@@ -109,6 +107,7 @@ class Glm52MegaKernel:
 
     def forward(self, forward_batch_info, input_ids, positions,
                 intermediate_tensors=None, inputs_embeds=None):
+        """Submit a graph using fixed caller buffers. Clear it before swapping pools."""
         return self.runtime.forward(
             input_ids, positions, info=forward_batch_info,
             intermediate_tensors=intermediate_tensors, inputs_embeds=inputs_embeds)
