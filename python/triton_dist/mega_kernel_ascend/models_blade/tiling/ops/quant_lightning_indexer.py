@@ -67,8 +67,15 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
         return (*query.shape[:2], 1)
 
     @staticmethod
-    def score_workspace_shape(workspace):
-        b, s1, s2 = workspace.shape
+    def indices_workspace_shape(query, capacity, sparse_count):
+        # INT8 TopK rereads FP32 scores from GM. FP8 selects from encoded keys.
+        width = capacity if query.dtype == torch.int8 and capacity >= sparse_count else 1
+        return (*query.shape[:2], width)
+
+    @staticmethod
+    def score_workspace_shape(workspace, capacity=None):
+        b, s1, width = workspace.shape
+        s2 = width if capacity is None else capacity
         width = cdiv(int(s2), 32) * 16 if s2 > 4096 else 1
         return b, s1, width
 
@@ -183,14 +190,17 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
             raise ValueError("sparse_indices must be [B,S1,1,sparse_count]")
         if sparse_indices.dtype != torch.int32:
             raise TypeError("sparse_indices must be INT32")
-        if tuple(workspace.shape) != (b, s1, s2) or workspace.dtype != torch.float32:
-            raise ValueError("workspace must be FP32 with shape [B,S1,S2]")
+        shape = (b, s1, s2)
+        if attrs.get("indices_only", False):
+            shape = self.indices_workspace_shape(query, s2, sparse_count)
+        if tuple(workspace.shape) != shape or workspace.dtype != torch.float32:
+            raise ValueError(f"workspace must be FP32 with shape {shape}")
         qk_shape = self.qk_workspace_shape(query)
         qk_dtype = torch.int32 if query.dtype == torch.int8 else torch.float32
         legacy_qk = (b, s1, 32, max(16, 1 << (g - 1).bit_length()))
         if tuple(qk_workspace.shape) not in (qk_shape, legacy_qk) or qk_workspace.dtype != qk_dtype:
             raise ValueError(f"qk_workspace must be {qk_dtype} with shape {qk_shape} or {legacy_qk}")
-        score_shape = self.score_workspace_shape(workspace)
+        score_shape = self.score_workspace_shape(workspace, s2)
         legacy_score = (b, s1, cdiv(s2, 32) * 32)
         if tuple(score_workspace.shape) not in (score_shape, legacy_score) or score_workspace.dtype != torch.float32:
             raise ValueError(f"score_workspace must be FP32 with shape {score_shape} or {legacy_score}")
@@ -230,8 +240,9 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
         return {"TILE_ROWS": query_block_rows(problem.inputs[0])}
 
     def _geometry_candidates(self, problem, inner_block):
-        del problem, inner_block
-        return tuple({"TILE_ROWS": rows} for rows in (1, 2, 4, 8))
+        del inner_block
+        # Match the AscendC S1 window in analytical selection as well as baseline.
+        return (self._default_geometry(problem),)
 
     def resolve(self, problem, selection):
         b, s1, g, d, s2, layout, block_size, max_blocks = self._shape(problem)
