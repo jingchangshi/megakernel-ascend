@@ -962,8 +962,15 @@ class Glm52Runtime:
         self.op_backends = dict(op_backends or {})
         self._dispatch_frozen = False
         # One borrowed heap covers the largest BF16 model collective up to the
-        # configured token capacity, including graphs captured after prefill.
-        stage_bytes = int(capacity) * max(args.hidden_size, args.vocab_size // args.tp_size) * 2
+        # configured token capacity, plus the fixed 100 MiB AscendC all_gather
+        # staging floor and per-layer AR staging when multi-rank reuse is off.
+        token_stage_bytes = int(capacity) * max(args.hidden_size, args.vocab_size // args.tp_size) * 2
+        if comm_world > 1:
+            ar_layers = max(1, int(args.num_hidden_layers) + int(args.num_nextn_predict_layers))
+            min_comm_stage = 100 * 1024 * 1024 + 2 * ar_layers * min(int(capacity), 256) * args.hidden_size * 2
+            stage_bytes = max(token_stage_bytes, min_comm_stage)
+        else:
+            stage_bytes = token_stage_bytes
         heap_bytes = ((SHMEM_PREFIX_BYTES + stage_bytes + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT
         self.communication = SymmetricMemory(
             comm_rank, comm_world, device, group=tp_group,
