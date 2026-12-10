@@ -1,10 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tiling policies for rms_norm."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import torch
 import math
-from ..types import PackedLayout, TileFootprint, TilingContract, cdiv
+from ...input_shapes import InputShapeView
+from .ascendc.ascendc_rms_norm import ASCENDC_RMS_NORM_ROWS
+from ..types import TileFootprint, TilingContract, cdiv
 from ._primitive import BoundedPrimitiveSpec, FLOAT_DTYPES, integer, real, tensors
 
 
@@ -111,16 +113,37 @@ class RMSNormSpec(BoundedPrimitiveSpec):
             raise ValueError(f"{self.kind} semantic attributes disagree with tensor ports")
         return d
 
-    def blocks(self, problem):
-        self.dims(problem)
-        return [dict(BLOCK_N=n) for n in (256, 128, 512, 1024)]
+    def _native(self, problem):
+        d = self.dims(problem)
+        x, gamma = problem.inputs
+        # Describe logical normalization rows to the vendor's 2-D tiler.
+        # Keep the backing token stride and offset for Q/K views.
+        heads = d["HEADS"]
+        attrs = dict(epsilon=problem.semantic_attrs["epsilon"], stride=d["STRIDE"], offset=d["OFFSET"])
+        if heads > 1:
+            attrs.update(head_dim=d["N"], num_heads=heads)
+        inputs = (InputShapeView(x, (d["M"] // heads, heads * d["N"])), InputShapeView(gamma, (d["N"],)))
+        native_problem = replace(problem, inputs=inputs, outputs=problem.outputs[:1], semantic_attrs=attrs)
+        native = ASCENDC_RMS_NORM_ROWS.resolve(native_problem, None)
+        inner = {"BLOCK_N": min(native.args["numCol"], native.args["ubFactor"]), "HEADS": heads}
+        return native, inner
 
-    def units(self, problem, inner):
-        return self.dims(problem)["M"]
+    def blocks(self, problem):
+        _, inner = self._native(problem)
+        return [inner]
+
+    def geometry(self, problem, inner, waves=1):
+        native, _ = self._native(problem)
+        return {"TILE_ROWS": native.args["TILE_ROWS"]}
+
+    def resolve(self, problem, selection):
+        native, inner = self._native(problem)
+        if selection.inner_block != inner or selection.tile_geometry["TILE_ROWS"] != native.args["TILE_ROWS"]:
+            raise ValueError("rms_norm pins must match the AscendC row and column tiling")
+        return native
 
     def _ub_bytes(self, problem, inner):
-        ub = inner["BLOCK_N"] * 64 + 1024
-        return ub
+        return ASCENDC_RMS_NORM_ROWS.estimate_resources(problem, inner).ub_bytes
 
     def _work(self, problem, selection, runtime):
         d, i = (self.dims(problem), selection.inner_block)
@@ -133,13 +156,14 @@ class RMSNormSpec(BoundedPrimitiveSpec):
             return TileFootprint.whole(tensor)
         a = resolved.runtime.args
         start = int(tile_id) * int(a["TILE_ROWS"])
-        stop = min(int(a["M"]), start + int(a["TILE_ROWS"]))
+        stop = min(int(a["numRow"]), start + int(a["TILE_ROWS"]))
         if stop <= start:
             return TileFootprint.from_flat_interval(tensor.shape, 0, 0)
-        n, heads = int(a["N"]), int(a["HEADS"])
+        n = int(a["numCol"])
         if role == "input" and index == 0:
-            first = int(a["OFFSET"]) + start // heads * int(a["STRIDE"]) + start % heads * n
-            last = int(a["OFFSET"]) + (stop - 1) // heads * int(a["STRIDE"]) + (stop - 1) % heads * n + n
+            heads = resolved.inner_block["HEADS"]
+            first = int(a["offset"]) + start // heads * int(a["stride"]) + start % heads * n
+            last = int(a["offset"]) + (stop - 1) // heads * int(a["stride"]) + (stop - 1) % heads * n + n
         elif role == "output" and index in (0, 1):
             width = n if index == 0 else 1
             first, last = start * width, stop * width
@@ -152,11 +176,11 @@ RMS_NORM = RMSNormSpec(
     "rms_norm.rows",
     "rms_norm",
     TilingContract(
-        PackedLayout(("M", "N", "TILE_ROWS", "STRIDE", "OFFSET", "HEADS")),
-        frozenset(("BLOCK_N",)),
+        ASCENDC_RMS_NORM_ROWS.contract.packed_layout,
+        frozenset(("BLOCK_N", "HEADS")),
         frozenset(("TILE_ROWS",)),
     ),
-    policy_version="rms-layout-v4",
+    policy_version="rms-ascendc-rows-v2",
 )
 
 TILING_SPECS = (RMS_NORM,)

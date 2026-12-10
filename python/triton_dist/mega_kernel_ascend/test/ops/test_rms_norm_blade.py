@@ -15,11 +15,13 @@ import torch
 
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions, TilingRequest
+from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
 
 MODULE = "triton_dist.mega_kernel_ascend.test.ops.test_rms_norm_blade"
 # case: (dtype, tiling mode); avoid a full shape/dtype/mode Cartesian product.
 CASES = {
+    "rms_native_row": ("bfloat16", "prune"),
+    "rms_native_split": ("bfloat16", "prune"),
     "rms_cache_below": ("float16", "baseline"),
     "rms_cache_equal": ("bfloat16", "prune"),
     "rms_cache_above": ("float32", "prune"),
@@ -81,12 +83,10 @@ def make_case(case, dtype, step=0):
         attrs = dict(rms_eps=1e-6, stride=stride, offset=offset)
         if heads > 1:
             attrs.update(head_dim=n, num_heads=heads)
-        if case == "rms_heads":
-            # Four logical rows cross a three-head token boundary and leave
-            # a partial final tile (15 rows), exercising both address terms.
-            attrs["TILE_ROWS"] = 4
         return ("rms_norm", dict(input=x, rms_weight=gamma), dict(output=y, rstd=rstd), attrs)
     shape = {
+        "rms_native_row": (120, 6144),
+        "rms_native_split": (8, 12320),
         "rms_cache_below": (53, 127),
         "rms_cache_equal": (53, 128),
         "rms_cache_above": (53, 129),
@@ -110,11 +110,9 @@ def make_case(case, dtype, step=0):
     y = flat_y.reshape(shape)
     rstd = flat_rstd.reshape((*shape[: -len(gamma_shape)], *((1,) * len(gamma_shape))))
     outputs = dict(output=y)
-    if case != "rms_y_only":
+    if case not in ("rms_y_only", "rms_native_row", "rms_native_split"):
         outputs["rstd"] = rstd
     attrs = dict(rms_eps=1e-5)
-    if case.startswith("rms_cache_"):
-        attrs["tiling"] = TilingRequest(inner_block={"BLOCK_N": 128}, tile_geometry={"TILE_ROWS": 8})
     return ("rms_norm", dict(input=x, rms_weight=gamma), outputs, attrs)
 
 
