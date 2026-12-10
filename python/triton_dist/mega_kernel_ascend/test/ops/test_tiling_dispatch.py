@@ -16,6 +16,7 @@ if __name__ == "__main__":
 import struct
 import hashlib
 import os
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -470,10 +471,14 @@ def test_runtime_preparation_and_materialization_use_same_export_compiler():
              patch.object(builder, "compile") as inline_compile, \
              patch.object(builder, "compilation_report", return_value={}), \
              patch.object(builder, "prepare", return_value={
-                 "pools": {"ShmemPersistent": 0, "ShmemRecyclable": 0}}) as prepare:
+                 "pools": {"ShmemPersistent": 0, "ShmemRecyclable": 0}}) as prepare, \
+             patch.object(builder, "_prepare_session") as session, \
+             patch.object(torch, "npu", SimpleNamespace(synchronize=Mock()), create=True):
             builder.compile_dispatch()
             prepare.assert_not_called()
+            session.assert_not_called()
             builder.compile_pipeline()
+            session.assert_called_once_with()
             assert compile_exports.call_count == 2
             inline_compile.assert_not_called()
     finally:
@@ -579,7 +584,7 @@ def test_fused_dispatch_types_follow_native_entries():
         builder.finalize()
 
 
-def test_runtime_defaults_and_replay_rendezvous():
+def test_runtime_launch_without_host_rendezvous():
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import RuntimeModelBuilder, RuntimePlan
 
@@ -594,31 +599,46 @@ def test_runtime_defaults_and_replay_rendezvous():
                                       world_size=2, runtime_plan=RuntimePlan(callback=str(callback)))
         try:
             assert not builder._enable_static_fusion
-            builder._compiled = True
             builder._callback_metadata = {}
+            session = Mock()
+            order = []
 
-            def submit(**kwargs):
-                builder._runtime_session = Mock()
+            def prepare(*args, **kwargs):
+                order.append("prepare")
+                builder._runtime_session = session
                 builder._prepared_run = ()
 
-            with patch.object(builder, "run", side_effect=submit) as run, \
-                 patch.object(builder, "run_prepared") as replay, \
-                 patch.object(builder, "synchronize") as synchronize, \
-                 patch("triton_dist.mega_kernel_ascend.models_blade.driver.MegaKernelDriver"), \
-                 patch.dict(os.environ, GLM52_TRACE_REPLAY="0"):
+            fake_torch = SimpleNamespace(npu=SimpleNamespace(
+                synchronize=Mock(side_effect=lambda device: order.append("capture_wait"))))
+            raw = SimpleNamespace(_npu_getCurrentRawStream=Mock(return_value=123))
+            with patch.object(builder, "_configure_dispatch"), \
+                 patch.object(builder, "_compile_exported"), \
+                 patch.object(builder, "prepare", return_value={"pools": {"ShmemPersistent": 0, "ShmemRecyclable": 0}}), \
+                 patch.object(builder, "_prepare_runtime", side_effect=prepare) as prepared, \
+                 patch("triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime.torch", fake_torch), \
+                 patch.dict(sys.modules, {"torch_npu._C": raw}), \
+                 patch.object(builder, "run", side_effect=AssertionError("generic run")), \
+                 patch.object(builder, "run_prepared", side_effect=AssertionError("launch checks")), \
+                 patch.dict(os.environ, GLM52_TRACE_REPLAY="1", PROFILE_FILTER_LEVEL="", ENABLE_PROFILE_AICORE="0"):
+                builder.compile_pipeline()
+                assert order == ["prepare", "capture_wait"]
+                session.run.assert_not_called()
                 builder.run_pipeline()
                 builder.run_pipeline()
+                session.synchronize.assert_not_called()
                 builder.run_pipeline(synchronize=True)
-            builder.communication.barrier.assert_called_once_with()
-            run.assert_called_once_with(device_id=0, callback_path=str(callback), synchronize=False)
-            assert replay.call_args_list == [call(device_id=0, callback_path=str(callback))] * 2
-            synchronize.assert_called_once_with()
+            builder.communication.barrier.assert_not_called()
+            prepared.assert_called_once_with(str(callback), None, 2, 0,
+                                             num_experts=0, skip_steps=0,
+                                             moe_experts_per_tile=1, inactive_expert_groups=())
+            assert session.run.call_args_list == [call(123)] * 3
+            session.synchronize.assert_called_once_with()
+            fake_torch.npu.synchronize.assert_called_once_with(builder.context.device)
         finally:
             builder.close()
 
 
 def test_model_pipeline_replays_without_preparing_or_resolving_again():
-    from dataclasses import replace
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
     module = "triton_dist.mega_kernel_ascend.models_blade"
@@ -648,25 +668,25 @@ def test_model_pipeline_replays_without_preparing_or_resolving_again():
             builder.runtime_plan = runtime.RuntimePlan(callback=str(callback))
             with patch(module + ".model_builder.torch", fake_torch), \
                  patch(module + ".model_builder.MegaKernelDriver") as driver, \
-                 patch(module + ".driver.MegaKernelDriver"), \
+                 patch.dict(sys.modules, {"torch_npu._C": SimpleNamespace(_npu_getCurrentRawStream=lambda device: 123)}), \
+                 patch.dict(os.environ, GLM52_TRACE_REPLAY="0", PROFILE_FILTER_LEVEL="", ENABLE_PROFILE_AICORE="0"), \
                  patch.object(builder, "_runtime_tensor_metadata", return_value=[]) as metadata:
                 driver.return_value.launcher_cls.return_value.build.return_value = session
-                builder.run_pipeline()
+                builder._prepare_session()
+                session.run.assert_not_called()
                 with patch.object(builder, "_prepare_runtime", side_effect=AssertionError("reprepared")), \
+                     patch.object(builder, "_check_prepared_launch", side_effect=AssertionError("launch checked")), \
                      patch.object(builder, "resolve", side_effect=AssertionError("resolved again")), \
                      patch(module + ".model_builder.resolve_callback", side_effect=AssertionError("rehash")):
+                    builder.run_pipeline()
                     x.fill_(-7)
                     builder.run_pipeline()
                     torch.testing.assert_close(y, torch.full_like(y, 7))
                 assert session.run.call_count == 2
                 assert metadata.call_count == 1
-                communication.barrier.assert_called_once()
-                with patch(module + ".model_builder.aicore_profile_enabled", return_value=True):
-                    _assert_raises(RuntimeError, "ENABLE_PROFILE_AICORE changed", builder.run_pipeline)
-                _assert_raises(RuntimeError, "configuration changed",
+                communication.barrier.assert_not_called()
+                _assert_raises(ValueError, "prepared session",
                                lambda: builder.run_pipeline(device_id=1))
-                builder.runtime_plan = replace(builder.runtime_plan, static_fusion=True)
-                _assert_raises(RuntimeError, "configuration changed", builder.run_pipeline)
                 assert session.run.call_count == 2
         builder.close()
         session.close.assert_called_once()
@@ -679,8 +699,9 @@ def test_model_pipeline_replays_without_preparing_or_resolving_again():
 def test_model_cache_replay_updates_metadata_and_keeps_pool_identity():
     from dataclasses import replace
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
-        ForwardBatchInfo, _replay_input, external_signature, graph_cache_key,
+        ForwardBatchInfo, graph_cache_key,
     )
+    from triton_dist.mega_kernel_ascend.test.models.test_glm5_2_golden_pipeline import _ReplayInputs
     ids, positions = torch.tensor([1]), torch.tensor([49])
     pool = torch.zeros((4, 128, 1, 656), dtype=torch.uint8)
     info = ForwardBatchInfo(
@@ -689,16 +710,19 @@ def test_model_cache_replay_updates_metadata_and_keeps_pool_identity():
         kv_seq_len=torch.tensor([50], dtype=torch.int32),
         slot_mapping=torch.tensor([[49]]), block_tables=torch.tensor([[0, 1, 2, 3]]),
         mla_cos_cache=torch.zeros((1, 64)), mla_sin_cache=torch.zeros((1, 64)))
-    key, bindings = graph_cache_key(ids, info), external_signature(ids, positions, info)
+    key = graph_cache_key(ids, info)
+    replay = _ReplayInputs()
+    invalidate = Mock()
+    replay.prepare(ids, positions, info, invalidate=invalidate)
     fresh = replace(info, q_seq_len=torch.tensor([1], dtype=torch.int32),
                     kv_seq_len=torch.tensor([129], dtype=torch.int32),
                     slot_mapping=torch.tensor([[256]]), block_tables=torch.tensor([[2, 0, 1, 3]]),
                     mla_cos_cache=torch.ones((1, 64)), mla_sin_cache=torch.ones((1, 64)))
     assert graph_cache_key(ids, fresh) == key  # Length growth/cross-page updates are data.
-    staged = _replay_input(info, fresh)
-    _replay_input(ids, torch.tensor([2]))
-    _replay_input(positions, torch.tensor([128]))
-    assert external_signature(ids, positions, staged) == bindings
+    fixed_ids, fixed_positions, staged = replay.prepare(
+        torch.tensor([2]), torch.tensor([128]), fresh, invalidate=invalidate)
+    assert fixed_ids is ids and fixed_positions is positions
+    invalidate.assert_not_called()
     assert ids.item() == 2 and positions.item() == 128
     assert staged.k_cache[0] is pool and pool.count_nonzero().item() == 0
     for name in ("kv_seq_len", "slot_mapping", "block_tables", "mla_cos_cache", "mla_sin_cache"):
@@ -707,24 +731,28 @@ def test_model_cache_replay_updates_metadata_and_keeps_pool_identity():
         assert graph_cache_key(ids, replace(info, **changes)) != key
     assert graph_cache_key(torch.ones(2, dtype=torch.int64), info) != key
     other_pool = replace(fresh, k_cache=[torch.full_like(pool, 3)])
-    assert graph_cache_key(ids, other_pool) != key
-    _assert_raises(ValueError, "persistent cache binding changed",
-                   lambda: _replay_input(info, other_pool))
+    assert graph_cache_key(ids, other_pool) == key
+    _, _, rebuilt = replay.prepare(ids, positions, other_pool, invalidate=invalidate)
+    invalidate.assert_called_once()
+    assert rebuilt is other_pool
+    changed_layout = replace(other_pool, block_tables=torch.zeros((1, 3), dtype=torch.int64))
+    _, _, rebuilt = replay.prepare(ids, positions, changed_layout, invalidate=invalidate)
+    assert invalidate.call_count == 2 and rebuilt is changed_layout
     assert pool.count_nonzero().item() == 0
 
 
-def test_target_forward_reuses_graph_and_rebuilds_for_layout_only():
+def test_target_forward_reuses_fixed_buffers_and_recaptures_after_invalidation():
     from dataclasses import replace
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
 
     model = runtime.Glm52Runtime.__new__(runtime.Glm52Runtime)
     model._mtp_only = False
-    model.ep_size, model.ep_rank = 1, 0
-    model.args = SimpleNamespace(tp_size=1, hidden_size=2)
+    model.args = SimpleNamespace(tp_size=2, hidden_size=2)
+    model.ep_size = 1
     model.context = SimpleNamespace(device=torch.device("cpu"), outputs={})
     model.cache = runtime.ModelCache()
-    model._collective_keys, model._replay_inputs = {}, {}
     model.communication = Mock()
+    model.last_outputs, model.last_builder = {}, None
     builders = []
 
     def capture(builder, ids, info, **kwargs):
@@ -745,10 +773,21 @@ def test_target_forward_reuses_graph_and_rebuilds_for_layout_only():
     info = runtime.ForwardBatchInfo(num_tokens=1, num_blocks=1, k_cache=[pool],
                                     kv_seq_len=torch.tensor([8], dtype=torch.int32))
     try:
+        model.state = SimpleNamespace(length=7)
+        model.prepare_forward_graph(ids, positions, info=info)
+        prepared = next(iter(model.cache.entries.values()))
+        builders[0].compile_pipeline.assert_called_once()
+        builders[0].run_pipeline.assert_not_called()
+        assert model.last_builder is None and model.state.length == 7
+        assert pool.count_nonzero().item() == 0
         first = model.forward(ids, positions, info=info)
         entry = next(iter(model.cache.entries.values()))
-        second = model.forward(torch.tensor([3]), torch.tensor([8]),
-                               info=replace(info, kv_seq_len=torch.tensor([9], dtype=torch.int32)))
+        assert entry is prepared
+        del prepared
+        ids.fill_(3)
+        positions.fill_(8)
+        info.kv_seq_len.fill_(9)
+        second = model.forward(ids, positions, info=info)
         assert second is first and len(builders) == 1
         assert next(iter(model.cache.entries.values())) is entry
         assert entry.builder is builders[0]
@@ -758,28 +797,25 @@ def test_target_forward_reuses_graph_and_rebuilds_for_layout_only():
         model.forward(torch.tensor([4]), torch.tensor([9]), info=replace(info, num_blocks=2))
         assert len(builders) == 2
         other_pool = torch.full_like(pool, 5)
+        model.clear_target_graph_cache()
         model.forward(torch.tensor([6]), torch.tensor([10]), info=replace(info, k_cache=[other_pool]))
-        assert len(builders) == 2 and pool.count_nonzero().item() == 0
+        assert len(builders) == 3 and pool.count_nonzero().item() == 0
         assert other_pool.tolist() == [5] * 8
-        builders[0].update_external_addrs.assert_called_once()
-
-        # TP rendezvous keeps the layout key stable while each rank refreshes
-        # its rank-local pool addresses.
-        model.args.tp_size = 2
-        rebound_info = replace(info, k_cache=[other_pool])
-        *layout, binding = runtime.graph_cache_key(ids, rebound_info)
-        model.cache.entries["collective"] = entry
-        model.communication.graph_cache_key.return_value = "collective"
-        model.forward(ids, positions, info=rebound_info)
-        model.communication.graph_cache_key.assert_called_once_with(
-            ("target", (model.ep_size, model.ep_rank, *layout)), binding, model.cache)
-        assert len(builders) == 2
+        builders[0].close.assert_not_called()  # The local entry still owns this Session.
+        del entry
+        builders[0].close.assert_called_once()
+        builders[0].update_external_addrs.assert_not_called()
+        assert model.communication.mock_calls == []
+        model.state = SimpleNamespace(batch=lambda _: info, length=0)
+        automatic = model.forward(torch.tensor([8]), torch.tensor([11]))
+        assert model.forward(torch.tensor([9]), torch.tensor([12])) is automatic
+        assert automatic.item() == 9 and model.state.length == 2
+        assert len(builders) == 4
     finally:
-        model.cache.entries.pop("collective", None)
         model.cache.clear()
 
 
-def test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts():
+def test_mtp_forward_reuses_fixed_buffers_and_recaptures_after_invalidation():
     from dataclasses import replace
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
     from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.modules.glm5_2_mtp_graph import (
@@ -787,8 +823,10 @@ def test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts():
     )
 
     model = SimpleNamespace(context=SimpleNamespace(device=torch.device("cpu"), outputs={}),
-                            args=SimpleNamespace(tp_size=1),
-                            mtp_args=SimpleNamespace(num_nextn_predict_layers=1))
+                            args=SimpleNamespace(tp_size=8),
+                            communication=Mock(),
+                            mtp_args=SimpleNamespace(num_nextn_predict_layers=1, hidden_size=2))
+    model._validate_mtp_inputs = runtime.Glm52Runtime._validate_mtp_inputs.__get__(model)
     builders, captured = [], []
 
     def make_builder():
@@ -808,65 +846,58 @@ def test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts():
     model._builder = make_builder
     runner = Glm52MTPGraphRunner(runtime=model)
     runner._capture = capture
+    model._mtp_runner = runner
+    model._mtp_indices = {}
+    model._mtp_sample_indices = runtime.Glm52Runtime._mtp_sample_indices.__get__(model)
+    model.prepare_mtp_sequence = runtime.Glm52Runtime.prepare_mtp_sequence.__get__(model)
     pool = torch.zeros(8)
     info = runtime.ForwardBatchInfo(num_tokens=1, num_blocks=1, k_cache=[pool],
                                     kv_seq_len=torch.tensor([8], dtype=torch.int32),
                                     index_rope_positions=torch.tensor([7]))
     later = replace(info, kv_seq_len=torch.tensor([9], dtype=torch.int32),
                     index_rope_positions=torch.tensor([8]))
-    hidden, sample = torch.ones((1, 2)), torch.tensor([0])
+    hidden, sample = torch.ones((1, 2), dtype=torch.bfloat16), torch.tensor([0])
     try:
-        first = runner(info, torch.tensor([1]), torch.tensor([7]), hidden, sample, 2,
+        mtp_ids, mtp_positions = torch.tensor([1]), torch.tensor([7])
+        sample = model._mtp_sample_indices(mtp_ids)
+        assert model._mtp_sample_indices(mtp_ids) is sample
+        model.prepare_mtp_sequence(info, mtp_ids, mtp_positions, hidden, sample, 2,
+                                   next_batch_infos=[later])
+        builders[0].compile_pipeline.assert_called_once()
+        builders[0].run_pipeline.assert_not_called()
+        assert len(builders) == 1 and pool.count_nonzero().item() == 0
+        first = runner(info, mtp_ids, mtp_positions, hidden, sample, 2,
                        next_batch_infos=[later])
-        second = runner(replace(info, kv_seq_len=torch.tensor([10], dtype=torch.int32)),
-                        torch.tensor([3]), torch.tensor([9]), hidden * 5, sample.clone(), 2,
-                        next_batch_infos=[replace(later, kv_seq_len=torch.tensor([11], dtype=torch.int32),
-                                                  index_rope_positions=torch.tensor([10]))])
+        assert len(builders) == 1 and len(captured) == 1
+        builders[0].compile_pipeline.assert_called_once()
+        info.kv_seq_len.fill_(10)
+        later.kv_seq_len.fill_(11)
+        later.index_rope_positions.fill_(10)
+        mtp_ids.fill_(3)
+        mtp_positions.fill_(9)
+        hidden.mul_(5)
+        second = runner(info, mtp_ids, mtp_positions, hidden, sample, 2,
+                        next_batch_infos=[later])
         assert first is second and len(builders) == 1
         torch.testing.assert_close(second.final_hidden_states, torch.full_like(hidden, 8))
         assert captured[0][0][0].kv_seq_len.item() == 10
         assert captured[0][0][1].kv_seq_len.item() == 11
         assert captured[0][0][1].index_rope_positions.item() == 10
         assert pool.count_nonzero().item() == 0
-        for steps, following, logits in ((1, None, False), (2, [later], True),
-                                        (2, [replace(later, num_blocks=2)], False)):
-            runner(info, torch.tensor([1]), torch.tensor([7]), hidden, sample, steps,
-                   next_batch_infos=following, return_step_logits=logits)
+        runner(info, mtp_ids, mtp_positions, hidden, sample, 1)
+        runner(info, mtp_ids, mtp_positions, hidden, sample, 2,
+               next_batch_infos=[later], return_step_logits=True)
+        assert len(builders) == 3
+        runner.clear()
+        builders[0].close.assert_called_once()
+        new_later = replace(later, num_blocks=2, k_cache=[torch.ones_like(pool)])
+        third = runner(info, mtp_ids, mtp_positions, hidden, sample, 2,
+                       next_batch_infos=[new_later])
         assert len(builders) == 4
+        assert third is not first and captured[-1][0][1] is new_later
+        assert model.communication.mock_calls == []
     finally:
         runner.clear()
-
-
-def test_static_graph_cache_fails_closed():
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
-        ModelCache, StaticGraphReplayError,
-    )
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.symmetric_memory import SymmetricMemory
-
-    cache = ModelCache()
-    entry = Mock()
-    cache.put("graph", entry)
-    assert cache.static_graph_key("binding") is None
-    communication = Mock()
-    ready = {"phase": "mtp", "expected": 1, "keys": ["graph"]}
-    communication._exchange.return_value = [ready, {**ready, "keys": None}]
-    seal = SymmetricMemory.seal_graph_cache
-    _assert_raises(RuntimeError, "incomplete", lambda: seal(
-        communication, cache, {"binding": "graph"}, expected_count=1, phase="mtp"))
-    assert cache.static_keys is None
-
-    communication._exchange.return_value = [ready, ready]
-    seal(communication, cache, {"binding": "graph"}, expected_count=1, phase="mtp")
-    communication._exchange.reset_mock()
-    assert cache.static_graph_key("binding") == "graph"
-    _assert_raises(StaticGraphReplayError, "binding changed", lambda: cache.static_graph_key("new binding"))
-    _assert_raises(StaticGraphReplayError, "restart all TP workers", cache.clear)
-    entry.close.assert_not_called()
-    cache.close()
-    entry.close.assert_called_once()
-    assert cache.static_keys is None
-    _assert_raises(StaticGraphReplayError, "restart all TP workers", lambda: cache.static_graph_key("binding"))
-    communication._exchange.assert_not_called()
 
 
 def test_model_close_keeps_storage_when_session_completion_is_unknown():
@@ -894,6 +925,105 @@ def test_model_close_keeps_storage_when_session_completion_is_unknown():
         builder.close()
 
 
+def test_model_cache_retires_session_on_final_graph_reference():
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import GraphEntry, ModelCache
+
+    cache = ModelCache(1)
+    first_builder, second_builder = Mock(), Mock()
+    first = GraphEntry(first_builder, {"logits": torch.ones(1)}, owners=(object(),))
+    second = GraphEntry(second_builder, {})
+    cache.put("first", first)
+    cache.put("second", second)
+    assert cache.get("first") is None
+    first_builder.close.assert_not_called()
+    cache.clear()
+    second_builder.close.assert_not_called()
+    del first
+    first_builder.close.assert_called_once()
+    del second
+    second_builder.close.assert_called_once()
+
+
+def test_runtime_shutdown_drains_retained_evicted_graph_before_heap():
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
+
+    model = runtime.Glm52Runtime.__new__(runtime.Glm52Runtime)
+    model.cache, model.mtp_cache = runtime.ModelCache(1), runtime.ModelCache()
+    events = []
+    builder = Mock()
+    builder.close.side_effect = lambda: events.append("session_drained")
+    held = runtime.GraphEntry(builder, {}, owners=(torch.ones(1),))
+    model.cache.put("old", held)
+    model.cache.put("new", runtime.GraphEntry(Mock(), {}))
+    model._mtp_runner = model._mtp_phase_runner = None
+    model.clear_graph_cache = Mock()
+    model.context = SimpleNamespace(outputs={}, retained_outputs=[], scratch={}, bound={}, weights={})
+    model.launch_plan_cache = Mock()
+    model.communication = Mock()
+    model.communication.close.side_effect = lambda: events.append("heap_closed")
+    model.close()
+    assert events == ["session_drained", "heap_closed"]
+    assert held.builder is None and held.owners == ()
+    del held
+    builder.close.assert_called_once()
+
+
+def test_pipeline_prepared_session_counts_first_replay_without_fake_launch():
+    from triton_dist.mega_kernel_ascend.test.models.test_glm5_2_golden_pipeline import _LaunchHistory
+
+    graph = Mock()
+    report = dict(graph_id=11, aic_context=12, aic_stream=13,
+                  host_staging=14, context_uploads=1, callback_uploads=1, device_graphs=1)
+    graph.runtime_report.return_value = report
+    graph.compilation_report.return_value = {}
+    history = _LaunchHistory("td", 0, Path("unused"))
+    key = ("target", (1,))
+    assert history.prepared(key, graph)["graph_id"] == 11
+    assert history.events == []
+    with patch("builtins.print"):
+        history.record(1, "decode", key, graph)
+    assert len(history.events) == 1 and history.events[0]["cache_reused"]
+    graph.runtime_report.return_value = dict(report, aic_context=15)
+    _assert_raises(AssertionError, "cached graph/Session changed",
+                   lambda: history.record(2, "decode", key, graph))
+    assert len(history.events) == 1
+
+
+def test_pipeline_watchdog_uses_common_completion_boundary():
+    from triton_dist.mega_kernel_ascend.test.models.test_glm5_2_golden_pipeline import _device_timed_call
+
+    for enabled, events_supported in ((True, True), (True, False), (False, True)):
+        for rank in (None, 0):
+            order = []
+            npu = SimpleNamespace(synchronize=lambda: order.append("complete"))
+            if events_supported:
+                begin, end = Mock(), Mock()
+                begin.record.side_effect = lambda: order.append("begin")
+                end.record.side_effect = lambda: order.append("end")
+                begin.elapsed_time.return_value = 5.0
+                npu.Event = Mock(side_effect=(begin, end))
+            value = object()
+
+            def submit():
+                order.append("submit")
+                return value
+
+            with patch("builtins.print", side_effect=lambda *a, **kw: order.append("watchdog_end")):
+                result, elapsed, source = _device_timed_call(
+                    SimpleNamespace(npu=npu), submit, enabled=enabled, trace_rank=rank)
+            expected = (["begin", "submit", "end", "complete"]
+                        if enabled and events_supported else ["submit", "complete"])
+            assert order == expected + (["watchdog_end"] if rank is not None else [])
+            assert result is value
+            assert (source == "npu_event" and elapsed == 0.005) if enabled and events_supported else (
+                source == "host_fallback" if enabled else source is None and elapsed is None)
+    npu = SimpleNamespace(synchronize=Mock(side_effect=RuntimeError("completion failed")))
+    with patch("builtins.print") as output:
+        _assert_raises(RuntimeError, "completion failed", lambda: _device_timed_call(
+            SimpleNamespace(npu=npu), lambda: None, enabled=False, trace_rank=0))
+    output.assert_not_called()
+
+
 def main():
     tests = (
         test_runtime_payloads_are_per_op_and_unpadded,
@@ -915,15 +1045,18 @@ def main():
         test_tile_optimization_supports_external_and_planned,
         test_automatic_inline_fusion_preserves_compile_options,
         test_fused_dispatch_types_follow_native_entries,
-        test_runtime_defaults_and_replay_rendezvous,
+        test_runtime_launch_without_host_rendezvous,
 
 
         test_model_pipeline_replays_without_preparing_or_resolving_again,
         test_model_cache_replay_updates_metadata_and_keeps_pool_identity,
-        test_target_forward_reuses_graph_and_rebuilds_for_layout_only,
-        test_mtp_forward_reuses_captured_inputs_and_tracks_step_layouts,
+        test_target_forward_reuses_fixed_buffers_and_recaptures_after_invalidation,
+        test_mtp_forward_reuses_fixed_buffers_and_recaptures_after_invalidation,
         test_model_close_keeps_storage_when_session_completion_is_unknown,
-        test_static_graph_cache_fails_closed,
+        test_model_cache_retires_session_on_final_graph_reference,
+        test_runtime_shutdown_drains_retained_evicted_graph_before_heap,
+        test_pipeline_prepared_session_counts_first_replay_without_fake_launch,
+        test_pipeline_watchdog_uses_common_completion_boundary,
     )
     for test in tests:
         test()

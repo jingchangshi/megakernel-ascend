@@ -914,11 +914,10 @@ class ModelBuilder:
             raise RuntimeError("prepared runtime is frozen; capture a new graph instead")
 
     def _freeze_runtime(self):
-        """Opt an owned graph into replay after its first validated run.
+        """Opt an owned graph into replay after validated Session preparation.
 
-        The caller must keep checking mutable external bindings before run(),
-        as the model runtime does. Input contents may change on the caller
-        stream; graph configuration and captured storage must stay fixed.
+        The caller owns fixed external bindings. Input contents may change on
+        the caller stream; graph configuration and captured storage stay fixed.
         Standalone run() keeps its full validation unless explicitly frozen.
         """
         if self._session_closed or self._session_quarantined or self._prepared_run is None:

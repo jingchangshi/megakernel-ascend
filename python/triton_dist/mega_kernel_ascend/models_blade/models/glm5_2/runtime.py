@@ -5,10 +5,13 @@ from dataclasses import asdict, dataclass, fields, replace
 import json
 import os
 from pathlib import Path
+import weakref
 
 import torch
 
 from ...compile_utils import compile_exported
+
+from ...profile_metadata import run_profiled_session
 
 from .context import RuntimeContext
 from .runtime_adapters import RuntimeProviderBuilder, ASCENDC_DEBUG_BACKENDS
@@ -221,6 +224,10 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             if report["pools"]["ShmemPersistent"] or report["pools"]["ShmemRecyclable"]:
                 self.communication.bind(self)
             self.prepare(device_id=self.context.device.index or 0)
+            self._prepare_session()
+            # Golden finishes capture/Session construction before the first
+            # submission. Replay itself stays asynchronous on the caller stream.
+            torch.npu.synchronize(self.context.device)
             self._compiled = True
             if dump_dir:
                 root = Path(dump_dir)
@@ -241,52 +248,43 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             raise ValueError("retain public outputs before their first consumer")
         return tensor
 
+    def _prepare_session(self):
+        """Create and validate the immutable native Session at capture time."""
+        device_id = self.context.device.index or 0
+        callback = self.runtime_plan.resolve_callback()
+        metadata = dict(num_experts=0, skip_steps=0, moe_experts_per_tile=1, inactive_expert_groups=())
+        metadata.update(self._callback_metadata)
+        self._prepare_runtime(callback, None, 2, device_id, **metadata)
+        self._freeze_runtime()
+        self._prepared_launch = (device_id, callback)
+
     def run_pipeline(self, *, device_id=0, callback_path=None, synchronize=False):
+        """Submit the capture-time Session; storage/configuration stay fixed."""
         if self._session_closed or self._memory_closed:
             raise RuntimeError("builder is closed")
         if self._session_quarantined:
             raise RuntimeError("session completion unknown; storage retained, restart this process")
         if not self._compiled:
             raise RuntimeError("compile the captured graph before running it")
-        if self._prepared_launch is not None:
-            plan, device, callback, memory = self._prepared_launch
-            if self.runtime_plan != plan or device_id != device or self._prepared_memory is not memory:
-                raise RuntimeError("prepared runtime configuration changed; capture a new graph instead")
-            if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
-                raise ValueError("callback_path differs from the prepared session")
-            callback_path = callback
-        else:
-            callback_path = self.runtime_plan.resolve_callback(callback_path)
-        # Host extension compilation/loading is part of rank readiness too.
-        # Finish it before the rendezvous, not after peers start collectives.
-        from ...driver import MegaKernelDriver
-        if self._runtime_session is None:
-            MegaKernelDriver()
-        if self._runtime_session is None and self._world_size > 1:
-            # Compilation may finish at different times on each rank. Do not
-            # start device-side collectives while a peer is still compiling.
-            self.communication.barrier()
+        if self._prepared_launch is None or self._runtime_session is None:
+            raise RuntimeError("prepare the native Session before replay")
+        self._check_pre_dispatch_mode()
+        device, callback = self._prepared_launch
+        if device_id != device:
+            raise ValueError("device_id differs from the prepared session")
+        if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
+            raise ValueError("callback_path differs from the prepared session")
+        from torch_npu._C import _npu_getCurrentRawStream
         trace = os.environ.get("GLM52_TRACE_REPLAY") == "1"
         if trace:
+            # The pipeline closes this watchdog interval after its common
+            # Golden/TD completion wait. A trace must not make replay blocking.
             print(f"[rank{self._rank}] [TD_REPLAY_BEGIN]", flush=True)
-        if self._prepared_launch is not None:
-            self.run_prepared(device_id=device_id, callback_path=callback_path,
-                              **self._callback_metadata)
-            if synchronize or trace:
-                self.synchronize()
-        else:
-            self.run(
-                device_id=device_id,
-                callback_path=callback_path,
-                synchronize=synchronize or trace,
-                **self._callback_metadata,
-            )
-            # forward() keeps validating external bindings and updating request
-            # data; the framework can replay this immutable graph directly.
-            self._freeze_runtime()
-            self._prepared_launch = (self.runtime_plan, device_id, callback_path, self._prepared_memory)
-        if trace:
-            print(f"[rank{self._rank}] [TD_REPLAY_END]", flush=True)
+        run_profiled_session(self._runtime_session, int(_npu_getCurrentRawStream(device_id)))
+        if synchronize:
+            self.synchronize()
+            if trace:
+                print(f"[rank{self._rank}] [TD_REPLAY_END]", flush=True)
 
     def close(self):
         try:
@@ -309,19 +307,6 @@ def _tensor_signature(value):
     if isinstance(value, torch.Tensor):
         return (tuple(value.shape), str(value.dtype), str(value.device),
                 tuple(value.stride()), value.data_ptr())
-    return value
-
-
-def _tensor_layout_signature(value):
-    """Describe an external value without making its address part of layout."""
-    if isinstance(value, dict):
-        return tuple(sorted((str(key), _tensor_layout_signature(item))
-                            for key, item in value.items()))
-    if isinstance(value, (list, tuple)):
-        return tuple(_tensor_layout_signature(v) for v in value)
-    if isinstance(value, torch.Tensor):
-        return (tuple(value.shape), str(value.dtype), str(value.device),
-                tuple(value.stride()))
     return value
 
 
@@ -512,35 +497,30 @@ class _ReplayPlan:
         return self.template
 
 
-def graph_cache_key(ids, info, *, binding_signature=None):
-    """Return the shape key plus persistent KV-pool binding identity.
+def graph_cache_key(ids, info):
+    """Match Golden's graph key. External buffers are caller-owned.
 
-    Request metadata can be copied into a captured graph, but KV/index cache
-    tensors are rebound on a layout hit. The binding part detects changes;
-    target/MTP remove it when selecting the reusable graph.
+    The caller stages dynamic request metadata before invoking ``forward`` and
+    explicitly clears the corresponding graph cache before replacing a
+    persistent KV/index pool. Addresses and request contents are therefore not
+    part of the graph key.
     """
-    batch = int(getattr(info, "batch_size", None) or 1)
+    batch = getattr(info, "batch_size", None)
+    if batch is None:
+        lengths = getattr(info, "q_seq_len", None)
+        if isinstance(lengths, torch.Tensor):
+            batch = lengths.numel()
+    batch = 1 if batch is None else int(batch)
     count = int(ids.shape[0])
-    return (batch, count // batch, int(info.num_blocks or 0),
-            int(info.mask_type or 0), count,
-            _cache_binding_signature(info) if binding_signature is None else binding_signature)
-
-
-def external_signature(ids, positions, info):
-    """A captured graph owns bindings, not copies of changing external inputs."""
-    return (_tensor_layout_signature(ids), _tensor_layout_signature(positions),
-            tuple((f.name, _tensor_layout_signature(getattr(info, f.name))) for f in fields(info)
-                  if getattr(info, f.name) is not None))
+    return (batch, count // batch if batch else 0, int(info.num_blocks or 0),
+            int(info.mask_type or 0), count)
 
 
 class GraphEntry:
-    def __init__(self, builder, outputs, bindings, *, model=None, owners=(),
-                 collective_key=None):
-        self.builder, self.outputs, self.bindings = builder, outputs, bindings
+    def __init__(self, builder, outputs, *, model=None, owners=()):
+        self.builder, self.outputs = builder, outputs
         self.model, self.owners = model, owners
-        # Assigned after TP agreement; reused graphs still rendezvous to catch
-        # a pool switch or cache invalidation that occurs on only one rank.
-        self.collective_key = collective_key
+        self.replay = self.replay_binding = None
 
     def close(self):
         # Eviction drains the native session before dropping its public tensors.
@@ -550,12 +530,14 @@ class GraphEntry:
                 builder.close()
         finally:
             self.outputs.clear()
-            self.bindings = None
-            self.model, self.owners, self.collective_key = None, (), None
+            self.model, self.owners = None, ()
+            self.replay = self.replay_binding = None
 
-
-class StaticGraphReplayError(RuntimeError):
-    """Fatal to the TP worker group; the launcher must stop every peer."""
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass  # Native quarantine retains resources if completion is unknown.
 
 
 class ModelCache:
@@ -564,136 +546,54 @@ class ModelCache:
         if capacity < 1:
             raise ValueError("cache capacity must be positive")
         self.capacity, self.entries = int(capacity), OrderedDict()
-        self.static_keys = None
-        self._static_failure = None
+        self._live_entries = weakref.WeakSet()
 
-    def invalidate_static(self, reason):
-        if self._static_failure is None:
-            self._static_failure = reason
-        return StaticGraphReplayError(
-            f"TD static graph replay: {self._static_failure}; restart all TP workers")
-
-    def static_graph_key(self, local_key):
-        if self._static_failure is not None:
-            raise self.invalidate_static(self._static_failure)
-        if self.static_keys is None:
-            return None
-        key = self.static_keys.get(local_key)
-        if key not in self.entries:
-            raise self.invalidate_static("graph layout or KV/index binding changed, or graph is missing")
-        return key
-
-    def require_mutable(self):
-        if self.static_keys is not None or self._static_failure is not None:
-            raise self.invalidate_static("sealed graph cache cannot be changed in place")
-
-    def get(self, key, bindings):
-        entry = self.entries.get(key)
-        # Dynamic External addresses (KV/index pools and request buffers) are
-        # refreshed by Session.update_external_addrs() on a layout hit.  The
-        # binding record remains useful for diagnostics, but must not turn a
-        # pool replacement into a graph rebuild.
-        return entry
+    def get(self, key):
+        return self.entries.get(key)
 
     def put(self, key, entry):
-        self.require_mutable()
-        old = self.entries.pop(key, None)
-        if old is not None and old is not entry:
-            old.close()
+        self.entries.pop(key, None)
         evicted_key = None
         while len(self.entries) >= self.capacity:
-            evicted_key, evicted = self.entries.popitem(last=False)
-            evicted.close()
+            evicted_key, _ = self.entries.popitem(last=False)
         self.entries[key] = entry
+        self._live_entries.add(entry)
         return evicted_key
 
     def discard(self, key):
-        self.require_mutable()
-        entry = self.entries.pop(key, None)
-        if entry is not None:
-            entry.close()
+        self.entries.pop(key, None)
 
     def __len__(self):
         return len(self.entries)
 
     def clear(self):
-        self.require_mutable()
-        self._clear_entries()
-
-    def close(self):
-        # Terminal teardown may release sealed graphs, but must never restore
-        # the dynamic capture path on a rank that has already been sealed.
-        if self.static_keys is not None:
-            self.invalidate_static("sealed graph cache is closed")
-            self.static_keys = None
-        self._clear_entries()
-
-    def _clear_entries(self):
-        for entry in self.entries.values():
-            entry.close()
+        """Drop cache references; the final graph owner retires its Session."""
         self.entries.clear()
 
+    def close(self):
+        """Retire even externally retained/evicted entries before heap shutdown."""
+        for entry in list(self._live_entries):
+            entry.close()
+        self.entries.clear()
+        self._live_entries.clear()
 
-def _replay_input(target, source, *, allow_cache_rebind=False, validate_layout=True):
-    """Update a captured input buffer while preserving its device address.
 
-    Golden's graph cache keeps one caller-owned input object per shape key and
-    copies the next request into it before replay.  TD sessions bind external
-    addresses at capture time, so passing a freshly allocated tensor on a hit
-    would either use stale data or force a new graph.  Apply the same recursive
-    update to batch metadata, lists and dictionaries.
-    """
+def _replay_input(target, source):
+    """Stage input for the runtime-owned automatic KV state."""
     if isinstance(source, torch.Tensor):
-        if validate_layout and (not isinstance(target, torch.Tensor)
-                or target.shape != source.shape
+        if (not isinstance(target, torch.Tensor) or target.shape != source.shape
                 or target.dtype != source.dtype or target.device != source.device
                 or target.stride() != source.stride()):
             raise ValueError("replay input layout changed for the same graph cache key")
-        if not isinstance(target, torch.Tensor):
-            raise ValueError("replay input type changed for the same graph cache key")
         if target.data_ptr() != source.data_ptr():
             target.copy_(source)
-        return target
-    if isinstance(source, (list, tuple)):
-        if validate_layout and (type(target) is not type(source) or len(target) != len(source)):
-            raise ValueError("replay input structure changed for the same graph cache key")
-        if type(target) is not type(source) or len(target) != len(source):
-            raise ValueError("replay input structure changed for the same graph cache key")
-        return type(source)(_replay_input(old, new,
-                                          allow_cache_rebind=allow_cache_rebind,
-                                          validate_layout=validate_layout)
-                           for old, new in zip(target, source))
-    if isinstance(source, dict):
-        if validate_layout and (not isinstance(target, dict) or target.keys() != source.keys()):
-            raise ValueError("replay input mapping changed for the same graph cache key")
+    elif isinstance(source, dict):
         if not isinstance(target, dict) or target.keys() != source.keys():
             raise ValueError("replay input mapping changed for the same graph cache key")
-        return {key: _replay_input(target[key], value,
-                                   allow_cache_rebind=allow_cache_rebind,
-                                   validate_layout=validate_layout)
-                for key, value in source.items()}
-    if hasattr(source, "__dataclass_fields__"):
-        if validate_layout and type(target) is not type(source):
-            raise ValueError("replay input metadata type changed for the same graph cache key")
-        if type(target) is not type(source):
-            raise ValueError("replay input metadata type changed for the same graph cache key")
-        values = {}
-        for field in fields(source):
-            old, new = getattr(target, field.name), getattr(source, field.name)
-            if field.name in _CACHE_BINDING_FIELDS:
-                if (not allow_cache_rebind and
-                        _tensor_signature(old) != _tensor_signature(new)):
-                    raise ValueError(
-                        f"persistent cache binding changed for replay field {field.name!r}")
-                # Keep the captured cache object and its address.  Its
-                # contents are produced/updated by the graph itself.
-                values[field.name] = old
-            else:
-                values[field.name] = _replay_input(
-                    old, new, allow_cache_rebind=allow_cache_rebind,
-                    validate_layout=validate_layout)
-        return replace(target, **values)
-    return source
+        for key, value in source.items():
+            _replay_input(target[key], value)
+    elif target is not None or source is not None:
+        raise ValueError("replay input type changed for the same graph cache key")
 
 
 class PagedKVState:
@@ -820,13 +720,6 @@ class Glm52Runtime:
                                           workspace_bytes=workspace_bytes)
             self.plan_cache = GraphCache()
             self.cache, self.mtp_cache = ModelCache(cache_entries), ModelCache(cache_entries)
-            self._replay_inputs = {}
-            # Per-entry pointer fingerprints avoid rebuilding KV binding pairs
-            # when the same pools are replayed on the next decode step.
-            self._replay_binding_signatures = {}
-            # Remember the latest local binding per collective graph. Host
-            # agreement still runs on every TP call, including local hits.
-            self._collective_keys = {}
             # Planned memory and immutable launch templates share this cache.
             self.launch_plan_cache = self.plan_cache
             self._mtp_indices = {}
@@ -901,26 +794,6 @@ class Glm52Runtime:
         MegaKernelDriver()
         self._dispatch_frozen = True
 
-    def seal_static_graphs(self, *, expected_count, mtp=False):
-        """Collectively enable replay with fixed graph layouts and KV/index bindings.
-
-        The caller declares how many Sessions it prepared. Once sealed, any
-        replay failure must reach a supervisor that stops the whole TP group.
-        Use dynamic replay if the caller needs cache clears or pool rebinding.
-        """
-        if self.communication.world_size <= 1:
-            return
-        if mtp:
-            runner = self._mtp_runner
-            # A rank missing its runner must still report that state to peers.
-            cache = runner.graph_cache if runner is not None else None
-            local_keys = runner._collective_keys if runner is not None else {}
-        else:
-            cache = self.cache
-            local_keys = self._collective_keys
-        self.communication.seal_graph_cache(
-            cache, local_keys, expected_count=expected_count, phase="mtp" if mtp else "target")
-
     @contextmanager
     def _dispatch_preparation(self):
         """Discard a temporary capture while retaining its compiled artifact.
@@ -989,65 +862,44 @@ class Glm52Runtime:
                 raise ValueError(f"{name} must be device-local BF16 [tokens,hidden_size]")
 
     def _graph_cache_key(self, ids, info):
-        return (self.ep_size, self.ep_rank, *graph_cache_key(ids, info))
+        return graph_cache_key(ids, info)
 
     def prepare_forward_graph(self, input_ids, positions, *, info,
-                              intermediate_tensors=None, inputs_embeds=None):
-        """Prepare a target graph without submitting it and return its compile report."""
+                              intermediate_tensors=None, inputs_embeds=None, dump_dir=None):
+        """Cache the graph, storage and Session without executing or updating KV.
+
+        Replay must use these caller-owned buffers, updated in place.
+        Unlike prepare_forward(), this retains an executable graph.
+        """
+        if info is None:
+            raise ValueError("graph preparation requires explicit batch metadata")
         return self.forward(
-            input_ids,
-            positions,
-            info=info,
-            intermediate_tensors=intermediate_tensors,
-            inputs_embeds=inputs_embeds,
-            _prepare_only=True,
-        )
+            input_ids, positions, info=info, dump_dir=dump_dir,
+            intermediate_tensors=intermediate_tensors, inputs_embeds=inputs_embeds,
+            _prepare_only=True)
 
     def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None,
                 intermediate_tensors=None, inputs_embeds=None, _prepare_only=False):
-        if getattr(self, "_closed", False):
-            raise RuntimeError("TD runtime is closed")
-        if not hasattr(self, "_replay_binding_signatures"):
-            self._replay_binding_signatures = {}
-        self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
+        """Replay explicit batches from fixed caller buffers.
+
+        Update their contents in place. TP ranks must request the same layouts
+        in the same order and clear their caches together before replacing
+        storage or changing capture metadata outside the key.
+        """
         automatic = info is None
-        info = self.state.batch(positions) if automatic else info
-        local_key = self._graph_cache_key(input_ids, info)
-        layout_key = local_key[:-1]
-        key = self._collective_keys.get(local_key)
-        collective_layout = collective_binding = None
-        if self.args.tp_size > 1 or self.ep_size > 1:
-            # Only a collectively sealed graph set can skip the rendezvous.
-            collective_layout, collective_binding = ("target", layout_key), local_key[-1]
-            key = self.cache.static_graph_key(local_key)
-            if key is None:
-                key = self.communication.graph_cache_key(
-                    collective_layout, collective_binding, self.cache)
-        elif key is None:
-            key = layout_key
-        entry = self.cache.entries.get(key)
-        replay = self._replay_inputs.get(key)
-        if replay is None:
-            replay_inputs = (input_ids, positions, info, intermediate_tensors, inputs_embeds)
-        else:
-            current_inputs = (input_ids, positions, info, intermediate_tensors, inputs_embeds)
-            fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds = replay.apply(current_inputs)
-            if entry is not None:
-                binding = local_key[-1]
-                if self._replay_binding_signatures.get(key) != binding:
-                    entry.builder.update_external_addrs(
-                        _cache_binding_pairs(fixed_info, info), allow_unused=True)
-                    self._replay_binding_signatures[key] = binding
-            replay_inputs = current_inputs
-            input_ids, positions, info, intermediate_tensors, inputs_embeds = fixed_ids, fixed_positions, fixed_info, fixed_intermediate, fixed_embeds
-        # Full binding signatures are needed only for a new capture.  A stable
-        # replay already passed its input contracts and current pool layout
-        # and address checks above.
-        entry = self.cache.entries.get(key)
+        self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if automatic:
+            info = self.state.batch(positions)
+        key = self._graph_cache_key(input_ids, info)
+        if automatic:
+            key = ("automatic", key)
+        ep = self.ep_size > 1
+        if ep:
+            binding = _cache_binding_signature(info)
+            # Every EP rank agrees on layout; its rank and KV addresses are local.
+            key = self.communication.graph_cache_key(("target", self.ep_size, key), binding, self.cache)
+        entry = self.cache.get(key)
         if entry is None:
-            bindings = (external_signature(input_ids, positions, info),
-                        _tensor_signature(intermediate_tensors),
-                        _tensor_signature(inputs_embeds))
             builder = self._builder()
             try:
                 model, logits = self._capture_forward(
@@ -1056,59 +908,44 @@ class Glm52Runtime:
                 builder.compile_pipeline(dump_dir, outputs=(logits,))
                 outputs = {name: builder.resolve(value) for name, value in self.context.outputs.items()}
                 entry = GraphEntry(
-                    builder, outputs, bindings, model=model,
-                    owners=(input_ids, positions, info, intermediate_tensors, inputs_embeds),
-                    collective_key=key if collective_layout is not None else None)
-                evicted_key = self.cache.put(key, entry)
-                if evicted_key is not None:
-                    self._replay_inputs.pop(evicted_key, None)
-                    self._replay_binding_signatures.pop(evicted_key, None)
-                    for local, collective in tuple(self._collective_keys.items()):
-                        if collective == evicted_key:
-                            self._collective_keys.pop(local, None)
-                self.model = model
-                self._replay_binding_signatures[key] = local_key[-1]
+                    builder, outputs, model=model,
+                    owners=(input_ids, positions, info, intermediate_tensors, inputs_embeds))
+                if ep:
+                    entry.replay = _ReplayPlan(entry.owners)
+                    entry.replay_binding = binding
+                self.cache.put(key, entry)
             except Exception:
-                self._replay_inputs.pop(key, None)
-                self._replay_binding_signatures.pop(key, None)
                 builder.close()
                 raise
-        if replay is None:
-            self._replay_inputs[key] = _ReplayPlan(replay_inputs)
-            self._replay_binding_signatures.setdefault(key, local_key[-1])
-        if collective_layout is not None and self.cache.static_keys is None:
-            self._collective_keys = {local: collective for local, collective in self._collective_keys.items()
-                                     if collective != key}
-            self._collective_keys[local_key] = key
-        if not _prepare_only:
-            try:
-                entry.builder.run_pipeline(
-                    device_id=self.context.device.index or 0,
-                    callback_path=callback_path,
-                )
-            except Exception as exc:
-                if self.cache.static_keys is not None:
-                    # Leave Session teardown to the supervisor. Closing here
-                    # can wait on device collectives before failure propagates.
-                    raise self.cache.invalidate_static("target graph launch failed") from exc
-                self.cache.discard(key)
-                self._collective_keys = {
-                    local: collective for local, collective in self._collective_keys.items()
-                    if collective != key
-                }
-                if self.communication.world_size > 1:
-                    self.communication.invalidate_graph_cache_keys()
-                self._replay_inputs.pop(key, None)
-                self._replay_binding_signatures.pop(key, None)
-                self.last_outputs, self.last_builder = {}, None
-                self.model = None
-                raise
-        if automatic and not _prepare_only:
+        elif ep:
+            _, _, fixed_info, _, _ = entry.replay.apply(
+                (input_ids, positions, info, intermediate_tensors, inputs_embeds))
+            if entry.replay_binding != binding:
+                entry.builder.update_external_addrs(_cache_binding_pairs(fixed_info, info), allow_unused=True)
+                entry.replay_binding = binding
+        elif automatic:
+            # PagedKVState updates its own fixed metadata before lookup.
+            fixed_ids, fixed_positions, _, fixed_intermediate, fixed_embeds = entry.owners
+            _replay_input(fixed_ids, input_ids)
+            _replay_input(fixed_positions, positions)
+            _replay_input(fixed_intermediate, intermediate_tensors)
+            _replay_input(fixed_embeds, inputs_embeds)
+        if _prepare_only:
+            return entry.builder.compilation_report()
+        try:
+            entry.builder.run_pipeline(
+                device_id=self.context.device.index or 0,
+                callback_path=callback_path,
+            )
+        except Exception:
+            self.cache.discard(key)
+            self.last_outputs, self.last_builder = {}, None
+            self.model = None
+            raise
+        if automatic:
             self.state.length += input_ids.numel()
         self.last_outputs, self.last_builder = entry.outputs, entry.builder
         self.model = entry.model
-        if _prepare_only:
-            return entry.builder.compilation_report()
         return entry.outputs["logits"]
 
     def dump_outputs(self, directory):
@@ -1127,8 +964,13 @@ class Glm52Runtime:
     def close(self):
         # Captured communication buffers must be released before the shared
         # heap is finalized, including buffers owned by the MTP runners.
-        self._closed = True
-        self._clear_graph_cache(closing=True)
+        for cache in (self.cache, self.mtp_cache):
+            cache.close()
+        for name in ("_mtp_runner", "_mtp_phase_runner"):
+            runner = getattr(self, name, None)
+            if runner is not None:
+                runner.graph_cache.close()
+        self.clear_graph_cache()
         self.context.outputs.clear()
         self.context.retained_outputs.clear()
         self.context.scratch.clear()
@@ -1143,33 +985,28 @@ class Glm52Runtime:
         self.launch_plan_cache.clear()
 
     def clear_graph_cache(self):
-        """Drop dynamic graph captures. Sealed runtimes require group teardown."""
-        self.cache.require_mutable()
-        if self._mtp_runner is not None:
-            self._mtp_runner.graph_cache.require_mutable()
-        self._clear_graph_cache(closing=False)
-
-    def _clear_graph_cache(self, *, closing):
-        if closing:
-            self.cache.close()
-        else:
-            self.cache.clear()
-        self._collective_keys.clear()
-        self.mtp_cache.clear()
-        self._replay_inputs.clear()
+        """Drop all captured graphs before replacing caller-owned storage."""
+        self.clear_target_graph_cache()
+        self.clear_mtp_graph_cache()
         self.plan_cache.clear()
-        self._replay_binding_signatures.clear()
-        self._mtp_indices.clear()
-        # The compatibility phase runner delegates to this same sequence runner.
-        if self._mtp_runner is not None:
-            if closing:
-                self._mtp_runner.close()
-            else:
-                self._mtp_runner.clear()
-        if self.communication.world_size > 1:
-            self.communication.invalidate_graph_cache_keys()
         self.last_outputs, self.last_builder = {}, None
-        self.model = self.mtp_model = None
+
+    def clear_target_graph_cache(self):
+        """Retire target captures before changing their external storage."""
+        if any(entry.builder is self.last_builder for entry in self.cache.entries.values()):
+            self.last_outputs, self.last_builder = {}, None
+        self.cache.clear()
+        self.model = None
+
+    def clear_mtp_graph_cache(self):
+        """Retire MTP captures before changing their external storage."""
+        self.mtp_cache.clear()
+        for name in ("_mtp_runner", "_mtp_phase_runner"):
+            runner = getattr(self, name, None)
+            if runner is not None:
+                runner.clear()
+        self._mtp_indices.clear()
+        self.mtp_model = None
 
     def load_weights(self, weights, *, include_mtp=False):
         """Replace runtime parameters through the TD checkpoint contract.
@@ -1237,17 +1074,12 @@ class Glm52Runtime:
                          num_spec_steps, next_batch_infos=None,
                          return_step_logits=False, **kwargs):
         """Reference-compatible name for TD's captured recurrent MTP path."""
-        if getattr(self, "_closed", False):
-            raise RuntimeError("TD runtime is closed")
         if self.mtp_args is None:
             raise RuntimeError("call mtp_load_weights() before running MTP")
         if num_spec_steps <= 0:
             raise ValueError("num_spec_steps must be positive")
-        self._validate_mtp_inputs(input_ids, positions, target_hidden_states)
-        if (token_indices_to_sample.ndim != 1 or
-                token_indices_to_sample.dtype != torch.int64 or
-                token_indices_to_sample.device != input_ids.device):
-            raise ValueError("token_indices_to_sample must be a device-local int64 vector")
+        if num_spec_steps > 1 and len(next_batch_infos or ()) < num_spec_steps - 1:
+            raise ValueError("next_batch_infos must contain every later MTP step")
         if set(kwargs) - {"dump_dir", "callback_path", "position_zero"}:
             raise TypeError(f"unsupported MTP options: {sorted(kwargs)}")
         if self._mtp_runner is None:
@@ -1266,10 +1098,11 @@ class Glm52Runtime:
     def prepare_mtp_sequence(self, first_batch_info, input_ids, positions,
                              target_hidden_states, token_indices_to_sample,
                              num_spec_steps, *, next_batch_infos=None,
-                             return_step_logits=False, position_zero=None):
-        """Prepare the same MTP Session used by replay, without launching it."""
-        if getattr(self, "_closed", False):
-            raise RuntimeError("TD runtime is closed")
+                             return_step_logits=False, position_zero=None, dump_dir=None):
+        """Cache executable MTP storage and Session without running the graph.
+
+        Use the same fixed inputs and sampling indices for subsequent replay.
+        """
         if self.mtp_args is None:
             raise RuntimeError("call mtp_load_weights() before preparing MTP")
         self._validate_mtp_inputs(input_ids, positions, target_hidden_states)
@@ -1277,15 +1110,15 @@ class Glm52Runtime:
                 token_indices_to_sample.dtype != torch.int64 or
                 token_indices_to_sample.device != input_ids.device):
             raise ValueError("token_indices_to_sample must be a device-local int64 vector")
-        from .modules.glm5_2_mtp_graph import Glm52MTPGraphRunner
         if self._mtp_runner is None:
+            from .modules.glm5_2_mtp_graph import Glm52MTPGraphRunner
             self._mtp_runner = Glm52MTPGraphRunner(
                 None, runtime=self, cache_capacity=self.mtp_cache.capacity)
-        runner = self._mtp_runner
-        return runner.prepare(
+        return self._mtp_runner.prepare(
             first_batch_info, input_ids, positions, target_hidden_states,
             token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
-            return_step_logits=return_step_logits, position_zero=position_zero)
+            return_step_logits=return_step_logits, position_zero=position_zero,
+            dump_dir=dump_dir)
 
     def _validate_mtp_inputs(self, input_ids, positions, hidden):
         if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
@@ -1336,7 +1169,6 @@ class Glm52Runtime:
             raise ValueError("previous_hidden_states must match flattened input_ids")
         if self.mtp_args is None:
             raise RuntimeError("call mtp_load_weights() before running MTP")
-        self._validate_mtp_inputs(input_ids, positions, previous_hidden_states)
         if set(kwargs) - {"position_zero", "dump_dir", "callback_path"}:
             raise TypeError(f"unsupported MTP phase options: {sorted(kwargs)}")
         from .modules.glm5_2_mtp import Glm52MTPPhaseOutput
@@ -1350,8 +1182,8 @@ class Glm52Runtime:
                 first_batch_info=None, next_batch_infos=None):
         """Capture and cache the complete recurrent MTP chain, as in blockrt.
 
-        Every metadata object is caller owned and must reference MTP caches.
-        Cache hits update the captured input buffers before replaying.
+        The caller updates captured buffers in place and clears the graph cache
+        before replacing their storage or changing the captured layout.
         """
         if steps < 0:
             raise ValueError("MTP steps must be nonnegative")
