@@ -5,40 +5,33 @@
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_moe_finalize_routing_v2_blade
 # CONDITION: ASCEND
 
-"""MoE finalize routing NPU checks against a CPU reference.
-
-Covers the standard skip + routed-weighted-sum path (with optional bias and
-skip2), the GLM decode path (BF16 activations with FP32 scales and
-round_routed_before_skip, no bias as in the AscendC registration), both
-supported ``src_to_dst`` layouts (drop_pad_mode 0 column-major ``[K,
-tokens]`` and drop_pad_mode 2 row-major ``[tokens, K]``), and dropped
-slots (``src_to_dst == -1`` whose whole routed term is skipped).
-"""
+"""CutH BF16 Top-8 device checks, including decode, prefill, column tails and dropped routes."""
 
 import argparse
+import ast
 import os
+import struct
 
 import torch
 import torch_npu  # noqa: F401
 
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
-from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
+from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 
 
 INVALID_ROW_INDEX = -1
 
 
-# name: (tokens, hidden, topk, num_experts, act dtype, scale dtype,
-#        has_bias, has_skip2, round_routed, drop_pad_mode, dropped slots)
+# tokens, hidden width, top-k, number of dropped routes
 CASES = {
-    "empty": (0, 128, 4, 4, torch.bfloat16, torch.float32, False, False, True, 0, 0),
-    "glm": (8, 6144, 8, 4, torch.bfloat16, torch.float32, False, False, True, 0, 0),
-    "cut_h_tail": (8, 3136, 3, 6, torch.float32, torch.float32, True, True, False, 2, 3),
-    "mixed": (8, 128, 2, 4, torch.bfloat16, torch.bfloat16, False, True, False, 0, 0),
-    "fp32": (10, 513, 4, 8, torch.float32, torch.float32, True, True, False, 0, 0),
-    "mode2": (12, 96, 3, 4, torch.bfloat16, torch.float32, True, False, False, 2, 5),
-    "drop": (8, 64, 4, 4, torch.bfloat16, torch.bfloat16, False, False, False, 0, 3),
+    "empty": (0, 128, 4, 0),
+    "decode": (1, 6144, 8, 0),
+    "glm": (8, 6144, 8, 0),
+    "cut_h_tail": (8, 3136, 8, 3),
+    "drop": (27, 6144, 8, 3),
+    "auto": (53, 6144, 8, 3),
+    "prefill": (120, 7168, 8, 0),
 }
 
 
@@ -121,75 +114,41 @@ def golden_moe_finalize_routing_v2(
     return acc.to(expanded_x.dtype)
 
 
-def check_codegen(builder, src, op_id, *, dtype, cut_h=False, op_src=None):
-    """Assert the generated dispatch and the compiled inner block.
-
-    Kept device-free so the same checks run before the NPU numerical result is
-    read back, mirroring the other *_blade tests.
-    """
-    if op_src is None:
-        op_src = src
-    assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert "moe_finalize_routing_v2_compute(ios, args, tileid, tilecnt" in op_src
-    dispatch_type = builder._op_table[op_id].dispatch_type
-    # A dispatch type appears in exactly one branch; `if` also matches `elif`.
-    assert f"if dispatch_type == {dispatch_type}:" in src
-    expected_dtype = (
-        "tl.bfloat16" if dtype == torch.bfloat16 else "tl.float32")
-    assert f"DTYPE={expected_dtype}" in op_src
+def check_codegen(builder, src, op_id, *, op_src):
     resolved = builder.tiling_table()[op_id]
-    if cut_h:
-        assert resolved.inner_block == {"BLOCK_M": 1, "BLOCK_H": 2048}
-        args = resolved.runtime.args
-        assert resolved.tilecnt == args["M"] * ((args["H"] + 2047) // 2048)
-    else:
-        assert resolved.inner_block == {"BLOCK_M": 8, "BLOCK_H": 256}
+    width = resolved.inner_block["BLOCK_H"]
+    task = builder._op_table[op_id]
+    expected = {"WIDTH": width, "TOP_K": 8, "SKIP1_NULL": bool(task.extra_params["skip1_null"])}
+    calls = [node for node in ast.walk(ast.parse(op_src)) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "moe_finalize_routing_v2_compute"]
+    assert any({kw.arg: ast.literal_eval(kw.value) for kw in call.keywords if kw.arg in expected} == expected
+               for call in calls), f"missing CutH call with {expected}"
+    assert f"if dispatch_type == {builder._op_table[op_id].dispatch_type}:" in src
+    args = struct.unpack("<29q", resolved.packed_args)
+    assert args[1] == resolved.tilecnt and args[21] == 20033
+    assert args[13] == resolved.tile_geometry["TILE_ROWS"]
+    assert width == 1 << (max(1, args[6], args[7]) - 1).bit_length()
 
 
 def test_finalize_indirect_input_footprints():
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import ShapeTensor
     from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.moe_finalize_routing_v2 import MOE_FINALIZE_ROUTING_V2
-    from triton_dist.mega_kernel_ascend.models_blade.tiling.types import TilingProblem, TilingRequest, resolve_tiling
 
-    spec = MOE_FINALIZE_ROUTING_V2
-    for m, h, workers, width in ((2, 96, 24, 96), (8, 3136, 24, 2048), (32, 8192, 56, 2048)):
-        # K=1 still permits a permutation over all source and bias rows.
-        data = torch.empty(m, h)
-        rows = torch.empty(m, dtype=torch.int32)
-        inputs = [data, rows, data, data, data, torch.empty(m, 1), rows.view(m, 1)]
-        problem = TilingProblem("moe_finalize_routing_v2", inputs, [data], None, workers, {})
-        resolved = resolve_tiling(spec, problem, TilingRequest())
-        columns = (h + width - 1) // width
-        assert resolved.tilecnt == m * columns
-        for tile in range(resolved.tilecnt):
-            row, stripe = divmod(tile, columns)
-            col = stripe * width
-            extent = min(width, h - col)
-            out = spec.tile_footprint(resolved, tile, data, role="output")
-            assert (out.start_indices, out.sizes) == ((row, col), (1, extent))
-            for index in (0, 4):
-                read = spec.tile_footprint(resolved, tile, data, index=index)
-                assert (read.start_indices, read.sizes) == ((0, col), (m, extent))
-
-
-def test_finalize_empty_dispatch():
-    from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.moe_finalize_routing_v2 import MOE_FINALIZE_ROUTING_V2
-    from triton_dist.mega_kernel_ascend.models_blade.tiling.types import TilingProblem, TilingRequest, resolve_tiling
-
-    spec = MOE_FINALIZE_ROUTING_V2
-    out = torch.empty(0, 128)
-    rows = torch.empty(0, dtype=torch.int32)
-    placeholder = torch.empty(1, 128)
-    scales = torch.empty(0, 4)
-    inputs = [out, rows, placeholder, placeholder, placeholder, scales, rows.reshape(0, 1)]
-    for scales_null, expected_k in ((False, 4), (True, 0)):
-        attrs = dict(skip1_null=1, skip2_null=1, bias_null=1, scales_null=int(scales_null))
-        problem = TilingProblem("moe_finalize_routing_v2", inputs, [out], None, 24, attrs)
-        resolved = resolve_tiling(spec, problem, TilingRequest())
-        assert resolved.tilecnt == 1 and resolved.runtime.args["K"] == expected_k
-        assert spec.estimate_work(problem, resolved.selection, resolved.runtime).tile_volume == 0
-        for i, tensor in enumerate(inputs):
-            assert not any(spec.tile_footprint(resolved, 0, tensor, index=i).sizes)
-        assert not any(spec.tile_footprint(resolved, 0, out, role="output").sizes)
+    builder = ModelBuilder(hardware=HardwareProfile.pinned("950"))
+    try:
+        for tokens, hidden in ((1, 6144), (27, 6144), (120, 7168)):
+            expanded = ShapeTensor((tokens * 8, hidden))
+            op = builder.make_moe_finalize_routing_v2(
+                expanded, ShapeTensor((tokens * 8,), torch.int32), ShapeTensor((tokens, hidden)),
+                skip1=ShapeTensor((tokens, hidden)), scales=ShapeTensor((tokens, 8), torch.float32),
+                round_routed_before_skip=True)
+            resolved = builder.tiling_table()[op]
+            for tile in range(resolved.tilecnt):
+                # Any source row can appear in this tile's runtime permutation.
+                read = MOE_FINALIZE_ROUTING_V2.tile_footprint(resolved, tile, expanded, index=0)
+                assert read.start_indices[0] == 0 and read.sizes[0] == tokens * 8
+    finally:
+        builder.finalize()
 
 
 def _noncontiguous_2d(shape, dtype, device):
@@ -210,8 +169,8 @@ def _noncontiguous_2d(shape, dtype, device):
 def check_rejects_noncontiguous(device_id=0):
     """The builder must refuse operands the kernel would address wrongly.
 
-    The compute kernel walks every operand with ``row * H + h`` (and
-    ``k * M`` / ``rows * K``) offsets, so a non-contiguous view (transpose,
+    The CutH kernel reads K-major row indices and contiguous hidden columns.
+    A non-contiguous view (transpose,
     slice, expand) must be rejected at the entry point instead of silently
     reading or writing the wrong elements.  Runs on the NPU only to get
     device tensors; the checks themselves are host-side.
@@ -220,204 +179,84 @@ def check_rejects_noncontiguous(device_id=0):
     torch.npu.set_device(device_id)
     device = f"npu:{device_id}"
 
-    tokens, hidden, topk, experts = 6, 32, 2, 4
-    dtype = torch.bfloat16
+    tokens, hidden, topk = 8, 6144, 8
     expanded_len = tokens * topk
+    def bf16(shape):
+        return torch.empty(shape, dtype=torch.bfloat16, device=device)
 
-    expanded_x = torch.randn(expanded_len, hidden, dtype=dtype, device=device)
-    src_to_dst = torch.arange(expanded_len, dtype=torch.int32, device=device)
-    out = torch.empty(tokens, hidden, dtype=dtype, device=device)
-    expert = torch.randint(0, experts, (tokens, topk), dtype=torch.int32, device=device)
-    scales = torch.randn(tokens, topk, dtype=torch.float32, device=device)
-
-    def builder():
-        return ModelBuilder(tiling_options=TilingOptions(prune=False))
-
-    bad_expanded_x = _noncontiguous_2d((expanded_len, hidden), dtype, device)
-    bad_out = _noncontiguous_2d((tokens, hidden), dtype, device)
-    bad_skip1 = _noncontiguous_2d((tokens, hidden), dtype, device)
-    bad_scales = _noncontiguous_2d((tokens, topk), torch.float32, device)
-    # ``[:, ::2]`` halves the last dimension and leaves a row stride of 2.
-    bad_bias = torch.randn(experts, hidden * 2, dtype=dtype, device=device)[:, ::2]
-    assert not bad_bias.is_contiguous(), "test bug: bias view came out contiguous"
-    # A 1-D column of a 2-D map is a valid row map whose stride is 2, not 1.
-    bad_row_map = torch.arange(
-        expanded_len * 2, dtype=torch.int32, device=device
-    ).reshape(expanded_len, 2)[:, 0]
-    assert not bad_row_map.is_contiguous(), "test bug: row map came out contiguous"
-
-    cases = {
-        "expanded_x": dict(
-            expanded_x=bad_expanded_x,
-            expanded_src_to_dst_row=src_to_dst,
-            out=out,
-        ),
-        "expanded_src_to_dst_row": dict(
-            expanded_x=expanded_x,
-            expanded_src_to_dst_row=bad_row_map,
-            out=out,
-        ),
-        "out": dict(
-            expanded_x=expanded_x,
-            expanded_src_to_dst_row=src_to_dst,
-            out=bad_out,
-        ),
-        "skip1": dict(
-            expanded_x=expanded_x,
-            expanded_src_to_dst_row=src_to_dst,
-            out=out,
-            skip1=bad_skip1,
-        ),
-        # bias needs its expert map, otherwise the earlier shape checks raise.
-        "bias": dict(
-            expanded_x=expanded_x,
-            expanded_src_to_dst_row=src_to_dst,
-            out=out,
-            bias=bad_bias,
-            expert_for_source_row=expert,
-            scales=scales,
-        ),
-        "scales": dict(
-            expanded_x=expanded_x,
-            expanded_src_to_dst_row=src_to_dst,
-            out=out,
-            scales=bad_scales,
-        ),
-    }
-    for name, kwargs in cases.items():
-        try:
-            builder().make_moe_finalize_routing_v2(**kwargs)
-        except AssertionError as exc:
-            assert "contiguous" in str(exc), (
-                f"expected a contiguity message for {name}, got: {exc}")
-        else:
-            raise AssertionError(
-                f"make_moe_finalize_routing_v2 must reject a non-contiguous {name}")
-
-    # Cross-device operands must be rejected too: the kernel would hand the
-    # runtime a pointer from another device.  With a single visible device the
-    # check is a no-op, so only assert the rejection when a second one exists.
-    other_device = 1 if torch.npu.device_count() > 1 else device_id
-    if other_device != device_id:
-        try:
-            builder().make_moe_finalize_routing_v2(
-                expanded_x,
-                src_to_dst,
-                out,
-                skip1=torch.randn(tokens, hidden, dtype=dtype,
-                                  device=f"npu:{other_device}"),
-            )
-        except AssertionError as exc:
-            assert "device" in str(exc), (
-                f"expected a device message, got: {exc}")
-        else:
-            raise AssertionError(
-                "make_moe_finalize_routing_v2 must reject cross-device operands")
-    print("[PASS] non-contiguous / cross-device operands are rejected")
+    valid = dict(expanded_x=bf16((expanded_len, hidden)),
+                 expanded_src_to_dst_row=torch.arange(expanded_len, dtype=torch.int32, device=device),
+                 out=bf16((tokens, hidden)), skip1=bf16((tokens, hidden)),
+                 scales=torch.empty(tokens, topk, dtype=torch.float32, device=device),
+                 round_routed_before_skip=True)
+    builder = ModelBuilder(hardware=HardwareProfile.pinned("950"))
+    try:
+        for name in ("expanded_x", "expanded_src_to_dst_row", "out", "skip1", "scales"):
+            operand = valid[name]
+            if operand.ndim == 1:
+                view = torch.arange(expanded_len*2, dtype=operand.dtype, device=device)[::2]
+            else:
+                view = _noncontiguous_2d(operand.shape, operand.dtype, device)
+            try:
+                builder.make_moe_finalize_routing_v2(**{**valid, name: view})
+            except AssertionError as exc:
+                assert "contiguous" in str(exc), str(exc)
+            else:
+                raise AssertionError(f"accepted non-contiguous {name}")
+        if torch.npu.device_count() > 1:
+            other = 0 if device_id else 1
+            try:
+                skip = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=f"npu:{other}")
+                builder.make_moe_finalize_routing_v2(**{**valid, "skip1": skip})
+            except AssertionError as exc:
+                assert "device" in str(exc) or "NPU" in str(exc), str(exc)
+            else:
+                raise AssertionError("accepted operands from different devices")
+        assert not builder._op_table
+    finally:
+        builder.finalize()
 
 
-def run_case(case="mixed", device_id=0, *, tile_rows=None):
+def run_case(case="glm", device_id=0, *, tile_rows=None, prune=False):
     os.environ["TRITON_MEGAKERNEL"] = "1"
     torch.npu.set_device(device_id)
     device = f"npu:{device_id}"
     generator = torch.Generator().manual_seed(0)
-
-    (tokens, hidden, topk, experts, dtype, scale_dtype, has_bias, has_skip2,
-     round_routed, drop_pad_mode, drops) = CASES[case]
-    expanded_len = tokens * topk
-    moe_scale = 2.5
-
-    expanded_x = torch.randn(expanded_len, hidden, dtype=dtype, generator=generator).to(device)
-    src_to_dst = _make_src_to_dst(
-        drop_pad_mode, tokens, topk, expanded_len, generator, drops
-    ).to(device)
-    skip1 = torch.randn(tokens, hidden, dtype=dtype, generator=generator).to(device)
-    skip2 = (
-        torch.randn(tokens, hidden, dtype=dtype, generator=generator).to(device)
-        if has_skip2
-        else None
-    )
-    bias = (
-        torch.randn(experts, hidden, dtype=dtype, generator=generator).to(device)
-        if has_bias
-        else None
-    )
-    scales = torch.randn(tokens, topk, dtype=scale_dtype, generator=generator).to(device)
-    expert = (
-        torch.randint(0, experts, (tokens, topk), dtype=torch.int32, generator=generator).to(device)
-        if has_bias
-        else None
-    )
-    out = torch.full((tokens, hidden), float("nan"), dtype=dtype, device=device)
-
-    expanded_cpu = expanded_x.cpu()
-    src_cpu = src_to_dst.cpu()
-    skip1_cpu = skip1.cpu()
-    skip2_cpu = skip2.cpu() if skip2 is not None else None
-    bias_cpu = bias.cpu() if bias is not None else None
-    scales_cpu = scales.cpu()
-    expert_cpu = expert.cpu() if expert is not None else None
-    reference = golden_moe_finalize_routing_v2(
-        expanded_cpu,
-        src_cpu,
-        skip1_cpu,
-        skip2_cpu,
-        bias_cpu,
-        scales_cpu,
-        expert_cpu,
-        tokens,
-        topk,
-        drop_pad_mode=drop_pad_mode,
-        round_routed=round_routed,
-        moe_scale=moe_scale,
-    )
-
-    builder = ModelBuilder(tiling_options=TilingOptions(prune=False))
-    tiling_fields = {"TILE_ROWS": tile_rows} if tile_rows else {}
+    tokens, hidden, topk, drops = CASES[case]
+    x = torch.randn(tokens * topk, hidden, generator=generator).bfloat16()
+    rows = _make_src_to_dst(0, tokens, topk, tokens * topk, generator, drops)
+    skip = torch.randn(tokens, hidden, generator=generator).bfloat16()
+    scales = torch.randn(tokens, topk, generator=generator)
+    reference = golden_moe_finalize_routing_v2(x, rows, skip, None, None, scales, None, tokens, topk,
+                                              drop_pad_mode=0, round_routed=True, moe_scale=2.5)
+    x, rows, skip, scales = (v.to(device) for v in (x, rows, skip, scales))
+    buf = torch.full((tokens * hidden + 256,), -1776., dtype=torch.bfloat16, device=device)
+    out = buf[128:-128].view(tokens, hidden)
+    builder = ModelBuilder(hardware=HardwareProfile.pinned("950"), tiling_options=TilingOptions(prune=prune))
     try:
-        op_id = builder.make_moe_finalize_routing_v2(
-            expanded_x,
-            src_to_dst,
-            out,
-            skip1=skip1,
-            skip2=skip2,
-            bias=bias,
-            scales=scales,
-            expert_for_source_row=expert,
-            drop_pad_mode=drop_pad_mode,
-            round_routed_before_skip=round_routed,
-            moe_scale=moe_scale,
-            **tiling_fields,
-        )
-        resolved = builder.tiling_table()[op_id]
-        print(
-            f"[TILING] TILE_ROWS={dict(resolved.tile_geometry)['TILE_ROWS']}, "
-            f"tilecnt={resolved.tilecnt}"
-        )
+        op_id = builder.make_moe_finalize_routing_v2(x, rows, out, skip1=skip, scales=scales,
+                                                    round_routed_before_skip=True, TILE_ROWS=tile_rows)
         src, op_src = compile_exported(builder)
-        check_codegen(builder, src, op_id, dtype=dtype, cut_h=case in ("glm", "cut_h_tail") and tile_rows in (None, 1), op_src=op_src)
-        # Blade launches on its own stream; finish input preparation first.
+        check_codegen(builder, src, op_id, op_src=op_src)
         torch.npu.synchronize()
         builder.run(device_id=device_id)
-
-        tolerance = 2e-2 if dtype == torch.bfloat16 else 2e-5
-        torch.testing.assert_close(out.cpu(), reference, rtol=tolerance, atol=tolerance)
-        print(f"[PASS] {case}: {tokens}x{topk}x{hidden} ({dtype}, scales={scale_dtype}, "
-              f"bias={has_bias}, skip2={has_skip2}, round_routed={round_routed}, "
-              f"drop_pad_mode={drop_pad_mode}, drops={drops})")
+        torch.npu.synchronize()
+        cpu = buf.cpu()
+        assert (cpu[:128] == -1776.).all() and (cpu[-128:] == -1776.).all()
+        torch.testing.assert_close(cpu[128:-128].view(tokens,hidden), reference, rtol=.008, atol=.015625)
+        print(f"[PASS] CutH {case}: {tokens}x{topk}x{hidden}, drops={drops}")
     finally:
         builder.finalize()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=tuple(CASES), default="mixed",
+    parser.add_argument("--case", choices=tuple(CASES), default="glm",
                         help="which case to run (default: %(default)s)")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--tile-rows", type=int, default=None)
     options = parser.parse_args()
     test_finalize_indirect_input_footprints()
-    test_finalize_empty_dispatch()
     # Exactly one launch per process: the blade driver keeps process-global
     # device state and only supports a single in-process launch, and the CI
     # device is healthiest for single-launch runs (multi-launch tests, even

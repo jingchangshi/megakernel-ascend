@@ -308,7 +308,7 @@ contract 不负责“选哪个值”。插件负责生成/接受 selection，并
 | row concat | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N1, N2, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
 | dynamic MX quant | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
 | dynamic MX quant 3D | `BLOCK_M, BLOCK_N` | `TILE_EXPERTS` | `M, N, TILE_ROWS`（拍平行 ABI：M=`E*M`、N=K、TILE_ROWS=`TILE_EXPERTS*M`） | `ceil(E / TILE_EXPERTS)` |
-| MoE finalize routing | `BLOCK_M, BLOCK_H` | `TILE_ROWS` | `M, H, K, TILE_ROWS, SKIP1_NULL, SKIP2_NULL, BIAS_NULL, SCALES_NULL, ROUND_ROUTED` | `ceil(M / TILE_ROWS)` |
+| MoE finalize routing | `BLOCK_H`（原生列块向上取 2 的幂） | `TILE_ROWS`（原生行分块） | AscendC CutH 的 29 个 int64 字段 | `usedCoreNum` |
 | RMS norm + dynamic MXFP8 | `BLOCK_M, BLOCK_N` | `TILE_ROWS` | `M, N, TILE_ROWS` | `ceil(M / TILE_ROWS)` |
 | MN matmul | `BLOCK_SIZE_M/N/K` | `TILE_M, TILE_N` | `M, N, K, TILE_M, TILE_N, NUM_TILES_N` | `ceil(M/TILE_M) × ceil(N/TILE_N)` |
 | N-only matmul | `BLOCK_SIZE_M/N/K` | `TILE_N` | 与 MN matmul 相同；`TILE_M=M` 由 shape 推导 | `ceil(N / TILE_N)` |
@@ -336,7 +336,9 @@ row 类算子中，`TILE_ROWS` 是一个 tile 覆盖的外层行数，`BLOCK_M/B
 | `cumsum` | `cumsum.rows` | 合并前导维度为 rows，沿最后一维逐行 scan |
 | `dynamic_mx_quant` | `dynamic_mx_quant.rows` | row 量化：bf16 入 / fp8 出，E8M0 scale 按对（pair-packed `[M, S, 2]`，S=ceil(N/64)），沿最后一维每 32 元素一块 |
 | `dynamic_mx_quant_3d` | `dynamic_mx_quant_3d.experts` | 3D `[E, M, K]` 量化，coarse tile 覆盖整数个 expert，scale 布局 `[E, M, S, 2]` |
-| `moe_finalize_routing_v2` | `moe_finalize_routing_v2.rows` | skip 残差 + 按 expert 加权的 routed 求和 |
+| `moe_gating_topk` | `moe_gating_topk.rows` | GLM 全输出 sigmoid 路由：256 个专家、Top-8、FP32 输入和 bias，输入及权重经 BF16 舍入，逐行原生分块 |
+| `moe_init_routing_v3` | `moe_init_routing_v3.rows` | 预排序 BF16 → MXFP8，Top-8、H 为 1024 的倍数，按原生索引批次与列分块 |
+| `moe_finalize_routing_v2` | `moe_finalize_routing_v2.rows` | BF16 Top-8 CutH（key 20033），按 GLM 舍入顺序加残差 |
 | `rms_norm_dynamic_mxfp8` | `rms_norm_dynamic_mxfp8.rows` | FP32/BF16 RMS row reduction 后按 32 元素量化，scale 为 flat `[M, ceil(N/32)]` uint8 E8M0 bytes |
 | `Matmul`, `matmulA5` | `matmul.mn.kn` | B 为 `[K, N]`，MN tile-id 分解 |
 | `matmul_colmajor`, `qkv_proj`, `o_proj` | `matmul.mn.nk` | weight 为 `[N, K]`，MN tile-id 分解 |
