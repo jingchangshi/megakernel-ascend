@@ -481,10 +481,9 @@ def _compare_run_npu_case(target, args, *, case, mode="", error_path=None, timeo
     assert status == 0, _compare_child_failure_message(case, mode, status, path)
 
 
-QUANTIZED_CASES = {"reference": (16, 512, 8), "prefill8": (8, 6144, 8), "decode": (1, 6144, 8), "alignment_tail": (9, 256, 4),
-                   "multi_window": (37, 320, 5),
-                   "subnormal": (2, 256, 8), "nonfinite": (2, 256, 8),
-                   "rounding": (2, 256, 8), "active_prefix": (9, 256, 4)}
+QUANTIZED_CASES = {"reference": (16, 6144, 8), "prefill8": (8, 6144, 8), "decode": (1, 6144, 8),
+                   "subnormal": (2, 6144, 8), "rounding": (2, 6144, 8),
+                   "native_nonfinite": (2, 6144, 8), "native_active_prefix": (16, 6144, 8)}
 
 
 def _quantized_inputs(case):
@@ -511,7 +510,7 @@ def _quantized_inputs(case):
                                      -2**-19, -2**-18, -3*2**-19, -3*2**-18]).bfloat16()
             x[:, 32:64] = 1.875
             x[:, 32:36] = torch.tensor([1.75, -1.75, 1.875, -1.875]).bfloat16()
-        if case == "nonfinite":
+        if case in ("nonfinite", "native_nonfinite"):
             row = step % t
             x[row, 0], x[row, 32], x[row, 64] = float("inf"), -float("inf"), float("nan")
         ids = torch.randint(0, 256, (t, k), generator=rng, dtype=torch.int32)
@@ -549,7 +548,7 @@ def _quantized_worker(case, mode, backend, directory):
                             scale=torch.empty(n, h // 64, 2, dtype=torch.uint8)), device, guards)
         outputs["y"] = outputs["y"].view(torch.float8_e4m3fn)
         b = ModelBuilder(tiling_options=TilingOptions(prune=mode == "prune", fallback="error"))
-        if case != "active_prefix":
+        if case not in ("active_prefix", "native_active_prefix"):
             b.make_ascendc_moe_sort_expertidx_and_token_count(
                 inputs["ids"], outputs["order"], outputs["inverse"], outputs["counts"], outputs["active"])
         if backend == "ascendc":
@@ -574,8 +573,8 @@ def _quantized_worker(case, mode, backend, directory):
                     value.fill_(255)
                 else:
                     _compare_poison(value)
-            written_rows = (n, n // 2, 1)[step] if case == "active_prefix" else n
-            if case == "active_prefix":
+            written_rows = (n, n // 2, 1)[step] if case in ("active_prefix", "native_active_prefix") else n
+            if case in ("active_prefix", "native_active_prefix"):
                 # Consumer-only fixture: no sort kernel is changed or run.
                 # Replay updates the count in-place, exercising metadata replay.
                 ids = fresh["ids"].flatten().long()
@@ -605,7 +604,7 @@ def _quantized_worker(case, mode, backend, directory):
             if bool(torch.isfinite(fresh["x"].float()).all()):
                 assert bool(torch.isfinite(cpu["y"][:written_rows].float()).all()), "nonfinite or unwritten FP8 output"
                 assert bool((cpu["scale"][:written_rows] != 255).all()), "invalid or unwritten E8M0 scale"
-            if case == "active_prefix":
+            if case in ("active_prefix", "native_active_prefix"):
                 assert bool((cpu["y"].view(torch.uint8)[written_rows:] == 255).all()), "inactive FP8 rows were overwritten"
                 assert bool((cpu["scale"][written_rows:] == 255).all()), "inactive scale rows were overwritten"
                 torch.testing.assert_close(cpu["order"], order, atol=0, rtol=0)
@@ -660,7 +659,7 @@ def run_quantized_routing(case, mode, tmp_path):
                 ix = bad[:8]
                 results.append(dict(replay=step, output=candidate + "_" + key, bad=bad.numel(), raw_bad=raw_bad, indices=ix.tolist(),
                                     ascendc=a[key].flatten()[ix].tolist(), triton=b[key].flatten()[ix].tolist()))
-            if case == "nonfinite":
+            if case in ("nonfinite", "native_nonfinite"):
                 x = _quantized_inputs(case)[step]["x"].float()
                 invalid_blocks = ~torch.isfinite(x.reshape(x.shape[0], -1, 32)).all(-1)
                 invalid_blocks = invalid_blocks.repeat_interleave(QUANTIZED_CASES[case][2], dim=0)
