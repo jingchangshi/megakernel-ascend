@@ -1256,6 +1256,33 @@ class DecentralizedBladeGraphTests(unittest.TestCase):
         rp_fields = [f.name for f in fields(RuntimePlan)]
         self.assertEqual(rp_fields[-1], "execution_backend")
 
+    def test_ascendc_all_gather_pinned_at_pool3_offset_zero(self):
+        ag_mb = 100 * 1024 * 1024
+        with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
+            b = ModelBuilder(
+                memory_policy="planned",
+                auto_declare=True,
+                hardware=HardwareProfile.pinned("950"),
+                world_size=2,
+                rank=0,
+            )
+            self.addCleanup(b.finalize)
+            x_ar = torch.empty((2, 4096), dtype=torch.bfloat16)
+            y_ar = torch.empty((2, 4096), dtype=torch.bfloat16)
+            x_ag = torch.empty((2, 4096), dtype=torch.bfloat16)
+            y_ag = torch.empty((2, 8192), dtype=torch.bfloat16)
+            b.make_ascendc_all_reduce(x_ar, y_ar)
+            b.make_ascendc_all_gather(x_ag, y_ag)
+            report = b.prepare(plan_only=True)
+        self.assertFalse(report["shmem_stage_reuse"])
+        pool3 = [t for t in report["tensors"] if t["pool"] == 3]
+        ag_rows = [t for t in pool3 if t["bytes"] == ag_mb]
+        ar_rows = [t for t in pool3 if t["bytes"] != ag_mb]
+        self.assertEqual(len(ag_rows), 1)
+        self.assertEqual(ag_rows[0]["offset"], 0)
+        self.assertGreaterEqual(len(ar_rows), 1)
+        self.assertTrue(all(r["offset"] >= ag_mb for r in ar_rows))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1217,6 +1217,26 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
     baseline = sum(align(size) for i, size in enumerate(sizes) if managed[i])
     offsets, report_blocks, addresses = [-1] * len(sizes), [], []
     pools = {pool.name: 0 for pool in MemoryPool if pool != MemoryPool.External}
+    # AscendC all_gather embeds persistent monotonic sync flags at +99 MiB inside
+    # its 100 MiB ShmemRecyclable workspace (vendor AG_MB_SIZE layout). When
+    # reuse_shmem=False assigns disjoint Pool 3 stages across cached graphs sharing
+    # one ShmemHeap, pin ascendc_all_gather workspaces first at offset 0 so every
+    # graph observes the same +99 MiB flag address and prior prefill data never
+    # corrupts a later decode graph's sync flags.
+    pinned_ag_offsets = {}
+    if not reuse_shmem:
+        ag_shmem_tids = [
+            tid
+            for op in graph.ops
+            if op.type == "ascendc_all_gather"
+            for tid in (*op.inputs, *op.outputs, *op.workspaces)
+            if 0 <= tid < len(sizes)
+            and MemoryPool(graph.tensors[tid].desc.pool_hint) == MemoryPool.ShmemRecyclable
+        ]
+        for tid in dict.fromkeys(ag_shmem_tids):
+            pinned_ag_offsets[tid] = pools["ShmemRecyclable"]
+            pools["ShmemRecyclable"] += align(sizes[tid])
+
     # Source assigns offsets in tensor ID order, after all block merges.
     for tid in range(len(sizes)):
         pool = MemoryPool(graph.tensors[tid].desc.pool_hint)
@@ -1234,6 +1254,8 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
             # Source kernels instead need disjoint regions for remote reads.
             if reuse_shmem:
                 pools[pool.name] = max(pools[pool.name], align(sizes[tid]))
+            elif tid in pinned_ag_offsets:
+                offset = pinned_ag_offsets[tid]
             else:
                 offset = pools[pool.name]
                 pools[pool.name] += align(sizes[tid])
