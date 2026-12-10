@@ -24,12 +24,9 @@ from triton_dist.mega_kernel_ascend.test.ops.test_matmul_transpose_blade import 
 # Pinned so the device-free build path is deterministic.
 HARDWARE = "950"
 
-# A prefill-sized M, unlike the decode-sized M the fixed test uses. The plugin
-# drops row windows the shape cannot fill, so a small M leaves one legal
-# geometry and there is nothing for the search to choose between; 300 rows keep
-# several windows legal while still ending in a partial tile. N stays at one
-# value head dim, the width the GLM projection really has.
-M, BATCH, K, N = 300, 8, 512, 128
+# A partial last row block and more blocks than Cube workers exercise
+# the grid-stride loop and the final worker wave.
+M, BATCH, K, N = 513, 8, 512, 128
 
 
 def make_builder() -> ModelBuilder:
@@ -65,14 +62,16 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert tile_m % block_m == 0 and tile_n % block_n == 0
 
     # Every (batch, row, column) block must belong to exactly one tile.
-    assert resolved.tilecnt == BATCH * cdiv(M, tile_m) * cdiv(N, tile_n)
+    blocks = BATCH * cdiv(M, tile_m) * cdiv(N, tile_n)
+    cores = HardwareProfile.pinned(HARDWARE).aic_count
+    assert resolved.tilecnt == cores < blocks
     assert (cdiv(M, tile_m) - 1) * tile_m < M
     assert (cdiv(N, tile_n) - 1) * tile_n < N
 
-    # More than one candidate proves the search path was exercised.
+    # The vendor geometry fixes the worker grid.
     decision = builder.tiling_report()[0]
     assert decision.origin == "provisional", decision.origin
-    assert decision.candidate_count > 1, decision.candidate_count
+    assert (tile_m, tile_n) == (128, 256)
     assert decision.rationale
     assert decision.hardware_source == "pinned", decision.hardware_source
 

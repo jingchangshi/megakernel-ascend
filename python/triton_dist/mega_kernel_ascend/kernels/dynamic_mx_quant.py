@@ -1,12 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tail-axis OCP MX quantization of contiguous BF16 rows on Ascend 950."""
 
-import triton
 import triton.language as tl
-import triton.extension.buffer.language as bl
-import triton.language.extra.cann.extension as al
 import triton.language.extra.tla as tla
-from triton.language.core import builtin
 
 from ..dynamic_mx_quant_config import MAX_UB_GROUPS
 
@@ -30,146 +26,144 @@ BF16_2POW_M127_BITS = tl.constexpr(0x0040)  # bf16 bits of 2^-127
 BF16_NAN_BITS = tl.constexpr(0x7F81)  # bf16 NaN recipScale (ops-nn 0x7F81)
 
 
-@builtin
-def _mx_init_tla(anchor, _semantic=None):
-    from triton._C.libtriton.ascend import ir
-    from triton.language.extra.tla.builder import setup_unified_builder
-
-    builder = _semantic.builder
-    if not hasattr(builder, "create_simd_group_reduce"):
-        setup_unified_builder(builder, ir.tla_builder(anchor.handle.get_context(), builder.options.arch))
-
-
-@builtin
-def _mx_ub(buf, _semantic=None):
-    return tla.buffer(buf.handle, tla.buffer_type(tuple(buf.shape), buf.dtype, "ub"))
-
-
-@triton.jit
-def _mx_quant_tile(x, y, scales, count, groups, WIDTH: tl.constexpr, PAD: tl.constexpr):
-    _mx_init_tla(x)
-    slots: tl.constexpr = max(128, WIDTH // MX_BLOCK_SIZE)
-    elems = tl.arange(0, WIDTH)
-    scale_ids = tl.arange(0, slots)
-    if PAD:
-        data = tl.load(x + elems, elems < count, other=0)
-    else:
-        data = tl.load(x + elems, elems < count)
-    source = _mx_ub(bl.to_buffer(data, al.ascend_address_space.UB))
-    output_buf = bl.alloc(tl.uint8, [WIDTH], al.ascend_address_space.UB)
-    scale_buf = bl.alloc(tl.uint8, [slots], al.ascend_address_space.UB)
-    output = _mx_ub(output_buf)
-    scale_ub = _mx_ub(scale_buf)
-    maxima_ub = tla.alloc((slots,), tl.uint16)
-    inverse_ub = tla.alloc((slots,), tl.uint32)
-
-    ids_ub = _mx_ub(bl.to_buffer(tl.arange(0, 128).to(tl.uint16), al.ascend_address_space.UB))
-    with tla.scope.simd():
-        exp_mask = tla.simd.vdup(0x7F80, tl.uint16)
-        low_eight = tla.simd.pset(16, "VL8")
-        store_sixteen = tla.simd.pset(16, "VL16")
-        lanes = tla.simd.vlds(ids_ub[0])
-        even_ids = tla.simd.vshls(lanes, 1)
-        odd_ids = tla.simd.vadds(even_ids, 1)
-        repeat_eight = tla.simd.vand(lanes, tla.simd.vdup(7, tl.uint16))
-        for strip in range(tl.cdiv(groups, 16)):
-            first_eight = tla.simd.vdup(0, tl.uint16)
-            for half in tl.static_range(2):
-                offset = strip * 512 + half * 256
-                # Gather the same even and odd values as DINTLV_B16.
-                left = tla.simd.vgather(source[offset], even_ids)
-                right = tla.simd.vgather(source[offset], odd_ids)
-                even = tla.simd.vand(tla.simd.vbitcast(left, "uint16"), exp_mask)
-                odd = tla.simd.vand(tla.simd.vbitcast(right, "uint16"), exp_mask)
-                reduced = tla.simd.vcgmax(tla.simd.vmax(even, odd))
-                if half == 0:
-                    first_eight = reduced
-                else:
-                    high_eight = tla.simd.vselr(reduced, repeat_eight)
-                    packed = tla.simd.vsel(low_eight, first_eight, high_eight)
-                    tla.simd.vsts(maxima_ub[strip * 16], packed, dist="NORM_B16", mask=store_sixteen)
-
-    with tla.scope.simd():
-        zero = tla.simd.vdup(0, tl.uint32)
-        emax = tla.simd.vdup(MX_EMAX << BF16_MANT_BITS, tl.uint32)
-        bias = tla.simd.vdup(BF16_ONE_BITS, tl.uint32)
-        nan = tla.simd.vdup(BF16_NAN_BITS, tl.uint32)
-        for strip in range(tl.cdiv(groups, 64)):
-            offset = strip * 64
-            packed = tla.simd.vlds(maxima_ub[offset], dist="UNPK_B16")
-            maxima = tla.simd.vunpack(packed, tl.uint32)
-            shared = tla.simd.vsub(tla.simd.vmax(maxima, emax), emax)
-            invalid = tla.simd.vcmps(maxima, 0x7F80, op=tla.simd.CMP.EQ)
-            scale = tla.simd.vsel(
-                invalid, tla.simd.vdup(MX_SCALE_BYTE_NAN, tl.uint32), tla.simd.vshrs(shared, BF16_MANT_BITS))
-            inverse = tla.simd.vsel(invalid, nan, tla.simd.vsub(bias, shared))
-            inverse = tla.simd.vsel(tla.simd.vcmp(maxima, zero, op=tla.simd.CMP.EQ), zero, inverse)
-            tla.simd.vsts(scale_ub[offset], scale, dist="PK4_B32")
-            tla.simd.vsts(inverse_ub[offset], tla.simd.vshls(inverse, 16), dist="NORM_B32")
-
-    with tla.scope.simd():
-        lanes = tla.simd.vbitcast(tla.simd.vci(0), "uint32")
-        group_lanes = tla.simd.vshls(tla.simd.vshrs(lanes, 5), 3)
-        for segment in range(tl.cdiv(groups, 8)):
-            reciprocals = tla.simd.vlds(inverse_ub[segment * 8], dist="E2B_B32")
-            for part in tl.static_range(4):
-                pos = segment * 256 + part * 64
-                inverse = tla.simd.vselr(reciprocals, tla.simd.vadds(group_lanes, part * 16))
-                values = tla.simd.vlds(source[pos], dist="UNPK_B16")
-                # Multiplying by a power of two preserves a BF16 significand.
-                # BF16 underflow can only change values that round to FP8 zero.
-                scaled = tla.simd.vmul(tla.simd.vcvt(values, tl.float32), tla.simd.vbitcast(inverse, "fp32"))
-                fp8 = tla.simd.vcvt(scaled, tl.float8e4nv, sat=True)
-                invalid = tla.simd.vcmps(inverse, BF16_NAN_BITS << 16, op=tla.simd.CMP.EQ)
-                bits = tla.simd.vsel(invalid, tla.simd.vdup(0x7F, tl.uint32), tla.simd.vbitcast(fp8, "uint32"))
-                tla.simd.vsts(output[pos], bits, dist="PK4_B32")
-
-    tl.store(y + elems, bl.to_tensor(output_buf), elems < count)
-    tl.store(scales + scale_ids, bl.to_tensor(scale_buf), scale_ids < groups)
-
-
-@triton.jit
-def dynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+@tla.jit
+def dynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.constexpr,
+                                  BLOCK_N: tl.constexpr, COLS: tl.constexpr = 0):
     """Quantize the row window assigned to this 2D or 3D task."""
-    with al.scope(core_mode="vector"):
-        _mx_init_tla(args)
+    with tla.scope.vector():
         tla.set_ctrl(False, 60)
-        params = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        m = tl.load(params)
-        n = tl.load(params + 1).to(tl.int64)
-        tile_rows = tl.load(params + 2)
-        pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-        x = tl.load(pointers).to(tl.pointer_type(tl.bfloat16))
-        y = tl.load(pointers + 1).to(tl.pointer_type(tl.uint8))
-        scales = tl.load(pointers + 2).to(tl.pointer_type(tl.uint8))
+        params = args.to(tl.pointer_type(tl.int32))
+        m = tla.load_scalar(tla.view(params, (1,)))
+        n = COLS if COLS else tla.load_scalar(tla.view(params + 1, (1,))).to(tl.int64)
+        tile_rows = tla.load_scalar(tla.view(params + 2, (1,)))
+        pointers = ios.to(tl.pointer_type(tl.int64))
+        x_base = tla.load_scalar(tla.view(pointers, (1,))).to(tl.pointer_type(tl.uint16))
+        y_address = tla.load_scalar(tla.view(pointers + 1, (1,)))
+        scale_base = tla.load_scalar(tla.view(pointers + 2, (1,))).to(tl.pointer_type(tl.uint8))
         first = tileid.to(tl.int64) * tile_rows
         rows = tl.minimum(m - first, tile_rows).to(tl.int32)
-        stride = (MX_SCALE_PAIR_DIM * tl.cdiv(n, MX_PAIR_ELEMS)).to(tl.int32)
+        stride = MX_SCALE_PAIR_DIM * tl.cdiv(n, MX_PAIR_ELEMS)
         width: tl.constexpr = BLOCK_M * BLOCK_N
         capacity: tl.constexpr = min(MX_UB_GROUP_LIMIT, width // MX_BLOCK_SIZE)
+        slots: tl.constexpr = max(128, width // MX_BLOCK_SIZE)
+        source = tla.alloc((width,), tl.uint16)
+        maxima = tla.alloc((slots // 2,), tl.uint32)
+        inverse = tla.alloc((slots,), tl.uint16)
+        scale_bytes = tla.alloc((slots,), tl.uint8)
+        packed = tla.alloc((width // 4,), tl.uint32)
+        tla.annotate_multi_buffer(source, 2)
+        tla.annotate_multi_buffer(packed, 2)
+        tla.annotate_multi_buffer(scale_bytes, 2)
+
         if rows > 0 and n > 0:
-            if n % MX_PAIR_ELEMS == 0 and stride <= capacity:
-                # Consecutive complete rows fit the same compact UB layout.
-                row_loops = tl.cdiv(rows, capacity // stride)
-                rows_per_chunk = tl.cdiv(rows, row_loops)
-                for chunk in range(row_loops):
-                    row = chunk * rows_per_chunk
-                    live_rows = tl.minimum(rows - row, rows_per_chunk)
-                    data_offset = (first + row) * n
-                    scale_offset = (first + row) * stride
-                    _mx_quant_tile(x + data_offset, y + data_offset, scales + scale_offset,
-                                   live_rows * stride * MX_BLOCK_SIZE, live_rows * stride, width, False)
+            packed_rows = n % MX_PAIR_ELEMS == 0 and stride <= capacity
+            if packed_rows:
+                windows = tl.cdiv(rows, capacity // stride)
+                rows_per_window = tl.cdiv(rows, windows)
+                col_windows = 1
+                groups_per_window = stride
             else:
-                # Balance column windows and start each on a scale pair.
-                # A row's padding may only contribute to that row's scales.
-                col_loops = tl.cdiv(stride, capacity)
-                groups_per_chunk = 2 * tl.cdiv(stride, 2 * col_loops)
-                for row in range(rows):
-                    for chunk in range(col_loops):
-                        start = chunk.to(tl.int64) * groups_per_chunk
-                        live = tl.minimum(stride - start, groups_per_chunk).to(tl.int32)
-                        count = tl.minimum(n - start * MX_BLOCK_SIZE, live * MX_BLOCK_SIZE).to(tl.int32)
-                        data_offset = (first + row) * n + start * MX_BLOCK_SIZE
-                        scale_offset = (first + row) * stride + start
-                        _mx_quant_tile(x + data_offset, y + data_offset, scales + scale_offset,
-                                       count, live, width, True)
+                col_windows = tl.cdiv(stride, capacity)
+                groups_per_window = 2 * tl.cdiv(stride, 2 * col_windows)
+                windows = rows * col_windows
+                rows_per_window = 1
+            for window in range(windows):
+                if packed_rows:
+                    row = window * rows_per_window
+                    groups = tl.minimum(rows - row, rows_per_window) * stride
+                    count = groups * MX_BLOCK_SIZE
+                    col_group = 0
+                else:
+                    row = window // col_windows
+                    col_group = (window % col_windows) * groups_per_window
+                    groups = tl.minimum(stride - col_group, groups_per_window)
+                    count = tl.minimum(n - col_group * MX_BLOCK_SIZE, groups * MX_BLOCK_SIZE)
+                x = x_base + (first + row) * n + col_group * MX_BLOCK_SIZE
+                out_address = y_address + (first + row) * n + col_group * MX_BLOCK_SIZE
+                scales = scale_base + (first + row) * stride + col_group
+                # Zero the partial vector before copying the live input, including the
+                # padding scale of a row containing an odd number of MX groups.
+                if count % 256:
+                    end = count // 256 * 256
+                    with tla.scope.simd():
+                        zero16 = tla.simd.vdup(0, tl.uint16)
+                        tla.simd.vsts(source[end], zero16, dist="NORM_B16")
+                        tla.simd.vsts(source[end + 128], zero16, dist="NORM_B16")
+                if groups % 128:
+                    with tla.scope.simd():
+                        tla.simd.vsts(maxima[groups // 128 * 64], tla.simd.vdup(0, tl.uint32), dist="NORM_B32")
+                tla.load_gm_to_ub(tla.view(x, (count,)), tla.subview(source, (0,), (count,)))
+
+                with tla.scope.simd():
+                    exp_mask = tla.simd.vdup(0x7F80, tl.uint16)
+                    first_four = tla.simd.pset(32, tla.simd.PAT.VL4)
+                    for tile in range(tl.cdiv(groups, 8)):
+                        pos = tile * 256
+                        even, odd = tla.simd.vdintlv(tla.simd.vlds(source[pos]), tla.simd.vlds(source[pos + 128]))
+                        fields = tla.simd.vmax(tla.simd.vand(even, exp_mask), tla.simd.vand(odd, exp_mask))
+                        group_max = tla.simd.vcgmax(fields)
+                        # Eight uint16 exponents occupy four consecutive uint32 words.
+                        dst = tla.simd.vbitcast(tla.simd.vci(tile * 4), "uint32")
+                        tla.simd.vscatter(tla.simd.vbitcast(group_max, "uint32"), maxima, dst, mask=first_four)
+                    tla.simd.membar("VST_VLD")
+
+                with tla.scope.simd():
+                    zero = tla.simd.vdup(0, tl.uint16)
+                    limit = tla.simd.vdup(MX_EMAX << BF16_MANT_BITS, tl.uint16)
+                    bias = tla.simd.vdup(BF16_ONE_BITS, tl.uint16)
+                    for tile in range(tl.cdiv(groups, 128)):
+                        field = tla.simd.vbitcast(tla.simd.vlds(maxima[tile * 64]), "uint16")
+                        shared = tla.simd.vsub(tla.simd.vmax(field, limit), limit)
+                        invalid = tla.simd.vcmps(field, BF16_EXP_ALL_ONES << BF16_MANT_BITS, op=tla.simd.CMP.EQ)
+                        scale = tla.simd.vsel(invalid, tla.simd.vdup(MX_SCALE_BYTE_NAN, tl.uint16),
+                                              tla.simd.vshrs(shared, BF16_MANT_BITS))
+                        recip = tla.simd.vsub(bias, shared)
+                        recip = tla.simd.vsel(tla.simd.vcmp(field, zero, op=tla.simd.CMP.EQ), zero, recip)
+                        recip = tla.simd.vsel(invalid, tla.simd.vdup(BF16_NAN_BITS, tl.uint16), recip)
+                        tla.simd.vsts(scale_bytes[tile * 128], scale, dist="PK_B16")
+                        tla.simd.vsts(inverse[tile * 128], recip, dist="NORM_B16")
+
+                with tla.scope.simd():
+                    high16 = tla.simd.vshls(tla.simd.vdup(65535, tl.uint32), 16)
+                    byte = tla.simd.vdup(255, tl.uint32)
+                    next_byte = tla.simd.vdup(0xff00, tl.uint32)
+                    for tile in range(tl.cdiv(groups, 8)):
+                        pos = tile * 256
+                        even, odd = tla.simd.vdintlv(tla.simd.vlds(source[pos]), tla.simd.vlds(source[pos + 128]))
+                        # Each BF16 register holds 16 lanes from each of eight groups.
+                        inv_bits = tla.simd.vlds(inverse[tile * 8], dist="E2B_B16")
+                        multiplier = tla.simd.vbitcast(inv_bits, "bf16")
+                        ev = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(even, "bf16"), multiplier), "uint32")
+                        od = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(odd, "bf16"), multiplier), "uint32")
+                        f0 = tla.simd.vbitcast(tla.simd.vshls(ev, 16), "fp32")
+                        f1 = tla.simd.vbitcast(tla.simd.vshls(od, 16), "fp32")
+                        f2 = tla.simd.vbitcast(tla.simd.vand(ev, high16), "fp32")
+                        f3 = tla.simd.vbitcast(tla.simd.vand(od, high16), "fp32")
+                        q0 = tla.simd.vcvt(f0, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
+                        q1 = tla.simd.vcvt(f1, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
+                        q2 = tla.simd.vcvt(f2, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
+                        q3 = tla.simd.vcvt(f3, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
+                        # A word contains consecutive inputs in even/odd/even/odd order.
+                        b0 = tla.simd.vand(tla.simd.vbitcast(q0, "uint32"), byte)
+                        b1 = tla.simd.vand(tla.simd.vshls(tla.simd.vbitcast(q1, "uint32"), 8), next_byte)
+                        b2 = tla.simd.vshls(tla.simd.vand(tla.simd.vbitcast(q2, "uint32"), byte), 16)
+                        b3 = tla.simd.vshls(tla.simd.vbitcast(q3, "uint32"), 24)
+                        word = tla.simd.vor(tla.simd.vor(b0, b1), tla.simd.vor(b2, b3))
+                        # All four elements in a word have the same group multiplier.
+                        invalid = tla.simd.vcmp(f0, f0, op=tla.simd.CMP.NE)
+                        word = tla.simd.vsel(invalid, tla.simd.vdup(0x7f7f7f7f, tl.uint32), word)
+                        tla.simd.vsts(packed[tile * 64], word, dist="NORM_B32")
+
+                if out_address % 4 == 0 and count % 4 == 0:
+                    words = count // 4
+                    tla.store_ub_to_gm(tla.subview(packed, (0,), (words,)),
+                                       tla.view(out_address.to(tl.pointer_type(tl.uint32)), (words,)))
+                else:
+                    # Byte-granular DMA preserves adjacent rows at unaligned boundaries.
+                    staging = tla.alloc((width,), tl.uint8)
+                    with tla.scope.simd():
+                        for tile in range(tl.cdiv(count, 256)):
+                            word = tla.simd.vlds(packed[tile * 64])
+                            tla.simd.vsts(staging[tile * 256], tla.simd.vbitcast(word, "uint8"), dist="NORM_B8")
+                    tla.store_ub_to_gm(tla.subview(staging, (0,), (count,)), tla.view(out_address.to(tl.pointer_type(tl.uint8)), (count,)))
+                tla.store_ub_to_gm(tla.subview(scale_bytes, (0,), (groups,)), tla.view(scales, (groups,)))

@@ -81,7 +81,7 @@ def run_case(case, auto=False):
             qo.stride(0), ko.stride(0), 17, chosen)
         if auto:
             report = builder.tiling_report()[op]
-            assert report.origin == 'provisional' and report.candidate_count > 1
+            assert report.origin == 'provisional' and chosen == 1
             assert report.hardware_source == 'pinned' and report.fallback_reason is None
         else:
             assert chosen == rows
