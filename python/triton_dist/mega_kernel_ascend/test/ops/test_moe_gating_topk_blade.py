@@ -27,184 +27,33 @@ from triton_dist.mega_kernel_ascend.test.ops.test_moe_init_routing_blade import 
 MODULE = "triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade"
 # case: (dtype, tiling mode); avoid a full shape/dtype/mode Cartesian product.
 CASES = {
-    "gating_single": ("float16", "baseline"),
     "gating_glm_top8": ("float32", "baseline"),
-    "gating_missing": ("float32", "baseline"),
-    "gating_wide_k": ("float32", "prune"),
-    "gating_round_all": ("float32", "baseline"),
-    "gating_round_selected": ("float32", "baseline"),
-    "gating_groups": ("float32", "baseline"),
-    "gating_top2": ("bfloat16", "prune"),
-    "gating_tail": ("float32", "prune"),
-    "gating_top1": ("float16", "prune"),
-    "gating_ties": ("bfloat16", "prune"),
-    "gating_softplus2": ("float32", "prune"),
-    "gating_out_disabled": ("float16", "prune"),
-    "gating_frontier": ("bfloat16", "prune"),
-    "gating_range": ("float32", "baseline"),
-    "gating_stable_large": ("float32", "baseline"),
-    "gating_stable_negative": ("float32", "prune"),
-    "gating_stable_norm0": ("float32", "baseline"),
-    "gating_stable_boundary": ("float32", "prune"),
-    "gating_stable_group_bias": ("float32", "prune"),
-    "gating_stable_fp16": ("float16", "baseline"),
-    "gating_stable_bf16": ("bfloat16", "prune"),
-    "gating_singleton_groups": ("float32", "prune"),
-    "gating_all_singleton_groups": ("float16", "baseline"),
-    "gating_aligned": ("float32", "baseline"),
-    "gating_many_rows": ("bfloat16", "prune"),
-    "gating_wide": ("float16", "prune"),
+    "gating_glm_full_outputs": ("float32", "prune"),
+    "gating_prefill": ("float32", "prune"),
 }
 
 
-def sqrt_softplus_reference(x):
-    # Independent high-precision oracle: do not mirror the kernel's
-    # exp/log1p formula or its negative-tail approximation.
-    values = x.double()
-    return torch.logaddexp(values, torch.zeros_like(values)).sqrt()
-
-
 def make_case(case, dtype, step=0):
-    import torch
-
-    g = torch.Generator().manual_seed(30191 + step)
-    rand = lambda shape: (torch.randn(shape, generator=g) * 0.25).to(dtype)
-    t, e, k, groups, kg, mode, norm, renorm, out_mode = {
-        "gating_single": (3, 17, 3, 1, 1, 0, 1, 0, "selected"),
-        "gating_glm_top8": (8, 256, 8, 1, 1, 0, 1, 0, "none"),
-        "gating_missing": (3, 8, 4, 2, 1, 0, 1, 0, "selected"),
-        "gating_wide_k": (3, 384, 33, 3, 2, 1, 1, 0, "selected"),
-        "gating_round_all": (2, 6, 3, 1, 1, 0, 1, 0, "all"),
-        "gating_round_selected": (2, 6, 3, 1, 1, 0, 1, 0, "selected"),
-        "gating_groups": (2, 36, 4, 4, 2, 0, 0, 1, "all"),
-        "gating_top2": (3, 40, 3, 5, 2, 1, 1, 0, "all"),
-        "gating_tail": (1, 390, 7, 3, 2, 1, 0, 0, "all"),
-        "gating_ties": (2, 512, 8, 8, 2, 1, 0, 0, "selected"),
-        "gating_top1": (3, 17, 1, 1, 1, 0, 1, 0, "none"),
-        "gating_softplus2": (2, 36, 4, 4, 2, 0, 2, 0, "all"),
-        "gating_out_disabled": (2, 17, 3, 1, 1, 0, 1, 0, "disabled"),
-        "gating_range": (1, 6, 3, 1, 1, 0, 0, 0, "all"),
-        "gating_stable_large": (2, 6, 3, 1, 1, 0, 2, 0, "all"),
-        "gating_stable_negative": (2, 6, 3, 1, 1, 0, 2, 0, "all"),
-        "gating_stable_norm0": (2, 6, 3, 1, 1, 0, 0, 1, "all"),
-        "gating_stable_boundary": (2, 10, 10, 1, 1, 0, 2, 0, "all"),
-        "gating_stable_group_bias": (2, 12, 3, 3, 2, 1, 2, 0, "selected"),
-        "gating_stable_fp16": (2, 6, 3, 1, 1, 0, 2, 0, "all"),
-        "gating_stable_bf16": (2, 6, 3, 1, 1, 0, 2, 0, "all"),
-        "gating_frontier": (2, 257, 3, 1, 1, 0, 1, 0, "selected"),
-        "gating_singleton_groups": (3, 4, 2, 4, 2, 0, 1, 0, "selected"),
-        "gating_all_singleton_groups": (2, 4, 2, 4, 4, 0, 1, 0, "all"),
-        "gating_aligned": (3, 128, 8, 1, 1, 0, 1, 0, "all"),
-        "gating_many_rows": (53, 36, 4, 4, 2, 0, 1, 0, "all"),
-        "gating_wide": (2, 2048, 8, 8, 2, 1, 1, 0, "all"),
-    }[case]
-    x = rand((t, e))
-    bias = None if case in ("gating_top1", "gating_range") else rand((e,)).float()
-    if case == "gating_top2":
-        bias = bias.to(dtype)
-    if case == "gating_ties":
-        x.zero_()
-        bias.zero_()
-    if case == "gating_range":
-        x.copy_(torch.tensor([[100.0, 80.0, 0.0, -20.0, -100.0, -1.0]], dtype=dtype))
-    if case.startswith("gating_stable"):
-        bias = None
-        if case == "gating_stable_negative":
-            values = [[-22, -20, -21, -40, -100, -160], [-100, -120, -140, -160, -130, -110]]
-        elif case == "gating_stable_boundary":
-            values = [
-                [-17, -16.001, -16, -15.999, -15, -1, 0, 1, 80, 100],
-                # Both sides of exp(-abs(x)) == 1/8, plus small log1p
-                # arguments that previously lost precision on device.
-                [-2.080, -2.0794415, -2.079, 2.079, 2.0794415, 2.080, -10, -12, -14, 16],
-            ]
-        elif case == "gating_stable_group_bias":
-            values = [
-                [90, 110, 100, 80, 120, 125, 115, 130, -20, -22, -21, -23],
-                [-20, -22, -21, -23, 90, 110, 100, 80, 120, 125, 115, 130],
-            ]
-            bias = torch.zeros(e, dtype=torch.float32)
-            bias[0], bias[8] = 40.0, 50.0
-        else:
-            values = [[90, 110, 100, 80, -20, -100], [10000, 1000, 100, 9, -20, -1]]
-        x.copy_(torch.tensor(values, dtype=dtype).roll(step, dims=-1))
-    if case == "gating_frontier":
-        x[0].zero_()
-        bias.zero_()
-        winners = ([0, 1, 2], [256], [63, 128, 256])[step % 3]
-        bias[winners] = 4.0
-    round_bf16_io = case.startswith("gating_round")
-    if round_bf16_io:
-        bias = None
-        x.copy_(torch.tensor([[3.007, -3.007, 1.003, -1.003, 0.501, -0.501],
-                              [-3.007, 3.007, -1.003, 1.003, -0.501, 0.501]]).roll(step, dims=-1))
-    if case == "gating_glm_top8":
-        round_bf16_io = True
-        x[0].zero_()
-        bias[::16] = 2.0  # Tie across octets at the eighth winner.
-    if case == "gating_missing":
-        # The selected group has zero, two tied, or four valid experts.
-        x.fill_(float("nan"))
-        start = (step % 2) * 4
-        x[1, start:start + 4:2] = 0
-        x[2].zero_()
-        bias.zero_()
-    activation_input = x.bfloat16().float() if round_bf16_io else x.float()
-    # Ranking and normalization use FP32 scores, independently computed from
-    # the FP64 oracle for the sqrt-softplus modes.
-    scores = activation_input.sigmoid() if norm == 1 else sqrt_softplus_reference(activation_input).float()
-    choice = scores if bias is None else scores + bias
-    if kg == groups:
-        mask = torch.ones_like(choice, dtype=torch.bool)
-    else:
-        grouped = choice.masked_fill(choice.isnan(), -torch.inf).reshape(t, groups, e // groups)
-        ordered = grouped.sort(dim=-1, descending=True, stable=True).values
-        group_scores = ordered[..., : mode + 1].sum(-1)
-        group_ids = group_scores.argsort(dim=-1, descending=True, stable=True)[:, :kg]
-        mask = (
-            torch.zeros((t, groups), dtype=torch.bool)
-            .scatter_(1, group_ids, True)
-            .repeat_interleave(e // groups, dim=1)
-        )
-    indices = torch.full((t, k), -1, dtype=torch.int64)
-    for row in range(t):
-        candidates = (mask[row] & ~choice[row].isnan()).nonzero().flatten()
-        winners = candidates[choice[row, candidates].argsort(descending=True, stable=True)[:k]]
-        indices[row, :winners.numel()] = winners
-    selected = torch.where(indices >= 0, scores.gather(-1, indices.clamp_min(0)), 0.0)
-    weighted = selected / (selected.sum(-1, keepdim=True) + 1e-20) if norm or renorm else selected
-    weights = weighted * 2.5
-    if round_bf16_io:
-        weights = weights.bfloat16().float()
-    outputs = dict(y=weights.to(dtype), expert_idx=indices.int())
-    if out_mode != "none":
-        outputs["out"] = (selected if out_mode == "selected" else scores).to(dtype).clone()
-    if out_mode == "disabled":
-        outputs["out"].fill_(-313)
-    return (
-        "moe_gating_topk",
-        dict(input=x, bias=bias),
-        outputs,
-        dict(
-            k=k,
-            group_count=groups,
-            k_group=kg,
-            group_select_mode=mode,
-            norm_type=norm,
-            renorm=renorm,
-            routed_scaling_factor=2.5,
-            round_bf16_io=round_bf16_io,
-            out_mode="selected" if out_mode == "selected" else "all",
-            out_flag=False if out_mode == "disabled" else None,
-        ),
-    )
+    tokens = {"gating_glm_top8": 8, "gating_glm_full_outputs": 16, "gating_prefill": 120}[case]
+    rng = torch.Generator().manual_seed(30191 + step)
+    x = torch.randn(tokens, 256, generator=rng, dtype=dtype) * 0.25
+    bias = torch.randn(256, generator=rng, dtype=dtype) * 0.25
+    x[0].zero_()
+    bias[::16] = 2.0  # Tie across SIMD lanes at the eighth winner.
+    scores = x.bfloat16().float().sigmoid()
+    ids = torch.argsort(scores + bias, dim=-1, descending=True, stable=True)[:, :8]
+    selected = scores.gather(1, ids)
+    weights = (selected / (selected.sum(1, keepdim=True) + 1e-20)).bfloat16().float()
+    return ("moe_gating_topk", dict(input=x, bias=bias),
+            dict(y=weights, expert_idx=ids.int(), out=scores),
+            dict(k=8, norm_type=1, routed_scaling_factor=1.0, round_bf16_io=True))
 
 
 def register_case(builder, inputs, outputs, attrs, **options):
     return builder.make_moe_gating_topk(**inputs, **outputs, **attrs, **options)
 
 
-def assert_gating_value(actual, expected, *, exact=False, strict=False):
+def assert_gating_value(actual, expected, *, exact=False):
     if expected.is_floating_point():
         assert torch.isfinite(expected).all(), "gating reference contains NaN/Inf"
         assert torch.isfinite(actual).all(), "gating output contains NaN/Inf"
@@ -217,10 +66,6 @@ def assert_gating_value(actual, expected, *, exact=False, strict=False):
         if expected.dtype == torch.float16
         else (2e-05, 0.0003)
     )
-    # A broad absolute tolerance would accept zero for the nonzero score at
-    # -20 (or -100). Boundary cases require relative accuracy even there.
-    if strict:
-        atol = 0
     torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol, equal_nan=False)
 
 
@@ -281,8 +126,6 @@ def run_case(case, *, device_id=0, mode=None):
             for task in builder._op_table.values():
                 for value in task.io_tensors[1]:
                     value.fill_(torch.nan if value.is_floating_point() else -313)
-            if attrs.get("out_flag") is False:
-                outputs["out"].copy_(references["out"])
             torch.npu.synchronize()
             print(f"[gating single] {case}/{mode or default_mode}: run.start replay={step}", flush=True)
             builder.run(device_id=device_id)
@@ -291,13 +134,7 @@ def run_case(case, *, device_id=0, mode=None):
             for name, actual in outputs.items():
                 expected = references[name]
                 actual = actual.cpu()
-                exact = not expected.is_floating_point() or (attrs.get("out_flag") is False and name == "out")
-                assert_gating_value(
-                    actual,
-                    expected,
-                    exact=exact,
-                    strict=case == "gating_range" or case.startswith("gating_stable"),
-                )
+                assert_gating_value(actual, expected, exact=name in ("y", "expert_idx"))
                 for guard in (storage[name][:32], storage[name][-32:]):
                     assert torch.all(guard.cpu() == 19)
             print(f"[PASS] {case}: replay {step}", flush=True)
@@ -380,7 +217,7 @@ def _gating_compare_worker(backend, directory):
             scores = torch.empty_like(x)
             b.make_ascendc_moe_gating_topk(x, bias, scratch, weights, ids, scores, k=8)
         else:
-            b.make_moe_gating_topk(x, weights, ids, k=8, bias=bias, norm_type=1,
+            b.make_moe_gating_topk(x, weights, ids, k=8, bias=bias, out=torch.empty_like(x), norm_type=1,
                                   routed_scaling_factor=1.0, round_bf16_io=True)
         state.update(stage="compile", tiling=str(b.tiling_report()))
         save()

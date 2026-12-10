@@ -3,7 +3,8 @@
 
 from dataclasses import dataclass
 import torch
-from ..types import PackedLayout, TilingContract, cdiv
+from .ascendc import load_op_tiling_ext, make_ctx
+from ..types import TileFootprint, PackedLayout, TilingContract
 from ._primitive import BoundedPrimitiveSpec, FLOAT_DTYPES, integer, real, tensors
 
 
@@ -141,39 +142,59 @@ class MoEGatingTopKSpec(BoundedPrimitiveSpec):
             raise ValueError("runtime dimensions must fit int32")
         return d
 
+    def _native_rows(self, problem):
+        p = problem.semantic_attrs
+        x = problem.inputs[0]
+        if not (p.get("round_bf16_io") and p["has_bias"] and p["out_mode"] == 1
+                and x.shape[1] == 256 and x.dtype == problem.inputs[1].dtype == torch.float32
+                and p["group_count"] == p["k_group"] == 1 and p["k"] == 8 and p["norm_type"] == 1
+                and p["renorm"] == 0 and p["routed_scaling_factor"] == 1.0 and p["eps"] == 1e-20
+                and x.numel() <= 2**31 - 1
+                and all(t.data_ptr() % 32 == 0 for t in (*problem.inputs, *problem.outputs))):
+            raise ValueError("TD gating requires aligned FP32 full-output GLM sigmoid gating with bias, E=256, K=8, and BF16 rounding")
+        # The native tiler only reads the shape and dtype of its FP32 workspace.
+        ctx = make_ctx("moe_gating_topk", [x, problem.inputs[1], x], list(problem.outputs[:3]),
+                       attrs={"k": 8, "normType": 1, "groupCount": 1, "kGroup": 1, "renorm": 0})
+        plan, _ = load_op_tiling_ext("moe_gating_topk").moe_gating_topk_tiling(ctx)
+        rows, tail = int(plan.perCoreRowCount), int(plan.lastCoreRowCount)
+        workers = int(plan.needCoreNum)
+        if min(rows, tail, workers) <= 0 or (workers - 1) * rows + tail != x.shape[0]:
+            raise ValueError("Invalid native gating row partition")
+        return rows, tail
+
+    def geometry(self, problem, inner, waves=1):
+        workers = 1 + (problem.inputs[0].shape[0] - inner["NATIVE_TAIL"]) // inner["NATIVE_ROWS"]
+        return {"NUM_WORKERS": workers}
+
+    def resolve(self, problem, selection):
+        if selection.tile_geometry != self.geometry(problem, selection.inner_block):
+            raise ValueError("TD gating requires the native worker count")
+        return super().resolve(problem, selection)
+
+    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
+        rows = resolved.inner_block["NATIVE_ROWS"]
+        if role == "input" and index != 0:
+            return TileFootprint.whole(tensor)
+        start = tile_id * rows
+        count = resolved.inner_block["NATIVE_TAIL"] if tile_id + 1 == resolved.tilecnt else rows
+        return TileFootprint((start,) + (0,) * (tensor.ndim - 1), (count, *tensor.shape[1:]))
+
     def blocks(self, problem):
         self.dims(problem)
-        p = problem.semantic_attrs
-        return [
-            dict(
-                BLOCK_E=n,
-                BLOCK_K=1 << (p["k"] - 1).bit_length(),
-                BLOCK_G=1 << (p["group_count"] - 1).bit_length(),
-            )
-            for n in (128, 64)
-        ]
+        rows, tail = self._native_rows(problem)
+        return [dict(NATIVE_ROWS=rows, NATIVE_TAIL=tail)]
 
     def units(self, problem, inner):
         return self.dims(problem)["T"]
 
     def _ub_bytes(self, problem, inner):
-        # Row-resident scores, indices and ping-pong pairs for the stable merge.
-        experts = int(problem.inputs[0].shape[1])
-        row_width = 1 << (experts - 1).bit_length()
-        return row_width * 64 + inner["BLOCK_E"] * 24 + inner["BLOCK_K"] * 64 + inner["BLOCK_G"] * 64 + 8192
+        rows = min(16, 1 << (inner["NATIVE_ROWS"] - 1).bit_length())
+        return rows * (4 * 256 * 4 + 2 * 8 * 4) + 256 * 4 + 16 * 1024
 
     def _work(self, problem, selection, runtime):
-        d, i = self.dims(problem), selection.inner_block
-        p = problem.semantic_attrs
-        # Count useful versus padded lanes in the row, workspace and winners.
-        row_width = 1 << (d["E"] - 1).bit_length()
-        copies = 1 + int(p["has_bias"])
-        logical = d["T"] * (d["E"] * (1 + copies) + p["k"])
-        executed = d["T"] * (row_width + copies * p["group_count"] * p["group_stride"] + i["BLOCK_K"])
-        if p["out_mode"] == 1:
-            logical += d["T"] * d["E"]
-            executed += cdiv(d["T"] * d["E"], i["BLOCK_E"]) * i["BLOCK_E"]
-        return logical, executed
+        dims = self.dims(problem)
+        elements = dims["T"] * (4 * dims["E"] + 8)
+        return elements, elements
 
 
 MOE_GATING_TOPK = MoEGatingTopKSpec(
@@ -181,10 +202,10 @@ MOE_GATING_TOPK = MoEGatingTopKSpec(
     "moe_gating_topk",
     TilingContract(
         PackedLayout(("T", "E")),
-        frozenset(("BLOCK_E", "BLOCK_K", "BLOCK_G")),
+        frozenset(("NATIVE_ROWS", "NATIVE_TAIL")),
         frozenset(("NUM_WORKERS",)),
     ),
-    policy_version="gating-single-row-v1",
+    policy_version="gating-simd-rows-v2",
 )
 
 TILING_SPECS = (MOE_GATING_TOPK,)

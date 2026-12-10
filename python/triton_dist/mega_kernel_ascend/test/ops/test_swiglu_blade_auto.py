@@ -25,7 +25,6 @@ from triton_dist.mega_kernel_ascend.test.ops.test_swiglu_blade import (
 
 OPERATOR = "swiglu"
 SAMPLE = "swiglu_groups"
-PINS = {"BLOCK_N": 128}
 STAGES = 1
 
 
@@ -55,8 +54,8 @@ class AutoTilingTests(unittest.TestCase):
                 op_id = register_case(builder, self.inputs, self.outputs, self.attrs)
                 decision = builder.tiling_report()[op_id]
                 self.assertIsNone(decision.fallback_reason)
-                if prune:
-                    self.assertGreater(decision.candidate_count, 1)
+                self.assertEqual(decision.candidate_count, 1)
+                self.assertEqual(builder.tiling_table()[op_id].tilecnt, 6)
                 self.assertFalse(builder.tile_dependency_gap())
                 self.assertEqual(len(builder._op_table), STAGES)
                 self.assertTrue(builder.build_opgraph())
@@ -65,16 +64,17 @@ class AutoTilingTests(unittest.TestCase):
                 self.assertIn(OPERATOR + "_compute", source)
 
     @patch(NPU_GUARD)
-    def test_explicit_inner_block(self, _npu_guard):
+    def test_fixed_native_geometry(self, _npu_guard):
         builder = self.make_builder()
-        tiling = TilingRequest(inner_block=PINS)
-        op_id = register_case(builder, self.inputs, self.outputs, self.attrs, tiling=tiling)
-        actual = builder.tiling_table()[op_id].inner_block
-        for key, value in PINS.items():
-            self.assertEqual(actual[key], value)
+        pin = TilingRequest(tile_geometry={"TILE_ROWS": 1})
+        op_id = register_case(builder, self.inputs, self.outputs, self.attrs, tiling=pin)
+        self.assertEqual(dict(builder.tiling_table()[op_id].tile_geometry), {"TILE_ROWS": 1})
+        with self.assertRaises(ValueError):
+            register_case(builder, self.inputs, self.outputs, self.attrs,
+                          tiling=TilingRequest(inner_block={"BLOCK_N": 128}))
 
     @patch(NPU_GUARD)
-    def test_packed_args_only_contain_kernel_dimensions(self, _npu_guard):
+    def test_native_abi_and_physical_input_identity(self, _npu_guard):
         for case, expected, has_groups in (
             ("swiglu_dense", (5, 17), False),
             ("swiglu_groups", (6, 129), True),
@@ -84,9 +84,13 @@ class AutoTilingTests(unittest.TestCase):
                 builder = self.make_builder()
                 oid = register_case(builder, inputs, outputs, attrs)
                 resolved = builder.tiling_table()[oid]
-                self.assertEqual(resolved.contract.packed_layout.fields, ("M", "N"))
-                self.assertEqual(struct.unpack("<2i", resolved.packed_args), expected)
-                self.assertEqual(dict(resolved.runtime.args), dict(zip(("M", "N"), expected)))
+                args = resolved.runtime.args
+                fields = ("rowLen", "colLen", "TILE_ROWS", "colLenPerTile",
+                          "tileNumPerLine", "basicRowLen", "basicColLen", "dataType")
+                self.assertEqual(struct.unpack("<5I3H2x", resolved.packed_args),
+                                 tuple(args[key] for key in fields))
+                self.assertEqual((args["rowLen"], args["colLen"]), expected)
+                self.assertIs(builder._op_table[oid].io_tensors[0][0], inputs["input"])
                 self.assertEqual(builder._op_table[oid].extra_params["has_groups"], has_groups)
                 self.assertEqual(len(builder._op_table[oid].io_tensors[0]), 1 + has_groups)
 
