@@ -4,229 +4,178 @@
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+import triton.extension.buffer.language as bl
+import triton.language.extra.tla as tla
+from triton.language.core import builtin
+
+
+@builtin
+def _gating_ub(buf, _semantic=None):
+    from triton._C.libtriton.ascend import ir
+    from triton.language.extra.tla.builder import setup_unified_builder
+
+    builder = _semantic.builder
+    if not hasattr(builder, "create_simd_group_reduce"):
+        setup_unified_builder(builder, ir.tla_builder(buf.handle.get_context(), builder.options.arch))
+    return tla.buffer(buf.handle, tla.buffer_type(tuple(buf.shape), buf.dtype, "ub"))
 
 
 @triton.jit
-def _gating_ptr(ios, slot: tl.constexpr, dtype: tl.constexpr):
-    return tl.load((ios.to(tl.uint64) + slot * 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(dtype))
-
-
-@triton.jit
-def _gating_activation(values, NORM_TYPE: tl.constexpr):
-    if NORM_TYPE == 1:
-        scores = 1.0 / (1.0 + tl.exp(-values))
-    else:
-        # Keep the supplied AscendC mapping (normType 0/2), but evaluate
-        # sqrt(softplus(x)) stably instead of reproducing Exp overflow and
-        # loss of the small exponential in 1 + exp(x).
-        central = tl.maximum(values, -16.0)
-        small_exp = tl.exp(-tl.abs(central))
-        # Avoid backend log1p lowering that loses small z in log(1 + z).
-        # For 0 <= z <= 1/8, the degree-7 alternating series has relative
-        # truncation error < 6.4e-8. Clamp both eager branches to their
-        # accurate domains; use ordinary log only for z >= 1/8.
-        z = tl.minimum(small_exp, 0.125)
-        polynomial = z * (
-            1.0 + z * (-0.5 + z * (1.0 / 3.0 + z * (-0.25 + z * (0.2 + z * (-1.0 / 6.0 + z / 7.0)))))
-        )
-        log_term = tl.where(small_exp <= 0.125, polynomial, tl.log(1.0 + tl.maximum(small_exp, 0.125)))
-        softplus = tl.maximum(central, 0.0) + log_term
-        # For x < -16, sqrt(softplus(x)) = exp(x/2) * (1 + O(exp(x))).
-        # The relative correction is below 3e-8. Computing the square root
-        # this way also preserves representable scores when exp(x) would
-        # underflow (e.g. x=-100). Keep both eager where branches safe.
-        negative_tail = tl.exp(tl.minimum(values, 0.0) * 0.5)
-        scores = tl.where(values < -16.0, negative_tail, tl.sqrt(softplus))
-    return scores
-
-
-@triton.jit
-def _gating_write_all_scores(
-    x,
-    out,
-    elements,
-    tileid,
-    tilecnt,
-    NORM_TYPE: tl.constexpr,
-    DTYPE: tl.constexpr,
-    BLOCK_E: tl.constexpr,
-    ROUND_BF16_IO: tl.constexpr,
-):
-    # This pointwise pass has no reductions or group-boundary stores. Flatten
-    # [T,E] so each GM write starts at a full block offset, even for E/G=9.
-    for output_tile in range(tileid.to(tl.int64), tl.cdiv(elements, BLOCK_E), tilecnt):
-        offsets = output_tile * BLOCK_E + tl.arange(0, BLOCK_E)
-        valid = offsets < elements
-        values = tl.load(x + offsets, valid, other=0.0).to(tl.float32)
-        if ROUND_BF16_IO:
-            values = values.to(tl.bfloat16).to(tl.float32)
-        scores = _gating_activation(values, NORM_TYPE)
-        tl.store(out + offsets, scores.to(DTYPE), valid)
-
-
-@triton.constexpr_function
-def _log2(width):
-    return width.bit_length() - 1
-
-
-@triton.jit
-def _window_topk_ids(keys, eligible, experts, WIDTH: tl.constexpr, KEEP: tl.constexpr):
-    lanes = tl.arange(0, WIDTH)
-    slots = tl.arange(0, KEEP)
-    # Float flip gives non-NaN FP32 keys an increasing unsigned rank.
-    # Both signed zeros tie. Rank zero is reserved for excluded lanes.
-    bits = keys.to(tl.uint32, bitcast=True)
-    bits = tl.where(keys == 0.0, 0, bits).to(tl.uint32)
-    flip = tl.where((bits >> 31) != 0, 0xffffffff, 0x80000000).to(tl.uint32)
-    rank = tl.where(eligible, bits ^ flip, 0).to(tl.uint32)
-
-    # Use only positive normal FP32 bit patterns for the value-only sort.
-    # The high bits contain the exact rank relative to the window base;
-    # the low bits break ties in favour of the smaller expert ID.
-    ID_BITS: tl.constexpr = _log2(WIDTH)
-    MIN_NORMAL_BITS: tl.constexpr = 0x00800000
-    WINDOW: tl.constexpr = ((0x7f800000 - MIN_NORMAL_BITS) >> ID_BITS) - 1
-    base = tl.maximum(tl.max(rank, 0), WINDOW).to(tl.uint32) - WINDOW
-    in_window = (rank > 0) & (rank >= base)
-    payload = ((rank - base) << ID_BITS) | (WIDTH - 1 - lanes).to(tl.uint32)
-    packed = tl.where(in_window, (MIN_NORMAL_BITS + payload).to(tl.float32, bitcast=True), 0.0)
-    top = al.extract_slice(al.sort(packed, dim=-1, descending=True), (0,), (KEEP,), (1,))
-    used = top != 0.0
-    ids = tl.where(used, WIDTH - 1 - (top.to(tl.int32, bitcast=True) & (WIDTH - 1)), experts)
-
-    # If fewer than KEEP valid keys fit, fill only the remaining slots
-    # from the original ranks. A row can run out of eligible experts.
-    covered = tl.sum(used.to(tl.int32), 0)
-    remaining = tl.where(rank < base, rank, 0).to(tl.uint32)
-    for slot in tl.range(covered, KEEP):
-        best = tl.max(remaining, 0)
-        winner = tl.min(tl.where((remaining == best) & (best != 0), lanes, experts), 0)
-        ids = tl.where(slots == slot, winner, ids)
-        remaining = tl.where(lanes == winner, 0, remaining).to(tl.uint32)
-    return ids
-
-
-@triton.jit
-def _select_topk(keys, scores, eligible, experts, WIDTH: tl.constexpr, KEEP: tl.constexpr, GROUPS: tl.constexpr):
-    lanes = tl.arange(0, WIDTH)
-    slots = tl.arange(0, KEEP)
-    if GROUPS == 1 and WIDTH >= 128 and 1 < KEEP and KEEP <= 8 and WIDTH * KEEP <= 4096:
-        ids = _window_topk_ids(keys, eligible, experts, WIDTH, KEEP)
-        # Each valid ID matches one lane. This also avoids an indirect
-        # short-vector read from UB for the selected, unbiased scores.
-        chosen = tl.sum(tl.where(ids[:, None] == lanes[None, :], scores[None, :], 0.0), 1)
-    else:
-        ids = tl.full((KEEP,), 0, tl.int32) + experts
-        chosen = tl.full((KEEP,), 0.0, tl.float32)
-        for slot in tl.range(0, KEEP):
-            best = tl.max(tl.where(eligible, keys, -float("inf")), 0)
-            winner = tl.min(tl.where(eligible & (keys == best), lanes, experts), 0)
-            value = tl.sum(tl.where(eligible & (lanes == winner), scores, 0.0), 0)
-            ids = tl.where(slots == slot, winner, ids)
-            chosen = tl.where(slots == slot, value, chosen)
-            eligible = eligible & (lanes != winner)
-    return ids, chosen
+def _gating_simd_rows(X, BIAS, W, IDS, SC, PX, PB, TID, CNT, ROWS, TAIL,
+                      E: tl.constexpr, K: tl.constexpr, RB: tl.constexpr):
+    """Process contiguous GLM gate rows and materialize all five outputs."""
+    es = tl.arange(0, E)
+    lanes = tl.arange(0, RB * E)
+    wins = tl.arange(0, RB * K)
+    biasbuf = _gating_ub(bl.to_buffer(tl.load(BIAS + es), al.ascend_address_space.UB))
+    begin = TID * ROWS
+    limit = begin + tl.where(TID == CNT - 1, TAIL, ROWS)
+    for first in range(begin, limit, RB):
+        nr = tl.minimum(RB, limit - first)
+        ne, nk = nr * E, nr * K
+        xbuf = _gating_ub(bl.to_buffer(tl.load(X + first * E + lanes, lanes < ne, other=0), al.ascend_address_space.UB))
+        xround_store = bl.alloc(tl.float32, [RB * E], al.ascend_address_space.UB)
+        xround = _gating_ub(xround_store)
+        scor_store = bl.alloc(tl.float32, [RB * E], al.ascend_address_space.UB)
+        scor = _gating_ub(scor_store)
+        biasrows_store = bl.alloc(tl.float32, [RB * E], al.ascend_address_space.UB)
+        biasrows = _gating_ub(biasrows_store)
+        out_ids_store = bl.alloc(tl.int32, [RB * K], al.ascend_address_space.UB)
+        out_ids = _gating_ub(out_ids_store)
+        out_w_store = bl.alloc(tl.float32, [RB * K], al.ascend_address_space.UB)
+        out_w = _gating_ub(out_w_store)
+        for lr in range(nr):
+            with tla.scope.simd():
+                one = tla.simd.vdup(1.0, tl.float32)
+                neg = tla.simd.vdup(float("-inf"), tl.float32)
+                sent = tla.simd.vdup(E, tl.int32)
+                missing = tla.simd.vdup(-1, tl.int32)
+                keys = ()
+                cand_id = ()
+                slot = tla.simd.vci(0)
+                ordered = missing
+                for j in tl.static_range(E // 64):
+                    v = tla.simd.vlds(xbuf[lr * E + j * 64], dist="NORM")
+                    rounded = tla.simd.vextf(
+                        tla.simd.vcvt(v, tl.bfloat16, round=tla.simd.ROUND.R, sat=False), tl.float32
+                    )
+                    vb = tla.simd.vlds(biasbuf[j * 64], dist="NORM")
+                    y = tla.simd.vdiv(one, tla.simd.vadd(one, tla.simd.vexp(tla.simd.vneg(rounded))))
+                    key = tla.simd.vadd(y, vb)
+                    valid = tla.simd.vcmp(key, key, op=tla.simd.CMP.EQ)
+                    lane = tla.simd.vci(64 * j)
+                    keys = keys + (tla.simd.vsel(valid, key, neg),)
+                    cand_id = cand_id + (tla.simd.vsel(valid, lane, sent),)
+                    tla.simd.vsts(xround[lr * E + j * 64], rounded, dist="NORM_B32")
+                    tla.simd.vsts(biasrows[lr * E + j * 64], vb, dist="NORM_B32")
+                    tla.simd.vsts(scor[lr * E + j * 64], y, dist="NORM_B32")
+                # Sort the four experts in each SIMD lane before merging the 64 lane heads.
+                k0 = keys[0]
+                i0 = cand_id[0]
+                k1 = keys[1]
+                i1 = cand_id[1]
+                k2 = keys[2]
+                i2 = cand_id[2]
+                k3 = keys[3]
+                i3 = cand_id[3]
+                gt = tla.simd.vcmp(k1, k0, op=tla.simd.CMP.GT)
+                eq = tla.simd.vcmp(k1, k0, op=tla.simd.CMP.EQ)
+                lower_id = tla.simd.vcmp(i1, i0, op=tla.simd.CMP.LT)
+                swap = tla.simd.por(gt, tla.simd.pand(eq, lower_id))
+                lo_k = tla.simd.vsel(swap, k0, k1)
+                lo_i = tla.simd.vsel(swap, i0, i1)
+                k0 = tla.simd.vsel(swap, k1, k0)
+                i0 = tla.simd.vsel(swap, i1, i0)
+                k1 = lo_k
+                i1 = lo_i
+                gt = tla.simd.vcmp(k3, k2, op=tla.simd.CMP.GT)
+                eq = tla.simd.vcmp(k3, k2, op=tla.simd.CMP.EQ)
+                lower_id = tla.simd.vcmp(i3, i2, op=tla.simd.CMP.LT)
+                swap = tla.simd.por(gt, tla.simd.pand(eq, lower_id))
+                lo_k = tla.simd.vsel(swap, k2, k3)
+                lo_i = tla.simd.vsel(swap, i2, i3)
+                k2 = tla.simd.vsel(swap, k3, k2)
+                i2 = tla.simd.vsel(swap, i3, i2)
+                k3 = lo_k
+                i3 = lo_i
+                gt = tla.simd.vcmp(k2, k0, op=tla.simd.CMP.GT)
+                eq = tla.simd.vcmp(k2, k0, op=tla.simd.CMP.EQ)
+                lower_id = tla.simd.vcmp(i2, i0, op=tla.simd.CMP.LT)
+                swap = tla.simd.por(gt, tla.simd.pand(eq, lower_id))
+                lo_k = tla.simd.vsel(swap, k0, k2)
+                lo_i = tla.simd.vsel(swap, i0, i2)
+                k0 = tla.simd.vsel(swap, k2, k0)
+                i0 = tla.simd.vsel(swap, i2, i0)
+                k2 = lo_k
+                i2 = lo_i
+                gt = tla.simd.vcmp(k3, k1, op=tla.simd.CMP.GT)
+                eq = tla.simd.vcmp(k3, k1, op=tla.simd.CMP.EQ)
+                lower_id = tla.simd.vcmp(i3, i1, op=tla.simd.CMP.LT)
+                swap = tla.simd.por(gt, tla.simd.pand(eq, lower_id))
+                lo_k = tla.simd.vsel(swap, k1, k3)
+                lo_i = tla.simd.vsel(swap, i1, i3)
+                k1 = tla.simd.vsel(swap, k3, k1)
+                i1 = tla.simd.vsel(swap, i3, i1)
+                k3 = lo_k
+                i3 = lo_i
+                gt = tla.simd.vcmp(k2, k1, op=tla.simd.CMP.GT)
+                eq = tla.simd.vcmp(k2, k1, op=tla.simd.CMP.EQ)
+                lower_id = tla.simd.vcmp(i2, i1, op=tla.simd.CMP.LT)
+                swap = tla.simd.por(gt, tla.simd.pand(eq, lower_id))
+                lo_k = tla.simd.vsel(swap, k1, k2)
+                lo_i = tla.simd.vsel(swap, i1, i2)
+                k1 = tla.simd.vsel(swap, k2, k1)
+                i1 = tla.simd.vsel(swap, i2, i1)
+                k2 = lo_k
+                i2 = lo_i
+                for q in tl.static_range(K):
+                    m = tla.simd.vdupv(tla.simd.vcmax(k0))
+                    contenders = tla.simd.vsel(tla.simd.vcmp(k0, m, op=tla.simd.CMP.EQ), i0, sent)
+                    win = tla.simd.vreduce_min(contenders)
+                    oi = tla.simd.vsel(tla.simd.vcmp(win, sent, op=tla.simd.CMP.LT), win, missing)
+                    ordered = tla.simd.vsel(tla.simd.vcmps(slot, q, op=tla.simd.CMP.EQ), oi, ordered)
+                    advance = tla.simd.vcmp(i0, win, op=tla.simd.CMP.EQ)
+                    k0 = tla.simd.vsel(advance, k1, k0)
+                    i0 = tla.simd.vsel(advance, i1, i0)
+                    k1 = tla.simd.vsel(advance, k2, k1)
+                    i1 = tla.simd.vsel(advance, i2, i1)
+                    k2 = tla.simd.vsel(advance, k3, k2)
+                    i2 = tla.simd.vsel(advance, i3, i2)
+                    k3 = tla.simd.vsel(advance, neg, k3)
+                    i3 = tla.simd.vsel(advance, sent, i3)
+                # Gather unbiased probabilities once for all K winners, as in
+                # AscendC SmallKCoreImpl. Unselected lanes carry -1.
+                tla.simd.membar("VST_VLD")
+                keep = tla.simd.vcmps(ordered, 0, op=tla.simd.CMP.GE)
+                safe = tla.simd.vbitcast(tla.simd.vmaxs(ordered, 0), "uint32")
+                selected = tla.simd.vgather(scor[lr * E], safe, mask=keep)
+                denom = tla.simd.vadds(tla.simd.vdupv(tla.simd.vcadd(selected)), 1e-20)
+                normalized = tla.simd.vdiv(selected, denom)
+                o = tla.simd.vextf(
+                    tla.simd.vcvt(normalized, tl.bfloat16, round=tla.simd.ROUND.R, sat=False), tl.float32
+                )
+                firstk = tla.simd.vcmps(slot, K, op=tla.simd.CMP.LT)
+                tla.simd.vsts(out_ids[lr * K], ordered, mask=firstk, dist="NORM_B32")
+                tla.simd.vsts(out_w[lr * K], o, mask=firstk, dist="NORM_B32")
+        tl.store(PX + first * E + lanes, bl.to_tensor(xround_store), lanes < ne)
+        tl.store(SC + first * E + lanes, bl.to_tensor(scor_store), lanes < ne)
+        tl.store(PB + first * E + lanes, bl.to_tensor(biasrows_store), lanes < ne)
+        tl.store(IDS + first * K + wins, bl.to_tensor(out_ids_store), wins < nk)
+        tl.store(W + first * K + wins, bl.to_tensor(out_w_store), wins < nk)
 
 
 @triton.jit
 def moe_gating_topk_compute(
-    ios, args, tileid, tilecnt, INPUT_DTYPE: tl.constexpr, OUTPUT_DTYPE: tl.constexpr,
-    BIAS_DTYPE: tl.constexpr, HAS_BIAS: tl.constexpr, TOP_K: tl.constexpr, GROUP_COUNT: tl.constexpr,
-    K_GROUP: tl.constexpr, GROUP_SELECT_MODE: tl.constexpr, NORM_TYPE: tl.constexpr, RENORM: tl.constexpr,
-    SCALE: tl.constexpr, EPS: tl.constexpr, OUT_MODE: tl.constexpr, BLOCK_E: tl.constexpr,
-    BLOCK_K: tl.constexpr, BLOCK_G: tl.constexpr, GROUP_STRIDE: tl.constexpr,
-    ROUND_BF16_IO: tl.constexpr = False, EXPERTS: tl.constexpr = 0,
+    ios, args, tileid, tilecnt, NATIVE_ROWS: tl.constexpr, NATIVE_TAIL: tl.constexpr, ROW_BATCH: tl.constexpr,
 ):
     with al.scope(core_mode="vector"):
-        params = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        tokens = tl.load(params)
-        experts = EXPERTS if EXPERTS else tl.load(params + 1)
-        logits_ptr = _gating_ptr(ios, 0, INPUT_DTYPE)
-        weights_ptr = _gating_ptr(ios, 1 + HAS_BIAS, OUTPUT_DTYPE)
-        ids_ptr = _gating_ptr(ios, 2 + HAS_BIAS, tl.int32)
-        if OUT_MODE:
-            norm_out = _gating_ptr(ios, 3 + HAS_BIAS, INPUT_DTYPE)
-        WORKSPACE: tl.constexpr = 3 + HAS_BIAS + (OUT_MODE != 0)
-        prepared_x = _gating_ptr(ios, WORKSPACE, tl.float32)
-        if HAS_BIAS:
-            bias_ptr = _gating_ptr(ios, 1, BIAS_DTYPE)
-            prepared_bias = _gating_ptr(ios, WORKSPACE + 1, tl.float32)
-
-        WIDTH: tl.constexpr = triton.next_power_of_2(EXPERTS or min(2048, GROUP_COUNT * GROUP_STRIDE))
-        # Aligned row stores can reuse the scores already resident in this tile.
-        ALIGNED_ROWS: tl.constexpr = EXPERTS > 0 and (EXPERTS * INPUT_DTYPE.primitive_bitwidth) % 256 == 0
-        group_width = experts // GROUP_COUNT
-        lanes = tl.arange(0, WIDTH)
-        slots = tl.arange(0, BLOCK_K)
-        for row in range(tileid.to(tl.int64), tokens.to(tl.int64), tilecnt):
-            logits = tl.load(logits_ptr + row * experts + lanes, lanes < experts, other=0).to(tl.float32)
-            if ROUND_BF16_IO:
-                logits = logits.to(tl.bfloat16).to(tl.float32)
-            if HAS_BIAS:
-                correction = tl.load(bias_ptr + lanes, lanes < experts, other=0).to(tl.float32)
-            # The graph publishes both padded input rows even though selection
-            # consumes the resident values directly.
-            if group_width == GROUP_STRIDE:
-                tl.store(prepared_x + row * experts + lanes, logits, lanes < experts)
-                if HAS_BIAS:
-                    tl.store(prepared_bias + row * experts + lanes, correction, lanes < experts)
-            else:
-                for start in tl.range(0, GROUP_COUNT * GROUP_STRIDE, BLOCK_E):
-                    physical = start + tl.arange(0, BLOCK_E)
-                    within = physical % GROUP_STRIDE
-                    source = (physical // GROUP_STRIDE) * group_width + within
-                    source = tl.minimum(source, experts - 1)
-                    address = row * (GROUP_COUNT * GROUP_STRIDE) + physical
-                    in_bounds = physical < GROUP_COUNT * GROUP_STRIDE
-                    padded = tl.where(within < group_width, tl.gather(logits, source, 0), 0.0)
-                    tl.store(prepared_x + address, padded, in_bounds)
-                    if HAS_BIAS:
-                        padded_bias = tl.where(within < group_width, tl.gather(correction, source, 0), 0.0)
-                        tl.store(prepared_bias + address, padded_bias, in_bounds)
-
-            scores = _gating_activation(logits, NORM_TYPE)
-            if OUT_MODE == 1 and ALIGNED_ROWS:
-                tl.store(norm_out + row * experts + lanes, scores.to(INPUT_DTYPE), lanes < experts)
-            keys = scores
-            if HAS_BIAS:
-                keys += correction
-            eligible = (lanes < experts) & (keys == keys)
-            if GROUP_COUNT > 1:
-                groups = tl.arange(0, BLOCK_G)
-                group_scores = tl.full((BLOCK_G,), -float("inf"), tl.float32)
-                group_ids = lanes // group_width
-                for group in tl.range(0, GROUP_COUNT):
-                    member = eligible & (group_ids == group)
-                    best = tl.max(tl.where(member, keys, -float("inf")), 0)
-                    group_score = best
-                    if GROUP_SELECT_MODE == 1:
-                        first = tl.min(tl.where(member & (keys == best), lanes, experts), 0)
-                        second = tl.max(tl.where(member & (lanes != first), keys, -float("inf")), 0)
-                        group_score += second
-                    group_scores = tl.where(groups == group, group_score, group_scores)
-                remaining = groups < GROUP_COUNT
-                included = tl.full((BLOCK_G,), 0, tl.int32)
-                for rank in tl.range(0, K_GROUP):
-                    best = tl.max(tl.where(remaining, group_scores, -float("inf")), 0)
-                    group = tl.min(tl.where(remaining & (group_scores == best), groups, GROUP_COUNT), 0)
-                    included = tl.where(groups == group, 1, included)
-                    remaining &= groups != group
-                eligible &= tl.gather(included, tl.minimum(group_ids, GROUP_COUNT - 1), 0) != 0
-
-            keys = tl.where(eligible, keys, -float("inf"))
-            ids, chosen = _select_topk(keys, scores, eligible, experts, WIDTH, BLOCK_K, GROUP_COUNT)
-            chosen = tl.where((slots < TOP_K) & (ids < experts), chosen, 0.0)
-            address = row * TOP_K + slots
-            if OUT_MODE == 2:
-                tl.store(norm_out + address, chosen, slots < TOP_K)
-            if NORM_TYPE != 0 or RENORM != 0:
-                chosen = chosen / (tl.sum(chosen, 0) + EPS)
-            weights = chosen * SCALE
-            if ROUND_BF16_IO:
-                weights = weights.to(tl.bfloat16).to(tl.float32)
-            tl.store(weights_ptr + address, weights.to(OUTPUT_DTYPE), slots < TOP_K)
-            # A missing winner has zero weight and the integer sentinel -1.
-            tl.store(ids_ptr + address, tl.where(ids < experts, ids, -1), slots < TOP_K)
-        if OUT_MODE == 1 and not ALIGNED_ROWS:
-            _gating_write_all_scores(logits_ptr, norm_out, tokens.to(tl.int64) * experts,
-                                     tileid, tilecnt, NORM_TYPE, INPUT_DTYPE, BLOCK_E, ROUND_BF16_IO)
+        table = ios.to(tl.pointer_type(tl.uint64))
+        logits = tl.load(table).to(tl.pointer_type(tl.float32))
+        bias = tl.load(table + 1).to(tl.pointer_type(tl.float32))
+        weights = tl.load(table + 2).to(tl.pointer_type(tl.float32))
+        ids = tl.load(table + 3).to(tl.pointer_type(tl.int32))
+        scores = tl.load(table + 4).to(tl.pointer_type(tl.float32))
+        prepared = tl.load(table + 5).to(tl.pointer_type(tl.float32))
+        prepared_bias = tl.load(table + 6).to(tl.pointer_type(tl.float32))
+        _gating_simd_rows(logits, bias, weights, ids, scores, prepared, prepared_bias,
+                          tileid, tilecnt, NATIVE_ROWS, NATIVE_TAIL, 256, 8, ROW_BATCH)

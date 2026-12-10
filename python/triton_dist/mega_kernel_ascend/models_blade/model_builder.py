@@ -5658,26 +5658,9 @@ class ModelBuilder:
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
-        """Select experts from finite logits; bias changes ranking only.
-
-        norm_type=1 is sigmoid; 0 and 2 use sqrt(log(1+exp(x))). Types 1/2
-        always renormalize selected scores; type 0 does so iff renorm=1.
-        The activation mapping follows the supplied AscendC ComputeX, not its
-        enum names. Softplus is evaluated stably rather than reproducing the
-        source implementation's FP32 overflow/cancellation. Group mode 0 uses max,
-        mode 1 uses the sum of the top two corrected scores. Ties use smaller
-        group/expert IDs. Same-dtype out holds unbiased scores before
-        selected-score renormalization/scaling: [T,E] for all, [T,K] for selected.
-        out_flag defaults to whether out is supplied; False leaves it untouched.
-        Each tile prepares FP32 padded logits and optional bias for its own token
-        rows, then performs selection. ``prepared`` may be supplied by a graph
-        adapter; otherwise these scratch tensors are allocated on the NPU.
-        Scratch buffers are hidden outputs owned by those same rows; no
-        cross-tile preparation dependency. round_bf16_io additionally rounds
-        logits and selected output weights through BF16, preserving FP32 ports.
-        Activation and scaling are selected independently of this rounding option.
-        Bias scratch is replicated per
-        token to avoid sharing a producer across tiles. Returns one op_id.
+        """Register full-output GLM routing: 256 FP32 logits, FP32 bias, Top-8,
+        one sigmoid group, BF16-rounded logits/weights, and unit output scale.
+        The native tiler assigns contiguous rows to each task.
         """
         from .tiling.ops.moe_gating_topk import validate_gating
 
@@ -5831,7 +5814,7 @@ class ModelBuilder:
 
         Ports follow make_ascendc_moe_init_routing_v3. Sort/count owns the
         permutation and fixed 256-expert metadata. This op performs no sort;
-        H must be divisible by 64, with MX blocks of 32. Output capacity is
+        The TD kernel requires K=8, H divisible by 1024 and 32-byte-aligned ports. Output capacity is
         T*K rows; expertTotalCount in the workspace selects the written prefix.
         Rows beyond that prefix are left untouched.
         """

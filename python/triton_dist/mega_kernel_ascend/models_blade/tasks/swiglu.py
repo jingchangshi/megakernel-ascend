@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Blade registration for swiglu."""
+"""Blade registration for native-row TD SwiGLU."""
 
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
@@ -7,12 +7,16 @@ from ...kernels.swiglu import swiglu_compute
 
 
 def codegen_swiglu(task: OpTask) -> str:
-    inputs, outputs = task.io_tensors
+    params = task.extra_params
+    dtype = str(task.io_tensors[0][0].dtype).removeprefix("torch.")
+    span = task.inner_block["COLUMN_SPAN"]
+    # Keep the FP32 temporaries bounded when a native UB tile spans a wide row.
+    vector = min(4096, 1 << (span - 1).bit_length())
     return (
         "swiglu_compute(ios, args, tileid, tilecnt, "
-        f"BLOCK_N={task.inner_block['BLOCK_N']!r}, "
-        f"DTYPE=tl.{str(inputs[0].dtype).removeprefix('torch.')}, "
-        f"HAS_GROUPS={task.extra_params['has_groups']!r})"
+        f"DTYPE=tl.{dtype}, HAS_GROUPS={params['has_groups']!r}, "
+        f"WIDTH={task.io_tensors[0][0].shape[-1] // 2}, SPAN={span}, VECTOR={vector}, "
+        f"SINGLE_ROW={(task.inner_block['ROWS_PER_TASK'] == 1)!r})"
     )
 
 

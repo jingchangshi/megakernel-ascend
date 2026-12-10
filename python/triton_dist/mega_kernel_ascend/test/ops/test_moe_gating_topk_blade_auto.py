@@ -27,8 +27,7 @@ from triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade import (
 )
 
 OPERATOR = "moe_gating_topk"
-SAMPLE = "gating_groups"
-PINS = {"BLOCK_E": 64}
+SAMPLE = "gating_glm_full_outputs"
 STAGES = 1
 
 
@@ -39,7 +38,7 @@ NPU_GUARD = "triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_s
 
 class AutoTilingTests(unittest.TestCase):
     def setUp(self):
-        _, self.inputs, self.outputs, self.attrs = make_case(SAMPLE, torch.bfloat16)
+        _, self.inputs, self.outputs, self.attrs = make_case(SAMPLE, torch.float32)
 
     def make_builder(self, prune=True, options=None, **kwargs):
         builder = ModelBuilder(
@@ -59,7 +58,7 @@ class AutoTilingTests(unittest.TestCase):
                 decision = builder.tiling_report()[op_id]
                 self.assertIsNone(decision.fallback_reason)
                 if prune:
-                    self.assertGreater(decision.candidate_count, 1)
+                    self.assertEqual(decision.candidate_count, 1)
                 self.assertFalse(builder.tile_dependency_gap())
                 self.assertEqual(len(builder._op_table), STAGES)
                 self.assertEqual(op_id, 0)
@@ -67,9 +66,9 @@ class AutoTilingTests(unittest.TestCase):
                 self.assertEqual(len(task.io_tensors[0]), 2)
                 self.assertEqual(len(task.io_tensors[1]), 5)
                 for workspace in task.io_tensors[1][-2:]:
-                    self.assertEqual(workspace.shape, (2, 4, 128))
+                    self.assertEqual(workspace.shape, (16, 1, 256))
                     self.assertEqual(workspace.dtype, torch.float32)
-                self.assertEqual(struct.unpack("<2i", builder.tiling_table()[op_id].packed_args), (2, 36))
+                self.assertEqual(struct.unpack("<2i", builder.tiling_table()[op_id].packed_args), (16, 256))
                 self.assertEqual(len(builder._tilegraph().edges), 0)
                 self.assertTrue(builder.build_opgraph())
                 self.assertTrue(builder.build_tilegraph())
@@ -85,25 +84,7 @@ class AutoTilingTests(unittest.TestCase):
         self.assertEqual({name for name in registry.supported_ops() if name.startswith(OPERATOR)}, {OPERATOR})
         workspace = builder._op_table[0].io_tensors[1][-1]
         self.assertNotEqual(workspace[0].data_ptr(), workspace[1].data_ptr())
-        self.assertEqual(workspace.stride(0), 4 * 128)
-
-    @patch(NPU_GUARD)
-    def test_optional_ports_and_row_ownership(self, _npu_guard):
-        for case in ("gating_single", "gating_top1", "gating_out_disabled", "gating_many_rows"):
-            with self.subTest(case=case):
-                _, inputs, outputs, attrs = make_case(case, torch.float32)
-                builder = self.make_builder()
-                op = register_case(builder, inputs, outputs, attrs)
-                task = builder._op_table[op]
-                p = task.extra_params
-                self.assertEqual(len(task.io_tensors[0]), 1 + p["has_bias"])
-                self.assertEqual(len(task.io_tensors[1]), 3 + p["has_bias"] + (p["out_mode"] != 0))
-                if attrs.get("out_flag") is False:
-                    self.assertTrue(all(t is not outputs["out"] for t in task.io_tensors[1]))
-                count = builder.tiling_table()[op].tilecnt
-                t = inputs["input"].shape[0]
-                owners = [row for tile in range(count) for row in range(tile, t, count)]
-                self.assertEqual(sorted(owners), list(range(t)))
+        self.assertEqual(workspace.stride(0), 256)
 
     @patch(NPU_GUARD)
     def test_prepared_workspace_and_allocator_keep_bf16_rounding(self, _npu_guard):
@@ -116,7 +97,7 @@ class AutoTilingTests(unittest.TestCase):
                     allocations.append(value)
                     return value
 
-                prepared = [torch.empty((2, 4, 128)) for _ in range(2)] if supplied else None
+                prepared = [torch.empty((16, 1, 256)) for _ in range(2)] if supplied else None
                 builder = self.make_builder(tensor_allocator=allocate)
                 op = register_case(builder, self.inputs, self.outputs,
                                    dict(self.attrs, round_bf16_io=True), prepared=prepared)
@@ -125,15 +106,17 @@ class AutoTilingTests(unittest.TestCase):
                 self.assertEqual(len(allocations), 0 if supplied else 2)
                 self.assertTrue(all(a is b for a, b in zip(task.io_tensors[1][-2:], expected)))
                 self.assertTrue(task.extra_params["round_bf16_io"])
-                self.assertIn("ROUND_BF16_IO=True", builder._code_generator.generate_code(builder._op_table))
+                self.assertIn("ROW_BATCH=", builder._code_generator.generate_code(builder._op_table))
 
     @patch(NPU_GUARD)
     def test_explicit_inner_block(self, _npu_guard):
         builder = self.make_builder()
-        tiling = TilingRequest(inner_block=PINS)
+        first = register_case(builder, self.inputs, self.outputs, self.attrs)
+        pins = dict(builder.tiling_table()[first].inner_block)
+        tiling = TilingRequest(inner_block=pins)
         op_id = register_case(builder, self.inputs, self.outputs, self.attrs, tiling=tiling)
         actual = builder.tiling_table()[op_id].inner_block
-        for key, value in PINS.items():
+        for key, value in pins.items():
             self.assertEqual(actual[key], value)
 
     @patch(NPU_GUARD)
@@ -274,7 +257,7 @@ class GatingContractTests(unittest.TestCase):
                     self.assertTrue(task.extra_params["round_bf16_io"])
                     self.assertEqual(task.extra_params["norm_type"], 1)
                     self.assertEqual(task.extra_params["routed_scaling_factor"], 1.0)
-                    self.assertIn("ROUND_BF16_IO=True", b._code_generator.generate_code(b._op_table))
+                    self.assertIn("ROW_BATCH=", b._code_generator.generate_code(b._op_table))
                 else:
                     native.assert_called_once()
                     self.assertFalse(b._op_table)
@@ -295,16 +278,6 @@ class GatingContractTests(unittest.TestCase):
                 compare.side_effect = RuntimeError("comparison failed")
                 with self.assertRaisesRegex(RuntimeError, "comparison failed"):
                     module.main()
-
-    def test_rounded_output_modes_share_activation_reference(self):
-        for step in range(3):
-            _, inputs, all_outputs, _ = make_case("gating_round_all", torch.float32, step)
-            _, _, selected_outputs, _ = make_case("gating_round_selected", torch.float32, step)
-            selected = all_outputs["out"].gather(1, selected_outputs["expert_idx"].long())
-            torch.testing.assert_close(selected, selected_outputs["out"], atol=0, rtol=0)
-            # The regression inputs must distinguish the unrounded implementation
-            # at the same tolerance used by the device output comparisons.
-            assert not torch.allclose(all_outputs["out"], inputs["input"].sigmoid(), atol=2e-5, rtol=3e-4)
 
     def test_metadata_and_mixed_ports_preserve_gating_contract(self):
         for real_bias in [False, True]:
@@ -344,22 +317,6 @@ class GatingContractTests(unittest.TestCase):
         noncontiguous.is_contiguous = lambda: False
         with self.assertRaisesRegex(ValueError, "contiguous"):
             tensors([noncontiguous], [x])
-
-    @patch(NPU_GUARD)
-    def test_public_rounding_option_is_explicit_and_default_stays_generic(self, _npu_guard):
-        from triton_dist.mega_kernel_ascend.models_blade import model_builder as module
-        x, y, ids = torch.zeros(8, 256), torch.empty(8, 8), torch.empty(8, 8, dtype=torch.int32)
-        b = module.ModelBuilder(auto_declare=False)
-        self.addCleanup(b.finalize)
-        b.make_moe_gating_topk(x, y, ids, k=8)
-        b.make_moe_gating_topk(x, y.clone(), ids.clone(), k=8, norm_type=1,
-                              routed_scaling_factor=1.0, round_bf16_io=True)
-        assert b._op_table[0].extra_params["round_bf16_io"] is False
-        assert b._op_table[0].extra_params["norm_type"] == 0
-        assert b._op_table[1].extra_params["round_bf16_io"] is True
-        code = b._code_generator.generate_code(b._op_table)
-        assert "ROUND_BF16_IO=True" in code and "ROUND_BF16_IO=False" in code
-
 
 if __name__ == "__main__":
     unittest.main()

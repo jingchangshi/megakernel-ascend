@@ -3,116 +3,209 @@
 
 import triton
 import triton.language as tl
-import triton.language.extra.cann.extension as al
+import triton.language.extra.tla as tla
 
-MX_BLOCK_SIZE = tl.constexpr(32)
-BF16_MANT_BITS = tl.constexpr(7)
-BF16_EXP_NONFINITE = tl.constexpr(255)
-BF16_NAN_BITS = tl.constexpr(0x7F81)
-MX_SCALE_NAN = tl.constexpr(255)
-FP8_MAX_EXP = tl.constexpr(8)
-RECIP_EXP_BIAS = tl.constexpr(254)  # Twice the BF16 exponent bias (127).
-FP8_MAX_FINITE = tl.constexpr(448.0)
+@triton.jit
+def _valid_count(total, capacity):
+    valid = (total >= 0) & (total <= capacity)
+    tl.device_assert(valid, "moe_init_routing_v3: invalid expertTotalCount")
+    return valid
 
 
 @triton.jit
-def _routing_ptr(ios, slot: tl.constexpr, dtype: tl.constexpr):
-    return tl.load((ios.to(tl.uint64) + slot * 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(dtype))
+def _valid_sources(routes, live, capacity):
+    valid = (routes >= 0) & (routes < capacity)
+    tl.device_assert(tl.sum((live & ~valid).to(tl.int32), 0) == 0,
+                     "moe_init_routing_v3: invalid sorted source")
+    return valid
 
 
-@triton.jit
-def _quantize_block(values, BLOCK_H: tl.constexpr):
-    # The positive BF16 bit pattern orders magnitudes, including subnormals.
-    magnitude = values.to(tl.int16, bitcast=True) & 0x7fff
-    maximum = tl.max(tl.reshape(magnitude, (BLOCK_H // MX_BLOCK_SIZE, MX_BLOCK_SIZE)), 1)
-    exponent = maximum.to(tl.int32) >> BF16_MANT_BITS
-    nonfinite = exponent == BF16_EXP_NONFINITE
-    scale_byte = tl.where(nonfinite, MX_SCALE_NAN, tl.maximum(exponent - FP8_MAX_EXP, 0))
-    # CLAMP_AMAX=false: zero/all-subnormal blocks have inverse=0.
-    # Nonfinite blocks have E8M0=255 and a BF16 NaN inverse.
-    reciprocal_bits = tl.where(
-        nonfinite, BF16_NAN_BITS,
-        tl.where(exponent == 0, 0, (RECIP_EXP_BIAS - scale_byte) << BF16_MANT_BITS)
-    )
-    reciprocal = reciprocal_bits.to(tl.uint16).to(
-        tl.bfloat16, bitcast=True
-    )
-    product = tl.reshape(
-        values.to(tl.float32), (BLOCK_H // MX_BLOCK_SIZE, MX_BLOCK_SIZE)
-    ) * reciprocal[:, None].to(tl.float32)
-    # The vendor routing quantizer rounds through BF16 before FP8.
-    product = product.to(tl.bfloat16).to(tl.float32)
-    product = tl.where(
-        product == product,
-        tl.minimum(tl.maximum(product, -FP8_MAX_FINITE), FP8_MAX_FINITE),
-        product,
-    )
-    # Native A5 OCP emits +0 FP8 bytes for nonfinite MX blocks;
-    # the E8M0=255 scale retains their invalid-value marker.
-    product = tl.where(nonfinite[:, None], 0.0, product)
-    # Let the FP8 cast round subnormals; pre-flushing values below
-    # 2**-9 would discard values that round up to the smallest FP8.
-    quantized = tl.reshape(product.to(tl.float8e4nv), (BLOCK_H,))
-    return quantized, scale_byte.to(tl.uint8)
-
-
-@triton.jit
+@tla.jit
 def moe_init_routing_v3_compute(
-    ios, args, tileid, tilecnt, BLOCK_H: tl.constexpr,
-    ROUTE_WINDOW: tl.constexpr = 32, SOURCE_BUCKETS: tl.constexpr = 1, BLOCKS_PER_TILE: tl.constexpr = 0,
+    ios, args, tileid, tilecnt, BLOCK_H: tla.constexpr, T: tla.constexpr, H: tla.constexpr,
+    K: tla.constexpr, CORES: tla.constexpr, BATCH: tla.constexpr, LAST_BATCH: tla.constexpr,
+    INDEX_BLOCK: tla.constexpr, COLUMN_WINDOW: tla.constexpr,
 ):
-    """Quantize each source stripe once for its destinations in a bounded window."""
-    with al.scope(core_mode="vector"):
-        params = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        tokens, hidden, top_k = tl.load(params), tl.load(params + 1), tl.load(params + 2)
-        capacity = tokens.to(tl.int64) * top_k
-        aligned = tl.cdiv(capacity, 8) * 8
-        x = _routing_ptr(ios, 0, tl.bfloat16)
-        order = _routing_ptr(ios, 3, tl.int32)
-        output = _routing_ptr(ios, 4, tl.float8e4nv)
-        scales = _routing_ptr(ios, 5, tl.uint8)
-        total = tl.load(order + 2 * aligned + 256).to(tl.int64)
-        valid_count = (total >= 0) & (total <= capacity)
-        tl.device_assert(valid_count, "moe_init_routing_v3: invalid expertTotalCount")
-        total = tl.where(valid_count, total, 0)
-        blocks_per_tile = BLOCKS_PER_TILE if BLOCKS_PER_TILE else tl.cdiv(hidden, BLOCK_H)
-        stripes = tl.cdiv(hidden, BLOCK_H * blocks_per_tile)
-        jobs = tl.cdiv(total, ROUTE_WINDOW) * SOURCE_BUCKETS * stripes
-        lanes = tl.arange(0, ROUTE_WINDOW)
-        features = tl.arange(0, BLOCK_H)
-        groups = tl.arange(0, BLOCK_H // MX_BLOCK_SIZE)
-        for job in tl.range(tileid.to(tl.int64), jobs, tilecnt):
-            owner = job // stripes
-            window = (owner // SOURCE_BUCKETS) * ROUTE_WINDOW
-            bucket = owner % SOURCE_BUCKETS
-            first_col = (job % stripes) * (BLOCK_H * blocks_per_tile)
-            routes = tl.load(order + aligned + window + lanes, window + lanes < total, other=-1)
-            valid = (routes >= 0) & (routes < capacity)
-            tl.device_assert(tl.sum(((window + lanes < total) & ~valid).to(tl.int32), 0) == 0,
-                             "moe_init_routing_v3: invalid sorted source")
-            sources = routes // top_k
-            pending = valid & (sources % SOURCE_BUCKETS == bucket)
-            source = tl.min(tl.where(pending, sources, tokens), 0)
-            while source < tokens:
-                matches = pending & (sources == source)
-                for block in range(blocks_per_tile):
-                    col = first_col + block * BLOCK_H
-                    cols = col + features
-                    values = tl.load(x + source.to(tl.int64) * hidden + cols, cols < hidden, other=0)
-                    quantized, scale_byte = _quantize_block(values, BLOCK_H)
-                    # Enumerate destination lanes, including repeated forward indices.
-                    for word in tl.static_range((ROUTE_WINDOW + 31) // 32):
-                        bit = tl.full((ROUTE_WINDOW,), 1, tl.uint32) << (lanes % 32)
-                        mask = tl.sum(tl.where(matches & (lanes // 32 == word), bit, 0).to(tl.uint32), 0)
-                        while mask != 0:
-                            low = mask & (0 - mask)
-                            # Every power of two in a 32-bit word is exactly representable in FP32.
-                            lane = (low.to(tl.uint32).to(tl.float32).to(tl.int32, bitcast=True) >> 23) - 127
-                            dst = window + word * 32 + lane
-                            tl.store(output + dst * hidden + cols, quantized, cols < hidden)
-                            scale_col = col // MX_BLOCK_SIZE + groups
-                            tl.store(scales + dst * (hidden // MX_BLOCK_SIZE) + scale_col, scale_byte,
-                                     scale_col < hidden // MX_BLOCK_SIZE)
-                            mask = mask & (mask - 1)
-                pending = pending & (sources != source)
-                source = tl.min(tl.where(pending, sources, tokens), 0)
+    """Gather and quantize contiguous rows in the native tiler's column windows."""
+    tl.static_assert(H % COLUMN_WINDOW == 0)
+    RB: tla.constexpr = BATCH
+    LAST_RB: tla.constexpr = LAST_BATCH
+    CW: tla.constexpr = COLUMN_WINDOW
+    LAST_CW: tla.constexpr = COLUMN_WINDOW
+    NC: tla.constexpr = H // COLUMN_WINDOW
+    WORD_SCALES: tla.constexpr = COLUMN_WINDOW % 64 == 0
+    table = ios.to(tl.pointer_type(tl.uint64))
+    X = tla.load_scalar(tla.view(table, (1,))).to(tl.pointer_type(tl.uint16))
+    ORDER = tla.load_scalar(tla.view(table + 3, (1,))).to(tl.pointer_type(tl.int32))
+    Y = tla.load_scalar(tla.view(table + 4, (1,))).to(tl.pointer_type(tl.uint32))
+    S = tla.load_scalar(tla.view(table + 5, (1,))).to(tl.pointer_type(tl.uint16 if WORD_SCALES else tl.uint8))
+    B: tl.constexpr = max(RB, LAST_RB)
+    BLOCKS: tl.constexpr = (CW + 255) // 256
+    PAD: tl.constexpr = BLOCKS * 256
+    ALIGNED: tl.constexpr = ((T * K + 7) // 8) * 8
+    GSLOTS: tl.constexpr = ((BLOCKS + 15) // 16) * 128
+    ROWPAD: tl.constexpr = ((CW + 511) // 512) * 512
+    indices = tla.alloc((B,), tl.int32, space="ub")
+    row = tla.alloc((ROWPAD,), tl.uint16, space="ub")
+    packed = tla.alloc((PAD // 4,), tl.uint32, space="ub")
+    maxima = tla.alloc((GSLOTS // 2,), tl.uint32, space="ub")
+    inverses = tla.alloc((GSLOTS,), tl.uint16, space="ub")
+    if WORD_SCALES:
+        scales = tla.alloc((GSLOTS // 2,), tl.uint16, space="ub")
+    else:
+        scales = tla.alloc((GSLOTS,), tl.uint8, space="ub")
+    with tla.scope.vector():
+        # Match AscendC: saturate E4M3 overflow instead of emitting its NaN encoding.
+        tla.set_ctrl(False, 60)
+        if CW % 512 or (CW // 32) % 128:
+            with tla.scope.simd():
+                tailzero = tla.simd.vdup(0, tl.uint16)
+                if CW % 512:
+                    for jpad in tl.static_range(4):
+                        tla.simd.vsts(row[ROWPAD - 512 + jpad * 128], tailzero, dist="NORM_B16")
+                if (CW // 32) % 128:
+                    tla.simd.vsts(maxima[(GSLOTS - 128) // 2], tla.simd.vdup(0, tl.uint32), dist="NORM_B32")
+        total = tla.load_scalar(tla.view(ORDER + 2 * ALIGNED + 256, (1,)))
+        tla.device_assert((total >= 0) & (total <= T * K), "moe_init_routing_v3: invalid expertTotalCount")
+        if total > 0 and total <= T * K:
+            per = tla.cdiv(total, CORES)
+            active = tla.cdiv(total, per)
+            for owner in range(tileid, active, tilecnt):
+                first = owner * per
+                limit = tla.minimum(first + per, total)
+                batch = tla.select(owner == active - 1, LAST_RB, RB)
+                for start in range(first, limit, batch):
+                    rows = tla.minimum(batch, limit - start)
+                    tla.load_gm_to_ub(
+                        tla.view(ORDER + ALIGNED + start, (rows,)), tla.subview(indices, (0,), (rows,))
+                    )
+                    for j in range(rows):
+                        route = tla.load_scalar(tla.subview(indices, (j,), (1,)))
+                        tla.device_assert((route >= 0) & (route < T * K), "moe_init_routing_v3: invalid sorted source")
+                        if route >= 0 and route < T * K:
+                            src = tla.cast(route // K, tl.int64)
+                            dest = tla.cast(start + j, tl.int64)
+                            for seg in tla.static_range(NC):
+                                W = LAST_CW if seg == NC - 1 else CW
+                                WS = W // 32
+                                CHUNKS = (W + 255) // 256
+                                tla.load_gm_to_ub(
+                                    tla.view(X + src * H + seg * CW, (W,)), tla.subview(row, (0,), (W,))
+                                )
+                                with tla.scope.simd():
+                                    maskmag = tla.simd.vdup(32767, tl.uint16)
+                                    # Four u32 words hold eight adjacent BF16-group maxima.
+                                    first4 = tla.simd.pset(32, tla.simd.PAT.VL4)
+                                    for part in range(CHUNKS):
+                                        base = part * 256
+                                        lo, hi = tla.simd.vdintlv(
+                                            tla.simd.vlds(row[base]), tla.simd.vlds(row[base + 128])
+                                        )
+                                        mx = tla.simd.vcgmax(
+                                            tla.simd.vmax(
+                                                tla.simd.vand(lo, maskmag), tla.simd.vand(hi, maskmag)
+                                            )
+                                        )
+                                        at = tla.simd.vbitcast(tla.simd.vci(part * 4), "uint32")
+                                        tla.simd.vscatter(
+                                            tla.simd.vbitcast(mx, "uint32"), maxima, at, mask=first4
+                                        )
+                                with tla.scope.simd():
+                                    zero = tla.simd.vdup(0, tl.uint16)
+                                    eight = tla.simd.vdup(8, tl.uint16)
+                                    max_e = tla.simd.vdup(254, tl.uint16)
+                                    special_e = tla.simd.vdup(255, tl.uint16)
+                                    invalid = tla.simd.vdup(65535, tl.uint16)
+                                    low128 = tla.simd.pset(8, tla.simd.PAT.VL128)
+                                    for block in range((WS + 127) // 128):
+                                        mx = tla.simd.vbitcast(tla.simd.vlds(maxima[block * 64]), "uint16")
+                                        exp = tla.simd.vshrs(mx, 7)
+                                        special = tla.simd.vcmps(exp, 255, op=tla.simd.CMP.EQ)
+                                        zeros = tla.simd.vcmps(exp, 0, op=tla.simd.CMP.EQ)
+                                        scale = tla.simd.vsel(
+                                            special,
+                                            special_e,
+                                            tla.simd.vsub(tla.simd.vmax(exp, eight), eight),
+                                        )
+                                        inverse = tla.simd.vshls(tla.simd.vsub(max_e, scale), 7)
+                                        inverse = tla.simd.vsel(zeros, zero, inverse)
+                                        inverse = tla.simd.vsel(special, invalid, inverse)
+                                        tla.simd.vsts(inverses[block * 128], inverse, dist="NORM_B16")
+                                        # Pack the low byte from each 16-bit scale lane directly to UB.
+                                        if WORD_SCALES:
+                                            tla.simd.vsts(scales[block * 64], scale, dist="PK_B16")
+                                        else:
+                                            sb = tla.simd.vpack(scale, part="part_even")
+                                            tla.simd.vsts(
+                                                scales[block * 128], sb, dist="NORM_B8", mask=low128
+                                            )
+                                with tla.scope.simd():
+                                    high16 = tla.simd.vshls(tla.simd.vdup(65535, tl.uint32), 16)
+                                    for part in range(CHUNKS):
+                                        base = part * 256
+                                        lo = tla.simd.vlds(row[base])
+                                        hi = tla.simd.vlds(row[base + 128])
+                                        broadcast = tla.simd.vlds(
+                                            inverses[part * 8], dist="E2B_B16"
+                                        )
+                                        invlo, invhi = tla.simd.vintlv(broadcast, broadcast)
+                                        mlo = tla.simd.vcmps(invlo, 65535, op=tla.simd.CMP.NE)
+                                        mhi = tla.simd.vcmps(invhi, 65535, op=tla.simd.CMP.NE)
+                                        lo = tla.simd.vmul(
+                                            tla.simd.vbitcast(lo, "bf16"),
+                                            tla.simd.vbitcast(invlo, "bf16"),
+                                            mask=mlo,
+                                        )
+                                        hi = tla.simd.vmul(
+                                            tla.simd.vbitcast(hi, "bf16"),
+                                            tla.simd.vbitcast(invhi, "bf16"),
+                                            mask=mhi,
+                                        )
+                                        lw = tla.simd.vbitcast(lo, "uint32")
+                                        hw = tla.simd.vbitcast(hi, "uint32")
+                                        fa = tla.simd.vbitcast(tla.simd.vshls(lw, 16), "fp32")
+                                        fb = tla.simd.vbitcast(tla.simd.vand(lw, high16), "fp32")
+                                        fc = tla.simd.vbitcast(tla.simd.vshls(hw, 16), "fp32")
+                                        fd = tla.simd.vbitcast(tla.simd.vand(hw, high16), "fp32")
+                                        qa = tla.simd.vcvt(
+                                            fa, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True
+                                        )
+                                        qb = tla.simd.vcvt(
+                                            fb,
+                                            tl.float8e4nv,
+                                            round=tla.simd.ROUND.R,
+                                            sat=True,
+                                            part=tla.simd.PART.ODD,
+                                        )
+                                        qc = tla.simd.vcvt(
+                                            fc, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True
+                                        )
+                                        qd = tla.simd.vcvt(
+                                            fd,
+                                            tl.float8e4nv,
+                                            round=tla.simd.ROUND.R,
+                                            sat=True,
+                                            part=tla.simd.PART.ODD,
+                                        )
+                                        low = tla.simd.vor(
+                                            tla.simd.vbitcast(qa, "uint32"), tla.simd.vbitcast(qb, "uint32")
+                                        )
+                                        high = tla.simd.vor(
+                                            tla.simd.vbitcast(qc, "uint32"), tla.simd.vbitcast(qd, "uint32")
+                                        )
+                                        tla.simd.vsts(packed[part * 64], low, dist="PK_B32")
+                                        tla.simd.vsts(packed[part * 64 + 32], high, dist="PK_B32")
+                                tla.store_ub_to_gm(
+                                    tla.subview(packed, (0,), (W // 4,)),
+                                    tla.view(Y + dest * (H // 4) + seg * (CW // 4), (W // 4,)),
+                                )
+                                if WORD_SCALES:
+                                    tla.store_ub_to_gm(
+                                        tla.subview(scales, (0,), (WS // 2,)),
+                                        tla.view(S + dest * (H // 64) + seg * (CW // 64), (WS // 2,)),
+                                    )
+                                else:
+                                    tla.store_ub_to_gm(
+                                        tla.subview(scales, (0,), (WS,)),
+                                        tla.view(S + dest * (H // 32) + seg * (CW // 32), (WS,)),
+                                    )
