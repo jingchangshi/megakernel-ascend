@@ -80,9 +80,8 @@ def codegen_rms_norm(task: OpTask) -> str:
     return (
         "rms_norm_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_N={task.inner_block['BLOCK_N']!r}, "
-        f"CACHE_N={inputs[1].numel() <= task.inner_block['BLOCK_N']!r}, "
+        f"N={inputs[1].numel()}, HEADS={task.inner_block['HEADS']}, "
         f"DTYPE=tl.{str(inputs[0].dtype).removeprefix('torch.')}, "
-        f"EPSILON={task.extra_params['epsilon']!r}, "
         f"WRITE_RSTD={task.extra_params['write_rstd']!r})"
     )
 
