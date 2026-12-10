@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Blade registration for column-concat all_gather (push + counting flags)."""
+"""Blade registration for column-concat all_gather (pull + counting flags)."""
 
 import torch
 

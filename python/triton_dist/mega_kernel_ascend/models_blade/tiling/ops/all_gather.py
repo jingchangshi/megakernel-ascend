@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Row tiling for column-concat all_gather (push + counting flags)."""
+"""Row tiling for column-concat all_gather (local stage + remote pull)."""
 
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -39,7 +39,15 @@ def _world_size(problem) -> int:
 
 
 def _resident_tile_limit(problem) -> int:
-    """Tiles that can sit on AIVs at once (same budget as row-candidate waves)."""
+    """Tiles that can sit on AIVs at once (same budget as row-candidate waves).
+
+    Measured on Ascend 950 (m=128, n=37984, ws=8, bf16): end-to-end time
+    tracks exactly how many blocks are busy, so tilecnt == intended_block_dim
+    is the operating point, not merely the safe ceiling. At block_dim=32,
+    TILE_ROWS=4 gives tilecnt=32 and 1466us median; TILE_ROWS=8 gives 16 of
+    32 blocks live and 1883us; TILE_ROWS=16 gives 8 live and 2030us. Raising
+    block_dim does not help unless TILE_ROWS drops to keep tilecnt in step.
+    """
     aiv = problem.hardware.aiv_count if problem.hardware else None
     return max(
         min(
@@ -57,29 +65,70 @@ def _sync_words(world_size: int, tilecnt: int) -> int:
 @dataclass(frozen=True)
 class AllGatherSpec(RowTilingSpec):
     key = "all_gather.rows"
-    policy_version = "v3"
+    policy_version = "v4"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
     fixed_inner_block = MappingProxyType({"BLOCK_M": 32, "BLOCK_N": 256})
+    # The copy trips whole BLOCK_M row blocks: a tile with TILE_ROWS < BLOCK_M
+    # executes cdiv(TILE_ROWS, BLOCK_M) * BLOCK_M rows, so at TILE_ROWS=16 the
+    # row work doubles (measured 1.17-1.24x end-to-end on 910B). Narrowing
+    # BLOCK_M to the tile height removes that padding; every pair below keeps
+    # the same 8192-element UB footprint as the default.
+    _copy_blocks = (
+        (32, 256),
+        (16, 512),
+        (8, 1024),
+        (4, 2048),
+        (2, 4096),
+    )
     # Default is one tile (TILE_ROWS=M). External multi-rank tiles wait
     # for generation * tilecnt, so all must fit the resident AIV budget.
     # Native planned collectives keep their separate read-completion protocol.
     _row_tiles = (1, 2, 4, 8, 16, 32, 64)
     _include_default_candidate = True
 
-    def _requested_inner_block(self, request):
+    @staticmethod
+    def _padded_elements(rows, block_m, block_n, n):
+        """Vector elements one tile trips for one rank's shard."""
+        return cdiv(rows, block_m) * block_m * cdiv(n, block_n) * block_n
+
+    def _reference_tile_rows(self, problem, request):
+        """Tile height the selection is expected to use before any scoring."""
+        pinned = (request.tile_geometry or {}).get("TILE_ROWS")
+        if pinned:
+            return int(pinned)
+        m, _ = self._shape(problem)
+        if _world_size(problem) == 1:
+            return max(m, 1)
+        return max(1, cdiv(m, _resident_tile_limit(problem)))
+
+    def _fit_copy_block(self, problem, request):
+        """Narrow BLOCK_M to the tile height when that removes row padding."""
+        rows = self._reference_tile_rows(problem, request)
+        default = dict(self.fixed_inner_block)
+        if rows >= default["BLOCK_M"]:
+            return default
+        _, n = self._shape(problem)
+        best = default
+        best_cost = self._padded_elements(rows, default["BLOCK_M"], default["BLOCK_N"], n)
+        for block_m, block_n in self._copy_blocks:
+            if block_m > rows or block_m >= default["BLOCK_M"]:
+                continue
+            cost = self._padded_elements(rows, block_m, block_n, n)
+            if cost < best_cost:
+                best = {"BLOCK_M": block_m, "BLOCK_N": block_n}
+                best_cost = cost
+        return best
+
+    def _requested_inner_block(self, problem, request):
         request = normalize_request(request, self.contract)
         inner = dict(self.fixed_inner_block)
         inner.update(request.inner_block or {})
-        if (inner["BLOCK_M"], inner["BLOCK_N"]) not in (
-            (32, 256),
-            (16, 512),
-            (8, 1024),
-            (4, 2048),
-            (2, 4096),
-        ):
+        if not request.inner_block:
+            inner = self._fit_copy_block(problem, request)
+        if (inner["BLOCK_M"], inner["BLOCK_N"]) not in self._copy_blocks:
             raise ValueError(f"unsupported all_gather copy block: {inner}")
         return MappingProxyType(inner)
 
@@ -87,13 +136,14 @@ class AllGatherSpec(RowTilingSpec):
         return fixed_selection(
             request,
             self.contract,
-            self._requested_inner_block(request),
+            self._requested_inner_block(problem, request),
             self._default_geometry(problem),
         )
 
     def generate_inner_blocks(self, problem, request):
-        # Explicit tuning only: do not change automatic default selection.
-        return (self._requested_inner_block(request),)
+        # A caller pin compiles exactly that variant; otherwise the block
+        # follows the expected tile height (see _fit_copy_block).
+        return (self._requested_inner_block(problem, request),)
 
     def _shape(self, problem):
         if len(problem.inputs) != 3 or len(problem.outputs) != 1:
@@ -144,9 +194,21 @@ class AllGatherSpec(RowTilingSpec):
         world_size = _world_size(problem)
         m, _ = self._shape(problem)
         limit = _resident_tile_limit(problem) if world_size > 1 else None
+        block_m = int(inner_block["BLOCK_M"])
+        narrowed = block_m < int(self.fixed_inner_block["BLOCK_M"])
+        whole = []
+        ragged = []
         for geom in super()._geometry_candidates(problem, inner_block):
-            if limit is None or cdiv(m, int(geom["TILE_ROWS"])) <= limit:
-                yield geom
+            rows = int(geom["TILE_ROWS"])
+            if limit is not None and cdiv(m, rows) > limit:
+                continue
+            # A narrowed row block only pays off on whole blocks: a ragged
+            # tile would pad exactly what the narrower block removed.
+            if narrowed and rows % block_m:
+                ragged.append(geom)
+            else:
+                whole.append(geom)
+        return whole or ragged
 
     def resolve(self, problem, selection):
         m, n = self._shape(problem)
@@ -181,10 +243,10 @@ class AllGatherSpec(RowTilingSpec):
         """Bill the BLOCK_M x BLOCK_N vectors the kernel actually stages.
 
         world_size=1 copies local->output and never touches stage/sync.
-        Multi-rank DMA-pushes local and tile-loads stage into output; sync
-        is a few int32 flags, not a tile. Charging all four tensors as
-        tiles doubled the FP32 estimate to 256 KiB and pruned every 910B
-        candidate (192 KiB UB).
+        Multi-rank stages local into its own slot, then pulls every peer's
+        slot into UB and writes output; sync is a few int32 flags, not a
+        tile. Charging all four tensors as tiles doubled the FP32 estimate
+        to 256 KiB and pruned every 910B candidate (192 KiB UB).
         """
         rows = int(inner_block["BLOCK_M"])
         cols = int(inner_block["BLOCK_N"])
