@@ -293,7 +293,7 @@ def _qli_consume_qk(
     S2, SPARSE_MODE, SPARSE_COUNT, BLOCK_SIZE, MAX_BLOCKS,
     BLOCK_S2: tl.constexpr, BLOCK_G: tl.constexpr, HALF_ROWS: tl.constexpr, HEADS: tl.constexpr,
     IS_PA: tl.constexpr, IS_INT8: tl.constexpr, LOCAL_CAP: tl.constexpr, ENCODED_STRIDE: tl.constexpr,
-    UB: tl.constexpr,
+    UB: tl.constexpr, INDICES_ONLY: tl.constexpr,
 ):
     for chunk in tl.range(0, chunks):
         start = chunk * BLOCK_S2
@@ -317,10 +317,37 @@ def _qli_consume_qk(
         sum0 = tl.full((BLOCK_S2,), 0.0, tl.float32)
         sum1 = tl.full((BLOCK_S2,), 0.0, tl.float32)
         if owned == 2:
-            for h in tl.range(0, HEADS):
-                sum0 = _qli_accumulate(slot, ub_head + h, factors, h, sum0, BLOCK_S2, IS_INT8)
-                sum1 = _qli_accumulate(slot, ub_head + HEADS + h, factors, BLOCK_G + h,
-                                       sum1, BLOCK_S2, IS_INT8)
+            if not INDICES_ONLY and not IS_INT8 and BLOCK_S2 >= 64:
+                # One VF accumulates paired FP8 rows in head order. Broadcast
+                # each UB factor directly into a 64-lane FP32 register.
+                matrix = _qli_tla_ub(qk_ub)
+                weights = _qli_tla_ub(factors_ub)
+                row0_buf = bl.alloc(tl.float32, [BLOCK_S2], UB)
+                row1_buf = bl.alloc(tl.float32, [BLOCK_S2], UB)
+                row0 = _qli_tla_ub(row0_buf)
+                row1 = _qli_tla_ub(row1_buf)
+                first_head = parity * HALF_ROWS * BLOCK_G + ub_head
+                with tla.scope.simd():
+                    for part in tl.static_range(BLOCK_S2 // 64):
+                        acc0 = tla.simd.vdup(0.0, tl.float32)
+                        acc1 = tla.simd.vdup(0.0, tl.float32)
+                        for h in range(HEADS):
+                            w0 = tla.simd.vlds(weights[h], dist="BRC_B32")
+                            w1 = tla.simd.vlds(weights[BLOCK_G + h], dist="BRC_B32")
+                            x0 = tla.simd.vlds(matrix[first_head + h, part * 64])
+                            x1 = tla.simd.vlds(matrix[first_head + HEADS + h, part * 64])
+                            acc0 = tla.simd.vmula(acc0, tla.simd.vmaxs(x0, 0.0), w0)
+                            acc1 = tla.simd.vmula(acc1, tla.simd.vmaxs(x1, 0.0), w1)
+                        tla.simd.vsts(row0[part * 64], acc0, dist="NORM_B32")
+                        tla.simd.vsts(row1[part * 64], acc1, dist="NORM_B32")
+                    tla.simd.membar("VST_VLD")
+                sum0 = bl.to_tensor(row0_buf, writable=False)
+                sum1 = bl.to_tensor(row1_buf, writable=False)
+            else:
+                for h in tl.range(0, HEADS):
+                    sum0 = _qli_accumulate(slot, ub_head + h, factors, h, sum0, BLOCK_S2, IS_INT8)
+                    sum1 = _qli_accumulate(slot, ub_head + HEADS + h, factors, BLOCK_G + h,
+                                           sum1, BLOCK_S2, IS_INT8)
         elif owned == 1:
             for h in tl.range(0, HEADS, 2):
                 sum0 = _qli_accumulate(slot, ub_head + h, factors, h, sum0, BLOCK_S2, IS_INT8)
@@ -346,15 +373,19 @@ def _qli_consume_qk(
                             al.copy(bl.to_buffer(tl.reshape(codes, (BLOCK_S2 // 16, 16)), UB), dest)
                         else:
                             tl.store(encoded_ptr + row * ENCODED_STRIDE + n, codes, n < visible)
-                tl.store(workspace_ptr + row * S2 + n, score, n < visible)
+                if not INDICES_ONLY:
+                    tl.store(workspace_ptr + row * S2 + n, tl.where(n < visible, score, -float("inf")), n < S2)
+                elif IS_INT8:
+                    tl.store(workspace_ptr + row * S2 + n, score, n < visible)
 
 
 @triton.jit
 def _qli_write_indices(
     output_ptr, workspace_ptr, encoded_ptr, local_codes, row_base, group_start, split, valid_rows,
-    actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, HALF_ROWS: tl.constexpr, BLOCK_S2: tl.constexpr,
+    actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, tail_start, HALF_ROWS: tl.constexpr,
     BLOCK_TOPK_KEEP: tl.constexpr, BLOCK_TOPK: tl.constexpr, IS_INT8: tl.constexpr,
     LOCAL_CAP: tl.constexpr, ENCODED_STRIDE: tl.constexpr,
+    INDICES_ONLY: tl.constexpr,
 ):
     sub = al.sub_vec_id().to(tl.int32)
     for r in tl.static_range(HALF_ROWS):
@@ -362,9 +393,10 @@ def _qli_write_indices(
         if (r < split) & (off < valid_rows):
             row = row_base + off
             visible = _qli_visible(actual_q, actual_k, group_start + off, S2, SPARSE_MODE)
-            for start in tl.range(visible, S2, BLOCK_S2):
-                n = start + tl.arange(0, BLOCK_S2)
-                tl.store(workspace_ptr + row * S2 + n, -float("inf"), n < S2)
+            if not INDICES_ONLY:
+                for start in tl.range(tail_start, S2, 4096):
+                    n = start + tl.arange(0, 4096)
+                    tl.store(workspace_ptr + row * S2 + n, -float("inf"), n < S2)
             indices = output_ptr + row * SPARSE_COUNT
             if visible < SPARSE_COUNT:
                 lane = tl.arange(0, BLOCK_TOPK_KEEP)
@@ -398,6 +430,7 @@ def quant_lightning_indexer_compute(
     ENCODED_STRIDE: tl.constexpr,
     QUERY_ROWS: tl.constexpr,
     HEADS: tl.constexpr,
+    INDICES_ONLY: tl.constexpr = False,
 ):
     """Compute one or more complete ``(batch, query)`` TopK rows per tile.
 
@@ -464,29 +497,32 @@ def quant_lightning_indexer_compute(
         leading = HALF_ROWS * BLOCK_G - split * HEADS
         row_base = batch.to(tl.int64) * S1 + group_start
         last_visible = _qli_visible(actual_q, actual_k, group_start + valid_rows - 1, S2, SPARSE_MODE)
-        chunks = tl.cdiv(last_visible, BLOCK_S2)
-        with al.scope(core_mode="vector"):
-            _qli_prepare_factors(
-                factors_ub, weight_ptr, query_scale_ptr, row_base, split, valid_rows, HEADS, HALF_ROWS,
-                BLOCK_G, IS_INT8, UB,
-            )
-        with al.scope(core_mode="cube"):
-            _qli_produce_qk(
-                query_ptr, key_ptr, block_table_ptr, qk_ub, row_base, leading, valid_rows, chunks,
-                last_visible, batch, D, S2, MAX_BLOCKS, BLOCK_SIZE, HEADS, QUERY_ROWS, HALF_ROWS,
-                BLOCK_G, BLOCK_D, BLOCK_S2, QK_ZERO, ACC_DTYPE, IS_PA,
-            )
-        with al.scope(core_mode="vector"):
-            _qli_consume_qk(
-                key_scale_ptr, block_table_ptr, workspace_ptr, encoded_ptr, qk_ub, factors_ub,
-                local_codes, row_base, group_start, split, leading, valid_rows, chunks, last_visible,
-                batch, actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, BLOCK_SIZE, MAX_BLOCKS,
-                BLOCK_S2, BLOCK_G, HALF_ROWS, HEADS, IS_PA, IS_INT8, LOCAL_CAP,
-                ENCODED_STRIDE, UB,
-            )
+        # Visibility increases across causal rows. All rows in this window
+        # emit sequential indices when its last row has fewer than K keys.
+        if not INDICES_ONLY or last_visible >= SPARSE_COUNT:
+            chunks = tl.cdiv(last_visible, BLOCK_S2)
+            with al.scope(core_mode="vector"):
+                _qli_prepare_factors(
+                    factors_ub, weight_ptr, query_scale_ptr, row_base, split, valid_rows, HEADS, HALF_ROWS,
+                    BLOCK_G, IS_INT8, UB,
+                )
+            with al.scope(core_mode="cube"):
+                _qli_produce_qk(
+                    query_ptr, key_ptr, block_table_ptr, qk_ub, row_base, leading, valid_rows, chunks,
+                    last_visible, batch, D, S2, MAX_BLOCKS, BLOCK_SIZE, HEADS, QUERY_ROWS, HALF_ROWS,
+                    BLOCK_G, BLOCK_D, BLOCK_S2, QK_ZERO, ACC_DTYPE, IS_PA,
+                )
+            with al.scope(core_mode="vector"):
+                _qli_consume_qk(
+                    key_scale_ptr, block_table_ptr, workspace_ptr, encoded_ptr, qk_ub, factors_ub,
+                    local_codes, row_base, group_start, split, leading, valid_rows, chunks, last_visible,
+                    batch, actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, BLOCK_SIZE, MAX_BLOCKS,
+                    BLOCK_S2, BLOCK_G, HALF_ROWS, HEADS, IS_PA, IS_INT8, LOCAL_CAP,
+                    ENCODED_STRIDE, UB, INDICES_ONLY,
+                )
         with al.scope(core_mode="vector"):
             _qli_write_indices(
                 output_ptr, workspace_ptr, encoded_ptr, local_codes, row_base, group_start, split,
-                valid_rows, actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, HALF_ROWS, BLOCK_S2,
-                BLOCK_TOPK_KEEP, BLOCK_TOPK, IS_INT8, LOCAL_CAP, ENCODED_STRIDE,
+                valid_rows, actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, tl.cdiv(last_visible, BLOCK_S2) * BLOCK_S2, HALF_ROWS,
+                BLOCK_TOPK_KEEP, BLOCK_TOPK, IS_INT8, LOCAL_CAP, ENCODED_STRIDE, INDICES_ONLY,
             )

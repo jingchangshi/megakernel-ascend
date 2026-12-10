@@ -2268,7 +2268,7 @@ class ModelBuilder:
         actual_seq_lengths_key: torch.Tensor,
         block_table: torch.Tensor,
         sparse_indices: torch.Tensor,
-        workspace: torch.Tensor,
+        workspace: Optional[torch.Tensor] = None,
         *,
         qk_workspace: Optional[torch.Tensor] = None,
         score_workspace: Optional[torch.Tensor] = None,
@@ -2285,15 +2285,20 @@ class ModelBuilder:
         Cube computes per-head QK products; Vector applies scales and TopK.
 
         ``workspace`` stores one FP32 score for every logical ``(B,S1,S2)``
-        position. ``key_layout`` accepts contiguous ``BSND`` or paged
-        ``PA_BSND``. ``qk_workspace`` and ``score_workspace`` may be supplied
-        by a graph adapter; when omitted, they are allocated for ordinary
-        real-NPU calls. A private per-row GM QK buffer is appended to IOS and
-        kept alive by the registered task. TopK reads a separate padded FP32
-        score buffer. Their shapes come from the tiling spec.
+        position. Omit it for indices only: short rows need no scores,
+        and longer rows keep only the scratch needed for selection.
+        ``key_layout`` accepts contiguous ``BSND`` or paged ``PA_BSND``.
         """
         from .tiling.ops.quant_lightning_indexer import QUANT_LIGHTNING_INDEXER
 
+        indices_only = workspace is None
+        capacity = block_table.shape[1] * key.shape[1] if key_layout.upper() == "PA_BSND" else key.shape[1]
+        if indices_only:
+            workspace = self._allocate_tensor(
+                QUANT_LIGHTNING_INDEXER.indices_workspace_shape(query, capacity, sparse_count),
+                dtype=torch.float32, device=query.device,
+                name="quant_lightning_indexer.selection_workspace",
+            )
         if qk_workspace is None:
             qk_workspace = self._allocate_tensor(
                 QUANT_LIGHTNING_INDEXER.qk_workspace_shape(query),
@@ -2302,7 +2307,7 @@ class ModelBuilder:
             )
         if score_workspace is None:
             score_workspace = self._allocate_tensor(
-                QUANT_LIGHTNING_INDEXER.score_workspace_shape(workspace),
+                QUANT_LIGHTNING_INDEXER.score_workspace_shape(workspace, capacity),
                 dtype=torch.float32,
                 device=query.device, name="quant_lightning_indexer.score_workspace",
             )
@@ -2323,6 +2328,7 @@ class ModelBuilder:
             tiling_options=tiling_options,
             configs=configs,
             extra_params={
+                "indices_only": indices_only,
                 "sparse_count": sparse_count,
                 "sparse_mode": sparse_mode,
                 "key_layout": key_layout,
