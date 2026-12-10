@@ -174,7 +174,7 @@ registry.register_op(
     wire_op_name="kv_quant_sparse_flash_attention",
     device_core="mix",
     tiling_spec_key="kv_quant_sparse_flash_attention.streaming_query",
-    io_policy=OpIOPolicy(external=True),
+    io_policy=OpIOPolicy(external=True, workspace_output_indices={0, 1, 2, 3, 4}),
     # Preserve the per-tile Vector/Cube handshake for the shared L1 buffer.
     compiler_options={"disable_auto_inject_block_sync": True},
 )
