@@ -212,17 +212,6 @@ def _git_revision(path, label, explicit=None):
     return revision
 
 
-def _git_parent_revision(path, label):
-    """Resolve the source revision measured by a benchmark commit."""
-    result = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD^"],
-                            text=True, capture_output=True)
-    revision = result.stdout.strip()
-    if result.returncode or not revision:
-        raise RuntimeError(
-            f"cannot resolve parent {label} commit under {path}; pass --td-commit explicitly")
-    return revision
-
-
 def _stage_hash(identity, job):
     return _canonical_hash(dict(identity=identity, stage=job))
 
@@ -261,7 +250,7 @@ def options(argv):
     parser.add_argument("--golden-cache-dir", type=Path,
                         help="reuse a validated pipeline-golden directory and skip the Golden worker")
     parser.add_argument("--ticks-per-us", type=float, default=1000.0, help="A5 counter frequency")
-    parser.add_argument("--td-commit", help="TD source commit used in the resumable identity (default: parent of HEAD)")
+    parser.add_argument("--td-commit", help="TD source commit used in the resumable identity (default: current HEAD)")
     parser.add_argument("--ascendc-commit", help="AscendC runtime commit used in the resumable identity")
     parser.add_argument("--accuracy-mode", choices=("summary", "full"), default="summary",
                         help="accuracy comparison mode; summary is chunked and is the default")
@@ -1727,8 +1716,7 @@ def main(argv=None):
     if not revision:
         raise RuntimeError(f"cannot resolve current TD commit under {ROOT}")
     td_override = opt.td_commit or os.environ.get("TD_COMMIT")
-    td_revision = (_git_revision(ROOT, "TD", td_override) if td_override
-                   else _git_parent_revision(ROOT, "TD"))
+    td_revision = _git_revision(ROOT, "TD", td_override)
     ascendc_revision = _git_revision(args.runtime_home, "AscendC",
                                      opt.ascendc_commit or os.environ.get("ASCENDC_COMMIT"))
     script_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
