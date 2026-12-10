@@ -29,7 +29,7 @@ def _strides(tensor):
 
 @dataclass(frozen=True)
 class IndexerRopeRowsSpec(RowTilingSpec):
-    """Group tokens while executing one 128-lane head at a time."""
+    """Dispatch one token per task and rotate consecutive heads in groups."""
 
     key = "indexer_rope.rows"
     policy_version = "v1"
@@ -38,8 +38,14 @@ class IndexerRopeRowsSpec(RowTilingSpec):
     buffer_depths = MappingProxyType({"ub": 1})
     default_configs = ()
     fixed_inner_block = MappingProxyType({"BLOCK_N": 128})
-    _row_tiles = (1, 2, 4, 8, 16, 32)
+    _row_tiles = (1,)
     _include_default_candidate = True
+
+    def _default_geometry(self, problem):
+        return {"TILE_ROWS": 1}
+
+    def _geometry_candidates(self, problem, inner_block):
+        return (self._default_geometry(problem),)
 
     def _dims(self, problem):
         if len(problem.inputs) != 4 or len(problem.outputs) != 2:
@@ -89,7 +95,7 @@ class IndexerRopeRowsSpec(RowTilingSpec):
     def estimate_resources(self, problem, inner_block):
         # Conservative live-vector budget: BF16 input/output/cache plus FP32
         # values, partner, trig, products/result; int64 addresses and masks.
-        lanes = int(inner_block["BLOCK_N"])
+        lanes = 8 * int(inner_block["BLOCK_N"])
         return ResourceEstimate(
             engine=self.engine, ub_bytes=lanes * (4 * 2 + 8 * 4 + 4 * 8 + 4) + 64,
             aiv_parallelism_limit=problem.hardware.aiv_count if problem.hardware else None,

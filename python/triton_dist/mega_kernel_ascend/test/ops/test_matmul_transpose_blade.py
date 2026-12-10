@@ -17,8 +17,8 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 # head dim. M is deliberately not a multiple of TILE_M so the last row tile is
 # partial, and N is smaller than one compiled column block.
 M, BATCH, K, N = 37, 8, 512, 128
-BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 64, 128, 64
-TILE_M, TILE_N = 64, 128
+BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 128, 256, 64
+TILE_M, TILE_N = 128, 256
 TILECNT = BATCH * cdiv(M, TILE_M) * cdiv(N, TILE_N)
 
 

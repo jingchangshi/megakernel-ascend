@@ -51,7 +51,15 @@ def codegen_matmul_lmhead(task: OpTask) -> str:
 
 
 def codegen_matmul_transpose(task: OpTask) -> str:
-    return _codegen_matmul(task, "matmul_transpose_compute")
+    a, b = task.io_tensors[0]
+    m, batches, k = map(int, a.shape)
+    return f"""
+matmul_transpose_compute(ios, args, tileid, tilecnt,
+                         BLOCK_SIZE_M={task.inner_block["BLOCK_SIZE_M"]},
+                         BLOCK_SIZE_N={task.inner_block["BLOCK_SIZE_N"]},
+                         BLOCK_SIZE_K={task.inner_block["BLOCK_SIZE_K"]},
+                         M_SIZE={m}, N_SIZE={int(b.shape[2])}, K_SIZE={k}, BATCH_SIZE={batches})
+"""
 
 
 registry.register_op(op_type="matmul_colmajor", compute=matmul_colmajor_compute,
