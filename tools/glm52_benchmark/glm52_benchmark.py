@@ -13,11 +13,8 @@ import argparse
 import copy
 from collections import defaultdict
 import csv
-import ctypes
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from functools import wraps
-import gc
 import hashlib
 import importlib.util
 import json
@@ -27,7 +24,6 @@ from pathlib import Path
 import shlex
 import shutil
 import ssl
-import struct
 import subprocess
 import sys
 import time
@@ -35,7 +31,6 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from unittest.mock import patch
 
 ROOT = Path(os.environ.get("GLM52_PROFILE_REPO_ROOT", Path.cwd())).resolve()
 for _candidate in Path(__file__).resolve().parents:
@@ -46,8 +41,6 @@ PIPELINE = ROOT / "python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2
 VARIANTS = ("ascendc", "td")
 ISSUE_WORKLOADS = ("profile-ascendc", "profile-td", "pipeline-golden",
                    "pipeline-ascendc", "pipeline-td")
-CAPACITY = 10000
-METRICS_BYTES = 64 + CAPACITY * 64
 
 # Public names used by the GLM5.2 runtime adapter.  Keep the native trace name
 # in ``operator_raw_names`` so the report remains auditable after normalization.
@@ -148,26 +141,20 @@ def pipeline_table_notes(*, accuracy_column=False):
              "- **Provider** 标明执行配置。Golden 走参考 BlockRT 模型，ascendc 走 TD 框架的 AscendC 算子配置"
              "td 走 TD 框架的 TD 算子配置。",
              "- **Prefill ms** 测量预热后的一次 50-token target prefill，单位毫秒。冷启动 TTFT 的统计口径还会涉及准备与启动开销。",
-             "- **Cached TPOT ms** 取 50 次 target decode 中、所有 rank 都标记 `cache_reused` 的样本均值，"
-             "单位毫秒/次。缓存指此轮已观察到复用同一图。没有命中样本时显示 `n/a`。"
-             "KV prefix cache 衡量输入前缀复用，服务侧 token 延迟还会受到请求调度影响。",
-             "- **Decode mean ms** 是全部 50 次 target decode forward 的单次均值，含图缓存未命中的步。"
-             "MTP 另列计时。若需计算 50 次 target decode 的累计值，可用这个均值乘 50。",
-             "- **MTP phase ms** 是 51 次 phase API 调用的均值，覆盖 1 次 prefill phase 和 50 次 decode phase。"
-             "每个样本测量一次单阶段前向。",
-             "- **MTP sequence ms** 是 51 次 sequence API 调用的均值。每个样本测量一整次 8 步 draft。"
-             "投机接受率和服务吞吐需要另行测量。"]
+             "- **Cached TPOT ms** 统计共同命中图缓存的 target decode 调用，单位毫秒/次。",
+             "- **MTP decode phase ms** 统计共同命中图缓存的 hidden-only `forward_mtp_phase` decode 调用，"
+             "单位毫秒/次。",
+             "- **MTP sequence ms** 统计共同命中图缓存的 `forward_mtp_sequence` 调用。"
+             "每次包含完整的 8 步 draft，单位毫秒/次。"]
     if accuracy_column:
         notes += ["- **Accuracy** 显示本行对 Golden 的输出比较结果。Golden 行标记为 `reference`。"]
     notes += ["- **Exit** 记录 workload 阶段状态码，0 表示执行阶段成功。缺失完整计时记录会被校验为阶段失败。"
               "数值精度由精度表记录。", "",
-              "对相同 `(step, phase)` 先取最慢 rank 的耗时，再对筛选后的调用取均值。50/50/8 每 rank"
-              "应有 153 次计时调用（1 + 50 + 51 + 51）。计时区间包围模型 API 调用，权重加载、预编译和"
-              "调用外的 trace 读写发生在区间之外。缺少 NPU Event 接口时，pipeline 回退到带同步的 host 计时。",
-              "括号倍数等于本行指标 ÷ Golden 同列指标。Golden 的基准倍数为 1.00×，大于 1 表示更慢。"
-              "当前脚本仅对记录完整、阶段成功且对 Golden 精度通过的候选行输出倍数；"
-              "`diagnostic` 表示有原始时间且未给出有效倍数，可能由精度失败触发。"
-              "`n/a` 表示缺少该指标的样本，或比值无有效分母。", ""]
+              "每次调用先取最慢 rank 的耗时。表中各实现使用相同的 step、phase、输入行数、K 和计时来源。"
+              "除准备后的 Prefill 外，所有样本均要求参与比较的实现已经运行过对应图。"
+              "计时包含 replay 输入更新和模型 API 调用。50/50/8 每 rank 仍记录 153 次调用。"
+              "全量 Decode 均值可在 `pipeline-performance.json` 的 `decode_all` 中查看。",
+              "括号内是相对 Golden 的倍数。`n/a` 表示没有可比样本。", ""]
     return notes
 
 
@@ -233,7 +220,10 @@ def pipeline():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    return module
+    factory = getattr(module, "get_pipeline_api", None)
+    if factory is None:
+        raise RuntimeError("pipeline lacks public API v1; update the selected --repo-root checkout")
+    return factory(1)
 
 
 def options(argv):
@@ -278,180 +268,6 @@ def options(argv):
     if opt.accuracy_cpu_threads < 1:
         parser.error("--accuracy-cpu-threads must be positive")
     return opt, forwarded
-
-
-def install_routes(variant, *, label_tasks=True, changes=None):
-    """Keep semantic call labels separate from task IDs and generated code."""
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime, runtime_adapters
-    provider = runtime_adapters.RuntimeProviderBuilder
-    operators = tuple(runtime_adapters.ASCENDC_DEBUG_BACKENDS)
-
-    def expected(op):
-        return variant
-
-    routes = {name: expected(name) for name in operators}
-    if not label_tasks:
-        return routes
-
-    def decorate(name, method):
-        @wraps(method)
-        def call(self, *args, **kwargs):
-            outer = getattr(self, "_perf_call", None)
-            if outer is not None:
-                return method(self, *args, **kwargs)
-            expected_provider = expected(name)
-            actual = self.provider(name)
-            if actual != expected_provider or self.provider_policy[name] != expected_provider:
-                raise RuntimeError(f"{name}: expected {expected_provider}, got {actual}; no auto fallback allowed")
-            invocation = getattr(self, "_perf_invocations", 0)
-            self._perf_invocations = invocation + 1
-            self._perf_call = dict(operator=name, invocation=invocation, provider=actual)
-            try:
-                return method(self, *args, **kwargs)
-            finally:
-                self._perf_call = None
-        return call
-
-    for name in operators:
-        method = getattr(provider, "make_" + name)
-        replacement = decorate(name, method)
-        if changes is None:
-            setattr(provider, "make_" + name, replacement)
-        else:
-            changes.enter_context(patch.object(provider, "make_" + name, replacement))
-
-    original_register = runtime.RuntimeModelBuilder._register_op
-
-    def register(self, op_type, io_tensors, **kwargs):
-        label = getattr(self, "_perf_call", None)
-        if label is None:
-            raise RuntimeError(f"unlabelled model task {op_type}; refusing an incomplete operator report")
-        # Verify the selected implementation really registered the expected route.
-        ascendc = op_type.startswith("ascendc_") or op_type.startswith("planned_ascendc_")
-        if ascendc != (label["provider"] == "ascendc"):
-            raise RuntimeError(f"{label['operator']}: unexpected {op_type} task in {variant} run")
-        op_id = original_register(self, op_type, io_tensors, **kwargs)
-        if not hasattr(self, "_perf_labels"):
-            self._perf_labels = {}
-        self._perf_labels[op_id] = dict(label, task_type=op_type)
-        return op_id
-
-    if changes is None:
-        runtime.RuntimeModelBuilder._register_op = register
-    else:
-        changes.enter_context(patch.object(runtime.RuntimeModelBuilder, "_register_op", register))
-    return routes
-
-
-class Capture:
-    """Read the completed TD Metrics before another replay overwrites them."""
-
-    def __init__(self, directory, variant, rank, ticks):
-        self.directory, self.variant, self.rank, self.ticks = directory, variant, rank, ticks
-        directory.mkdir(parents=True, exist_ok=False)
-        self.measured = False
-        self.builder = None
-        self.launches = 0
-        self.acl = ctypes.CDLL("libascendcl.so")
-        self.acl.aclrtMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
-                                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-        self.acl.aclrtMemcpy.restype = ctypes.c_int
-
-    def copy(self, address, size):
-        buffer = ctypes.create_string_buffer(size)
-        status = self.acl.aclrtMemcpy(buffer, size, ctypes.c_void_p(address), size, 2)
-        if status:
-            raise RuntimeError(f"Metrics D2H failed: status={status} size={size}")
-        return buffer.raw
-
-    def save(self, metadata, runtime):
-        address = runtime["aic_context"]
-        if not address or self.builder is None:
-            raise RuntimeError("missing native context or model builder")
-        context = self.copy(address, 48)
-        metrics = struct.unpack_from("<Q", context, 8)[0]
-        flags, level = struct.unpack_from("<Ii", context, 16)
-        ops, blocks, cubes, vectors, device = struct.unpack_from("<5H", context, 32)
-        if (not metrics or not flags & 2 or level != 0 or not 0 < ops < 32768
-                or not 0 < blocks <= cubes or not 0 < cubes + vectors <= 128):
-            raise RuntimeError("unsupported AicCtx ABI or profiling configuration")
-        if metadata.get("platform") != "A5" or metadata.get("device_id") != device:
-            raise RuntimeError("this collector supports the A5 Metrics layout only")
-        if (runtime["device_id"], runtime["op_len"], runtime["block_dim"]) != (device, ops, blocks):
-            raise RuntimeError("Session report differs from the profiled device context")
-        labels = {key: dict(value) for key, value in self.builder._perf_labels.items()}
-        tasks = self.builder._op_table
-        if set(labels) != set(range(ops)) or len(metadata["ops"]) != ops:
-            raise RuntimeError("graph/task IDs changed (fusion/reordering/ABI)")
-        for op in metadata["ops"]:
-            task = tasks[op["id"]]
-            if op["type"] != task.extra_params["opgraph_op_name"]:
-                raise RuntimeError("native operator order differs from capture labels")
-            labels[op["id"]]["tile_count"] = self.builder.tiling_table()[op["id"]].tilecnt
-        rows, counts = [], []
-        for worker in range(cubes + vectors):
-            base = metrics + worker * METRICS_BYTES
-            count, complete = struct.unpack("<qq", self.copy(base, 16))
-            if not 0 <= count < CAPACITY or complete != 1:
-                raise RuntimeError(f"incomplete/saturated Metrics: worker={worker} count={count}")
-            counts.append(count)
-            payload = self.copy(base + 64, count * 64) if count else b""
-            for index in range(count):
-                op, tile, _, begin, end = struct.unpack_from("<hhiqq", payload, index * 64)
-                if (op not in labels or not 0 <= tile < labels[op]["tile_count"]
-                        or begin <= 0 or end < begin):
-                    raise RuntimeError("invalid TaskStat; refusing misleading performance numbers")
-                rows.append([worker, op, tile, begin, end])
-        if not rows:
-            raise RuntimeError("no task timestamps")
-        self.launches += 1
-        if self.launches != 1:
-            raise RuntimeError("expected one measured prefill replay per rank")
-        write_json(self.directory / "prefill.json", dict(
-            schema_version=1, variant=self.variant, rank=self.rank, tokens=120,
-            decode_steps=0, mtp_steps=0, phase="prefill", ticks_per_us=self.ticks,
-            source="TD Session.runtime_report().aic_context / native Metrics",
-            profile_flags=flags, profile_level=level, metadata=metadata,
-            labels=labels, worker_counts=counts,
-            row_format=["worker", "op", "tile", "begin_tick", "end_tick"], rows=rows))
-        print(f"[PREFILL_OP_CAPTURE] variant={self.variant} rank={self.rank} tasks={len(rows)}", flush=True)
-
-    def install(self, module, changes):
-        from triton_dist.mega_kernel_ascend.models_blade import profile_metadata
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import RuntimeModelBuilder
-        original_run = RuntimeModelBuilder.run_pipeline
-        original_timed = module._device_timed_call
-        original_write = profile_metadata.write_profile_metadata
-
-        def run(builder, *args, **kwargs):
-            if builder.runtime_plan.static_fusion or builder.runtime_plan.fusion_groups:
-                raise RuntimeError("static fusion is unsupported by the operator label map")
-            self.builder = builder
-            try:
-                return original_run(builder, *args, **kwargs)
-            finally:
-                self.builder = None
-
-        def write_metadata(metadata):
-            # Keep ea6e276f's run_profiled_session and metadata export intact.
-            # Its native profiled run has completed before this hook is called.
-            path = original_write(metadata)
-            if self.measured:
-                if self.builder is None or self.builder._runtime_session is None:
-                    raise RuntimeError("profile metadata has no active model Session")
-                self.save(metadata, self.builder._runtime_session.runtime_report())
-            return path
-
-        def timed(*args, **kwargs):
-            self.measured = True
-            try:
-                return original_timed(*args, **kwargs)
-            finally:
-                self.measured = False
-
-        changes.enter_context(patch.object(RuntimeModelBuilder, "run_pipeline", run))
-        changes.enter_context(patch.object(profile_metadata, "write_profile_metadata", write_metadata))
-        changes.enter_context(patch.object(module, "_device_timed_call", timed))
 
 
 def launch_summary(document):
@@ -661,214 +477,35 @@ def analyze(root, *, accuracy=None):
     return report
 
 
-def output_audit(module, args, changes):
-    """Keep finite checks, and flag the degenerate outputs missed by the old tool."""
-    import torch
-    directory = args.result_dir / f"rank_{os.environ.get('RANK', '0')}"
-    original = module._save_outputs
-
-    def save(root, key, rank, outputs, requests):
-        summary, errors = {}, []
-        for name, value in outputs.items():
-            if not (value.is_floating_point() and name.endswith(("logits", "final_hidden"))):
-                continue
-            x = value.detach().cpu().float()
-            finite = bool(torch.isfinite(x).all())
-            nonzero = int(torch.count_nonzero(x))
-            summary[name] = dict(shape=list(x.shape), finite=finite, nonzero=nonzero,
-                                 numel=x.numel())
-            if not finite or not nonzero:
-                errors.append(name)
-        write_json(directory / "output-audit.json", dict(valid=not errors, errors=errors, outputs=summary))
-        original(root, key, rank, outputs, requests)
-        if errors:
-            raise RuntimeError(f"invalid benchmark outputs (nonfinite or all-zero): {errors}")
-
-    changes.enter_context(patch.object(module, "_save_outputs", save))
-
-
-def reuse_device_exports(changes):
-    """Reuse immutable exports within one workload, leaving TA's disk cache intact."""
-    from triton_dist.mega_kernel_ascend.models_blade import exports
-    from triton_dist.mega_kernel_ascend.models_blade.runtime_artifacts import device_bitcode_identity
-
-    original = exports._compile_op
-    artifacts = {}
-    stats = dict(requests=0, hits=0, export_seconds=0.0, lookup_seconds=0.0)
-
-    def compile_op(definition, directory, *, target, core, flags):
-        started = time.perf_counter()
-        # The specialization symbol includes compute.cache_key and generated
-        # wrapper source. Compiler options and inherited environment must also
-        # match; a requested forced compile always bypasses this memoization.
-        key = (definition.symbol, definition.source, str(target), core,
-               repr(sorted(flags.items())), tuple(sorted(os.environ.items())), device_bitcode_identity())
-        stats["requests"] += 1
-        cached = artifacts.get(key)
-        forced = os.environ.get("TRITON_ALWAYS_COMPILE", "").lower() in ("1", "true", "on")
-        if cached is not None and not forced and cached.library.object_file.is_file():
-            from triton.backends.ascend.device_object import file_digest
-            if file_digest(cached.library.object_file) == cached.content_hash:
-                stats["hits"] += 1
-                stats["lookup_seconds"] += time.perf_counter() - started
-                return cached
-        stats["lookup_seconds"] += time.perf_counter() - started
-        started = time.perf_counter()
-        result = original(definition, directory, target=target, core=core, flags=flags)
-        stats["export_seconds"] += time.perf_counter() - started
-        artifacts[key] = result
-        return result
-
-    changes.enter_context(patch.object(exports, "_compile_op", compile_op))
-    return stats
-
-
-def run_stage(module, args, variant, model, *, freeze):
-    """Run one workload, borrowing a provider's public runtime and weights.
-
-    Both TD configurations read the Golden trace before timed calls.
-    The model/Session implementations and pipeline helpers stay untouched.
-    """
-    import torch
-    import torch_npu  # noqa: F401
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import ForwardBatchInfo
-    started = time.perf_counter()
-    rank, size = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
-    state = json.loads((args.case_dir / "state.json").read_text(encoding="utf-8"))
-    conditions = state["conditions"]
-    if size != conditions["tp_size"]:
-        raise ValueError("WORLD_SIZE differs from suite request")
-    checkpoint = json.loads((args.case_dir / "config.json").read_text(encoding="utf-8"))
-    request = torch.load(args.case_dir / "request.pt", map_location="cpu", weights_only=True)
-    device_id = args.device_id + int(os.environ.get("LOCAL_RANK", 0))
-    torch.npu.set_device(device_id)
-    device = f"npu:{device_id}"
-    torch.npu.reset_peak_memory_stats(device)
-    output = args.result_dir / f"rank_{rank}"
-    output.mkdir(parents=True, exist_ok=True)
-    trace = Path(os.environ["GLM52_SUITE_ROOT"]) / "pipeline-golden" / f"rank_{rank}"
-    replay_trace = {}
-    if conditions["decode_steps"]:
-        if not (trace / "complete.json").is_file():
-            raise RuntimeError("Golden pipeline did not produce a complete input trace; see worker-pipeline-golden/td.log")
-        complete = json.loads((trace / "complete.json").read_text())
-        if complete != dict(decode_steps=50, mtp_steps=8):
-            raise ValueError("Golden input trace is incomplete")
-        replay_trace = {path.name: torch.load(path, map_location="cpu", weights_only=True)
-                        for path in trace.glob("*.pt")}
-    performance = module._Performance("td", rank, device, output, started)
-    history = module._LaunchHistory("td", rank, output)
-    try:
-        config = module._model_dict(model.args)
-        batch = dict(input_ids=request["input_ids"], positions=request["positions"], **request["rope"])
-        bridge = module._bridge()
-        info, ids, positions = bridge._batch(config, batch, ForwardBatchInfo, device)
-        rope = {name: value.to(device) for name, value in request["rope"].items()}
-        mtp_args = mtp_info = None
-        if conditions["mtp_steps"]:
-            mtp_args = module._model_args("td", checkpoint, conditions["checkpoint_layers"], size, rank)
-            mtp_weights = module._mtp_weights("td", mtp_args, args.mtp_model_path, device)
-            model.mtp_load_weights(mtp_weights, model_args=mtp_args)
-            del mtp_weights
-            mtp_config = module._model_dict(mtp_args)
-            mtp_config["num_hidden_layers"] = mtp_args.num_nextn_predict_layers
-            mtp_info, _, _ = bridge._batch(mtp_config, batch, ForwardBatchInfo, device)
-            for name in ("k_cache", "v_cache", "index_k_buffer", "index_k_scale_buffer"):
-                setattr(mtp_info, name, [None] * mtp_args.num_hidden_layers + list(getattr(mtp_info, name)))
-        performance.setup_s = time.perf_counter() - started
-        preparation = time.perf_counter()
-        with torch.no_grad():
-            # The pipeline preparer deduplicates layouts. Reuse its reference
-            # inputs directly instead of serializing another set of fixtures.
-            prepare_conditions = conditions
-            # Fixed 50/50/8 stays in the first 128-token KV block. The
-            # pipeline's own key therefore sees only prefill and decode
-            # shapes; scanning the other 49 identical decode layouts adds no
-            # compilation coverage. Keep the full walk for any other case.
-            if (len(conditions["tokens"]), conditions["decode_steps"], conditions["mtp_steps"]) == (50, 50, 8):
-                prepare_conditions = dict(conditions, decode_steps=1)
-            reports = module._precompile_td_dispatches(
-                model, prepare_conditions, trace.parent, rank, ids, positions, info, mtp_info, rope, device)
-            if freeze:
-                model.freeze_dispatch()
-        write_json(output / "precompile.json", reports)
-        print(f"[SUITE_PREPARE] variant={variant} rank={rank} "
-              f"layouts={len(reports)} seconds={time.perf_counter() - preparation:.3f}", flush=True)
-        performance.precompile_s = time.perf_counter() - preparation
-        target_replay, mtp_replay = module._ReplayInputs(), module._ReplayInputs()
-        outputs = {}
-        loop = time.perf_counter()
-        for step in range(conditions["decode_steps"] + 1):
-            prefix = "" if step == 0 else f"decode_{step-1}."
-            if step:
-                name = f"decode_{step-1}_request.pt"
-                saved = replay_trace[name]
-                ids, positions = (saved[key].to(device) for key in ("input_ids", "positions"))
-                info = module._step_info(info, rope, positions, device)
-            ids, positions, info = target_replay.prepare(ids, positions, info, stage=False)
-            print(f"[FORWARD] kind=td variant={variant} rank={rank}/{size} phase={prefix or 'prefill'}", flush=True)
-            with torch.no_grad():
-                if step == 0:
-                    model.forward(ids, positions, info=info)
-                    torch.npu.synchronize()
-                    print("[TD_LAUNCH_COMPLETE] phase=prefill_prepare", flush=True)
-                logits, elapsed, _ = module._device_timed_call(
-                    torch, lambda: model.forward(ids, positions, info=info), enabled=True)
-            history.record(step, "prefill" if not step else "decode",
-                           ("target", module._batch_key(ids, info)), model.last_builder)
-            performance.record(elapsed, "prefill" if not step else "decode", step, history.events[-1])
-            hidden = model.last_outputs["final_hidden"]
-            outputs[prefix + "logits"] = logits.detach().cpu().clone()
-            outputs[prefix + "final_hidden"] = hidden.detach().cpu().clone()
-            if conditions["mtp_steps"]:
-                name = module._mtp_names(step)[2]
-                saved = replay_trace[name]
-                module._run_mtp_round("td", rank, step, conditions, model, mtp_args, mtp_info,
-                    saved, rope, device, bridge, output, outputs, mtp_replay, history, performance)
-        expected_calls = _expected_pipeline_calls(module, conditions)
-        actual_calls = {(int(call["step"]), str(call["phase"])) for call in performance.calls}
-        if len(performance.calls) != len(expected_calls) or actual_calls != expected_calls:
-            missing = sorted(expected_calls - actual_calls)
-            extra = sorted(actual_calls - expected_calls)
-            raise RuntimeError(f"incomplete performance calls: {len(performance.calls)}/{len(expected_calls)}; "
-                               f"missing={missing[:8]} extra={extra[:8]}")
-        performance.inference_loop_s = time.perf_counter() - loop
-        history.finish(conditions)
-        module._save_outputs(output, state["key"], rank, outputs, ())
-        print(f"[OUTPUT_DONE] variant={variant} rank={rank} tensors={len(outputs)}", flush=True)
-    finally:
-        performance.save()
-        history.save()
-        path = output / "performance.json"
-        if path.is_file():
-            report = json.loads(path.read_text())
-            report.update(target_weights_reused=False, host_peak_rss_scope="workload_process_lifetime")
-            write_json(path, report)
-
-
-def release_stage(torch, model, device):
-    """Close all graph/SHMEM owners before the workload process exits."""
-    before = dict(allocated=torch.npu.memory_allocated(device), reserved=torch.npu.memory_reserved(device))
-    torch.npu.synchronize(device)
-    model.close()
-    gc.collect()
-    torch.npu.empty_cache()
-    after = dict(allocated=torch.npu.memory_allocated(device), reserved=torch.npu.memory_reserved(device))
-    return dict(before=before, after=after, weights_retained=False)
-
-
-def golden_worker(module, args):
-    """Use the repository's reference worker with the same output audit."""
-    with ExitStack() as changes:
-        output_audit(module, args, changes)
-        module._worker(args)
+def workload_worker(api, args, opt):
+    """Delegate all model preparation, execution, timing and cleanup to pipeline."""
     rank = int(os.environ.get("RANK", 0))
+    golden = opt.suite_worker == "golden"
+    profile = not golden and opt.workload == "profile"
     directory = args.result_dir / f"rank_{rank}"
-    # _worker has finished output validation, performance/lifecycle writes
-    # and resource teardown. Publish a trace only after the whole call returns.
-    write_json(directory / "complete.json", dict(decode_steps=50, mtp_steps=8))
-    write_json(directory / "stage-status.json", dict(exit_code=0, errors=[], instrumentation=False))
-    return 0
+    directory.mkdir(parents=True, exist_ok=True)
+    result = dict(exit_code=0, errors=[], instrumentation=profile)
+    try:
+        observer = None
+        if not golden:
+            routes = api.operator_backends(opt.variant)
+            args.op_backends = json.dumps(routes)
+            write_json(directory / "providers.json", routes)
+            if args.reference_case is None:
+                args.reference_case = Path(os.environ["GLM52_SUITE_ROOT"]) / "pipeline-golden"
+            if profile:
+                observer = api.profile_observer(
+                    args.result_dir / "metrics" / f"rank_{rank}", opt.variant, rank, opt.ticks_per_us)
+        api.run_worker(args, observer=observer, audit_outputs=True, reuse_exports=not golden)
+        if golden:
+            write_json(directory / "complete.json", dict(decode_steps=50, mtp_steps=8))
+    except Exception as error:
+        result.update(exit_code=1, errors=[f"{type(error).__name__}: {error}"])
+        details = traceback.format_exc()
+        (directory / "stage-error.txt").write_text(details, encoding="utf-8")
+        print(details, file=sys.stderr, flush=True)
+    write_json(directory / "stage-status.json", result)
+    return result["exit_code"]
 
 
 def validate_golden_cache(path, request, tp_size):
@@ -888,108 +525,6 @@ def validate_golden_cache(path, request, tp_size):
         if value.get("decode_steps") != 50 or value.get("mtp_steps") != 8:
             raise ValueError(f"Golden cache rank {rank} was not produced for 50/50/8")
     return path
-
-
-def provider_worker(module, args, opt):
-    """One fresh process group per workload; never switch profiling on a live device."""
-    import torch
-    import torch_npu  # noqa: F401
-    import torch.distributed as dist
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import Glm52Runtime
-    from triton_dist.mega_kernel_ascend.core.registry import registry
-
-    if opt.variant == "td" and not {0, 1, 2, 3} <= registry.get_op_mapping(
-            "kv_quant_sparse_flash_attention").io_policy.workspace_output_indices:
-        raise RuntimeError("the selected repository lacks the QSFA scratch workspace fix; update perf before benchmarking all TD")
-
-    root = Path(os.environ["GLM52_SUITE_ROOT"])
-    rank, size = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
-    device_id = args.device_id + int(os.environ.get("LOCAL_RANK", 0))
-    device = f"npu:{device_id}"
-    torch.npu.set_device(device_id)
-    state = json.loads((args.case_dir / "state.json").read_text())
-    request = torch.load(args.case_dir / "request.pt", map_location="cpu", weights_only=True)
-    routes = install_routes(opt.variant, label_tasks=False)
-    # Only host metadata/status crosses this group. Model collectives use
-    # SHMEM; an HCCL all_gather_object here would launch unrelated NPU work.
-    dist.init_process_group("gloo", init_method="env://" if size > 1 else
-                            f"tcp://127.0.0.1:{module._port()}", rank=rank, world_size=size)
-    model, failed, cleanup_failed = None, False, False
-    try:
-        started = time.perf_counter()
-        model = Glm52Runtime.from_checkpoint(str(args.model_path), layers=state["conditions"]["layers"],
-            tp_size=size, tp_rank=rank, device=device, hardware=args.hardware,
-            capacity=state["conditions"]["capacity"], rope_tables=request["rope"],
-            op_backends=routes, export_root=args.result_dir / f"rank_{rank}" / "exports")
-        write_json(args.result_dir / f"rank_{rank}" / "weight-load.json",
-                   dict(target_loads=1, target_load_seconds=time.perf_counter() - started))
-        kinds = (opt.workload,)
-        for kind in kinds:
-            stage_args = copy.copy(args)
-            stage_args.case_dir = root / ("operator-profile" if kind == "profile" else "pipeline") / "request"
-            stage_args.result_dir = (root / "operator-profile" / opt.variant if kind == "profile"
-                                    else root / f"pipeline-{opt.variant}")
-            stage_args.op_backends = json.dumps(routes)
-            directory = stage_args.result_dir / f"rank_{rank}"
-            directory.mkdir(parents=True, exist_ok=True)
-            write_json(directory / "providers.json", routes)
-            os.environ["ENABLE_PROFILE_AICORE"] = "ON" if kind == "profile" else "OFF"
-            os.environ["TD_PROFILE_METADATA_DIR"] = str(stage_args.result_dir / "profile-metadata")
-            result = dict(exit_code=0, errors=[], instrumentation=kind == "profile",
-                          environment={name: os.environ[name] for name in
-                              ("ENABLE_PROFILE", "ENABLE_PROFILE_AICORE", "PROFILE_FILTER_LEVEL", "GLM52_TRACE_REPLAY")})
-            print(f"[SUITE_WORKLOAD_BEGIN] provider={opt.variant} kind={kind} rank={rank}", flush=True)
-            export_stats = None
-            try:
-                with ExitStack() as changes:
-                    export_stats = reuse_device_exports(changes)
-                    output_audit(module, stage_args, changes)
-                    capture = None
-                    if kind == "profile":
-                        install_routes(opt.variant, changes=changes)
-                        capture = Capture(root / "operator-profile" / opt.variant / "metrics" / f"rank_{rank}",
-                                          opt.variant, rank, opt.ticks_per_us)
-                        capture.install(module, changes)
-                    # Profile preparation remains unfrozen so the next workload
-                    # can compile its OFF layout through the ordinary public API.
-                    run_stage(module, stage_args, opt.variant, model, freeze=kind == "pipeline")
-                    if capture is not None and capture.launches != 1:
-                        raise RuntimeError("worker did not capture its measured prefill")
-            except Exception as error:
-                result.update(exit_code=1, errors=[f"{type(error).__name__}: {error}"])
-                details = traceback.format_exc()
-                (directory / "stage-error.txt").write_text(details, encoding="utf-8")
-                print(f"[SUITE_WORKLOAD_ERROR] provider={opt.variant} kind={kind} rank={rank}\n"
-                      f"{details}", file=sys.stderr, flush=True)
-            if export_stats is not None:
-                result["device_exports"] = export_stats
-                write_json(directory / "device-exports.json", export_stats)
-                print(f"[SUITE_EXPORT_CACHE] rank={rank} {json.dumps(export_stats)}", flush=True)
-            # The exception frame and all stage-local tensor owners have now
-            # left scope. Cleanup is outside call timers and restored hooks.
-            try:
-                result["cleanup"] = release_stage(torch, model, device)
-                model = None
-            except Exception:
-                cleanup_failed = True
-                result.update(exit_code=1, cleanup_failed=True)
-                result["errors"].append(traceback.format_exc())
-                write_json(directory / "stage-status.json", result)
-                raise  # Never continue a provider after uncertain completion.
-            write_json(directory / "stage-status.json", result)
-            statuses = [None] * size
-            dist.all_gather_object(statuses, result["exit_code"])
-            failed |= any(statuses)
-            print(f"[SUITE_WORKLOAD_DONE] provider={opt.variant} kind={kind} rank={rank} "
-                  f"exit={result['exit_code']} cleanup={json.dumps(result['cleanup'])}", flush=True)
-        return int(failed)
-    finally:
-        try:
-            if model is not None and not cleanup_failed:
-                write_json(args.result_dir / f"rank_{rank}" / "final-cleanup.json",
-                           release_stage(torch, model, device))
-        finally:
-            dist.destroy_process_group()
 
 
 def _compare_directories_summary(actual_dir, reference_dir, *, atol, rtol, progress=None):
@@ -1106,7 +641,7 @@ def compare_accuracy(root, manifest, module, *, atol, rtol, mode="summary", prog
                     expected = {"logits", "final_hidden"}
                     if kind == "pipeline":
                         expected = {prefix + name for step in range(51)
-                                    for prefix, phase, _ in (module._mtp_names(step),)
+                                    for prefix, phase, _ in (module.mtp_names(step),)
                                     for name in ("logits", "final_hidden", phase + "_hidden",
                                                  "mtp_tokens", "mtp_final_hidden", "mtp_final_positions")}
                     rows = [dict(name=name, passed=False, error="missing from one or both output manifests")
@@ -1277,20 +812,19 @@ def _run_analysis_with_watchdog(root, suite, opt, *, atol, rtol):
     return 0 if suite["complete"] else 1
 
 
-PIPELINE_STATS = {
-    "cached_tpot_ms": "decode_cached",
-    "decode_mean_ms": "decode_all",
-    "mtp_phase_ms": "mtp_phase",
+PIPELINE_PHASES = {
+    "prefill_ms": "prefill",
+    "cached_tpot_ms": "decode",
+    "mtp_phase_ms": "mtp_decode",
     "mtp_sequence_ms": "mtp_sequence",
 }
-PIPELINE_METRICS = ("prefill_ms", *PIPELINE_STATS)
+PIPELINE_METRICS = tuple(PIPELINE_PHASES)
 
 
 def pipeline_metric_values(report):
-    """Use the same metric fields in CSV and Markdown, including saved runs."""
-    return {"prefill_ms": report.get("prefill_ms"),
-            **{name: report[stat].get("mean_ms") if stat in report else report.get(name)
-               for name, stat in PIPELINE_STATS.items()}}
+    """Read paired metrics for both CSV and Markdown."""
+    metrics = report.get("matched_metrics", {})
+    return {name: metrics.get(name) for name in PIPELINE_METRICS}
 
 
 def suite_report(root, module, accuracy):
@@ -1299,13 +833,13 @@ def suite_report(root, module, accuracy):
     rows = []
     for variant in ("golden", *VARIANTS):
         directory = root / f"pipeline-{variant}"
-        value = module._aggregate_performance(directory, manifest["tp_size"])
+        value = module.aggregate_performance(directory, manifest["tp_size"])
         expected = {(step, phase) for step in range(51) for phase in
-                    (("prefill" if not step else "decode"), module._mtp_names(step)[1], "mtp_sequence")}
+                    (("prefill" if not step else "decode"), module.mtp_names(step)[1], "mtp_sequence")}
         actual = {(call["step"], call["phase"]) for call in value.get("calls", [])}
         value["complete"] = value["available"] and actual == expected and len(value["calls"]) == len(expected)
         value["host_peak_rss_scope"] = "workload_process_lifetime"
-        value["setup_excludes_target_weight_loading"] = variant != "golden"
+        value["setup_excludes_target_weight_loading"] = False
         value["stage_status"] = manifest["stages"].get(f"pipeline-{variant}", {})
         comparisons = accuracy["comparisons"]
         pair = comparisons.get(f"pipeline-{variant}-vs-golden")
@@ -1316,10 +850,24 @@ def suite_report(root, module, accuracy):
         value["comparison_valid"] = (value["complete"] and value["stage_status"].get("exit_code") == 0
                                      and value["accuracy"] != "fail")
         reports[variant] = value
-        rows.append(dict(provider=variant, **pipeline_metric_values(value),
+        rows.append(dict(provider=variant,
             complete=value["complete"], accuracy=value["accuracy"], comparison_valid=value["comparison_valid"],
             calls_observed=len(value.get("calls", ())), calls_expected=len(expected),
             exit_code=value["stage_status"].get("exit_code")))
+    eligible = {provider: report for provider, report in reports.items() if report["comparison_valid"]}
+    matched = module.matched_performance(eligible) if "golden" in eligible and len(eligible) > 1 else {}
+    for row in rows:
+        provider = row["provider"]
+        report = reports[provider]
+        report["matched_metrics"] = {
+            name: matched.get(phase, {}).get(provider, {}).get("mean_ms")
+            for name, phase in PIPELINE_PHASES.items()
+        }
+        if provider in eligible:
+            report["matched_steps"] = {phase: stats["steps"] for phase, stats in matched.items()}
+        row.update(pipeline_metric_values(report))
+        row["decode_mean_ms"] = report.get("decode_all", {}).get("mean_ms")
+        row["decode_mean_ms_vs_golden"] = None
     golden = rows[0]
     for row in rows:
         ratios = {key: row[key] / golden[key]
@@ -1335,8 +883,8 @@ def suite_report(root, module, accuracy):
     if "profile-td" in manifest["stages"]:
         lines.extend(("[120/0/0 task performance](operator-profile/analysis/report.md)", ""))
     lines += [
-        "| Provider | Prefill ms | Cached TPOT ms | Decode mean ms | MTP phase ms | MTP sequence ms | Accuracy | Exit |",
-        "|---|---:|---:|---:|---:|---:|---|---:|"]
+        "| Provider | Prefill ms | Cached TPOT ms | MTP decode phase ms | MTP sequence ms | Accuracy | Exit |",
+        "|---|---:|---:|---:|---:|---|---:|"]
     for row in rows:
         values = []
         for key in PIPELINE_METRICS:
@@ -1412,8 +960,8 @@ def write_combined_report(root, outperf=None):
             lines += tile_table_notes()
     if pipeline is not None:
         lines += ["## End-to-end pipeline", "", "50-token prefill, 50 decode, 8 MTP steps; instrumentation OFF.", "",
-                  "| Provider | Prefill ms | Cached TPOT ms | Decode mean ms | MTP phase ms | MTP sequence ms | Exit |",
-                  "|---|---:|---:|---:|---:|---:|---:|"]
+                  "| Provider | Prefill ms | Cached TPOT ms | MTP decode phase ms | MTP sequence ms | Exit |",
+                  "|---|---:|---:|---:|---:|---:|"]
         for provider in ("golden", "ascendc", "td"):
             row = pipeline.get(provider, {})
             ratios = row.get("ratios_vs_golden", {})
@@ -1422,14 +970,13 @@ def write_combined_report(root, outperf=None):
                 if value is None:
                     values.append("n/a")
                     continue
-                ratio = 1.0 if provider == "golden" else ratios.get(key)
+                ratio = ratios.get(key)
                 values.append(f"{value:.3f} ({ratio:.2f}×)" if ratio is not None else
                               f"{value:.3f} (diagnostic)")
             label = "Golden" if provider == "golden" else provider
             exit_code = row.get("exit_code", row.get("stage_status", {}).get("exit_code", "n/a"))
             lines.append(f"| {label} | " + " | ".join(values) + f" | {exit_code} |")
         lines += pipeline_table_notes()
-        lines += ["", "Values in parentheses are multiples of the Golden row; Golden is fixed at 1.00×.", ""]
         incomplete = [provider for provider in ("golden", "ascendc", "td")
                       if provider in pipeline and not pipeline[provider].get("complete", False)]
         if incomplete:
@@ -1593,7 +1140,7 @@ def _expected_pipeline_calls(module, conditions):
     expected = {(step, "prefill" if step == 0 else "decode")
                 for step in range(int(conditions["decode_steps"]) + 1)}
     if conditions["mtp_steps"]:
-        expected |= {(step, module._mtp_names(step)[1])
+        expected |= {(step, module.mtp_names(step)[1])
                      for step in range(int(conditions["decode_steps"]) + 1)}
         expected |= {(step, "mtp_sequence")
                      for step in range(int(conditions["decode_steps"]) + 1)}
@@ -1654,25 +1201,16 @@ def main(argv=None):
         return 0
     configure_root(opt.repo_root)
     module = pipeline()
-    required = ("_parser", "_validate", "_worker_command", "_run_logged", "_prepare_request",
-                "_precompile_td_dispatches", "_device_timed_call", "_run_mtp_round", "_aggregate_performance",
-                "_prepare_mtp_checkpoint", "_mtp_weights", "_model_args", "_model_dict", "_bridge",
-                "_step_info", "_mtp_names", "_batch_key", "_save_outputs", "_port",
-                "_LaunchHistory", "_Performance", "_ReplayInputs", "_check_artifact_location", "_hash",
-                "_failure_details", "_worker", "_worker_environment", "_runtime_state")
-    missing = [name for name in required if not callable(getattr(module, name, None))]
-    if missing:
-        raise RuntimeError(f"incompatible pipeline API: missing {missing}; repository files were not modified")
-    parser = module._parser()
+    parser = module.create_parser()
     parser.set_defaults(full_model=True, tokens=120, decode_steps=0, mtp_steps=0,
                         memory_sample_seconds=0, launch_timeout=1200)
     args = parser.parse_args(forwarded)
     if args.worker:
         if args.worker == "blockrt" and opt.suite_worker == "golden":
-            return golden_worker(module, args)
+            return workload_worker(module, args, opt)
         if args.worker != "td" or opt.variant is None or opt.suite_worker != "provider" or opt.workload is None:
             raise ValueError("invalid benchmark worker configuration")
-        return provider_worker(module, args, opt)
+        return workload_worker(module, args, opt)
     if not args.model_path:
         parser.error("--model-path is required")
     if (args.tokens, args.decode_steps, args.mtp_steps) != (120, 0, 0):
@@ -1687,29 +1225,29 @@ def main(argv=None):
         args.full_model = False
     args.model_path = args.model_path.resolve()
     checkpoint = json.loads((args.model_path / "config.json").read_text(encoding="utf-8"))
-    layers, _, _ = module._validate(args, checkpoint)
+    layers, _, _ = module.validate(args, checkpoint)
     latency_args = copy.copy(args)
     latency_args.tokens, latency_args.decode_steps, latency_args.mtp_steps = 50, 50, 8
     args.runtime_home = (args.runtime_home or Path(
         os.environ.get("MEGA_RUNTIME_HOME", str(ROOT.parent / "megakernel")))).resolve()
     if not opt.operator_only:
-        module._validate(latency_args, checkpoint)
+        module.validate(latency_args, checkpoint)
         latency_args.runtime_home = args.runtime_home
-        golden_runtime = module._runtime_state(args.runtime_home)
+        golden_runtime = module.runtime_state(args.runtime_home)
     else:
         golden_runtime = None
     root = (opt.profile_root or ROOT / ".cache" / f"glm52-suite-{time.time_ns()}").resolve()
     cache = opt.compile_cache_dir.resolve() if opt.compile_cache_dir else None
     if not os.environ.get("MEGA_KERNEL_HOME"):
         raise RuntimeError("activate the prepared TD environment (MEGA_KERNEL_HOME required)")
-    module._check_artifact_location(root, args.model_path, Path(os.environ["MEGA_KERNEL_HOME"]))
+    module.check_artifact_location(root, args.model_path, Path(os.environ["MEGA_KERNEL_HOME"]))
     if golden_runtime is not None:
-        module._check_artifact_location(root, args.runtime_home)
+        module.check_artifact_location(root, args.runtime_home)
     if cache is not None:
         protected = [args.model_path, Path(os.environ["MEGA_KERNEL_HOME"])]
         if golden_runtime is not None:
             protected.append(args.runtime_home)
-        module._check_artifact_location(cache, *protected)
+        module.check_artifact_location(cache, *protected)
         if cache.is_relative_to(root) or root.is_relative_to(cache):
             raise ValueError("persistent compile cache and result directory must be separate")
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True).stdout.strip()
@@ -1723,7 +1261,7 @@ def main(argv=None):
     identity = dict(current_commit=revision, td_commit=td_revision,
                     ascendc_commit=ascendc_revision, script_sha256=script_sha,
                     tp_size=args.tp_size, layers=layers,
-                    checkpoint_sha256=module._hash(args.model_path / "config.json"),
+                    checkpoint_sha256=module.file_hash(args.model_path / "config.json"),
                     capacity=args.capacity, token_id=args.token_id, hardware=args.hardware,
                     device_id=args.device_id, ticks_per_us=opt.ticks_per_us,
                     workloads=dict(operator=(120, 0, 0), pipeline=(50, 50, 8)))
@@ -1774,7 +1312,7 @@ def main(argv=None):
             decode_steps=settings.decode_steps, mtp_steps=settings.mtp_steps, scope="final", hardware=args.hardware)
         request = root / name / "request"
         if not ((request / "state.json").is_file() and (request / "request.pt").is_file()):
-            module._prepare_request(settings, checkpoint, state, request)
+            module.prepare_request(settings, checkpoint, state, request)
         else:
             saved = json.loads((request / "state.json").read_text(encoding="utf-8"))
             if saved.get("conditions") != state:
@@ -1783,13 +1321,13 @@ def main(argv=None):
     if not opt.operator_only:
         latency_args.mtp_model_path = root / "mtp-checkpoint"
         if not (latency_args.mtp_model_path / "config.json").is_file():
-            module._prepare_mtp_checkpoint(args.model_path, checkpoint, latency_args.mtp_model_path)
+            module.prepare_mtp_checkpoint(args.model_path, checkpoint, latency_args.mtp_model_path)
     profile_root = root / "operator-profile"
     if not opt.pipeline_only:
         write_json(profile_root / "run.json", dict(revision=revision or None, identity=identity, tp_size=args.tp_size,
             layers=layers, tokens=120, decode_steps=0, mtp_steps=0, hardware=args.hardware,
             npu_model="A5/950", golden_workers=0,
-            request_sha256=module._hash(prepared["operator-profile"] / "request.pt")))
+            request_sha256=module.file_hash(prepared["operator-profile"] / "request.pt")))
     with ExitStack() as resources:
         if not opt.operator_only:
             resources.callback(shutil.rmtree, latency_args.mtp_model_path, ignore_errors=True)
@@ -1851,13 +1389,14 @@ def run_suite(module, root, suite, prepared, args, latency_args, opt, cache, ide
         golden = variant == "golden"
         settings = args if kind == "profile" else latency_args
         folder = root / "operator-profile" / variant if kind == "profile" else root / f"pipeline-{variant}"
-        command = module._worker_command(settings, "blockrt" if golden else "td", case,
-                                         folder if golden else destination)
-        command[command.index(str(PIPELINE.resolve()))] = str(Path(__file__).resolve())
-        command += ["--repo-root", str(ROOT), "--suite-worker", "golden" if golden else "provider"]
+        worker_args = ["--repo-root", str(ROOT), "--suite-worker", "golden" if golden else "provider"]
         if not golden:
-            command += ["--variant", variant, "--workload", kind, "--ticks-per-us", str(opt.ticks_per_us)]
-        base_env = module._worker_environment(settings, "blockrt", folder) if golden else os.environ
+            worker_args += ["--variant", variant, "--workload", kind, "--ticks-per-us", str(opt.ticks_per_us)]
+        command = module.worker_command(
+            settings, "blockrt" if golden else "td", case, folder,
+            reference=None if golden else root / "pipeline-golden",
+            entrypoint=__file__, extra_args=worker_args)
+        base_env = module.worker_environment(settings, "blockrt" if golden else "td", folder)
         env = dict(base_env, ENABLE_PROFILE="OFF",
             ENABLE_PROFILE_AICORE="ON" if kind == "profile" else "OFF",
             PROFILE_FILTER_LEVEL="0", GLM52_OP_PROFILE_ROOT=str(profile_root), GLM52_SUITE_ROOT=str(root),
@@ -1874,12 +1413,12 @@ def run_suite(module, root, suite, prepared, args, latency_args, opt, cache, ide
         print(f"[SUITE_WORKER] {job}: {shlex.join(command)}", flush=True)
         started = time.monotonic()
         try:
-            status = module._run_logged(command, destination if golden else ROOT,
+            status = module.run_logged(command, destination if golden else ROOT,
                 env, destination / "td.log", args.timeout, args.heartbeat_seconds,
                 launch_timeout=0 if golden else args.launch_timeout, verbose=args.verbose)
             worker.update(exit_code=status, status="complete" if status == 0 else "failed")
             if status:
-                worker["errors"] = module._failure_details(destination / "td.log")
+                worker["errors"] = module.failure_details(destination / "td.log")
         except (OSError, RuntimeError, TimeoutError) as error:
             worker.update(exit_code=1, status="failed", errors=[str(error)])
         worker["wall_seconds"] = time.monotonic() - started
