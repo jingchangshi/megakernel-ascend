@@ -4443,7 +4443,7 @@ class ModelBuilder:
         ``[G,K/32,N/16,16,16]`` or ``[G,K/64,N/16,16,32]``, with even K
         in the low nibble. ``weight_layout="k32"`` (default) reads physical
         16-byte NZ rows, including AscendC's K/64-shaped descriptor over
-        K/32 bytes. ``weight_layout="k64"`` selects the original decoder for
+        K/32 bytes. ``weight_layout="k64"`` selects the TLA decoder for
         genuine physical K64 fractals. A reshape does not convert
         physical byte order. K and
         the complete matmul width N must be divisible by 32. Input E8M0 scales
@@ -4461,12 +4461,13 @@ class ModelBuilder:
         and nonfinite groups use byte 255. Unused groups in the last pair
         have scale byte 0.
 
-        One general K32 decoder handles all supported dimensions. Tile width
-        and scale loading are selected from shape. K32 GLM N512/K6144/G256 uses the
-        validated M16/N256/K128 path; other K32 shapes use M16/N64/K128.
-        K32 scales load on Cube when K is divisible by64; otherwise Vector
-        stages neutral-padded pairs. Physical K64 retains M16/N128/K128 tiles
-        with Vector-staged weights and scales. No compiler extension is required.
+        Both physical layouts use TLA. The GLM K32 N512/K6144/G256 route
+        retains activations/scales in L1 and batches weight scales over K512,
+        with M16/N256/K256 L1 panels and K128 L0 reductions. Other aligned
+        K32 shapes use N64. Physical K64 and tail shapes use M16/N64/K128
+        panels with paired-scale padding for incomplete K64 groups.
+        BF16 projection staging preserves the Fixpipe and SwiGLU rounding
+        boundaries. This requires the repository's matching TLA frontend.
 
         INT64 ``group_list[G]`` contains nondecreasing cumulative row ends
         in ``[0,M]``. INT32 ``active_experts[G+1]`` stores the active count

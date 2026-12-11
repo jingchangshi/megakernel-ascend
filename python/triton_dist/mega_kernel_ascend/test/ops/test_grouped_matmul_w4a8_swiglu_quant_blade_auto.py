@@ -3,11 +3,14 @@
 """Device-free contract, auto-tiling, codegen and dependency checks.
 
 NPU numerical auto cases are in test_grouped_matmul_w4a8_swiglu_quant_blade
-and run with ``--auto``. No device kernel is mocked by these host tests.
+and run with ``--auto``. Host checks inspect compiler requests without running
+the device compiler.
 CPU planning uses ``make_op``; the named public entry requires NPU tensors.
 """
 
 import struct
+import tempfile
+from unittest.mock import patch
 import unittest
 
 import torch
@@ -83,7 +86,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         self.assertEqual(_op_kernel_type("grouped_matmul_w4a8_swiglu_quant"), 2)
         self.assertEqual(dict(resolved.tile_geometry), {})
         self.assertEqual(dict(resolved.inner_block), {
-            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128,
+            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "L0_K": 128,
         })
         for tid in range(resolved.tilecnt):
             for role, values in (("input", args[:7]), ("output", args[7:])):
@@ -127,7 +130,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         args[1] = args[1].reshape(6, 2, 16, 16, 32)
         builder = self.builder()
         op = plan_op(builder, args, attrs={"weight_layout": "k64"})
-        self.assertEqual(builder.tiling_table()[op].inner_block["BLOCK_SIZE_N"], 128)
+        self.assertEqual(builder.tiling_table()[op].inner_block["BLOCK_SIZE_N"], 64)
         self.assertIn("weight_layout='k64'",
                       codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op]))
         for inputs, layout in ((tensors(), "k64"), (args, "unknown")):
@@ -152,7 +155,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         other = plan_op(static_builder, args)
         self.assertEqual(builder.tiling_table()[op], static_builder.tiling_table()[other])
         distinct = plan_op(builder, tensors(m=1, n=288, k=288, g=2))
-        self.assertEqual(
+        self.assertNotEqual(
             codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op]),
             codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[distinct]),
         )
@@ -166,12 +169,16 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
     def test_layout_and_shape_select_compiled_tiles_and_scale_loading(self):
         # Meta tensors cover GLM dimensions without allocating expert weights.
         for auto in (False, True):
-            for n, k, g, layout, block_n, cube_scales in (
-                (512, 6144, 256, "k32", 256, True),
-                (1024, 6144, 256, "k32", 64, True),
-                (160, 96, 6, "k32", 64, False),
-                (512, 6144, 256, "k64", 128, False),
-                (288, 320, 3, "k64", 128, False),
+            for n, k, g, layout, block_n, block_k in (
+                (512, 6144, 256, "k32", 256, 256),
+                (1024, 6144, 256, "k32", 256, 256),
+                (2048, 6144, 256, "k32", 256, 256),
+                (4096, 6144, 256, "k32", 256, 256),
+                (768, 6144, 256, "k32", 64, 256),
+                (1024, 6144, 256, "k64", 64, 128),
+                (160, 96, 6, "k32", 64, 128),
+                (512, 6144, 256, "k64", 64, 128),
+                (288, 320, 3, "k64", 64, 128),
             ):
                 with self.subTest(auto=auto, n=n, k=k, layout=layout):
                     with torch.device("meta"):
@@ -183,12 +190,59 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
                     resolved = builder.tiling_table()[op]
                     self.assertEqual(dict(resolved.inner_block), {
                         "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": block_n,
-                        "BLOCK_SIZE_K": 128,
+                        "BLOCK_SIZE_K": block_k, "L0_K": 128,
                     })
                     source = codegen_grouped_matmul_w4a8_swiglu_quant(builder._op_table[op])
                     self.assertIn(f"BLOCK_SIZE_N={block_n}", source)
                     self.assertIn(f"weight_layout={layout!r}", source)
-                    self.assertIn(f"CUBE_SCALE_LOADS={cube_scales}", source)
+                    self.assertIn(f"BLOCK_SIZE_K={block_k}", source)
+                    self.assertIn("L0_K=128", source)
+                    self.assertNotIn("CUBE_SCALE_LOADS", source)
+
+    def test_export_uses_tla_frontend_with_layout_constants(self):
+        from triton_dist.mega_kernel_ascend.core.registry import registry
+        spec = registry.get_op_mapping("grouped_matmul_w4a8_swiglu_quant")
+        self.assertIsNotNone(getattr(type(spec.compute), "ASTSource", None))
+        self.assertTrue(spec.compiler_options["disable_hivm_auto_inject_sync"])
+        builder = self.builder()
+        args = list(tensors(n=288, k=320))
+        args[1] = args[1].reshape(6, 5, 18, 16, 32)
+        plan_op(builder, args, attrs={"weight_layout": "k64"})
+        from triton_dist.mega_kernel_ascend.models_blade.exports import _make_export_definition, _source
+        task = next(iter(builder._op_table.values()))
+        definition = _make_export_definition(task)
+        with _source(definition) as source:
+            self.assertEqual(source.parse_options(), {"_frontend_kind": "tla"})
+            constants = {source.fn.arg_names[key[0]]: value
+                         for key, value in source.constants.items()}
+        self.assertEqual((constants["N"], constants["K"], constants["L0_K"],
+                          constants["weight_layout"]), (288, 320, 128, "k64"))
+
+    def test_manual_sync_option_is_scoped_to_grouped_export(self):
+        from triton_dist.mega_kernel_ascend.core.registry import registry
+        from triton_dist.mega_kernel_ascend.models_blade import exports
+
+        builder = self.builder()
+        grouped = plan_op(builder, tensors())
+        x, y = (torch.empty((21, 160), dtype=torch.float32) for _ in range(2))
+        other = builder.make_op("abs", [x], [y])
+        spec = registry.get_op_mapping("grouped_matmul_w4a8_swiglu_quant")
+        # Automatic inline fusion must not lift this option into the caller.
+        self.assertFalse(spec.static_fusion)
+        self.assertTrue(all(task.fusion is None for task in builder._op_table.values()))
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                exports, "_compile_op", side_effect=lambda *args, **kwargs: object()) as compile_op:
+            calls = exports.compile_ops(builder._op_table, directory, target=None)
+        self.assertEqual(set(calls), {grouped, other})
+        flags = {call.args[0].op_type: call.kwargs["flags"]
+                 for call in compile_op.call_args_list}
+        self.assertTrue(flags["grouped_matmul_w4a8_swiglu_quant"]["disable_hivm_auto_inject_sync"])
+        self.assertNotIn("disable_hivm_auto_inject_sync", flags["abs"])
+        self.assertNotIn("disable_hivm_auto_inject_sync", registry.get_op_mapping("abs").compiler_options)
+        from triton_dist.mega_kernel_ascend.models_blade.compiler import inline_fusion_options
+        caller_flags = inline_fusion_options(builder._op_table, registry, {},
+                                             {"disable_auto_inject_block_sync": True})
+        self.assertNotIn("disable_hivm_auto_inject_sync", caller_flags)
 
     def test_invalid_metadata_is_rejected_before_registration(self):
         mutations = [
@@ -319,6 +373,7 @@ class GroupedMatmulW4A8SwigluQuantTests(unittest.TestCase):
         for tiling in (
             TilingRequest(tile_geometry={"TILE_N": 64}),
             TilingRequest(inner_block={"BLOCK_SIZE_K": 64}),
+            TilingRequest(inner_block={"L0_K": 64}),
             TilingRequest(inner_block={"BLOCK_SIZE_N": 128}),
         ):
             with self.subTest(tiling=tiling), self.assertRaises(ValueError):

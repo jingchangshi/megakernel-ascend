@@ -52,17 +52,17 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
     """
 
     key = "grouped_matmul_w4a8_swiglu_quant.workers"
-    policy_version = "v22-k32-k64-row-capped"
+    policy_version = "v24-tla-k32-k64-tails"
     engine = "aic"
     contract = TilingContract(
         packed_layout=_GroupedArgsLayout(("M", "N", "K", "numGroups")),
         inner_block_fields=frozenset({
-            "BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K",
+            "BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "L0_K",
         }),
         tile_geometry_fields=frozenset(),
     )
     fixed_inner_block = MappingProxyType({
-        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128,
+        "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "L0_K": 128,
     })
     default_configs = ()
     buffer_depths = MappingProxyType({
@@ -205,13 +205,15 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
 
     def compiled_block(self, problem):
         _, n, k, groups = self._shape(problem)
-        if problem.semantic_attrs.get("weight_layout", "k32") == "k64":
-            block_n = 128
-        elif (n, k, groups) == (512, 6144, 256):
-            block_n = 256
-        else:
-            block_n = 64
-        return {**self.fixed_inner_block, "BLOCK_SIZE_N": block_n, "BLOCK_SIZE_K": 128}
+        optimized = problem.semantic_attrs.get("weight_layout", "k32") == "k32" and k % 128 == 0 and n % 128 == 0
+        if optimized:
+            # Reuse the validated N256/K512-scale path for wider GLM projections.
+            # TP8 (N512) keeps exactly the same tile; TP1/2/4 amortize
+            # activation staging and scale DMA over four times as many columns.
+            glm_wide = k == 6144 and groups == 256 and n in (512, 1024, 2048, 4096)
+            block = {**self.fixed_inner_block, "BLOCK_SIZE_N": 256 if glm_wide else 64}
+            return {**block, "BLOCK_SIZE_K": 256 if k % 256 == 0 else 128, "L0_K": 128}
+        return dict(self.fixed_inner_block)
 
     def baseline(self, problem, request):
         return fixed_selection(request, self.contract, self.compiled_block(problem),
@@ -238,18 +240,21 @@ class GroupedMatmulW4A8SwigluQuantSpec(FixedInnerBlockSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        bm, bn, bk = (
-            int(inner_block[f"BLOCK_SIZE_{axis}"]) for axis in ("M", "N", "K")
-        )
+        bm, bn, bk = (int(inner_block[f"BLOCK_SIZE_{a}"]) for a in ("M", "N", "K"))
+        l0_k = int(inner_block["L0_K"])
+        _, n, k, _ = self._shape(problem)
+        optimized = problem.semantic_attrs.get("weight_layout", "k32") == "k32" and k % 128 == 0 and n % 128 == 0
+        scale_k = 2 * bk if bn == 256 and bk == 256 and k % (2 * bk) == 0 else 2 * l0_k
+        tail_l1 = (bm + bn) * 2 if k % 64 else 0
+        tail_ub = max(128, bm, bn) * 2 + bn * 32 if k % 64 else 0
         return ResourceEstimate(
             engine=self.engine,
-            l1_bytes=2 * (bm * bk + 2 * bn * bk + (bm + 2 * bn) * (bk // 32)),
-            l0a_bytes=2 * bm * bk,
-            l0b_bytes=2 * bn * bk,
+            l1_bytes=(bm * k + bm * (k // 32) if optimized else 2 * bk * bm + 2 * bm * (l0_k // 32)) + 2 * bn * bk + bn * (scale_k // 32) + tail_l1,
+            l0a_bytes=2 * bm * l0_k,
+            l0b_bytes=2 * bn * l0_k,
             l0c_bytes=2 * bm * bn * 4,
-            ub_bytes=bn * bk * 8 + bm * bn * 15 + bm * (bn // 32) * 12,
-            aic_parallelism_limit=(
-                problem.hardware.aic_count if problem.hardware else None),
+            ub_bytes=3 * bn * bk // 2 + 11 * bm * bn // 2 + 16 * bm + 128 + tail_ub,
+            aic_parallelism_limit=problem.hardware.aic_count if problem.hardware else None,
         )
 
     def estimate_work(self, problem, selection, runtime):
