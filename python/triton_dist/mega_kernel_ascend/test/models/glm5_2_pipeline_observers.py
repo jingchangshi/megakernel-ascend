@@ -1,0 +1,219 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Optional GLM5.2 pipeline observers; no model execution or Session ownership.
+
+Native Metrics ABI handling and capture labels live with the pipeline/runtime.
+The standalone benchmark consumes their JSON output through PipelineAPI v1.
+"""
+from contextlib import ExitStack
+import ctypes
+from functools import wraps
+import json
+import os
+import struct
+import time
+from unittest.mock import patch
+
+CAPACITY = 10000
+METRICS_BYTES = 64 + CAPACITY * 64
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def install_routes(variant, changes):
+    """Keep semantic call labels separate from task IDs and generated code."""
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime, runtime_adapters
+    provider = runtime_adapters.RuntimeProviderBuilder
+    operators = tuple(runtime_adapters.ASCENDC_DEBUG_BACKENDS)
+
+    def decorate(name, method):
+        @wraps(method)
+        def call(self, *args, **kwargs):
+            outer = getattr(self, "_perf_call", None)
+            if outer is not None:
+                return method(self, *args, **kwargs)
+            expected_provider = variant
+            actual = self.provider(name)
+            if actual != expected_provider or self.provider_policy[name] != expected_provider:
+                raise RuntimeError(f"{name}: expected {expected_provider}, got {actual}; no auto fallback allowed")
+            invocation = getattr(self, "_perf_invocations", 0)
+            self._perf_invocations = invocation + 1
+            self._perf_call = dict(operator=name, invocation=invocation, provider=actual)
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._perf_call = None
+        return call
+
+    for name in operators:
+        method = getattr(provider, "make_" + name)
+        replacement = decorate(name, method)
+        changes.enter_context(patch.object(provider, "make_" + name, replacement))
+
+    original_register = runtime.RuntimeModelBuilder._register_op
+
+    def register(self, op_type, io_tensors, **kwargs):
+        label = getattr(self, "_perf_call", None)
+        if label is None:
+            raise RuntimeError(f"unlabelled model task {op_type}; refusing an incomplete operator report")
+        # Verify the selected implementation really registered the expected route.
+        ascendc = op_type.startswith("ascendc_") or op_type.startswith("planned_ascendc_")
+        if ascendc != (label["provider"] == "ascendc"):
+            raise RuntimeError(f"{label['operator']}: unexpected {op_type} task in {variant} run")
+        op_id = original_register(self, op_type, io_tensors, **kwargs)
+        if not hasattr(self, "_perf_labels"):
+            self._perf_labels = {}
+        self._perf_labels[op_id] = dict(label, task_type=op_type)
+        return op_id
+
+    changes.enter_context(patch.object(runtime.RuntimeModelBuilder, "_register_op", register))
+
+
+class ProfileObserver:
+    """Read the completed TD Metrics before another replay overwrites them."""
+
+    def __init__(self, directory, variant, rank, ticks):
+        self.directory, self.variant, self.rank, self.ticks = directory, variant, rank, ticks
+        directory.mkdir(parents=True, exist_ok=False)
+        self.builder = None
+        self.launches = 0
+        self.acl = ctypes.CDLL("libascendcl.so")
+        self.acl.aclrtMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        self.acl.aclrtMemcpy.restype = ctypes.c_int
+
+    def copy(self, address, size):
+        buffer = ctypes.create_string_buffer(size)
+        status = self.acl.aclrtMemcpy(buffer, size, ctypes.c_void_p(address), size, 2)
+        if status:
+            raise RuntimeError(f"Metrics D2H failed: status={status} size={size}")
+        return buffer.raw
+
+    def save(self, metadata, runtime, *, token_count):
+        address = runtime["aic_context"]
+        if not address or self.builder is None:
+            raise RuntimeError("missing native context or model builder")
+        context = self.copy(address, 48)
+        metrics = struct.unpack_from("<Q", context, 8)[0]
+        flags, level = struct.unpack_from("<Ii", context, 16)
+        ops, blocks, cubes, vectors, device = struct.unpack_from("<5H", context, 32)
+        if (not metrics or not flags & 2 or level != 0 or not 0 < ops < 32768
+                or not 0 < blocks <= cubes or not 0 < cubes + vectors <= 128):
+            raise RuntimeError("unsupported AicCtx ABI or profiling configuration")
+        if metadata.get("platform") != "A5" or metadata.get("device_id") != device:
+            raise RuntimeError("this collector supports the A5 Metrics layout only")
+        if (runtime["device_id"], runtime["op_len"], runtime["block_dim"]) != (device, ops, blocks):
+            raise RuntimeError("Session report differs from the profiled device context")
+        labels = {key: dict(value) for key, value in self.builder._perf_labels.items()}
+        tasks = self.builder._op_table
+        if set(labels) != set(range(ops)) or len(metadata["ops"]) != ops:
+            raise RuntimeError("graph/task IDs changed (fusion/reordering/ABI)")
+        for op in metadata["ops"]:
+            task = tasks[op["id"]]
+            if op["type"] != task.extra_params["opgraph_op_name"]:
+                raise RuntimeError("native operator order differs from capture labels")
+            labels[op["id"]]["tile_count"] = self.builder.tiling_table()[op["id"]].tilecnt
+        rows, counts = [], []
+        for worker in range(cubes + vectors):
+            base = metrics + worker * METRICS_BYTES
+            count, complete = struct.unpack("<qq", self.copy(base, 16))
+            if not 0 <= count < CAPACITY or complete != 1:
+                raise RuntimeError(f"incomplete/saturated Metrics: worker={worker} count={count}")
+            counts.append(count)
+            payload = self.copy(base + 64, count * 64) if count else b""
+            for index in range(count):
+                op, tile, _, begin, end = struct.unpack_from("<hhiqq", payload, index * 64)
+                if (op not in labels or not 0 <= tile < labels[op]["tile_count"]
+                        or begin <= 0 or end < begin):
+                    raise RuntimeError("invalid TaskStat; refusing misleading performance numbers")
+                rows.append([worker, op, tile, begin, end])
+        if not rows:
+            raise RuntimeError("no task timestamps")
+        self.launches += 1
+        if self.launches != 1:
+            raise RuntimeError("expected one measured prefill replay per rank")
+        write_json(self.directory / "prefill.json", dict(
+            schema_version=1, variant=self.variant, rank=self.rank, tokens=token_count,
+            decode_steps=0, mtp_steps=0, phase="prefill", ticks_per_us=self.ticks,
+            source="TD Session.runtime_report().aic_context / native Metrics",
+            profile_flags=flags, profile_level=level, metadata=metadata,
+            labels=labels, worker_counts=counts,
+            row_format=["worker", "op", "tile", "begin_tick", "end_tick"], rows=rows))
+        print(f"[PREFILL_OP_CAPTURE] variant={self.variant} rank={self.rank} tasks={len(rows)}", flush=True)
+
+    def __enter__(self):
+        from triton_dist.mega_kernel_ascend.models_blade import profile_metadata
+        self.changes = ExitStack()
+        self.metadata = None
+        try:
+            install_routes(self.variant, changes=self.changes)
+            original_write = profile_metadata.write_profile_metadata
+
+            def write_metadata(metadata):
+                path = original_write(metadata)
+                self.metadata = metadata
+                return path
+
+            self.changes.enter_context(patch.object(profile_metadata, "write_profile_metadata", write_metadata))
+            return self
+        except BaseException:
+            self.changes.close()
+            raise
+
+    def target_complete(self, *, step, rows, builder):
+        # The pipeline calls this after its completion wait and outside its
+        # timer. Warm-up calls do not notify observers. Nothing is relaunched.
+        if step != 0:
+            return
+        if builder.runtime_plan.static_fusion or builder.runtime_plan.fusion_groups:
+            raise RuntimeError("static fusion is unsupported by the operator label map")
+        if self.metadata is None:
+            raise RuntimeError("profiled replay did not publish native metadata")
+        self.builder = builder
+        try:
+            self.save(self.metadata, builder.runtime_report(), token_count=rows)
+        finally:
+            self.builder = None
+
+    def __exit__(self, exc_type, exc, tb):
+        self.changes.__exit__(exc_type, exc, tb)
+        if exc_type is None and self.launches != 1:
+            raise RuntimeError("worker did not capture exactly one measured prefill")
+
+
+def reuse_device_exports(changes):
+    """Reuse immutable exports within one workload, leaving TA's disk cache intact."""
+    from triton_dist.mega_kernel_ascend.models_blade import exports
+    from triton_dist.mega_kernel_ascend.models_blade.runtime_artifacts import device_bitcode_identity
+
+    original = exports._compile_op
+    artifacts = {}
+    stats = dict(requests=0, hits=0, export_seconds=0.0, lookup_seconds=0.0)
+
+    def compile_op(definition, directory, *, target, core, flags):
+        started = time.perf_counter()
+        # The specialization symbol includes compute.cache_key and generated
+        # wrapper source. Compiler options and inherited environment must also
+        # match; a requested forced compile always bypasses this memoization.
+        key = (definition.symbol, definition.source, str(target), core,
+               repr(sorted(flags.items())), tuple(sorted(os.environ.items())), device_bitcode_identity())
+        stats["requests"] += 1
+        cached = artifacts.get(key)
+        forced = os.environ.get("TRITON_ALWAYS_COMPILE", "").lower() in ("1", "true", "on")
+        if cached is not None and not forced and cached.library.object_file.is_file():
+            from triton.backends.ascend.device_object import file_digest
+            if file_digest(cached.library.object_file) == cached.content_hash:
+                stats["hits"] += 1
+                stats["lookup_seconds"] += time.perf_counter() - started
+                return cached
+        stats["lookup_seconds"] += time.perf_counter() - started
+        started = time.perf_counter()
+        result = original(definition, directory, target=target, core=core, flags=flags)
+        stats["export_seconds"] += time.perf_counter() - started
+        artifacts[key] = result
+        return result
+
+    changes.enter_context(patch.object(exports, "_compile_op", compile_op))
+    return stats

@@ -10,7 +10,8 @@ tools/glm52_benchmark/
   README.md
 ```
 
-不需要安装脚本，不修改模型、kernel、driver、原 pipeline 或系统环境配置。
+不需要安装脚本。通过仓库提供的版本化 Pipeline API v1 执行工作负载，
+不自行实现模型、Session、预编译、decode/MTP 循环或资源清理；运行时不改写仓库文件或系统环境配置。
 不依赖开发机器桌面上的文件、临时验证脚本或额外的 C++ observer。
 
 ## 运行前提
@@ -66,8 +67,8 @@ benchmark 已合入主仓，默认 `TD commit` 记录被测 TD checkout 的当�
 修复问题后重新执行同一命令即可从最近一个成功阶段继续。
 
 `--outperf DIR` 生成一个独立的 `DIR/report.md`，同时包含算子看板和端到端三行
-pipeline 表。端到端表中每个时间后面的括号是相对 Golden 的倍数，Golden 固定为
-`1.00×`；算子表保留当前 span、task work、调用数和 task 数栏目。省略 `--outperf`
+pipeline 表。端到端表用同一组调用计算各实现的均值和相对 Golden 的倍数。
+算子表保留当前 span、task work、调用数和 task 数栏目。省略 `--outperf`
 时报告写入结果目录的 `report.md`。
 
 最终报告包含启动时间和结束时间，统一显示 UTC+08:00。断点续跑保留首次启动时间，
@@ -112,8 +113,8 @@ python tools/glm52_benchmark/glm52_benchmark.py \
 GitCode 发布请求直接跳过 TLS 证书校验，以兼容自签名证书链；无需额外参数。
 可用下面的离线分析命令加 `--create-issue` 重新生成报告并发布，无需重跑五项 workload。
 
-每项运行在新的 worker 进程中，公开 `model.close()`、GC 和
-`torch.npu.empty_cache()` 完成后退出；下一项在前一组进程退出后启动。
+每项运行在新的 worker 进程中，由 pipeline 执行原有资源清理后退出；
+下一项在前一组进程退出后启动。benchmark 不额外插入全设备同步或自行关闭 Session。
 这样驱动、Session、SHMEM 和插装设备状态不会跨项残留。
 八卡实测中，复用进程从插装切换到普通运行会报 507015；独立 pipeline 可通过。
 因此不以复用设备状态换取少加载权重：TD target 每 rank 加载四次，Golden 一次。
@@ -152,8 +153,8 @@ python tools/glm52_benchmark/glm52_benchmark.py \
 图构建和执行。`--pipeline-only` 必须提供有效 Golden cache；完整运行也可提供该参数，
 此时只启动两种 TD pipeline。缓存只读，源目录不会被修改。
 
-TD worker 使用 CPU Gloo 控制组交换 host 元数据和阶段状态；模型通信仍走 SHMEM。
-运行环境须提供 PyTorch Gloo backend。Golden 使用原 pipeline 的参考运行路径。
+TD 和 Golden 均使用 pipeline 原有的进程组与模型通信路径。
+benchmark 不再独立建立 Gloo 控制组或跨 rank 交换阶段状态；父进程检查 worker 退出码及各 rank 的状态文件。
 本分支修复 QSFA 四个内部缓冲的 workspace 声明，以及规划器的 scratch 生命周期：
 只有粗依赖证明前一算子完成后才允许复用，互相并行的算子保持独立存储。
 这些修复随 commit 提供，脚本不改写待测源码。
@@ -273,13 +274,13 @@ trace 读取、写盘和性能报告均不在单次前向的计时范围内。
 51 次 8-step MTP sequence，共 153 次 timed 调用。另有一次未计时的 prefill 预热。
 pipeline 报告给出：
 
-- Prefill、缓存命中 TPOT、全部 decode 均值；
-- MTP phase 均值、MTP sequence 均值；
-- 每次调用的 NPU Event 耗时、cache hit/miss 数量；
-- PyTorch allocator 峰值、host RSS、setup/precompile/循环耗时。
+- 主表展示 Prefill、缓存命中 TPOT、MTP decode phase 和完整 8 步 MTP sequence 的均值。
+- JSON 保存入选 step、每次调用耗时、缓存命中情况、内存峰值和各阶段耗时。
+- 全量 Decode 均值保留在 JSON 的 `decode_all` 和 CSV 的 `decode_mean_ms` 中供诊断。
 
 最终表固定三行：Golden、ascendc、td。每项有效时间后附本列的相对 Golden 倍数。
-基准和候选均需完成相应调用并通过对应校验才计算倍数，诊断计时单独标记。
+基准和候选均需完成相应调用并通过对应校验才计算倍数。参与比较的实现使用共同命中的
+step，并校验输入行数、K 和计时来源。Prefill 使用准备后的一次配对样本。
 全套是否通过同时取决于 TD 对 AscendC 的直接精度比较。
 多卡时先对相应调用取最慢 rank，再汇总均值。保留每个 rank 原始记录。
 这些时间与原 pipeline 一样使用 NPU Event，**不是包含加载/编译的 TTFT，
@@ -309,7 +310,6 @@ result/
   pipeline/request/              # 两遍 pipeline 的同一份 50-token 初始请求
   worker-{profile,pipeline}-{ascendc,td}/
     td.log                       # 一个独立工作负载的完整日志
-    rank_N/weight-load.json
     rank_N/exports/
   pipeline-{ascendc,td}/
     rank_N/{performance,lifecycle,output-audit,providers,stage-status}.json
@@ -354,17 +354,27 @@ python glm52_benchmark.py --analyze-only /path/to/result
 选算子列表从目标仓库的 adapter 自动读取，没有复制一张固定算子名单。
 正常未插装路径只传显式 `op_backends`，不替换 provider 的实现方法。
 
-算子分析需要进程内短暂包装 adapter 调用以记录语义名、包装 task 注册以关联 ID，
-以及在原 metadata 导出后读取已完成的 Metrics。包装不修改 kernel 或图节点，
-在插装阶段退出时恢复；无插装 pipeline 不使用这些包装。
-内存清理只调用公开 runtime/PyTorch 接口，不覆盖模型的 `close()` 或访问私有内存布局。
-每项通过公开 prepare 接口独立准备图，pipeline 在准备后冻结编译集合。
-不修改 runtime 的私有冻结状态，不跨进程共享 Session 或 SHMEM。
+benchmark 只加载 pipeline 的 `get_pipeline_api(1)`，不探测私有函数签名，
+也不直接调用 `_ReplayInputs`、`_precompile_td_dispatches`、`_run_mtp_round`
+等内部接口。缺少 v1 或版本不兼容时，在权重加载和 NPU 初始化前明确报错。
+单独复制本 Python 文件和 README 时，目标 `--repo-root` 也必须包含该 API 及其仓库内观察器模块。
 
-**无法承诺任意未来仓库修改都零维护**：目标仓库仍需提供这里列出的 pipeline
-辅助函数、GLM runtime/provider 接口和 A5 Metrics ABI。
-缺少接口时脚本会提前列出名称并失败；ABI/图顺序变化时拒绝输出误导数据。
-正常的模型权重、层数、算子列表扩展不会要求在脚本里再维护一份模型定义。
+`PipelineAPI.run_worker()` 与 pipeline CLI 共用同一个 worker。它统一拥有权重加载、
+固定输入缓冲、图/存储/Session 准备、冻结、target/MTP 调用、计时、导出和清理。
+预构建和首轮执行使用同一套 replay 缓冲，不再由 benchmark 复制执行逻辑或猜测接口版本。
+双方性能计时继续沿用被测 pipeline 的统计边界；setup 现在包含各自的权重加载。
+
+逐算子采集通过 API 创建的 profile observer 实现。pipeline 在正式 target 调用完成并同步后、
+计时区间外通知观察器，预热不触发通知。观察器只读取这次调用的 Metrics，不额外运行模型。
+语义标签、native Metrics ABI、不可变 DeviceFunction 导出复用的适配代码由仓库内的
+`glm5_2_pipeline_observers.py` 管理，不再嵌在可复制的 benchmark 脚本里。
+其中语义标签和 metadata 包装只在插装 worker 作用域内生效，退出时恢复。
+未插装 workload 不安装这些 profile 包装；独立 worker 的编译导出缓存仍可复用。
+
+五阶段、断点哈希、输出目录、精度比较、算子看板和端到端看板的格式保留。
+内核、模型生命周期或私有 helper 的后续变化，只需在 pipeline/API 一侧适配；
+对外 v1 的参数、回调时机及 JSON 语义若发生不兼容变化，应提升版本并让旧客户端明确失败。
+这不保证未来任意 ABI 变化都无需维护，但无需在 benchmark 再维护一套推理流程。
 
 快速功能验证可显式缩小层数和物理 TP：
 
