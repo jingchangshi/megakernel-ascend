@@ -19,8 +19,10 @@ class Glm52DenseMLP:
     def __init__(self, builder: ReferenceModelBuilder, args, prefix: str = ""):
         self.builder, self.args, self.prefix = builder, args, prefix
         width = args.intermediate_size // args.tp_size
-        self.up_proj = mlp_projection(builder, args, f"{prefix}.gate_up_proj", args.hidden_size, 2 * width)
-        self.down_proj = mlp_projection(builder, args, f"{prefix}.down_proj", width, args.hidden_size)
+        self.up_proj = mlp_projection(builder, args, f"{prefix}.gate_up_proj", args.hidden_size, 2 * width,
+                                      total_tiles=24)
+        self.down_proj = mlp_projection(builder, args, f"{prefix}.down_proj", width, args.hidden_size,
+                                        total_tiles=32)
         self.all_reduce = AllReduce(builder, args.tp_size)
 
     def __call__(self, x: ShapeTensor, *, gate_up_override=None, swiglu_override=None) -> ShapeTensor:

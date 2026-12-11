@@ -12,10 +12,11 @@ class MxFp8Linear:
     """MXFP8 projection using the registered matmul and declared checkpoint layout."""
 
     def __init__(self, builder: ReferenceModelBuilder, in_dim: int, out_dim: int, *,
-                 prefix: str = "", trans_b: bool = False):
+                 prefix: str = "", trans_b: bool = False, total_tiles: int | None = None):
         self.builder, self.in_dim, self.out_dim = builder, int(in_dim), int(out_dim)
         self.prefix = prefix
         self.trans_b = bool(trans_b)
+        self.total_tiles = total_tiles
         if self.trans_b:
             # The transB entry reads ordinary output-major [N,K] storage.
             weight_shape, weight_layout = (out_dim, in_dim), "plain"
@@ -46,7 +47,8 @@ class MxFp8Linear:
         out = tensor((rows(x), self.out_dim), output_dtype, name=f"{self.prefix}.out")
         if self.trans_b:
             self.builder.make_matmul_mxfp8_colmajor(
-                flat, self.weight, scale, self.weight_scale, out)
+                flat, self.weight, scale, self.weight_scale, out,
+                tile_count=self.total_tiles)
         else:
             self.builder.make_matmul_mxfp8(
                 flat, self.weight, scale, self.weight_scale, out)
@@ -57,9 +59,10 @@ class Linear:
     """BF16 linear wrapper for row-major matmul and column-major linear APIs."""
 
     def __init__(self, builder: ReferenceModelBuilder, in_dim: int, out_dim: int,
-                 *, major: str = "col", prefix: str = ""):
+                 *, major: str = "col", prefix: str = "", total_tiles: int | None = None):
         self.builder, self.in_dim, self.out_dim = builder, int(in_dim), int(out_dim)
         self.major, self.prefix = major, prefix
+        self.total_tiles = total_tiles
         shape = (in_dim, out_dim) if major == "row" else (out_dim, in_dim)
         self.weight = parameter(f"{prefix}.weight", shape, layout="kn" if major == "row" else "plain")
 
@@ -70,7 +73,7 @@ class Linear:
         if self.major == "row":
             self.builder.make_matmul(flat, self.weight, out)
         else:
-            self.builder.make_linear(flat, self.weight, out)
+            self.builder.make_linear(flat, self.weight, out, tile_count=self.total_tiles)
         return out
 
 
@@ -114,7 +117,7 @@ class QuantLinear:
             flat, self.weight, x_scale, self.weight_scale)
 
 
-def mlp_projection(builder, args, prefix, in_dim, out_dim):
+def mlp_projection(builder, args, prefix, in_dim, out_dim, *, total_tiles=None):
     """Select the checkpoint's BF16, W8 or W4 projection without changing FFN dimensions."""
     module = prefix.rsplit(".", 1)[0]
     scheme = (args.mlp_quantization_plan or {}).get(module, "w8a8_mxfp8" if args.quantized else "bf16")
@@ -124,7 +127,8 @@ def mlp_projection(builder, args, prefix, in_dim, out_dim):
         # The reference MLP path uses the transB MXFP8 kernel and therefore
         # produces BF16 directly; attention low-rank projections use the
         # ordinary FP32-accumulating variant above.
-        return MxFp8Linear(builder, in_dim, out_dim, prefix=prefix, trans_b=True)
+        return MxFp8Linear(builder, in_dim, out_dim, prefix=prefix, trans_b=True,
+                          total_tiles=total_tiles)
     if scheme == "bf16":
         return Linear(builder, in_dim, out_dim, prefix=prefix)
     raise ValueError(f"unsupported MLP quantization for {module}: {scheme}")

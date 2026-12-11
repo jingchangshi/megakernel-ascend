@@ -30,7 +30,7 @@ class MatmulA5Fp8TransBSpec(RowTilingSpec):
     """Row/whole-tensor scheduling for matmulA5_fp8_transB."""
 
     key = "ascendc_matmulA5_fp8_transB.rows"
-    policy_version = "v3"
+    policy_version = "v4"
     contract = V1
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -48,7 +48,8 @@ class MatmulA5Fp8TransBSpec(RowTilingSpec):
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
         ctx = make_ctx("matmulA5_fp8_transB", list(problem.inputs),
-                           list(problem.outputs))
+                           list(problem.outputs), attrs={key: problem.semantic_attrs[key]
+                               for key in ("tile_count",) if key in problem.semantic_attrs})
         ext = load_op_tiling_ext("matmulA5_fp8_transB")
         td, tiles = ext.matmulA5_fp8_transB_tiling(ctx)
         return RuntimeTiling(
