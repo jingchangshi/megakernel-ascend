@@ -175,6 +175,54 @@ def reduce_stars(graph, tiles, *, protected_ops=()):
     return replace(tiles, nodes=nodes, edges=[e for i, e in enumerate(edges) if i not in erased])
 
 
+def factor_shared_dependencies(tiles, *, protected_ops=()):
+    """Share identical producer sets without ordering unrelated real tiles.
+
+    Precise footprints can leave repeated partial joins after the op-level
+    star pass. Each replacement has exactly the same real predecessors. Keep
+    callback-protected ops intact and respect CounterSyncInfo.myCounter[8].
+    """
+    nodes, edges = list(tiles.nodes), tiles.edges
+    protected = set(protected_ops)
+    by_pair = defaultdict(lambda: defaultdict(list))
+    predecessors, real_inputs, virtual_inputs = defaultdict(set), defaultdict(int), defaultdict(int)
+    for index, edge in enumerate(edges):
+        src, dst = nodes[edge.src].op_id, nodes[edge.dst].op_id
+        predecessors[edge.dst].add(src)
+        if src == VIRTUAL_OP_ID:
+            virtual_inputs[edge.dst] += 1
+        else:
+            real_inputs[edge.dst] += 1
+        if VIRTUAL_OP_ID not in (src, dst) and src not in protected and dst not in protected:
+            by_pair[src, dst][edge.dst].append(index)
+    erased, added = set(), []
+    for (src_op, _), destinations in by_pair.items():
+        groups = defaultdict(list)
+        for dst, indices in destinations.items():
+            groups[tuple(sorted({edges[i].src for i in indices}))].append(dst)
+        for sources, targets in groups.items():
+            ns, nd = len(sources), len(targets)
+            if not ((ns == 1 and nd > 1) or ns * nd > ns + nd):
+                continue
+            if any(virtual_inputs[dst] + 1 +
+                   int(real_inputs[dst] > len(destinations[dst])) > 8 for dst in targets):
+                continue
+            indices = [i for dst in targets for i in destinations[dst]]
+            single = all(predecessors[dst] == {src_op} for dst in targets)
+            virtual = len(nodes)
+            nodes.append(TileNode(virtual, VIRTUAL_OP_ID, int(single), 0))
+            origin = edges[indices[0]].origin
+            added.extend(TileEdge(src, virtual, origin) for src in sources)
+            added.extend(TileEdge(virtual, dst, origin) for dst in sorted(targets))
+            for dst in targets:
+                real_inputs[dst] -= len(destinations[dst])
+                virtual_inputs[dst] += 1
+            erased.update(indices)
+    if not added:
+        return tiles
+    return replace(tiles, nodes=nodes, edges=[e for i, e in enumerate(edges) if i not in erased] + added)
+
+
 def optimize_tile_graph(graph, tiles, *, protected_ops=()):
     """Preserve bindings and emit only live runtime edges after both passes."""
     # Existing callback barriers are live. Hidden below is only the source
@@ -184,4 +232,4 @@ def optimize_tile_graph(graph, tiles, *, protected_ops=()):
     tiles = prune_edges(graph, tiles, protected_ops=protected_ops)
     tiles = reduce_stars(graph, tiles, protected_ops=protected_ops)
     tiles = replace(tiles, edges=[e for e in tiles.edges if e.origin != EdgeOrigin.Hidden])
-    return tiles
+    return factor_shared_dependencies(tiles, protected_ops=protected_ops)

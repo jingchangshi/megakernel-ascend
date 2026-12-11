@@ -3705,13 +3705,18 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": int(td.M)},
             tiling_options=tiling_options, configs=configs)
 
-    def _ascendc_mm2(self, op, wire, a, b, c, **kw):
-        td = self._ascendc_tiling(wire, [a, b], [c], input_shape_overrides=kw.get("input_shape_overrides"))
+    def _ascendc_mm2(self, op, wire, a, b, c, *, tile_count=None, **kw):
+        if tile_count is not None and (type(tile_count) is not int or tile_count <= 0):
+            raise ValueError("AscendC matmul tile_count must be a positive integer")
+        attrs = {} if tile_count is None else {"tile_count": tile_count}
+        td = self._ascendc_tiling(wire, [a, b], [c], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
         assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous()
         return self._register_op(
             op, [[a, b], [c]], wire_op_name=kw.pop("op_name", wire),
             tiling=kw.pop("tiling", None),
             tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs,
             **kw)
 
     def make_ascendc_matmul(self, a, b, c, **kw):
@@ -3729,17 +3734,21 @@ class ModelBuilder:
                                  "matmulA5_f32_bf16", a, b, c, **kw)
 
     def make_ascendc_matmul_mxfp8_colmajor(self, a, b, scale_a, scale_b, c,
-                                           **kw):
+                                           *, tile_count=None, **kw):
         """AscendC MX-FP8 transB matmul (b [N,K] column-major, c bf16)."""
+        if tile_count is not None and (type(tile_count) is not int or tile_count <= 0):
+            raise ValueError("AscendC matmul tile_count must be a positive integer")
+        attrs = {} if tile_count is None else {"tile_count": tile_count}
         td = self._ascendc_tiling(
             "matmulA5_fp8_transB", [a, b, scale_a, scale_b], [c],
+            attrs=attrs,
             input_shape_overrides=kw.get("input_shape_overrides"))
         assert all(t.is_contiguous() for t in (a, b, scale_a, scale_b, c))
         return self._register_op(
             "ascendc_matmulA5_fp8_transB", [[a, b, scale_a, scale_b], [c]],
             wire_op_name=kw.pop("op_name", "matmulA5_fp8_transB"),
             tiling=kw.pop("tiling", None),
-            tiling_fields={"TILE_ROWS": int(td.M)}, **kw)
+            tiling_fields={"TILE_ROWS": int(td.M)}, extra_params=attrs, **kw)
 
     def make_ascendc_matmul_transpose(self, a, b, y, layer_id=0,
                                       op_name="ascendc_matmul_transpose",
@@ -6555,6 +6564,13 @@ class ModelBuilder:
         # share a field -- assigning the frozen one here raises, since
         # _register_op has long since set _tiling_frozen.
         self._compiled_mix_mode = compiled.metadata.mix_mode
+        # Only native helpers run here, and the compiler confirms that the
+        # dispatcher contains no memory-backed block lock. Unknown binaries
+        # retain the driver's conservative per-launch reset.
+        self._reset_sync_block_lock = not (
+            all(task.op_type.startswith("ascendc_") and task.fusion is None
+                for task in program._op_table.values())
+            and getattr(compiled.metadata, "has_unordered_sync_block_lock", True) is False)
         if self._mix_mode is not None and self._mix_mode != self._compiled_mix_mode:
             _LOGGER.warning(
                 "mix_mode hint %r does not match the compiled kernel (%r); the "
@@ -6815,6 +6831,7 @@ class ModelBuilder:
                     num_experts=num_experts, skip_steps=skip_steps,
                     moe_experts_per_tile=moe_experts_per_tile,
                     inactive_expert_groups=inactive_expert_groups, skip_pre_dispatch_ops=skip_ops,
+                    reset_sync_block_lock=self._reset_sync_block_lock,
                     **({"cached_plan": cached_plan} if cached_plan is not None else {}))
             except RuntimeError as error:
                 self._session_quarantined = bool(getattr(error, "quarantined", False))

@@ -9,7 +9,12 @@
 extern "C" __aicore__ void @entry@(uint64_t ios, uint64_t args, int32_t tileId,
                                     int32_t tileCount) {
     MkSyncCtx noSync{};
-    @implementation@(reinterpret_cast<__gm__ uint8_t *>(ios),
+    // Keep the public four-scalar ABI without another device call/stack frame.
+    // The vendor entry remains noinline for its standalone Golden callers.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wignored-attributes"
+    [[clang::always_inline]] @implementation@(reinterpret_cast<__gm__ uint8_t *>(ios),
                      reinterpret_cast<__gm__ uint8_t *>(args),
                      static_cast<uint16_t>(tileId), static_cast<uint16_t>(tileCount)@extra_arg@);
+#pragma clang diagnostic pop
 }

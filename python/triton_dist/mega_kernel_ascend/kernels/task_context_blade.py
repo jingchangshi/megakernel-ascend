@@ -234,13 +234,11 @@ class Scoreboard:
         dl.ascend.set_status(self.v_ref.to(tl.uint64) + self.DFX_STATUS_OFFSET, tl.cast(val, tl.uint32))
 
     @triton.jit
-    def notify_cond(self, step):
-        # A5 completion transport: load the armed slot pointer (written by
-        # the manager's handShakeAic), then atomicAdd through the native
+    def notify_cond(self, step, cond_addr):
+        # A5 completion transport: reuse the pointer armed during handshake
+        # and atomicAdd through the native
         # dtile wrapper. tl.atomic_add lowers to set_atomic/st_atomic with
         # set_flag pairs that collide with the AscendC ops' pipe events.
-        cond_addr = tl.load(
-            (self.v_ref.to(tl.uint64) + self.COND_ADDR_OFFSET).to(tl.pointer_type(tl.uint64)))
         dl.ascend.atomic_add_s32(cond_addr, step)
 
     @triton.jit

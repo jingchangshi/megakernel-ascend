@@ -114,6 +114,7 @@ struct GraphContext {
     std::string callbackIdentity;
     uint32_t callbackContext = 0;
     void *condRegion = nullptr;
+    bool resetSyncBlockLock = true;
     uint64_t cbDependScoreBoardOffset = 0;
     uint64_t cbDependScoreBoardSize = 0;
     bool ctxCopied = false;
@@ -331,9 +332,9 @@ static std::shared_ptr<RegisteredKernel> register_kernel(
 
 static int mega_launch_aicore(const GraphContext &env, uint32_t blockDim) {
     void *syncBlockLock = env.device->syncBlockLock;
-    MK_ASSERT(0 == aclrtMemsetAsync(syncBlockLock, sizeof(int64_t), 0,
-        sizeof(int64_t), env.device->aicStream));
-    printf("[custom_aicore] sync=%p aicCtx=%p blockDim=%u\n", syncBlockLock, (void*)env.aicCtx, blockDim);
+    if (env.resetSyncBlockLock)
+        MK_ASSERT(0 == aclrtMemsetAsync(syncBlockLock, sizeof(int64_t), 0,
+            sizeof(int64_t), env.device->aicStream));
     struct {
         void *syncBlockLock;
         void *workspace;
@@ -676,13 +677,11 @@ static int mega_launch_aicpu(const GraphContext &env, uint32_t aicpuBlockDim, ac
 #endif
 
 #ifdef ENABLE_PLATFORM_A5
-    printf("ENABLE_PLATFORM_A5 \n");
     auto &regs = env.device->registers;
     if (!env.device->registersCached) {
         if (get_register_base_addr_dav3510(static_cast<int32_t>(env.device->devId), env.device->physicalId, regs)) return -1;
         env.device->registersCached = true;
     }
-    printf("regs.size() = %d \n", (int)regs.size());
     if (0 < regs.size() && regs.size() <= DAV_3510::MAX_CORE * 3) {
         for (int i = 0; i < (int)regs.size(); ++i) {
             args.regsAddr[i] = regs[i];
@@ -1716,7 +1715,8 @@ public:
                const std::vector<std::array<uint32_t, 3>> &expert_groups,
                const std::vector<uint32_t> &skip_pre_dispatch_ops,
                std::shared_ptr<BufferManager> memory,
-               std::shared_ptr<PlanTemplate> cached_plan, int callback_context) {
+               std::shared_ptr<PlanTemplate> cached_plan, int callback_context,
+               bool reset_sync_block_lock) {
         std::lock_guard<std::recursive_mutex> lock(g_launchMutex);
         if (buildStarted) throw std::runtime_error("session build already started or session is closed");
         buildStarted = true;
@@ -1743,6 +1743,7 @@ public:
             throw std::invalid_argument("tensor init data requires a native BufferManager");
         DeviceScope device(deviceId);
         state = std::make_unique<SessionResources>();
+        state->env.resetSyncBlockLock = reset_sync_block_lock;
         try {
             if (memory) {
                 memory->acquire(graph, deviceId);
@@ -2177,7 +2178,7 @@ PYBIND11_MODULE(megakernel_driver, m) {
              py::arg("inactive_expert_groups") = std::vector<std::array<uint32_t, 3>>{},
              py::arg("skip_pre_dispatch_ops") = std::vector<uint32_t>{},
              py::arg("memory_manager") = nullptr, py::arg("cached_plan") = nullptr,
-             py::arg("callback_context") = -1)
+             py::arg("callback_context") = -1, py::arg("reset_sync_block_lock") = true)
         .def("run", &Session::run, py::arg("stream_address"), py::arg("profile_metadata") = py::none())
         .def("copy_to", &Session::copyTo, py::arg("tensor"), py::arg("data"))
         .def("copy_from", &Session::copyFrom, py::arg("tensor"))

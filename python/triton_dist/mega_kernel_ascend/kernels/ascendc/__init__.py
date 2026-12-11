@@ -85,6 +85,8 @@ from .ops import (
     ascendc_matmul_transpose_compute,
     ascendc_grouped_matmul_w4a8_compute,
     ascendc_grouped_matmul_w4a8_swiglu_compute,
+    ascendc_grouped_matmul_w4a8_swiglu_ub_compute,
+    ascendc_grouped_matmul_w4a8_finalize_ub_compute,
     ascendc_matmul_rope_compute,
     ascendc_kv_quant_sparse_flash_attention_compute,
     ascendc_quant_lightning_indexer_compute,

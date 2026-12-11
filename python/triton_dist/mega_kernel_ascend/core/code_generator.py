@@ -64,11 +64,12 @@ def mix_task_sync():
     # Must drain local pipelines before joining the cube and vectors.
     tl.debug_barrier()
     with al.scope(core_mode="vector"):
-        al.sync_block_set("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+        al.sync_block_set("vector", "cube", 15, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_S)
         al.sync_block_wait("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
     with al.scope(core_mode="cube"):
         al.sync_block_wait("vector", "cube", 15, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
-        al.sync_block_set("cube", "vector", 14, al.PIPE.PIPE_S, al.PIPE.PIPE_S)
+        al.sync_block_set("cube", "vector", 14, al.PIPE.PIPE_FIX, al.PIPE.PIPE_S)
+    tl.debug_barrier()
 
 @triton_dist.jit
 def kernel(ctxData):
@@ -91,6 +92,8 @@ $PROFILE_INIT
 
     # === 3. Wait DATA_MAIN_BASE ===
     wait_ts_ready()
+    # The manager arms this stable pointer during the handshake.
+    cond_addr = tl.load((lctx.v_ref.to(tl.uint64) + lctx.COND_ADDR_OFFSET).to(tl.pointer_type(tl.uint64)))
     # SetSyncBaseAddr (TODO)
 
     # === 4. Main loop ===
@@ -98,9 +101,12 @@ $PROFILE_INIT
     running = True
 $PREDISPATCH_INIT
 
+    dmb_low = tl.cast(0, tl.int32)
     while running:
-        dmb = query_ts_condition()
-        dmb_low = (dmb & 0xFFFFFFFF).to(tl.int32)
+        # Consume the published batch before reading the producer register again.
+        if ring_idx == dmb_low:
+            dmb = query_ts_condition()
+            dmb_low = (dmb & 0xFFFFFFFF).to(tl.int32)
 
         if ring_idx != dmb_low:
             idx = ring_idx % TASK_RING_SIZE
@@ -118,9 +124,8 @@ $PREDISPATCH_INIT
                 tilecnt = ((header >> 16) & 0xFFFF).to(tl.int32)
                 dispatch_type = ring.get_dispatch_type()
 
-                # === wait_deps wrapper===
-$PREDISPATCH_WAIT
-
+                # Snapshot immutable task metadata before waiting, as the native
+                # dispatcher does; input tensor reads still follow the wait.
                 ios = ctxData + ring.args_offset()
                 data = ring.get_data()
                 # Use tl.uint64 to avoid the source and type check of tl.if
@@ -128,6 +133,9 @@ $PREDISPATCH_WAIT
                     args = data
                 else:
                     args = (ctxData + ring.tiling_offset()).to(tl.uint64)
+
+                # === wait_deps wrapper===
+$PREDISPATCH_WAIT
 
                 # Invalidate this core's entire data cache before reading any
                 # op input, so recycled-pool scalar reads never hit stale lines.
@@ -185,7 +193,7 @@ def _mk_sync_wait(enabled: bool) -> str:
         pre_notify = (depend_info != 0) & ((sync_meta & {TASK_SYNC_NEXT_SKIP_MASK}) == 0)
         mk_sync_wait(counters, depend_info, sync_meta)
         if pre_notify:
-            lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
+            lctx.notify_cond(COND_STEP_COMPLETION_ONLY, cond_addr)
     """), "                ")
 
 
@@ -197,9 +205,9 @@ def _completion_code(pre_dispatch: bool) -> str:
             # (dependency-ready) already sent +1 above, so completion adds the
             # remaining +1; without pre_notify, completion sends +2 at once.
             if pre_notify:
-                lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
+                lctx.notify_cond(COND_STEP_COMPLETION_ONLY, cond_addr)
             else:
-                lctx.notify_cond(COND_STEP_PRE_NOTIFY_AND_COMPLETION)
+                lctx.notify_cond(COND_STEP_PRE_NOTIFY_AND_COMPLETION, cond_addr)
 
             # PublishTile -> notifyDownstream: release downstream data counters.
             # Successors may already be dispatched; they spin in mk_sync_wait
@@ -208,7 +216,7 @@ def _completion_code(pre_dispatch: bool) -> str:
             notify_downstream(depend_info, dep_count, counters)
         """), "                ")
     return textwrap.indent(textwrap.dedent("""        # A5 transport: advance this core's HBM cond slot
-        lctx.notify_cond(COND_STEP_COMPLETION_ONLY)
+        lctx.notify_cond(COND_STEP_COMPLETION_ONLY, cond_addr)
     """), "                ")
 
 
