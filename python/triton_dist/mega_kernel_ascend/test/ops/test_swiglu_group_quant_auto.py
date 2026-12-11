@@ -10,6 +10,9 @@ import os
 import torch
 from triton import cdiv
 
+from triton_dist.mega_kernel_ascend.kernels.swiglu_group_quant import (
+    column_pass,
+)
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
@@ -40,18 +43,27 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
         op_src = src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
+    block_m = resolved.inner_block["BLOCK_M"]
     block_n = resolved.inner_block["BLOCK_N"]
+    full, tail = column_pass(N, block_n)
 
+    # The block is whichever one the spec offered: the AscendC-derived window
+    # when the tiling ext is loadable, the operator default otherwise.  What
+    # must hold either way is that the codegen bakes exactly that block and
+    # that the column pass covers the whole width.
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
     assert (
         "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-        f"BLOCK_M=8, BLOCK_N={block_n}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
+        f"BLOCK_M={block_m}, BLOCK_N={block_n}, N_FULL={full}, "
+        f"BLOCK_N_TAIL={tail}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
         f"HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0, N_COLS={N})"
     ) in op_src
     assert "if dispatch_type == 0:" in src
+    assert full + tail >= N
 
     assert 0 < tile_rows <= M
     assert block_n % 32 == 0, block_n
+    assert tile_rows % block_m == 0, (tile_rows, block_m)
     assert resolved.tilecnt == cdiv(M, tile_rows)
     assert (resolved.tilecnt - 1) * tile_rows < M
 
