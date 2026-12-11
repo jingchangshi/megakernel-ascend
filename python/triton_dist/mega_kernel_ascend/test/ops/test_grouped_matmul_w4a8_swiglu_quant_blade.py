@@ -152,6 +152,8 @@ CASES = {
     "all-empty": ([0, 0, 0], 32, 32, 7, False),
     "repeated": ([33, 0, 2, 1], 288, 288, None, False),
     "active-subset": ([3, 0, 5, 2, 1], 192, 128, 15, False),
+    "physical-k64-unit": ([0, 1, 0], 32, 64, None, False),
+    "physical-k64-repeated": ([33, 0, 2, 1], 288, 320, None, False),
     "physical-k64": ([3, 1, 0, 17], 256, 128, None, False),
     "physical-k64-multiblock": ([17, 0, 3], 288, 320, None, False),
     "ascend-nz": ([17, 0, 3], 288, 320, None, False),
@@ -209,7 +211,7 @@ def run_case(case, *, auto=False, device=0):
     try:
         # Several queued copies exercise Cube/Vector flag reuse within one
         # launch, including workers that handle multiple M/N blocks.
-        for repeat in range(4 if case == "repeated" else 1):
+        for repeat in range(4 if case.endswith("repeated") else 1):
             torch.manual_seed(2026 + repeat)
             cpu = make_inputs(
                 counts, n, k, capacity=capacity, zero=zero,
