@@ -2,8 +2,8 @@
 #
 # Blade megakernel smoke for the GROUPED swiglu_group_quant entry used by the
 # MoE layer: int64 group_list cumulative expert boundaries + int64
-# expert_depend ready mask in, per-expert `expert` ready flags out, one
-# dispatched tile per expert lane.
+# expert_depend ready mask in, per-expert `expert` ready flags out.  Dispatch
+# follows the vendor: min(32, experts) tiles, each striping the lanes.
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_swiglu_group_quant_grouped
 
@@ -12,6 +12,9 @@ import struct
 
 import torch
 
+from triton_dist.mega_kernel_ascend.kernels.swiglu_group_quant import (
+    column_pass,
+)
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
@@ -21,15 +24,23 @@ N = N2 // 2
 GROUP_LIST = [64, 128, 192, 256]  # int64 cumulative lane boundaries
 
 
-def check_codegen(src: str, *, op_src=None) -> None:
+def expected_call(resolved):
+    """The codegen line for a resolved tiling (block + column pass)."""
+    block = resolved.inner_block
+    cols = int(resolved.runtime.args["N"])
+    full, tail = column_pass(cols, int(block["BLOCK_N"]))
+    return (
+        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M={block['BLOCK_M']}, BLOCK_N={block['BLOCK_N']}, "
+        f"N_FULL={full}, BLOCK_N_TAIL={tail}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
+        f"HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=1, N_COLS={cols})")
+
+
+def check_codegen(src: str, *, op_src=None, resolved=None) -> None:
     if op_src is None:
         op_src = src
     assert "from triton_dist.mega_kernel_ascend.kernels import *" in src
-    assert (
-        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-        "BLOCK_M=8, BLOCK_N=512, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-        f"HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=1, N_COLS={N})"
-    ) in op_src
+    assert expected_call(resolved) in op_src
     assert "if dispatch_type == 0:" in src
 
 
@@ -55,14 +66,14 @@ def main():
     resolved = builder.tiling_table()[op_id]
     src, op_src = compile_exported(builder)
 
-    check_codegen(src, op_src=op_src)
-    assert dict(resolved.inner_block) == {"BLOCK_M": 8, "BLOCK_N": 512}
+    check_codegen(src, op_src=op_src, resolved=resolved)
     assert dict(resolved.tile_geometry) == {}
-    assert resolved.tilecnt == G, resolved.tilecnt
+    assert resolved.tilecnt == min(32, G), resolved.tilecnt
     assert resolved.runtime.args == {"M": M, "N": N, "GROUPS": G}, (
         resolved.runtime.args)
     assert struct.unpack("<3i", resolved.packed_args) == (M, N, G)
-    print(f"[OK] grouped codegen+tiling: {G} expert lanes, "
+    print(f"[OK] grouped codegen+tiling: block={dict(resolved.inner_block)} "
+          f"{resolved.tilecnt} tiles, "
           f"packed={struct.unpack('<3i', resolved.packed_args)}")
 
     builder.run(device_id=device_id)

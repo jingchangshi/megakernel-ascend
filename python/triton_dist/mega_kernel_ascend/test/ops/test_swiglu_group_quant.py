@@ -21,15 +21,31 @@ import sys
 
 import torch
 
+from triton_dist.mega_kernel_ascend.kernels.swiglu_group_quant import (
+    column_pass,
+)
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
 M, N = 16, 256            # x [M, 2*N]; y / y_origin [M, N]
 G = (N + 31) // 32
-TILE_ROWS, BLOCK_N = 8, 512
-TILECNT = (M + TILE_ROWS - 1) // TILE_ROWS
 DEVICE_ID = int(os.environ.get("SWIGLU_TEST_DEVICE", "0"))
+
+
+def expected_call(resolved, *, clamp_limit=0.0, has_clamp=0, has_weight=0,
+                  has_groups=0, write_origin=1):
+    """The codegen line for a resolved tiling (block + column pass)."""
+    block = resolved.inner_block
+    cols = int(resolved.runtime.args["N"])
+    full, tail = column_pass(cols, int(block["BLOCK_N"]))
+    return (
+        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
+        f"BLOCK_M={block['BLOCK_M']}, BLOCK_N={block['BLOCK_N']}, "
+        f"N_FULL={full}, BLOCK_N_TAIL={tail}, "
+        f"CLAMP_LIMIT={clamp_limit!r}, HAS_CLAMP={has_clamp}, "
+        f"HAS_WEIGHT={has_weight}, WRITE_ORIGIN={write_origin}, "
+        f"HAS_GROUPS={has_groups}, N_COLS={cols})")
 
 
 def swiglu_group_quant_ref(x, weight=None, clamp_limit=0.0):
@@ -126,8 +142,7 @@ def run_case(tag, x, weight=None, clamp_limit=0.0, **make_kw):
     builder = ModelBuilder()
     builder.make_swiglu_group_quant(
         x, y, y_scale, y_origin, weight=weight, clamp_limit=clamp_limit,
-        TILE_ROWS=make_kw.pop("TILE_ROWS", TILE_ROWS),
-        BLOCK_N=make_kw.pop("BLOCK_N", BLOCK_N), **make_kw)
+        **make_kw)
     src, op_src = compile_exported(builder)
     resolved = builder.tiling_table()[0]
     print(f"[{tag}] inner_block={dict(resolved.inner_block)} "
@@ -139,7 +154,7 @@ def run_case(tag, x, weight=None, clamp_limit=0.0, **make_kw):
     ref = swiglu_group_quant_ref(x, weight=weight, clamp_limit=clamp_limit)
     check_outputs(tag, y, y_scale, y_origin, ref)
     print(f"[OK] {tag}")
-    return src, op_src
+    return src, op_src, resolved
 
 
 def case_basic():
@@ -147,24 +162,14 @@ def case_basic():
 
     # The C++ example configuration (no weight, no clamp).
     x = torch.randn(M, 2 * N, dtype=torch.bfloat16, device="npu")
-    src, op_src = run_case("basic", x, TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
-    assert (
-        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-        f"BLOCK_M=8, BLOCK_N={BLOCK_N}, CLAMP_LIMIT=0.0, HAS_CLAMP=0, "
-        f"HAS_WEIGHT=0, WRITE_ORIGIN=1, HAS_GROUPS=0, N_COLS={N})"
-    ) in op_src
+    src, op_src, resolved = run_case("basic", x)
+    assert expected_call(resolved) in op_src
     assert "if dispatch_type == 0:" in src
-    builder = ModelBuilder()
-    builder.make_swiglu_group_quant(
-        x, torch.empty(M, N, dtype=torch.float8_e4m3fn, device="npu"),
-        torch.empty(M, G, dtype=torch.float8_e8m0fnu, device="npu"),
-        torch.empty(M, N, dtype=torch.bfloat16, device="npu"),
-        TILE_ROWS=TILE_ROWS, BLOCK_N=BLOCK_N)
-    resolved = builder.tiling_table()[0]
-    assert resolved.inner_block == {"BLOCK_M": 8, "BLOCK_N": BLOCK_N}
-    assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
-    assert resolved.tilecnt == TILECNT
-    assert struct.unpack("<3i", resolved.packed_args) == (M, N, TILE_ROWS)
+    tile_rows = int(resolved.tile_geometry["TILE_ROWS"])
+    block_m = int(resolved.inner_block["BLOCK_M"])
+    assert tile_rows % block_m == 0, (tile_rows, block_m)
+    assert resolved.tilecnt == (M + tile_rows - 1) // tile_rows
+    assert struct.unpack("<3i", resolved.packed_args) == (M, N, tile_rows)
 
 
 def case_weight_clamp():
@@ -173,29 +178,24 @@ def case_weight_clamp():
     # Per-row weight + clamp (HAS_WEIGHT=1 / HAS_CLAMP=1 codegen).
     x2 = torch.randn(M, 2 * N, dtype=torch.bfloat16, device="npu") * 3.0
     weight = torch.rand(M, dtype=torch.float32, device="npu") + 0.5
-    _, op_src = run_case(
+    _, op_src, resolved = run_case(
         "weight+clamp",
         x2,
         weight=weight,
         clamp_limit=7.5,
-        TILE_ROWS=TILE_ROWS,
-        BLOCK_N=BLOCK_N,
     )
-    assert (
-        "swiglu_group_quant_compute(ios, args, tileid, tilecnt, "
-        f"BLOCK_M=8, BLOCK_N={BLOCK_N}, CLAMP_LIMIT=7.5, HAS_CLAMP=1, "
-        f"HAS_WEIGHT=1, WRITE_ORIGIN=1, HAS_GROUPS=0, N_COLS={N})"
-    ) in op_src
+    assert expected_call(
+        resolved, clamp_limit=7.5, has_clamp=1, has_weight=1) in op_src
 
 
 def case_unaligned():
     torch.npu.set_device(DEVICE_ID)
 
     # Unaligned shape exercising masking (N not a multiple of 32,
-    # M not a multiple of TILE_ROWS).
+    # M below the compiled row block).
     m3, n3 = 5, 100
     x3 = torch.randn(m3, 2 * n3, dtype=torch.bfloat16, device="npu")
-    run_case("unaligned", x3, TILE_ROWS=8, BLOCK_N=BLOCK_N)
+    run_case("unaligned", x3)
 
 
 CASES = {

@@ -4514,7 +4514,9 @@ class ModelBuilder:
         op_name: str = "swiglu_group_quant",
         tiling: Optional[TilingRequest] = None,
         TILE_ROWS: Optional[int] = None,
-        BLOCK_N: Optional[int] = None,  # InnerBlock pin; the spec defaults to 512
+        # InnerBlock pin; otherwise the spec takes the AscendC tiling
+        # window when it can derive one and falls back to 512.
+        BLOCK_N: Optional[int] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
     ) -> int:
@@ -4542,10 +4544,11 @@ class ModelBuilder:
                         boundaries (``[group_list[t-1], group_list[t])``
                         rows for lane ``t``, K-major expanded order).
                         Supplying it selects the GROUPED expert-lane entry
-                        the MoE layer uses: one dispatched tile per lane,
-                        inputs become ``[x, group_list, expert_depend]``,
-                        outputs gain ``expert`` (per-expert ready flags),
-                        and ``TILE_ROWS``/``weight`` do not apply.
+                        the MoE layer uses: the vendor's ``expertTileCount``
+                        (``min(32, G)``) tiles stripe the lanes, inputs become
+                        ``[x, group_list, expert_depend]``, outputs gain
+                        ``expert`` (per-expert ready flags), and
+                        ``TILE_ROWS``/``weight`` do not apply.
           ``expert_depend`` — int64[G] producer ready mask (required with
                         ``group_list``). Cross-op ordering is owned by the
                         tile graph, so it never gates the lane compute.
@@ -4607,7 +4610,8 @@ class ModelBuilder:
         if group_list is not None:
             # Grouped (expert-lane) entry mirroring the AscendC route:
             # inputs [x, group_list, expert_depend] -> outputs
-            # [y, y_scale, y_origin, expert]; one tile per lane.
+            # [y, y_scale, y_origin, expert]; min(32, experts) tiles stripe
+            # the lanes exactly like the vendor kernel.
             if weight is not None:
                 raise ValueError(
                     "swiglu_group_quant grouped entry has no per-row weight")
@@ -4617,8 +4621,8 @@ class ModelBuilder:
                     "(producer ready mask) and expert (ready output)")
             if TILE_ROWS is not None:
                 raise ValueError(
-                    "swiglu_group_quant grouped entry schedules one tile per "
-                    "expert lane; TILE_ROWS does not apply")
+                    "swiglu_group_quant grouped entry stripes the expert "
+                    "lanes; TILE_ROWS does not apply")
             if group_list.ndim != 1 or group_list.dtype != torch.int64:
                 raise ValueError("group_list must be a 1-D int64 tensor")
             lanes = int(group_list.numel())
