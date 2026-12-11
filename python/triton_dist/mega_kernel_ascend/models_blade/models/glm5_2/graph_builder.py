@@ -266,6 +266,8 @@ class ReferenceModelBuilder(ModelBuilder):
     """Reference operator contracts implemented through native AscendC entries."""
 
     _MOE_NO_REUSE_OP_TYPES = frozenset({
+        "ascendc_grouped_matmul_w4a8_swiglu_ub",
+        "ascendc_grouped_matmul_w4a8_finalize_ub",
         "moe_gating_topk", "ascendc_moe_gating_topk",
         "moe_sort_expertidx_and_token_count",
         "ascendc_moe_sort_expertidx_and_token_count",
@@ -288,6 +290,11 @@ class ReferenceModelBuilder(ModelBuilder):
         self.set_tiling_spec(
             "ascendc_grouped_matmul_gateup_swiglu", Glm52GroupedMatmulGateupSwigluW4a8Spec(),
         )
+        from .tiling import Glm52GroupedMatmulUbSpec
+        from ...tiling.ops.ascendc.ascendc_grouped_matmul_ub import GATEUP, FINALIZE
+        for op, spec in (("ascendc_grouped_matmul_w4a8_swiglu_ub", GATEUP),
+                         ("ascendc_grouped_matmul_w4a8_finalize_ub", FINALIZE)):
+            self.set_tiling_spec(op, Glm52GroupedMatmulUbSpec(spec.key, spec.wire_name))
 
     def _ascendc_tiling(self, op, inputs, outputs, attrs=None, *, input_shape_overrides=None):
         if op in GROUPED_W4A8_OPS:
@@ -508,6 +515,49 @@ class ReferenceModelBuilder(ModelBuilder):
             x, weight, group_list, xs, ws, active_experts, expert_depend,
             gate_up, y, scale, origin, ready, expert_tile_count=lanes)
         return gate_up, y, scale, origin, ready
+
+    def make_grouped_matmul_gateup_swiglu_ub(self, x, weight, group_list, xs, ws,
+                                            active_experts, expert_depend):
+        width = int(weight.shape[2]) * 16
+        if x.ndim != 2 or width % 128 or int(x.shape[1]) % 64:
+            raise ValueError("UB gate/up requires 2D activations, K aligned to 64 and N to 128")
+        gate_up = tensor((x.shape[0], width), torch.bfloat16)
+        y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)
+        scale = tensor((x.shape[0], width // 128, 2), torch.uint8)
+        origin = tensor(y.shape, torch.bfloat16)
+        ready = tensor((int(weight.shape[0]),), torch.int64)
+        self._register_op(
+            "ascendc_grouped_matmul_w4a8_swiglu_ub",
+            [[x, weight, group_list, xs, ws, active_experts, expert_depend],
+             [gate_up, y, scale, origin, ready]],
+            tiling_fields={"TILE_ROWS": int(x.shape[0])},
+            # All public intermediate outputs remain defined, as in Golden Dump builds.
+            extra_params={"dump_intermediates": 1})
+        return gate_up, y, scale, origin, ready
+
+    def make_grouped_matmul_finalize_ub(self, x, weight, group_list, xs, ws,
+                                       active_experts, expert_depend, row_map,
+                                       expert_ids, routing_weights, *, skip=None, routed_scale=1.0):
+        tokens, topk = map(int, routing_weights.shape)
+        n = int(weight.shape[2]) * 16
+        if (routing_weights.dtype != torch.float32 or row_map.dtype != torch.int32
+                or expert_ids.dtype != torch.int32 or tuple(row_map.shape) != (tokens * topk,)
+                or tuple(expert_ids.shape) != (tokens, topk)
+                or tuple(x.shape)[0] != tokens * topk):
+            raise ValueError("UB finalize requires matching int32 routing indices and FP32 weights")
+        if skip is None:
+            skip = tensor((0, n), torch.bfloat16)
+        elif skip.dtype != torch.bfloat16 or tuple(skip.shape) != (tokens, n):
+            raise ValueError("UB finalize skip must be BF16[tokens, hidden]")
+        down = tensor((x.shape[0], n), torch.bfloat16)
+        y = tensor((tokens, n), torch.bfloat16)
+        self._register_op(
+            "ascendc_grouped_matmul_w4a8_finalize_ub",
+            [[x, weight, group_list, xs, ws, active_experts, expert_depend,
+              row_map, expert_ids, routing_weights, skip], [down, y]],
+            tiling_fields={"TILE_ROWS": int(x.shape[0])},
+            extra_params={"dump_intermediates": 1, "routed_scale": float(routed_scale)})
+        return down, y
 
     def make_swiglu_group_quant(self, x, group_list=None, expert_depend=None):
         if group_list is None:

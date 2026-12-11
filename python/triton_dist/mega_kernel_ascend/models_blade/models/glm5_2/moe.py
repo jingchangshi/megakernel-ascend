@@ -165,8 +165,10 @@ class Glm52MoESharedExpert:
         self.builder, self.args = builder, args
         self.prefix = prefix
         width = args.n_shared_experts * args.moe_intermediate_size // args.tp_size
-        self.up_proj = mlp_projection(builder, args, f"{prefix}.gate_up_proj", args.hidden_size, 2 * width)
-        self.down_proj = mlp_projection(builder, args, f"{prefix}.down_proj", width, args.hidden_size)
+        self.up_proj = mlp_projection(builder, args, f"{prefix}.gate_up_proj", args.hidden_size, 2 * width,
+                                      total_tiles=4)
+        self.down_proj = mlp_projection(builder, args, f"{prefix}.down_proj", width, args.hidden_size,
+                                        total_tiles=32)
 
     def __call__(self, x: ShapeTensor, *, gate_up_override=None, swiglu_override=None):
         """Build the shared expert activation path."""
@@ -234,6 +236,14 @@ class Glm52MoEExpert:
             MoeEPCommunication(builder, global_experts=self.global_experts,
                                ep_size=self.ep_size, ep_rank=self.ep_rank)
             if self.ep_size > 1 else None)
+        provider = getattr(builder, "provider", lambda op: "ascendc")
+        self.fuse_gateup_ub = (self.fuse_gateup_swiglu
+            and provider("grouped_matmul_gateup_swiglu_quant") == "ascendc"
+            and os.getenv("MK_GLM52_FUSED_GATEUP_UB", "1") == "1")
+        self.fuse_down_finalize = (self.ep_size == 1
+            and provider("grouped_matmul_w4a8") == "ascendc"
+            and provider("moe_finalize_routing_v2") == "ascendc"
+            and os.getenv("MK_GLM52_FUSED_DOWN_FINALIZE", "1") == "1")
 
     def __call__(self, x: ShapeTensor, topk: ShapeTensor, expert_idx: ShapeTensor, *, skip1=None):
         """Build routing, grouped projections, activation, and combine."""
@@ -250,7 +260,13 @@ class Glm52MoEExpert:
             depend = group_list
             record(f"{self.prefix}.global_cumsum", global_cumsum)
             record(f"{self.prefix}.ep_cumsum_matrix", matrix)
-        if self.fuse_gateup_swiglu:
+        if self.fuse_gateup_ub:
+            gate_up, quantized, quant_scale, origin, ready = (
+                self.builder.make_grouped_matmul_gateup_swiglu_ub(
+                    expanded, self.up_proj_local, group_list, scale,
+                    self.up_scale_local, active, depend))
+            up_op = len(self.builder._graph._nodes) - 1
+        elif self.fuse_gateup_swiglu:
             gate_up, quantized, quant_scale, origin, ready = (
                 self.builder.make_grouped_matmul_gateup_swiglu_quant(
                     expanded, self.up_proj_local, group_list, scale,
@@ -265,6 +281,13 @@ class Glm52MoEExpert:
             quantized, quant_scale, origin, ready = self.activ(gate_up, group_list, ready)
         record(f"{self.prefix}.gate_up", gate_up)
         record(f"{self.prefix}.swiglu", origin)
+        if self.fuse_down_finalize:
+            down, output = self.builder.make_grouped_matmul_finalize_ub(
+                quantized, self.down_proj_local, group_list, quant_scale,
+                self.down_scale_local, active, ready, row_idx, expert_idx, topk,
+                skip=skip1, routed_scale=self.args.routed_scaling_factor)
+            record(f"{self.prefix}.down", down)
+            return record(f"{self.prefix}.output", output)
         down, _ = self.builder.make_grouped_matmul_w4a8(
             quantized, self.down_proj_local, group_list, quant_scale,
             self.down_scale_local, active_experts=active,
@@ -273,7 +296,7 @@ class Glm52MoEExpert:
             returned = self.ep_comm.combine(down, matrix)
             record(f"{self.prefix}.combine", returned)
             down = returned
-        else:
+        elif not self.fuse_gateup_ub:
             self.builder.register_inactive_expert_group(
                 routing_op, up_op, len(self.builder._graph._nodes) - 1)
         record(f"{self.prefix}.down", down)

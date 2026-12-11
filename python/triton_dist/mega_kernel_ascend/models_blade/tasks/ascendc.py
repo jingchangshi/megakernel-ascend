@@ -181,6 +181,8 @@ from ...kernels.ascendc import (  # noqa: E402
     ascendc_matmul_transpose_compute,
     ascendc_grouped_matmul_w4a8_compute,
     ascendc_grouped_matmul_w4a8_swiglu_compute,
+    ascendc_grouped_matmul_w4a8_swiglu_ub_compute,
+    ascendc_grouped_matmul_w4a8_finalize_ub_compute,
     ascendc_matmul_rope_compute,
     ascendc_kv_quant_sparse_flash_attention_compute,
     ascendc_quant_lightning_indexer_compute,
@@ -258,6 +260,16 @@ _register_op(
     wire_op_name="matmul_rope",
     tiling_spec_key="ascendc_matmul_rope.rows",
     io_policy=OpIOPolicy(external=True, workspace_output_indices=frozenset({1})))
+
+for _op_type, _wire, _compute in (
+    ("ascendc_grouped_matmul_w4a8_swiglu_ub", "tiled_grouped_matmul_gateup_swiglu_ub_w4a8",
+     ascendc_grouped_matmul_w4a8_swiglu_ub_compute),
+    ("ascendc_grouped_matmul_w4a8_finalize_ub", "tiled_grouped_matmul_finalize_ub_w4a8",
+     ascendc_grouped_matmul_w4a8_finalize_ub_compute),
+):
+    _register_op(op_type=_op_type, wire_op_name=_wire, compute=_compute,
+                 codegen_func=_codegen(_compute), device_core="mix",
+                 tiling_spec_key=_wire + ".rows", io_policy=OpIOPolicy(external=True))
 _register_op(
     op_type="ascendc_kv_quant_sparse_flash_attention",
     compute=ascendc_kv_quant_sparse_flash_attention_compute,

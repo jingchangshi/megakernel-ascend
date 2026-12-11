@@ -131,7 +131,8 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                  op_backends=None, world_size=1, rank=0, runtime_plan=None,
                  plan_cache=None, export_root=None, export_options=None):
         self.runtime_plan = runtime_plan or RuntimePlan()
-        super().__init__(memory_policy="planned", auto_declare=True, hardware=HardwareProfile.pinned(hardware),
+        device_hardware = HardwareProfile.detect(context.device.index or 0) or HardwareProfile.pinned(hardware)
+        super().__init__(memory_policy="planned", auto_declare=True, hardware=device_hardware,
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
                          enable_static_fusion=self.runtime_plan.static_fusion)

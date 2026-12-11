@@ -269,6 +269,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
     @routed("matmul_colmajor")
     def make_matmul_colmajor(self, x, weight, output=None, **kwargs):
         output = output if output is not None else tensor((x.shape[0], weight.shape[0]), torch.bfloat16)
+        kwargs.pop("tile_count", None)
         ModelBuilder.make_matmul_colmajor(self, x, weight, output, **kwargs)
         return output
 
@@ -288,6 +289,8 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     @routed("matmul_mxfp8_colmajor")
     def make_matmul_mxfp8_colmajor(self, x, weight, xs, ws, output, **kwargs):
+        # Native worker hints do not constrain the TD kernel's own tiling.
+        kwargs.pop("tile_count", None)
         return ModelBuilder.make_matmul_mxfp8_colmajor(self, x, weight,
             xs.reshape(x.shape[0], -1), ws.reshape(output.shape[1], -1), output, **kwargs)
 

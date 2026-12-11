@@ -46,6 +46,8 @@ from .device import (
     matmul_transpose,
     grouped_matmul_w4a8,
     grouped_matmul_w4a8_swiglu,
+    grouped_matmul_w4a8_swiglu_ub,
+    grouped_matmul_w4a8_finalize_ub,
     matmul_rope,
     kv_quant_sparse_flash_attention,
     quant_lightning_indexer,
@@ -57,6 +59,16 @@ from .device import (
     arg_max_v2,
     scatter_update_scalar,
 )
+
+
+@triton.jit
+def ascendc_grouped_matmul_w4a8_swiglu_ub_compute(ios, args, tileid, tilecnt):
+    grouped_matmul_w4a8_swiglu_ub(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
+
+
+@triton.jit
+def ascendc_grouped_matmul_w4a8_finalize_ub_compute(ios, args, tileid, tilecnt):
+    grouped_matmul_w4a8_finalize_ub(ios.to(tl.uint64), args.to(tl.uint64), tileid, tilecnt)
 
 
 @triton.jit
