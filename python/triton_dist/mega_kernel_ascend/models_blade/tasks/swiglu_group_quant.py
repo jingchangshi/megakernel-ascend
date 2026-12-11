@@ -6,12 +6,23 @@
 # the gate/up clamp exactly like the C++ kernel's hasClampLimit branch.
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.swiglu_group_quant import swiglu_group_quant_compute
+from ...kernels.swiglu_group_quant import (
+    column_pass,
+    swiglu_group_quant_compute,
+)
 
 
 def _output_cols(task: OpTask) -> int:
     """Bake the output width in so the kernel's column loop stays static."""
     return int(task.io_tensors[1][0].shape[-1])
+
+
+def _column_args(task: OpTask) -> str:
+    """Bake the vendor's single column pass: uniform blocks plus the tail."""
+    cols = _output_cols(task)
+    block_n = int(task.inner_block["BLOCK_N"])
+    full, tail = column_pass(cols, block_n)
+    return f"BLOCK_N={block_n}, N_FULL={full}, BLOCK_N_TAIL={tail}"
 
 
 def codegen_swiglu_group_quant(task: OpTask) -> str:
@@ -22,7 +33,7 @@ def codegen_swiglu_group_quant(task: OpTask) -> str:
     code = (
         f"\nswiglu_group_quant_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
-        f"BLOCK_N={task.inner_block['BLOCK_N']}, "
+        f"{_column_args(task)}, "
         f"CLAMP_LIMIT={clamp_limit!r}, "
         f"HAS_CLAMP={has_clamp}, HAS_WEIGHT={has_weight}, "
         f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=0, "
@@ -40,7 +51,7 @@ def codegen_swiglu_group_quant_grouped(task: OpTask) -> str:
     code = (
         f"\nswiglu_group_quant_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
-        f"BLOCK_N={task.inner_block['BLOCK_N']}, "
+        f"{_column_args(task)}, "
         f"CLAMP_LIMIT={clamp_limit!r}, "
         f"HAS_CLAMP={has_clamp}, HAS_WEIGHT=0, "
         f"WRITE_ORIGIN={write_origin}, HAS_GROUPS=1, "
@@ -62,8 +73,9 @@ registry.register_op(
 
 # Grouped (expert-lane) entry for the MoE layer: ios gains the int64
 # group_list + int32 expert_depend inputs and the int32 expert ready
-# output; one dispatched tile per expert lane (tilecnt = number of
-# experts). Same Ascend op name, so the wire stays swiglu_group_quant.
+# output; the vendor's expertTileCount tiles stripe the lanes between them
+# (tilecnt = min(32, experts)). Same Ascend op name, so the wire stays
+# swiglu_group_quant.
 registry.register_op(
     op_type="swiglu_group_quant_grouped",
     compute=swiglu_group_quant_compute,
