@@ -25,9 +25,9 @@ MX_BLOCK = 32
 
 def _streaming_ub_bytes(inner_block):
     elements = int(inner_block["BLOCK_M"]) * int(inner_block["BLOCK_N"])
-    # BF16 input and staging, FP8 output, and u16 maxima, FP32 reciprocal
-    # bits and E8M0 output per group. Include the reduction's lane indices.
-    return 5 * elements + 7 * max(128, elements // MX_BLOCK) + 512
+    # Two BF16 input and FP8 output windows, plus a byte-aligned tail
+    # staging window. Maxima and inverses are u16, with two E8M0 queues.
+    return 7 * elements + 6 * max(128, elements // MX_BLOCK)
 
 
 def _quant_work(rows, cols, tile_rows, inner_block):
@@ -100,7 +100,7 @@ class DynamicMxQuantSpec(_MxVectorTiles, RowTilingSpec):
     policy_version = "v2"
     contract = row_contract()
     engine = "aiv"
-    buffer_depths = MappingProxyType({"ub": 1})
+    buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
     _row_tiles = (8, 16, 24, 32)
     _include_default_candidate = True
@@ -163,7 +163,7 @@ class DynamicMxQuant3DSpec(_MxVectorTiles, FixedInnerBlockSpec):
         tile_geometry_fields=frozenset({"TILE_EXPERTS"}),
     )
     engine = "aiv"
-    buffer_depths = MappingProxyType({"ub": 1})
+    buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
 
     def _shape(self, problem):

@@ -18,6 +18,7 @@ from ..types import (
     require_pow2,
 )
 from ._base import FixedInnerBlockSpec
+from .ascendc._footprints import catlass_window
 
 
 MATMUL_TRANSPOSE_BATCHED_V1 = TilingContract(
@@ -34,10 +35,6 @@ MATMUL_TRANSPOSE_BATCHED_V1 = TilingContract(
     tile_geometry_fields=frozenset({"TILE_M", "TILE_N"}),
 )
 
-_TILE_M_CANDIDATES = (64, 128, 32, 256)
-_TILE_N_CANDIDATES = (128, 256, 64)
-
-
 @dataclass(frozen=True)
 class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
     """Batched M-by-N scheduling; one tile is one (batch, M block, N block)."""
@@ -49,7 +46,7 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
     buffer_depths = MappingProxyType({"l1": 2, "l0a": 2, "l0b": 2, "l0c": 1})
     default_configs = ()
     fixed_inner_block = MappingProxyType(
-        {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64})
+        {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64})
 
     def _shape(self, problem: TilingProblem) -> tuple[int, int, int, int]:
         """Return M, N, K and BATCH from the interleaved operand layouts."""
@@ -69,34 +66,10 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
         return m, n, k, batch
 
     def _default_geometry(self, problem: TilingProblem):
-        """Use one compiled M-by-N block as the baseline outer tile."""
-        del problem
-        return {
-            "TILE_M": self.fixed_inner_block["BLOCK_SIZE_M"],
-            "TILE_N": self.fixed_inner_block["BLOCK_SIZE_N"],
-        }
+        return {"TILE_M": 128, "TILE_N": 256}
 
-    def _geometry_candidates(self, problem: TilingProblem, inner_block):
-        """Generate outer tiles, dropping windows the shape cannot fill.
-
-        A window whose last inner block starts past the tensor only repeats
-        fully masked work, and the shared score prefers the larger tile volume
-        whenever utilization ties, so such a candidate would win on a decode
-        shape. The GLM value projection hits both axes: N is one head dim, and
-        M is the token count, which is small while decoding.
-        """
-        m, n, _, _ = self._shape(problem)
-        bm = int(inner_block["BLOCK_SIZE_M"])
-        bn = int(inner_block["BLOCK_SIZE_N"])
-        tile_ms = [value for value in _TILE_M_CANDIDATES
-                   if value % bm == 0 and value - bm < m]
-        tile_ns = [value for value in _TILE_N_CANDIDATES
-                   if value % bn == 0 and value - bn < n]
-        return (
-            {"TILE_M": tile_m, "TILE_N": tile_n}
-            for tile_m in (tile_ms or [bm])
-            for tile_n in (tile_ns or [bn])
-        )
+    def _geometry_candidates(self, problem, inner_block):
+        return (self._default_geometry(problem),)
 
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
@@ -128,7 +101,7 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
                 "TILE_M": tile_m, "TILE_N": tile_n,
                 "NUM_TILES_M": num_tiles_m, "NUM_TILES_N": num_tiles_n,
             },
-            tilecnt=batch * num_tiles_m * num_tiles_n,
+            tilecnt=min(batch * num_tiles_m * num_tiles_n, problem.hardware.aic_count if problem.hardware else 28),
         )
 
     def estimate_resources(self, problem, inner_block):
@@ -165,7 +138,7 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
         # executes its final partial block in full.
         padded_k = cdiv(k, block_k) * block_k
         logical = batch * m * n * k
-        executed = int(runtime.tilecnt) * tile_m * tile_n * padded_k
+        executed = batch * cdiv(m, tile_m) * cdiv(n, tile_n) * tile_m * tile_n * padded_k
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
@@ -179,25 +152,17 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
         """Map one tile to its window in an interleaved or plain operand."""
         args = resolved.runtime.args
         k = int(args["K"])
-        tile_m = int(args["TILE_M"])
-        tile_n = int(args["TILE_N"])
-        num_tiles_m = int(args["NUM_TILES_M"])
-        num_tiles_n = int(args["NUM_TILES_N"])
-        shape = tuple(int(x) for x in tensor.shape)
-        if len(shape) != 3 or num_tiles_m <= 0 or num_tiles_n <= 0:
-            return None
-        # Same decode the kernel performs on tileid.
-        batch_id, block_id = divmod(int(tile_id), num_tiles_m * num_tiles_n)
-        pid_m, pid_n = divmod(block_id, num_tiles_n)
+        m, n, batches = (int(args[name]) for name in ("M", "N", "BATCH"))
+        block = resolved.inner_block
+        box = catlass_window(m, n, int(block["BLOCK_SIZE_M"]), int(block["BLOCK_SIZE_N"]),
+                             resolved.runtime.tilecnt, tile_id, 0 if m > n else 1, batches)
+        batch, row, col = box.start_indices
+        nb, nr, nc = box.sizes
         if role == "input" and index == 1:
-            # B is [BATCH, K, N]: one batch slice, all K, one N window.
-            return TileFootprint((batch_id, 0, pid_n * tile_n), (1, k, tile_n))
+            return TileFootprint((batch, 0, col), (nb, k, nc))
         if role == "input":
-            # A is [M, BATCH, K]: one M window, one batch column, all K.
-            return TileFootprint((pid_m * tile_m, batch_id, 0), (tile_m, 1, k))
-        # C is [M, BATCH, N]: one M window, one batch column, one N window.
-        return TileFootprint(
-            (pid_m * tile_m, batch_id, pid_n * tile_n), (tile_m, 1, tile_n))
+            return TileFootprint((row, batch, 0), (nr, nb, k))
+        return TileFootprint((row, batch, col), (nr, nb, nc))
 
 
 TILING_SPECS = (MatmulTransposeBatchedSpec(),)
