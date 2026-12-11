@@ -39,7 +39,7 @@ def _build_npu_ext(obj_name, src_path, defines=None):
         scheme = "posix_prefix"
     py_include_dir = sysconfig.get_paths(scheme=scheme)["include"]
 
-    cc_cmd = [cxx, src_path, "-w"]
+    cc_cmd = [cxx, src_path, "-O2", "-w"]
     cc_cmd += [f"-I{py_include_dir}"]
     cc_cmd += [f"-I{path}" for path in driver_include_paths()]
     if defines:
@@ -169,7 +169,7 @@ class MegaKernelLauncher:
                 tilegraph_path="", tiling_data=(), op_kernel_types=(),
                 dispatch_types=(), owners=(), num_experts=0, skip_steps=0,
                 moe_experts_per_tile=1, inactive_expert_groups=(), skip_pre_dispatch_ops=(), memory_manager=None,
-                cached_plan=None):
+                cached_plan=None, reset_sync_block_lock=True):
         callback = resolve_callback(callback_path)
         session = None
         try:
@@ -179,7 +179,8 @@ class MegaKernelLauncher:
                           callback.path, kernel_type, tiling_data,
                           list(op_kernel_types), list(dispatch_types), tuple(owners), callback.identity,
                           num_experts, skip_steps, moe_experts_per_tile,
-                          list(inactive_expert_groups), list(skip_pre_dispatch_ops), memory_manager, cached_plan)
+                          list(inactive_expert_groups), list(skip_pre_dispatch_ops), memory_manager, cached_plan,
+                          reset_sync_block_lock=reset_sync_block_lock)
             return session
         except Exception as error:
             raise SessionPreparationError(

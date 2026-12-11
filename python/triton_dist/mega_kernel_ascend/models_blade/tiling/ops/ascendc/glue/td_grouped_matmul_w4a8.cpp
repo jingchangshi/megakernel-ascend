@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #include "td_glue.h"
+#include <cstddef>
 
 #include "grouped_matmul_w4a8/register/register_grouped_matmul_w4a8.h"
 // Tiling entries redeclared directly (non-static in the register TU).
@@ -12,11 +13,32 @@ std::vector<mk::TileSize> GroupedMatmulTilingFunc(
 std::vector<mk::TileSize> GroupedMatmulGateUpSwigluTilingFunc(
     const OpTilingContext &ctx, GroupedMatmulSwigluOpArgs &opArgs);
 
+std::vector<mk::TileSize> GroupedMatmulUbTilingFunc(
+    const OpTilingContext &ctx, GroupedMatmulFusedArgs &opArgs);
+
 }  // namespace mk::operators
 
 using triton_dist::td_field;
 
 void td_register_grouped_matmul_w4a8(pybind11::module_& m) {
+    static_assert(sizeof(GroupedMatmulFusedArgs) == 80);
+    static_assert(offsetof(GroupedMatmulFusedArgs, routedScale) == 64);
+    static_assert(offsetof(GroupedMatmulFusedArgs, tileN) == 72);
+    {
+        TRITON_DIST_BIND_TILING_DATA(m, GroupedMatmulFusedArgs, "GroupedMatmulFusedArgs")
+#define TD_UB_FIELD(field) td_field(tiling_data_cls, #field, &GroupedMatmulFusedArgs::field)
+        TD_UB_FIELD(m); TD_UB_FIELD(n); TD_UB_FIELD(k); TD_UB_FIELD(numExperts);
+        TD_UB_FIELD(lanes); TD_UB_FIELD(topk); TD_UB_FIELD(hasSkip); TD_UB_FIELD(dumpIntermediates);
+        TD_UB_FIELD(pipelineDepth); TD_UB_FIELD(tileN);
+        tiling_data_cls.def_property_readonly("routedScale",
+            [](const GroupedMatmulFusedArgs &td) { return td.routedScale; });
+#undef TD_UB_FIELD
+    }
+    for (const auto *name : {"tiled_grouped_matmul_gateup_swiglu_ub_w4a8_tiling",
+                             "tiled_grouped_matmul_finalize_ub_w4a8_tiling"}) {
+        m.def(name, triton_dist::wrap_tiling_func(&::mk::operators::GroupedMatmulUbTilingFunc),
+              py::arg("ctx"), py::arg("tiling_data") = py::none());
+    }
     TRITON_DIST_BIND_TILING_DATA(m, ::mk::operators::GroupedMatmulOpArgs,
                                  "GroupedMatmulOpArgs")
     td_field(tiling_data_cls, "M", &::mk::operators::GroupedMatmulOpArgs::M);

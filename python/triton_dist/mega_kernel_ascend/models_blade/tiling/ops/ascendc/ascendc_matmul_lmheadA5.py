@@ -30,7 +30,7 @@ class MatmulLmheadA5Spec(RowTilingSpec):
     """Row/whole-tensor scheduling for matmul_lmheadA5."""
 
     key = "ascendc_matmul_lmheadA5.rows"
-    policy_version = "v2"
+    policy_version = "v3"
     contract = V1
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -47,8 +47,10 @@ class MatmulLmheadA5Spec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
+        attrs = {name: problem.semantic_attrs[name] for name in ("tile_count",)
+                 if name in problem.semantic_attrs}
         ctx = make_ctx("matmul_lmheadA5", list(problem.inputs),
-                           list(problem.outputs))
+                           list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("matmul_lmheadA5")
         td, tiles = ext.matmul_lmheadA5_tiling(ctx)
         # derive the count from the returned geometry instead.

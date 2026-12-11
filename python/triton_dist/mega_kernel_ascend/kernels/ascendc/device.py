@@ -60,6 +60,8 @@ CORE_TYPE = {
     # __CCE_AICORE_ENABLE_MIX__ wrappers -- both mix halves.
     "dtile_ascendc_grouped_matmul_w4a8": "cube_and_vector",
     "dtile_ascendc_grouped_matmul_w4a8_swiglu": "cube_and_vector",
+    "dtile_ascendc_grouped_matmul_w4a8_swiglu_ub": "cube_and_vector",
+    "dtile_ascendc_grouped_matmul_w4a8_finalize_ub": "cube_and_vector",
     "dtile_ascendc_kv_quant_sparse_flash_attention": "cube_and_vector",
     "dtile_ascendc_matmul_rope": "cube_and_vector",
     "dtile_ascendc_quant_lightning_indexer": "cube_and_vector",
@@ -122,6 +124,18 @@ def mk_sync_wait(counters, info, sync_meta, _semantic=None):
     """Wait until all dependency counters for this tile reach zero."""
     return call("dtile_mk_sync_wait", [counters, info, sync_meta],
                 _semantic=_semantic)
+
+
+@builtin
+def grouped_matmul_w4a8_swiglu_ub(ios, args, tile_id, tile_cnt, _semantic=None):
+    return call("dtile_ascendc_grouped_matmul_w4a8_swiglu_ub",
+                [ios, args, tile_id, tile_cnt], _semantic=_semantic)
+
+
+@builtin
+def grouped_matmul_w4a8_finalize_ub(ios, args, tile_id, tile_cnt, _semantic=None):
+    return call("dtile_ascendc_grouped_matmul_w4a8_finalize_ub",
+                [ios, args, tile_id, tile_cnt], _semantic=_semantic)
 
 
 @builtin

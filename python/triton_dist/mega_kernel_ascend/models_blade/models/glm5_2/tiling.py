@@ -9,11 +9,14 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc.ascendc_grou
 from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc.ascendc_grouped_matmul_gateup_swiglu_w4a8 import (
     GroupedMatmulGateupSwigluW4a8Spec,
 )
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc.ascendc_grouped_matmul_ub import GroupedMatmulUbSpec
 
 
 GROUPED_W4A8_OPS = frozenset({
     "tiled_grouped_matmul_down_w4a8",
     "tiled_grouped_matmul_gateup_swiglu_w4a8",
+    "tiled_grouped_matmul_gateup_swiglu_ub_w4a8",
+    "tiled_grouped_matmul_finalize_ub_w4a8",
 })
 
 
@@ -65,6 +68,10 @@ class _PackedW4A8Spec:
             problem, inputs=grouped_w4a8_tiling_inputs(problem.inputs),
         )
         return super().resolve(logical_problem, selection)
+
+
+class Glm52GroupedMatmulUbSpec(_PackedW4A8Spec, GroupedMatmulUbSpec):
+    """Use logical FP4 K extents without changing the physical allocation."""
 
 
 class Glm52GroupedMatmulW4a8Spec(_PackedW4A8Spec, GroupedMatmulW4a8Spec):

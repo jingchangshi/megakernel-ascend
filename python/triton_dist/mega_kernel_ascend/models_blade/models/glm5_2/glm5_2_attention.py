@@ -19,9 +19,10 @@ class DSAIndexer:
         self.prefix = f"model.layers.{layer_id}.self_attn.indexer"
         self.wq_b = MxFp8Linear(builder, args.q_lora_rank,
                                 args.index_n_heads * args.index_head_dim, prefix=f"{self.prefix}.wq_b", trans_b=True)
-        self.wk = Linear(builder, args.hidden_size, args.index_head_dim, major="col", prefix=f"{self.prefix}.wk")
+        self.wk = Linear(builder, args.hidden_size, args.index_head_dim, major="col", prefix=f"{self.prefix}.wk",
+                         total_tiles=8)
         self.weights_proj = Linear(builder, args.hidden_size, args.index_n_heads, major="col",
-                                    prefix=f"{self.prefix}.weights_proj")
+                                    prefix=f"{self.prefix}.weights_proj", total_tiles=4)
         self.k_norm = LayerNorm(builder, args.index_head_dim, prefix=f"{self.prefix}.k_norm")
 
     def __call__(self, info, hidden_state, q_lora_output, q_scale,
@@ -75,7 +76,8 @@ class Glm52Attention:
         self.kv_a_layernorm = RMSNormRopeScatter(builder, args.kv_lora_rank,
                                                   args.rms_norm_eps, prefix=f"{self.prefix}.kv_a_layernorm")
         self.o_proj = MxFp8Linear(builder, self.num_heads * args.v_head_dim,
-                                  args.hidden_size, prefix=f"{self.prefix}.o_proj", trans_b=True)
+                                  args.hidden_size, prefix=f"{self.prefix}.o_proj", trans_b=True,
+                                  total_tiles=24)
         skip = ((layer_id - args.num_hidden_layers) != 0 if layer_id >= args.num_hidden_layers else
                 max(layer_id - args.index_skip_topk_offset + 1, 0) % args.index_topk_freq != 0)
         self.indexer = None if skip else DSAIndexer(builder, args, layer_id)
