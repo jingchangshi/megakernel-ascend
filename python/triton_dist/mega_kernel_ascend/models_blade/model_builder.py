@@ -4529,6 +4529,8 @@ class ModelBuilder:
         BLOCK_N: Optional[int] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
+        *,
+        expert_tile_count: Optional[int] = None,
     ) -> int:
         """Fused SwiGLU + microscaling group quant matching Ascend
         `ops::swiglu_group_quant` (quant_mode=1).
@@ -4540,8 +4542,9 @@ class ModelBuilder:
                         1-byte dtype such as ``uint8`` also works since the
                         kernel writes raw bytes), so a byte ``b`` means the
                         group scale ``2 ** (b - 127)``. Logical layout is
-                        ``[M, ceil(N/32)]`` row-major; the Ascend schema
-                        spells it ``[M, 4, 2]``. The multi-dim row stride
+                        ``[M, ceil(N/32)]`` row-major; for widths divisible
+                        by 64 the Ascend schema uses ``[M, N // 64, 2]``.
+                        The multi-dim row stride
                         must be exactly ``ceil(N/32)`` elements (a flat
                         buffer must hold exactly ``M * ceil(N/32)`` bytes)
                         because the kernel writes flat with that stride
@@ -4552,20 +4555,18 @@ class ModelBuilder:
                         (dense entry only)
           ``group_list`` — optional int64[G] cumulative expert row
                         boundaries (``[group_list[t-1], group_list[t])``
-                        rows for lane ``t``, K-major expanded order).
+                        rows for expert ``t``, with a zero initial boundary).
                         Supplying it selects the GROUPED expert-lane entry
                         the MoE layer uses: the vendor's ``expertTileCount``
-                        (``min(32, G)``) tiles stripe the lanes, inputs become
+                        (``min(expert_tile_count, G)``, request defaults to 32)
+                        tiles stripe the non-empty experts. Inputs become
                         ``[x, group_list, expert_depend]``, outputs gain
-                        ``expert`` (per-expert ready flags), and
+                        ``expert`` (a graph dependency), and
                         ``TILE_ROWS``/``weight`` do not apply.
-          ``expert_depend`` — int64[G] producer ready mask (required with
-                        ``group_list``). Cross-op ordering is owned by the
-                        tile graph, so it never gates the lane compute.
-          ``expert``  — int64[G] per-expert completion flags written by
-                        the lane (``expert[t] = 1``) for the downstream
-                        grouped matmul (AscendC expert-ready handshake;
-                        the blockrt model ABI uses int64 here)
+          ``expert_depend`` — int64[G] graph dependency input (required
+                        with ``group_list``). The kernel does not read it.
+          ``expert``  — int64[G] graph dependency output. Like AscendC,
+                        the kernel does not write its contents.
 
         The quantization first rounds the fp32 SwiGLU result (after the
         optional weight) to bf16 -- ``y_origin`` is that value -- and each
@@ -4573,8 +4574,9 @@ class ModelBuilder:
         group's maximum bf16 exponent field minus 8 (i.e.
         ``floor(log2(amax)) - 8 + 127``), with byte 0 for all-zero/subnormal
         groups and 255 for non-finite groups. The scaled product is rounded
-        through bf16 again, saturates at +/-448 (NaN passes through), and
-        casts to E4M3.
+        through bf16 again and saturates at +/-448 before casting to E4M3.
+        Non-finite groups have a zero E4M3 payload in the grouped entry and
+        a NaN payload in the dense entry.
         """
         del layer_id
         if quant_mode != 1:
@@ -4620,15 +4622,20 @@ class ModelBuilder:
         if group_list is not None:
             # Grouped (expert-lane) entry mirroring the AscendC route:
             # inputs [x, group_list, expert_depend] -> outputs
-            # [y, y_scale, y_origin, expert]; min(32, experts) tiles stripe
-            # the lanes exactly like the vendor kernel.
+            # [y, y_scale, y_origin, expert].
             if weight is not None:
                 raise ValueError(
                     "swiglu_group_quant grouped entry has no per-row weight")
+            if clamp_limit != 0.0 or not write_origin:
+                raise ValueError("AscendC grouped SwiGLU writes y_origin and has no clamp")
+            if y.element_size() != 1 or y_scale.element_size() != 1:
+                raise ValueError("swiglu_group_quant grouped y and y_scale must use byte dtypes")
+            if not all(t.is_contiguous() for t in (x, y, y_scale, y_origin, group_list)):
+                raise ValueError("swiglu_group_quant grouped tensors must be contiguous")
             if expert_depend is None or expert is None:
                 raise ValueError(
                     "swiglu_group_quant grouped entry needs expert_depend "
-                    "(producer ready mask) and expert (ready output)")
+                    "and expert dependency tensors")
             if TILE_ROWS is not None:
                 raise ValueError(
                     "swiglu_group_quant grouped entry stripes the expert "
@@ -4640,7 +4647,8 @@ class ModelBuilder:
                 raise ValueError("group_list must not be empty")
             for name, flag in (("expert_depend", expert_depend),
                                ("expert", expert)):
-                if flag.dtype != torch.int64 or tuple(flag.shape) != (lanes,):
+                if (flag.dtype != torch.int64 or tuple(flag.shape) != (lanes,)
+                        or not flag.is_contiguous()):
                     raise ValueError(
                         f"{name} must be int64[{lanes}], got "
                         f"{flag.dtype}{tuple(flag.shape)}")
@@ -4653,10 +4661,11 @@ class ModelBuilder:
                 tiling_fields={"BLOCK_N": BLOCK_N},
                 tiling_options=tiling_options,
                 configs=configs,
-                extra_params={"clamp_limit": float(clamp_limit),
-                              "quant_mode": int(quant_mode),
-                              "write_origin": bool(write_origin)},
+                extra_params={"expert_tile_count": (32 if expert_tile_count is None
+                                                    else int(expert_tile_count))},
             )
+        if expert_tile_count is not None:
+            raise ValueError("expert_tile_count requires group_list")
         inputs = [x] if weight is None else [x, weight]
         return self._register_op(
             "swiglu_group_quant",

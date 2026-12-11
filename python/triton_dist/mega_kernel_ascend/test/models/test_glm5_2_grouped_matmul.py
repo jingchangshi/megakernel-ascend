@@ -68,6 +68,26 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.addCleanup(builder.finalize)
         return builder
 
+    def test_td_swiglu_group_quant_uses_native_routed_and_shared_descriptors(self):
+        x = ShapeTensor((8, 2176), torch.bfloat16)
+        group_list = ShapeTensor((256,), torch.int64)
+        expert_depend = ShapeTensor((256,), torch.int64)
+        for inputs, lanes in (((x, group_list, expert_depend), 8), ((x,), 1)):
+            with self.subTest(lanes=lanes):
+                builder = RuntimeProviderBuilder(op_backends={"swiglu_group_quant": "td"})
+                self.addCleanup(builder.finalize)
+                outputs = builder.make_swiglu_group_quant(*inputs)
+                task = builder._op_table[0]
+                self.assertEqual(task.op_type, "swiglu_group_quant_grouped")
+                self.assertEqual(builder.tiling_table()[0].tilecnt, lanes)
+                self.assertEqual(outputs[1].shape, (8, 17, 2))
+                self.assertEqual(outputs[1].dtype, torch.uint8)
+                if len(inputs) == 1:
+                    self.assertEqual([t.item() for t in task.io_tensors[0][1:]], [8, 1])
+                else:
+                    self.assertIs(task.io_tensors[0][1], group_list)
+                    self.assertIs(task.io_tensors[0][2], expert_depend)
+
     def inputs(self):
         active = ShapeTensor((7,), torch.int32)
         return (
@@ -110,6 +130,12 @@ class GroupedMatmulModelTests(unittest.TestCase):
             {(p, 6 + c) for p in range(6) for c in range(6)})
 
     def test_compile_pipeline_selects_skip_callback_for_td_fused_expert_chain(self):
+        self.check_td_expert_chain(fused=True)
+
+    def test_compile_pipeline_selects_skip_callback_for_td_unfused_expert_chain(self):
+        self.check_td_expert_chain(fused=False)
+
+    def check_td_expert_chain(self, *, fused):
         from triton_dist.mega_kernel_ascend.models_blade.memory import TensorRef
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.moe import MoeInitRouting
@@ -119,6 +145,7 @@ class GroupedMatmulModelTests(unittest.TestCase):
             context=context, communication=Mock(), prune=False, world_size=2,
             runtime_plan=RuntimePlan(static_fusion=False),
             op_backends={"grouped_matmul_gateup_swiglu_quant": "td",
+                         "swiglu_group_quant": "td",
                          "grouped_matmul_w4a8": "td",
                          "moe_sort_expertidx_and_token_count": "td",
                          "moe_init_routing_v3": "td", "all_gather": "td"})
@@ -135,15 +162,23 @@ class GroupedMatmulModelTests(unittest.TestCase):
             from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
             ModelBuilder.make_abs(builder, prefix, intermediate)
             ModelBuilder.make_abs(builder, intermediate, result)
-            x = context.tensor((8, 128), torch.bfloat16)
+            # Native TD routing uses 1024-column MXFP8 windows.
+            x = context.tensor((8, 1024), torch.bfloat16)
             ids = context.tensor((8, 8), torch.int32)
             expanded, _, ends, xs, active, depend = MoeInitRouting(builder)(x, ids)
             routing_op = len(builder._graph._nodes) - 1
-            weight = context.tensor((256, 2, 16, 16, 32), torch.uint8)
-            ws = context.tensor((256, 256, 2, 2), torch.uint8)
-            _, y, scale, _, ready = builder.make_grouped_matmul_gateup_swiglu_quant(
-                expanded, weight, ends, xs, ws, active, depend)
-            up_op = len(builder._graph._nodes) - 1
+            weight = context.tensor((256, 16, 16, 16, 32), torch.uint8)
+            ws = context.tensor((256, 256, 16, 2), torch.uint8)
+            if fused:
+                _, y, scale, _, ready = builder.make_grouped_matmul_gateup_swiglu_quant(
+                    expanded, weight, ends, xs, ws, active, depend)
+                up_op = len(builder._graph._nodes) - 1
+            else:
+                gate_up, ready = builder.make_grouped_matmul_w4a8(
+                    expanded, weight, ends, xs, ws,
+                    active_experts=active, expert_depend=depend)
+                up_op = len(builder._graph._nodes) - 1
+                y, scale, _, ready = builder.make_swiglu_group_quant(gate_up, ends, ready)
             down_weight = context.tensor((256, 2, 8, 16, 32), torch.uint8)
             down_ws = context.tensor((256, 128, 2, 2), torch.uint8)
             down, _ = builder.make_grouped_matmul_w4a8(
@@ -152,12 +187,16 @@ class GroupedMatmulModelTests(unittest.TestCase):
             down_op = len(builder._graph._nodes) - 1
             builder.register_inactive_expert_group(routing_op, up_op, down_op)
             gathered = builder.make_all_gather(down)
-            stage, flags = builder._op_table[max(builder._op_table)].io_tensors[1][1:]
+            stage, flags = builder._op_table[max(builder._op_table)].io_tensors[0][1:]
             self.assertIsInstance(stage, TensorRef)
             self.assertIsInstance(flags, TensorRef)
 
         builder.fuse_ops((0, 1))
-        self.assertEqual(builder._op_table[up_op].op_type, "grouped_matmul_w4a8_swiglu_quant")
+        self.assertEqual(builder._op_table[up_op].op_type,
+                         "grouped_matmul_w4a8_swiglu_quant" if fused else "grouped_matmul_w4a8")
+        if not fused:
+            self.assertIs(builder._op_table[up_op].io_tensors[0][6], ends)
+            self.assertEqual(builder._op_table[up_op + 1].op_type, "swiglu_group_quant_grouped")
         self.assertEqual(builder._op_table[down_op].op_type, "grouped_matmul_w4a8")
         self.assertIs(builder._op_table[down_op].io_tensors[0][6], ready)
         self.assertEqual(builder._inactive_expert_groups, [(routing_op, up_op, down_op)])
@@ -188,17 +227,18 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.assertEqual(callback_metadata(program)["inactive_expert_groups"],
                          ((routing_op - 1, up_op - 1, down_op - 1),))
         expert_lanes = min(int(expanded.shape[0]), int(weight.shape[0]), 32)
-        self.assertEqual(builder.tiling_table()[up_op].tilecnt, expert_lanes)
-        self.assertEqual(builder.tiling_table()[down_op].tilecnt, expert_lanes)
+        for op in range(up_op, down_op + 1):
+            self.assertEqual(builder.tiling_table()[op].tilecnt, expert_lanes)
         self.assertEqual(builder._callback_metadata, dict(
-            num_experts=256, skip_steps=1, moe_experts_per_tile=expert_lanes,
+            num_experts=256, skip_steps=down_op - up_op, moe_experts_per_tile=expert_lanes,
             inactive_expert_groups=((routing_op, up_op, down_op),)))
         graph = builder._tilegraph()
-        chain_edges = {(graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
-                       for e in graph.edges
-                       if graph.nodes[e.src].op_id == up_op - 1
-                       and graph.nodes[e.dst].op_id == down_op - 1}
-        self.assertEqual(chain_edges, {(lane, lane) for lane in range(expert_lanes)})
+        for op in range(up_op - 1, down_op - 1):
+            chain_edges = {(graph.nodes[e.src].tile_id, graph.nodes[e.dst].tile_id)
+                           for e in graph.edges
+                           if graph.nodes[e.src].op_id == op
+                           and graph.nodes[e.dst].op_id == op + 1}
+            self.assertEqual(chain_edges, {(lane, lane) for lane in range(expert_lanes)})
 
     def test_callback_selection_uses_registered_moe_presence(self):
         self.assertEqual(RuntimePlan().for_graph(has_moe=True).callback,

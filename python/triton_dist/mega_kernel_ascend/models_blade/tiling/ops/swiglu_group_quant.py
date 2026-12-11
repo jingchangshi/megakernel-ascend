@@ -6,7 +6,13 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from types import MappingProxyType
 
-from ....kernels.swiglu_group_quant import column_pass
+from ....swiglu_group_quant_config import (
+    VENDOR_UB_BYTES as _VENDOR_UB_BYTES,
+    column_pass,
+    expert_tiles,
+    vendor_ub_bytes,
+    vendor_window,
+)
 from ..hardware import fits_hardware
 from ..types import (
     PackedLayout,
@@ -25,13 +31,6 @@ from ._selection import fixed_selection, merge_geometry
 
 
 ROW_REDUCE_V1 = row_contract()
-
-# The vendor tiling fits its window to this UB budget (the ``ubSize`` default
-# the AscendC op tiles with), so the TD entry admits blocks against the same
-# figure.  The hardware profile's 512 KiB is the raw device number; a
-# megakernel AIV op only gets what the runtime leaves, and the vendor budget
-# is the number the calibrated operator is built around.
-_VENDOR_UB_BYTES = 253952
 
 # Every compiled column block must stay a multiple of the 32-element
 # microscaling group so group reductions never straddle a column block.
@@ -82,37 +81,6 @@ def _filter_blocks(estimate, problem, candidates):
 def _widest_column(cols: int) -> int:
     """Widest power-of-two column block inside the vendor's ``dFactor`` pass."""
     return max(_MIN_COLUMN_BLOCK, 1 << (int(cols).bit_length() - 1))
-
-
-def _split_factor(quant_mode: int) -> int:
-    """Columns per E8M0 scale byte: 32 for MX, 128 for the block modes."""
-    return 32 if int(quant_mode) == 1 else 128
-
-
-def vendor_ub_bytes(rows, cols, *, quant_mode=1, has_weight=False,
-                    output_origin=True):
-    """UB footprint the vendor tiling fits (``CalcMxQuantTotalSize``).
-
-    Ported field for field from ``swiglu_group_quant_tiling.h`` so the TD
-    entry admits exactly the blocks the AscendC op would: two double-buffered
-    bf16 input blocks, the double-buffered fp8 output, the row-major scale
-    bytes, the single-buffered fp32 result and its per-8-column inverse
-    scales, plus the optional row weights and the bf16 ``y_origin`` block.
-    """
-    rows = int(rows)
-    cols = int(cols)
-    scale_cols = cdiv(cols, _split_factor(quant_mode))
-    b16 = 4 * _round_up(cols, 16)
-    total = 2 * rows * b16                      # x0 / x1, double buffered
-    total += 2 * rows * _round_up(cols, 32)     # y (fp8), double buffered
-    total += 2 * _round_up(rows * scale_cols, 32)   # y_scale bytes
-    total += 4 * rows * _round_up(cols, 8)      # fp32 SwiGLU result
-    total += 4 * rows * _round_up(cdiv(cols, 8), 8)  # inverse scales
-    if has_weight:
-        total += 2 * _round_up(rows, 8) * 4     # per-row topk weight
-    if output_origin:
-        total += rows * b16                     # y_origin (bf16)
-    return total
 
 
 @dataclass(frozen=True)
@@ -184,13 +152,12 @@ def _vendor_tiling(rows, n_cols, lanes, quant_mode):
         return None
 
 
-def _vendor_block(problem, rows, n_cols, lanes, estimate, lane_rows=None):
+def _vendor_block(problem, rows, n_cols, lanes, estimate):
     """Return the AscendC-aligned InnerBlock for this problem, or None.
 
     ``rowFactor`` is the vendor's UB-fitted row window; the compiled row block
-    is the largest power of two inside it (an ``tl.arange`` extent), narrowed
-    to the rows a single expert lane actually holds when the grouped entry
-    passes ``lane_rows``.  The column block is the widest power of two inside
+    is the largest power of two inside it (an ``tl.arange`` extent).
+    The column block is the widest power of two inside
     ``dFactor``, so one row block still covers the vendor's single column pass.
     The budget check runs last: a profile that cannot hold the vendor window
     keeps the operator default.
@@ -204,16 +171,12 @@ def _vendor_block(problem, rows, n_cols, lanes, estimate, lane_rows=None):
         return None
     column = _widest_column(geometry.d_factor)
     ceiling = max(1, int(geometry.row_factor))
-    if lane_rows is not None:
-        ceiling = max(1, min(ceiling, int(lane_rows)))
     for row in (r for r in _ROW_POOL if r <= ceiling):
         block = {"BLOCK_M": row, "BLOCK_N": column}
         if _filter_blocks(estimate, problem, (block,)):
             return block
     return None
 
-
-_ASCENDC_OP = "swiglu_group_quant"
 
 # Ascending operator row depths: ``rowFactor`` reaches 54 on a narrow width,
 # so the pool has to allow deeper row blocks than the old fixed 8.
@@ -300,8 +263,6 @@ class SwigluGroupQuantSpec(RowTilingSpec):
 
     def estimate_resources(self, problem, inner_block):
         """Report the vendor's own UB footprint for this block."""
-        quant_mode = int((problem.semantic_attrs or {}).get(
-            "quantMode", _DEFAULT_QUANT_MODE))
         # The vendor adds the per-row weight queue when the op has weights;
         # the dense entry carries one as its second input.
         has_weight = len(problem.inputs) > 1
@@ -309,7 +270,7 @@ class SwigluGroupQuantSpec(RowTilingSpec):
             engine=self.engine,
             ub_bytes=vendor_ub_bytes(
                 int(inner_block["BLOCK_M"]), int(inner_block["BLOCK_N"]),
-                quant_mode=quant_mode, has_weight=has_weight),
+                has_weight=has_weight),
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None),
         )
@@ -346,11 +307,10 @@ class SwigluGroupQuantSpec(RowTilingSpec):
         )
 
 
-# Grouped (expert-lane) ABI: no runtime tile geometry -- the dispatched tiles
-# stripe the expert lanes, so the tile count is the vendor's expertTileCount.
-GROUPED_V1 = TilingContract(
+# Grouped geometry is vendor-owned and cannot be pinned independently.
+GROUPED_V2 = TilingContract(
     packed_layout=PackedLayout(
-        fields=("M", "N", "GROUPS"),
+        fields=("M", "N", "GROUPS", "ROW_FACTOR", "D_FACTOR", "D_LOOP", "TAIL_D_FACTOR"),
     ),
     # Same compiled column blocks; they must stay multiples of the
     # 32-element microscaling group.
@@ -361,43 +321,14 @@ GROUPED_V1 = TilingContract(
 
 @dataclass(frozen=True)
 class SwigluGroupQuantGroupedSpec:
-    """Expert-lane scheduling for the grouped swiglu_group_quant entry.
-
-    The MoE layer gathers routed rows in expert order, hands over the
-    int64 cumulative ``group_list`` and the producer's ``expert_depend``
-    ready mask, and expects the op to publish ``expert[lane] = 1`` after
-    the lane's rows are quantized. Lane ``t`` covers the rows
-    ``[group_list[t-1], group_list[t])`` (lane 0 starts at 0).
-
-    Tiles follow the vendor exactly: ``tilecnt`` is ``expertTileCount``
-    (``min(32, experts)``) and tile ``t`` stripes lanes ``t, t + tilecnt,
-    ...``, which is what the vendor kernel's ``Process`` does and what the
-    AscendC tiling function asks for (``repeatedTile`` per tile, one tile per
-    expert stripe).  The compiled block comes from the same vendor window as
-    the dense entry, narrowed to the rows one lane holds (``ceil(M / lanes)``)
-    because a lane is the unit the kernel iterates.
-    """
+    """AscendC expert stripes and logical UB windows, lowered to Triton blocks."""
 
     key = "swiglu_group_quant.grouped"
-    policy_version = "v4-ascendc-schedule"
-    contract = GROUPED_V1
+    policy_version = "v5-ascendc-expert-window"
+    contract = GROUPED_V2
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 512})
-
-    def _blocks(self, problem):
-        """Return the vendor block alone, or the operator defaults.
-
-        Same rule as the dense entry: alignment means the compiled geometry is
-        the vendor geometry, so the defaults only appear when no vendor block
-        exists (no ext, split column pass) or the profile cannot hold it.
-        """
-        rows, n_cols, lanes = self._shape(problem)
-        vendor = _vendor_block(
-            problem, rows, n_cols, lanes, self.estimate_resources,
-            lane_rows=cdiv(rows, lanes))
-        return (vendor,) if vendor else ()
 
     def _shape(self, problem):
         """Return (rows, columns, expert lanes) from the op's tensors."""
@@ -412,19 +343,30 @@ class SwigluGroupQuantGroupedSpec:
                 f"{self.key} needs a non-empty group_list, got {lanes} lanes")
         return int(y.shape[0]), int(y.shape[-1]), lanes
 
-    def _tiles(self, lanes):
-        """The vendor's dispatch width: ``expertTileCount``."""
-        return min(_DEFAULT_EXPERT_TILE_COUNT, int(lanes))
+    def _tiles(self, problem, lanes):
+        requested = (problem.semantic_attrs or {}).get(
+            "expert_tile_count", _DEFAULT_EXPERT_TILE_COUNT)
+        return expert_tiles(lanes, int(requested))
 
     def generate_inner_blocks(self, problem, request):
-        """Offer the vendor-aligned block, falling back to operator defaults."""
-        candidates = _filter_blocks(
-            self.estimate_resources, problem, self._blocks(problem))
-        if not candidates:
-            candidates = _filter_blocks(
-                self.estimate_resources, problem,
-                (self.fixed_inner_block, _NARROW_INNER_BLOCK))
-        return _matching_blocks(request, self.contract, candidates)
+        m, n, _ = self._shape(problem)
+        window = vendor_window(m, n)
+        block_m = 1 << (window.row_factor.bit_length() - 1)
+        block_n = _widest_column(window.d_factor)
+        budget = _VENDOR_UB_BYTES
+        if problem.hardware and problem.hardware.ub_bytes is not None:
+            budget = min(budget, problem.hardware.ub_bytes)
+        # Subdivide the compiled block, without changing the logical window,
+        # when the device budget is smaller than the vendor tiling budget.
+        while vendor_ub_bytes(block_m, block_n) > budget:
+            if block_n > _MIN_COLUMN_BLOCK:
+                block_n //= 2
+            elif block_m > 1:
+                block_m //= 2
+            else:
+                raise ValueError(f"{self.key} needs enough UB for one MX group ({budget} bytes available)")
+        return _matching_blocks(request, self.contract, ({
+            "BLOCK_M": block_m, "BLOCK_N": block_n},))
 
     def baseline(self, problem, request):
         """Fixed InnerBlock with no geometry pins (lanes come from args)."""
@@ -432,12 +374,12 @@ class SwigluGroupQuantGroupedSpec:
         return fixed_selection(request, self.contract, inner, {})
 
     def generate_tile_geometries(self, problem, inner_block, request):
-        """No runtime geometry exists: the lane set is the dispatch range."""
+        """The logical window is derived from the op, not from caller pins."""
         del problem, inner_block
         return merge_geometry(request, self.contract, ({},))
 
     def resolve(self, problem, selection):
-        """Pack M/N/lane count; the dispatch intervals stripe the lanes."""
+        """Pack the logical window; the power-of-two blocks are compile-time only."""
         m, n, lanes = self._shape(problem)
         if dict(selection.tile_geometry):
             raise ValueError(
@@ -451,34 +393,34 @@ class SwigluGroupQuantGroupedSpec:
             raise ValueError(
                 f"{self.key} accepts InnerBlock {known}, got "
                 f"{dict(selection.inner_block)}")
-        return RuntimeTiling(
-            args={"M": m, "N": n, "GROUPS": lanes},
-            tilecnt=self._tiles(lanes))
+        window = vendor_window(m, n)
+        return RuntimeTiling(args={
+            "M": m, "N": n, "GROUPS": lanes,
+            "ROW_FACTOR": window.row_factor, "D_FACTOR": window.d_factor,
+            "D_LOOP": window.d_loop, "TAIL_D_FACTOR": window.tail_d_factor,
+        }, tilecnt=self._tiles(problem, lanes))
 
     def estimate_resources(self, problem, inner_block):
-        """Same vendor UB footprint as the dense row window."""
-        quant_mode = int((problem.semantic_attrs or {}).get(
-            "quantMode", _DEFAULT_QUANT_MODE))
+        """Conservative vendor-formula budget for one compiled block."""
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=vendor_ub_bytes(
-                int(inner_block["BLOCK_M"]), int(inner_block["BLOCK_N"]),
-                quant_mode=quant_mode),
+                int(inner_block["BLOCK_M"]), int(inner_block["BLOCK_N"])),
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None),
         )
 
     def estimate_work(self, problem, selection, runtime):
         """Round each lane up to BLOCK_M rows and each row to the column pass."""
-        del runtime
         m, n, lanes = self._shape(problem)
         block_m = int(selection.inner_block["BLOCK_M"])
         block_n = int(selection.inner_block["BLOCK_N"])
-        full, tail = column_pass(n, block_n)
-        # Every lane masks its tail up to a full BLOCK_M row block.
-        span_bound = m + lanes * (block_m - 1)
-        executed_rows = cdiv(span_bound, block_m) * block_m
-        executed_cols = full + tail
+        row_factor = int(runtime.args["ROW_FACTOR"])
+        full_width, tail_width = (int(runtime.args[k]) for k in ("D_FACTOR", "TAIL_D_FACTOR"))
+        full = sum(column_pass(full_width, block_n))
+        tail = sum(column_pass(tail_width, block_n))
+        executed_rows = (cdiv(m, row_factor) + min(m, lanes) - 1) * _round_up(row_factor, block_m)
+        executed_cols = (int(runtime.args["D_LOOP"]) - 1) * full + tail
         executed = executed_rows * executed_cols
         return WorkEstimate(
             logical_work=m * n,
@@ -486,7 +428,7 @@ class SwigluGroupQuantGroupedSpec:
             # Rows covered by one tile times the trailing column width: the
             # active lanes are striped over the dispatch, so a tile holds
             # ceil(active / tilecnt) of them, at most ceil(lanes / tilecnt).
-            tile_volume=cdiv(m, self._tiles(lanes)) * n,
+            tile_volume=cdiv(m, self._tiles(problem, lanes)) * n,
             padding=executed - m * n,
         )
 

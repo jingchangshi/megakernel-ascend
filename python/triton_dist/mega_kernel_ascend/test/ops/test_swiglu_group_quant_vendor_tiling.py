@@ -3,12 +3,12 @@
 # CONDITION: ASCEND
 """Host checks for swiglu_group_quant's AscendC geometry alignment.
 
-No NPU is required and the built tiling ext is not needed: the vendor window
-(``dFactor``/``rowFactor``/``dLoop``/``expertTileCount``) is injected so the
-derivation is pinned without a device.  These cases say what the spec does with
-a given window, whether or not this host can load the real ext.
+The dense-entry tests inject geometry for the optional extension. The grouped
+entry derives its logical window without an extension and additionally checks
+that geometry against the real tiler when the extension is installed.
 """
 import unittest
+from dataclasses import replace
 
 import torch
 
@@ -58,14 +58,14 @@ def dense_problem(m=8, n=2048, hardware=A5):
 
 
 def grouped_problem(m=256, n=1088, lanes=32, hardware=A5):
+    group = empty((lanes,), torch.int64)
     return TilingProblem(
         op_type=SWIGLU_GROUP_QUANT_GROUPED.key,
-        inputs=(empty((m, 2 * n)),
-                torch.empty((lanes,), dtype=torch.int64)),
+        inputs=(empty((m, 2 * n)), group, group.clone()),
         outputs=(empty((m, n), torch.float8_e4m3fn),
-                 empty((m, (n + 31) // 32), torch.uint8),
+                 empty((m, n // 64, 2), torch.uint8),
                  empty((m, n)),
-                 empty((lanes,), torch.int32)),
+                 group.clone()),
         hardware=hardware,
         intended_block_dim=28,
     )
@@ -204,26 +204,26 @@ class VendorGeometryTests(unittest.TestCase):
             self.assertEqual(lanes, list(range(tile, 256, 32)), tile)
 
     def test_grouped_tile_count_is_the_vendor_expert_tile_count(self):
-        # The vendor dispatches expertTileCount tiles that stripe the active
-        # experts, so tilecnt follows that field, not the lane count.
-        self.stub(_VendorTiling(1088, 12, 1, 32))
-        problem = grouped_problem(m=256, n=1088, lanes=256)
+        problem = replace(grouped_problem(m=8, n=1088, lanes=256),
+                          semantic_attrs={"expert_tile_count": 8})
         selection = SWIGLU_GROUP_QUANT_GROUPED.baseline(
             problem, TilingRequest())
         resolved = SWIGLU_GROUP_QUANT_GROUPED.resolve(problem, selection)
-        self.assertEqual(resolved.tilecnt, 32)
+        self.assertEqual(resolved.tilecnt, 8)
         self.assertEqual(dict(resolved.args),
-                         {"M": 256, "N": 1088, "GROUPS": 256})
+                         {"M": 8, "N": 1088, "GROUPS": 256,
+                          "ROW_FACTOR": 8, "D_FACTOR": 1088, "D_LOOP": 1,
+                          "TAIL_D_FACTOR": 1088})
 
-    def test_grouped_row_block_narrows_to_one_lane(self):
-        # 256 experts over 256 rows means one row per lane; a deeper row block
-        # would only pad every lane, so the compiled block follows the lane.
-        self.stub(_VendorTiling(1088, 12, 1, 32))
+    def test_grouped_row_factor_is_not_limited_by_average_rows_per_expert(self):
+        # One expert may hold all rows; AscendC uses M for the UB fit.
         problem = grouped_problem(m=256, n=1088, lanes=256)
         selection = SWIGLU_GROUP_QUANT_GROUPED.baseline(
             problem, TilingRequest())
         self.assertEqual(dict(selection.inner_block),
-                         {"BLOCK_M": 1, "BLOCK_N": 1024})
+                         {"BLOCK_M": 8, "BLOCK_N": 1024})
+        resolved = SWIGLU_GROUP_QUANT_GROUPED.resolve(problem, selection)
+        self.assertEqual(resolved.args["ROW_FACTOR"], 12)
 
     def test_split_column_pass_falls_back_to_the_operator_default(self):
         # dLoop > 1 means the vendor itself splits the width; the TD kernel
@@ -247,13 +247,35 @@ class VendorGeometryTests(unittest.TestCase):
             [dict(block) for block in
              SWIGLU_GROUP_QUANT_GROUPED.generate_inner_blocks(
                  grouped, TilingRequest())],
-            [{"BLOCK_M": 8, "BLOCK_N": 512}, {"BLOCK_M": 8, "BLOCK_N": 256}])
+            [{"BLOCK_M": 8, "BLOCK_N": 1024}])
 
     def test_policy_version_records_the_alignment(self):
         self.assertEqual(SWIGLU_GROUP_QUANT.policy_version,
                          "v4-ascendc-schedule")
         self.assertEqual(SWIGLU_GROUP_QUANT_GROUPED.policy_version,
-                         "v4-ascendc-schedule")
+                         "v5-ascendc-expert-window")
+
+    def test_grouped_packed_geometry_matches_real_ascendc_tiler(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc \
+            import ascendc_swiglu_group_quant as ascendc_route
+
+        try:
+            _ext_loader.load_op_tiling_ext("swiglu_group_quant")
+        except (RuntimeError, ImportError, OSError):
+            self.skipTest("AscendC tiling extension unavailable")
+        for m, n, g, tiles in ((8, 1088, 256, 8), (256, 1088, 256, 32),
+                               (32, 512, 4, 2), (64, 2048, 4, 32),
+                               (64, 16384, 1, 32)):
+            with self.subTest(m=m, n=n, experts=g):
+                problem = grouped_problem(m=m, n=n, lanes=g)
+                problem = replace(problem, semantic_attrs={"expert_tile_count": tiles})
+                native = ascendc_route.ASCENDC_SWIGLU_GROUP_QUANT_ROWS.resolve(problem, None)
+                td = SWIGLU_GROUP_QUANT_GROUPED.resolve(
+                    problem, SWIGLU_GROUP_QUANT_GROUPED.baseline(problem, TilingRequest()))
+                self.assertEqual(td.tilecnt, native.tilecnt)
+                for key, field in (("ROW_FACTOR", "rowFactor"), ("D_FACTOR", "dFactor"),
+                                   ("D_LOOP", "dLoop"), ("TAIL_D_FACTOR", "tailDFactor")):
+                    self.assertEqual(td.args[key], native.args[field])
 
     def test_vendor_reader_swallows_a_broken_ext(self):
         # The reader must degrade to None, not raise: a missing .so surfaces

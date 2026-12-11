@@ -7,37 +7,126 @@
 
 import triton
 import triton.language as tl
+import triton.extension.buffer.language as bl
 import triton.language.extra.cann.extension as al
+import triton.language.extra.tla as tla
+from triton.language.core import builtin
+
+# Older standalone callers import this host helper from the kernel module.
+from ..swiglu_group_quant_config import column_pass as column_pass
 
 
-_MX_GROUP = 32
+# OCP MX scale and reciprocal encodings used by the SIMD path.
+MX_BLOCK_SIZE = tl.constexpr(32)
+MX_EMAX = tl.constexpr(8)
+MX_SCALE_BYTE_NAN = tl.constexpr(255)
+BF16_MANT_BITS = tl.constexpr(7)
+FP8_E4M3FN_MAX = tl.constexpr(448.0)
+BF16_ONE_BITS = tl.constexpr(0x7F00)
+BF16_NAN_BITS = tl.constexpr(0x7F81)
 
 
-def column_pass(cols: int, block_n: int) -> tuple[int, int]:
-    """Return ``(N_FULL, BLOCK_N_TAIL)`` for one ``dFactor`` column pass.
+@builtin
+def _supports_mx_simd(_semantic=None):
+    return tl.constexpr(_semantic.builder.options.arch.startswith("Ascend950"))
 
-    The vendor tiling keeps the whole output width in one pass
-    (``dFactor == splitD``, ``dLoop == 1``). A compiled block is a
-    power-of-two ``tl.arange`` extent, so the pass is ``cols // block_n``
-    uniform ``block_n`` blocks plus, when the width is not a multiple, one
-    power-of-two tail block (``0`` when it divides exactly) that masks the
-    columns past ``cols``.
 
-    Every block is a whole number of 32-element microscaling groups, so no
-    group is ever split across two blocks; the same floor applies to the
-    tail, whose block therefore stays at least one group wide (a 1-column
-    tail would compile to ``G = BLOCK_N // 32 == 0`` and cannot be shaped).
-    The surplus columns are masked by ``cols < N_COLS``, never stored.
+@builtin
+def _mx_init_tla(anchor, _semantic=None):
+    from triton._C.libtriton.ascend import ir
+    from triton.language.extra.tla.builder import setup_unified_builder
 
-    This is a host helper: the two codegens bake its result into the kernel
-    as ``N_FULL``/``BLOCK_N_TAIL`` constexprs and the tiling specs use it for
-    ``estimate_work``; the JIT kernel itself never calls it.
-    """
-    full = (int(cols) // int(block_n)) * int(block_n)
-    tail = int(cols) - full
-    if not tail:
-        return full, 0
-    return full, max(1 << (tail - 1).bit_length(), _MX_GROUP)
+    builder = _semantic.builder
+    if not hasattr(builder, "create_simd_group_reduce"):
+        setup_unified_builder(builder, ir.tla_builder(anchor.handle.get_context(), builder.options.arch))
+
+
+@builtin
+def _mx_ub(buf, _semantic=None):
+    return tla.buffer(buf.handle, tla.buffer_type(tuple(buf.shape), buf.dtype, "ub"))
+
+
+@triton.jit
+def _swiglu_mx_quant_bf16(data, groups, anchor, WIDTH: tl.constexpr):
+    """Quantize SwiGLU's contiguous BF16 result in UB, with no GM copy."""
+    _mx_init_tla(anchor)
+    slots: tl.constexpr = max(128, WIDTH // MX_BLOCK_SIZE)
+    source = _mx_ub(bl.to_buffer(data, al.ascend_address_space.UB))
+    output_buf = bl.alloc(tl.uint8, [WIDTH], al.ascend_address_space.UB)
+    scale_buf = bl.alloc(tl.uint8, [slots], al.ascend_address_space.UB)
+    output = _mx_ub(output_buf)
+    scale_ub = _mx_ub(scale_buf)
+    maxima_ub = tla.alloc((slots,), tl.uint16)
+    inverse_ub = tla.alloc((slots,), tl.uint32)
+
+    ids_ub = _mx_ub(bl.to_buffer(tl.arange(0, 128).to(tl.uint16), al.ascend_address_space.UB))
+    with tla.scope.simd():
+        exp_mask = tla.simd.vdup(0x7F80, tl.uint16)
+        low_eight = tla.simd.pset(16, "VL8")
+        store_sixteen = tla.simd.pset(16, "VL16")
+        lanes = tla.simd.vlds(ids_ub[0])
+        even_ids = tla.simd.vshls(lanes, 1)
+        odd_ids = tla.simd.vadds(even_ids, 1)
+        repeat_eight = tla.simd.vand(lanes, tla.simd.vdup(7, tl.uint16))
+        for strip in range(tl.cdiv(groups, 16)):
+            first_eight = tla.simd.vdup(0, tl.uint16)
+            for half in tl.static_range(2):
+                offset = strip * 512 + half * 256
+                # Gather the same even and odd values as DINTLV_B16.
+                left = tla.simd.vgather(source[offset], even_ids)
+                right = tla.simd.vgather(source[offset], odd_ids)
+                even = tla.simd.vand(tla.simd.vbitcast(left, "uint16"), exp_mask)
+                odd = tla.simd.vand(tla.simd.vbitcast(right, "uint16"), exp_mask)
+                reduced = tla.simd.vcgmax(tla.simd.vmax(even, odd))
+                if half == 0:
+                    first_eight = reduced
+                else:
+                    high_eight = tla.simd.vselr(reduced, repeat_eight)
+                    packed = tla.simd.vsel(low_eight, first_eight, high_eight)
+                    tla.simd.vsts(maxima_ub[strip * 16], packed, dist="NORM_B16", mask=store_sixteen)
+
+    with tla.scope.simd():
+        zero = tla.simd.vdup(0, tl.uint32)
+        emax = tla.simd.vdup(MX_EMAX << BF16_MANT_BITS, tl.uint32)
+        bias = tla.simd.vdup(BF16_ONE_BITS, tl.uint32)
+        nan = tla.simd.vdup(BF16_NAN_BITS, tl.uint32)
+        for strip in range(tl.cdiv(groups, 64)):
+            offset = strip * 64
+            packed = tla.simd.vlds(maxima_ub[offset], dist="UNPK_B16")
+            maxima = tla.simd.vunpack(packed, tl.uint32)
+            shared = tla.simd.vsub(tla.simd.vmax(maxima, emax), emax)
+            invalid = tla.simd.vcmps(maxima, 0x7F80, op=tla.simd.CMP.EQ)
+            scale = tla.simd.vsel(
+                invalid, tla.simd.vdup(MX_SCALE_BYTE_NAN, tl.uint32), tla.simd.vshrs(shared, BF16_MANT_BITS))
+            inverse = tla.simd.vsel(invalid, nan, tla.simd.vsub(bias, shared))
+            inverse = tla.simd.vsel(tla.simd.vcmp(maxima, zero, op=tla.simd.CMP.EQ), zero, inverse)
+            tla.simd.vsts(scale_ub[offset], scale, dist="PK4_B32")
+            tla.simd.vsts(inverse_ub[offset], tla.simd.vshls(inverse, 16), dist="NORM_B32")
+
+    with tla.scope.simd():
+        lanes = tla.simd.vbitcast(tla.simd.vci(0), "uint32")
+        group_lanes = tla.simd.vshls(tla.simd.vshrs(lanes, 5), 3)
+        # The persistent worker can produce NaN for out-of-range finite
+        # inputs even with sat=True. Clamp before the FP8 conversion.
+        lower = tla.simd.vdup(-FP8_E4M3FN_MAX, tl.float32)
+        upper = tla.simd.vdup(FP8_E4M3FN_MAX, tl.float32)
+        invalid_payload = tla.simd.vdup(0, tl.uint32)
+        for segment in range(tl.cdiv(groups, 8)):
+            reciprocals = tla.simd.vlds(inverse_ub[segment * 8], dist="E2B_B32")
+            for part in tl.static_range(4):
+                pos = segment * 256 + part * 64
+                inverse = tla.simd.vselr(reciprocals, tla.simd.vadds(group_lanes, part * 16))
+                values = tla.simd.vlds(source[pos], dist="UNPK_B16")
+                # Multiplying by a power of two preserves a BF16 significand.
+                # BF16 underflow can only change values that round to FP8 zero.
+                scaled = tla.simd.vmul(tla.simd.vcvt(values, tl.float32), tla.simd.vbitcast(inverse, "fp32"))
+                scaled = tla.simd.vmin(tla.simd.vmax(scaled, lower), upper)
+                fp8 = tla.simd.vcvt(scaled, tl.float8e4nv, sat=True)
+                invalid = tla.simd.vcmps(inverse, BF16_NAN_BITS << 16, op=tla.simd.CMP.EQ)
+                bits = tla.simd.vsel(invalid, invalid_payload, tla.simd.vbitcast(fp8, "uint32"))
+                tla.simd.vsts(output[pos], bits, dist="PK4_B32")
+
+    return bl.to_tensor(output_buf), bl.to_tensor(scale_buf)
 
 
 @triton.jit
@@ -59,6 +148,7 @@ def swiglu_group_quant_cols(
     HAS_CLAMP: tl.constexpr,
     CLAMP_LIMIT: tl.constexpr,
     WRITE_ORIGIN: tl.constexpr,
+    HAS_GROUPS: tl.constexpr,
 ):
     """Quantize one column block of one row block.
 
@@ -67,10 +157,9 @@ def swiglu_group_quant_cols(
     bf16 FIRST; y_origin is that bf16 value, and every 32-column group then
     quantizes from it: the E8M0 scale byte is the group's maximum bf16
     exponent field minus 8 (``floor(log2(amax)) - 8``, biased), with byte 0
-    for all-zero/subnormal groups and 255 for non-finite groups. The scaled
-    product is rounded through bf16 again, saturates at +/-448 (NaN passes
-    through), and casts to E4M3. y_scale stores the raw E8M0 bytes (value
-    ``2 ** (byte - 127)``).
+    for all-zero/subnormal groups and 255 for non-finite groups. Finite
+    scaled values saturate at +/-448 before conversion to E4M3. y_scale
+    stores the raw E8M0 bytes (value ``2 ** (byte - 127)``).
 
     ``COL_TAIL`` marks the one block the width may not divide evenly; only
     that block needs the column mask.
@@ -91,38 +180,51 @@ def swiglu_group_quant_cols(
         up = tl.maximum(up, -CLAMP_LIMIT)
         up = tl.minimum(up, CLAMP_LIMIT)
 
-    y = gate * (1.0 / (1.0 + tl.exp(-gate))) * up
+    denom = 1.0 + tl.exp(-gate)
+    if HAS_GROUPS:
+        # VFSwiGlu divides the gate before multiplying the up projection.
+        y = tl.div_rn(gate, denom) * up + 0.0
+    else:
+        y = gate * (1.0 / denom) * up
     if HAS_WEIGHT:
         y = y * w[:, None]
 
+    value = y.to(tl.bfloat16)
     if WRITE_ORIGIN:
         tl.store(origin_ptr + rows[:, None] * N_COLS + cols[None, :],
-                 y.to(tl.bfloat16), mask=mask)
+                 value, mask=mask)
 
-    # Round the fp32 SwiGLU result to bf16 first, then quantize from the
-    # bf16 value.
-    value = y.to(tl.bfloat16)
+    # Use SIMD over complete MX groups in large blocks of 512–2048 columns.
+    SIMD_SIZE_OK: tl.constexpr = BLOCK_N >= 512 and BLOCK_N <= 2048 and BLOCK_M * BLOCK_N >= 4096
+    if HAS_GROUPS and not COL_TAIL and SIMD_SIZE_OK and _supports_mx_simd():
+        # Each row contains complete MX groups. The SIMD helper consumes the
+        # BF16 origin in UB and avoids expanding reciprocals to a row-wide tensor.
+        # The registered AscendC SwiGLU emits a zero payload for NaN scale groups.
+        q_bits, scales = _swiglu_mx_quant_bf16(
+            tl.reshape(value, [BLOCK_M * BLOCK_N]),
+            BLOCK_M * G, x_ptr, BLOCK_M * BLOCK_N)
+        q = tl.reshape(q_bits, [BLOCK_M, BLOCK_N]).to(tl.float8e4nv, bitcast=True)
+        scale = tl.reshape(scales, [BLOCK_M, G])
+    else:
+        exponents = value.to(tl.uint16, bitcast=True) & 0x7F80
+        exp_grp = tl.max(tl.reshape(exponents, [BLOCK_M * G, 32]), axis=1)
+        exp_grp = tl.reshape(exp_grp.to(tl.int32) >> 7, [BLOCK_M, G])
+        scale = tl.where(exp_grp == 255, 255, tl.maximum(exp_grp - 8, 0))
+        inverse_bits = tl.where(
+            exp_grp == 0, 0,
+            tl.where(exp_grp == 255, 0x7FC00000, (254 - scale) << 23))
+        inverse = inverse_bits.to(tl.int32).to(tl.float32, bitcast=True)
 
-    vbits = value.to(tl.uint16, bitcast=True).to(tl.int32)
-    exponents = (vbits >> 7) & 255
-    exp_grp = tl.max(tl.reshape(exponents, [BLOCK_M * G, 32]), axis=1)
-    exp_grp = tl.reshape(exp_grp, [BLOCK_M, G])
-    scale = tl.where(exp_grp == 255, 255, tl.maximum(exp_grp - 8, 0))
-    inverse_bits = tl.where(
-        exp_grp == 0, 0,
-        tl.where(exp_grp == 255, 0x7FC00000, (254 - scale) << 23))
-    inverse = inverse_bits.to(tl.int32).to(tl.float32, bitcast=True)
-
-    inv_2d = tl.reshape(
-        tl.expand_dims(inverse, 2) + tl.zeros([1, 1, 32], dtype=tl.float32),
-        [BLOCK_M, BLOCK_N])
-    scaled = (value.to(tl.float32) * inv_2d).to(tl.bfloat16).to(tl.float32)
-    # Reference satfinite cast: clamp finite values to the E4M3 range,
-    # preserve NaN groups.
-    clipped = tl.where(scaled == scaled,
-                       tl.minimum(tl.maximum(scaled, -448.0), 448.0),
-                       scaled)
-    q = clipped.to(tl.float8e4nv)
+        inv_2d = tl.reshape(
+            tl.expand_dims(inverse, 2) + tl.zeros([1, 1, 32], dtype=tl.float32),
+            [BLOCK_M, BLOCK_N])
+        scaled = (value.to(tl.float32) * inv_2d).to(tl.bfloat16).to(tl.float32)
+        # A non-finite group uses a NaN inverse for all 32 values. Match
+        # AscendC's zero payload for grouped calls; dense keeps its NaNs.
+        clipped = tl.where(scaled == scaled,
+                           tl.minimum(tl.maximum(scaled, -448.0), 448.0),
+                           0.0 if HAS_GROUPS else scaled)
+        q = clipped.to(tl.float8e4nv)
     tl.store(y_ptr + rows[:, None] * N_COLS + cols[None, :], q, mask=mask)
 
     gcols = col // 32 + tl.arange(0, G)
@@ -155,14 +257,7 @@ def swiglu_group_quant_rows(
     CLAMP_LIMIT: tl.constexpr,
     WRITE_ORIGIN: tl.constexpr,
 ):
-    """One row window: ``ceil(span / BLOCK_M)`` row blocks, one column pass each.
-
-    This is the vendor kernel's ``rowLoopOfExpert`` x ``dLoop`` nest
-    (``BLOCK_M`` plays ``rowFactor``, the column blocks are the single
-    ``dFactor`` pass split at power-of-two widths). ``row_hi`` is exclusive
-    and masks the tail, so a lane's real row count only shrinks the masked
-    extent, not the trip count.
-    """
+    """Dense TD row window, with optional weight and clamp."""
     for row in tl.range(0, span, BLOCK_M):
         rows = row_lo + row + tl.arange(0, BLOCK_M)
         row_mask = rows < row_hi
@@ -176,7 +271,7 @@ def swiglu_group_quant_rows(
                 N_COLS=N_COLS, SCALE_COL=SCALE_COL, BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N, COL_TAIL=False, HAS_WEIGHT=HAS_WEIGHT,
                 HAS_CLAMP=HAS_CLAMP, CLAMP_LIMIT=CLAMP_LIMIT,
-                WRITE_ORIGIN=WRITE_ORIGIN)
+                WRITE_ORIGIN=WRITE_ORIGIN, HAS_GROUPS=False)
         if BLOCK_N_TAIL > 0:
             swiglu_group_quant_cols(
                 x_ptr, y_ptr, scale_ptr, origin_ptr, rows, row_mask, w, N_FULL,
@@ -184,7 +279,8 @@ def swiglu_group_quant_rows(
                 BLOCK_N=BLOCK_N_TAIL,
                 COL_TAIL=(N_FULL + BLOCK_N_TAIL > N_COLS),
                 HAS_WEIGHT=HAS_WEIGHT, HAS_CLAMP=HAS_CLAMP,
-                CLAMP_LIMIT=CLAMP_LIMIT, WRITE_ORIGIN=WRITE_ORIGIN)
+                CLAMP_LIMIT=CLAMP_LIMIT, WRITE_ORIGIN=WRITE_ORIGIN,
+                HAS_GROUPS=False)
 
 
 @triton.jit
@@ -204,35 +300,10 @@ def swiglu_group_quant_compute(
     HAS_GROUPS: tl.constexpr,
     N_COLS: tl.constexpr,
 ):
-    """Fused SwiGLU + microscaling group quant (Ascend ops::swiglu_group_quant).
+    """Group active experts by ordinal modulo tilecnt, as in AscendC.
 
-    Tile geometry follows the vendor tiling (``SwigluGroupQuantTilingData``):
-    a dispatched tile runs the vendor's ``rowLoopOfExpert`` x ``dLoop`` nest
-    with ``BLOCK_M`` standing in for ``rowFactor`` and the column blocks for
-    the single ``dFactor == splitD`` pass. What is left is how a tile picks
-    its rows:
-
-    ``HAS_GROUPS`` selects the grouped (expert-lane) entry used by the MoE
-    layer instead of the dense row window:
-
-    * ios layout becomes ``[x, group_list, expert_depend]`` in and
-      ``[y, y_scale, y_origin, expert]`` out (no per-row weight);
-    * a dispatched tile is one of the vendor's ``expertTileCount`` tiles
-      (``tilecnt``), and lanes are striped like the vendor kernel's
-      ``Process``: the vendor counts only non-empty experts, so tile ``t``
-      takes the active lanes ``t, t + tilecnt, ...``. Rows come from the
-      int64 cumulative ``group_list`` (``[group_list[t-1], group_list[t])``
-      in K-major expanded order), so an inactive lane is a zero-length
-      window;
-    * ``expert_depend`` is the producer's per-expert ready mask. Cross-op
-      ordering is owned by the tile graph, so the lane always computes;
-      ``expert[lane] = 1`` publishes this stage's per-expert completion flag
-      for the downstream grouped matmul (AscendC expert-ready handshake).
-
-    The dense entry keeps the row window in ``args[2]`` (``TILE_ROWS``): the
-    vendor runs its dense form as one tile over all rows (``ProcessRows(0,
-    bs)``), because its parallelism is the expert lane; the megakernel splits
-    the same rows across dispatch tiles instead.
+    Grouped dependency ports expert_depend/expert have no device data access.
+    The standalone dense TD entry retains its separate TILE_ROWS ABI.
     """
     with al.scope(core_mode="vector"):
         arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
@@ -267,52 +338,25 @@ def swiglu_group_quant_compute(
         else:
             origin_ptr = x_ptr
         if HAS_GROUPS:
-            expert_ptr = tl.load((base + y_off + 24).to(
-                tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.int64))
-
-        if HAS_GROUPS:
-            # Vendor Process(): a tile stripes the *active* experts.  The
-            # vendor skips zero-length lanes before counting them, so tile
-            # `tileid` of `tilecnt` takes the active lanes tileid,
-            # tileid + tilecnt, ...  Scanning lanes this way keeps the work
-            # balanced when only a few experts hold rows.  The scan is
-            # branch-free: a lane the tile does not own gets span 0 and
-            # computes nothing.
-            lanes = tile_arg
-            # Loop-carried scalars start typed: Triton wants the carried type
-            # to stay stable across iterations.
-            zero = tl.full((), 0, tl.int32)
-            want = zero + tileid
-            active = zero
-            prev = zero
-            for lane in tl.range(0, lanes):
-                cur = tl.load(group_ptr + lane).to(tl.int32)
-                nonempty = cur > prev
-                mine = nonempty & (active == want)
-                row_lo = tl.where(mine, prev, 0)
-                row_hi = tl.minimum(cur, M)
-                span = tl.where(mine, tl.maximum(row_hi - row_lo, 0), 0)
-                swiglu_group_quant_rows(
-                    x_ptr, y_ptr, scale_ptr, origin_ptr, w_ptr,
-                    row_lo, row_hi, span,
-                    N_COLS=N_COLS, SCALE_COL=SCALE_COL, N_FULL=N_FULL,
-                    BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
-                    BLOCK_N_TAIL=BLOCK_N_TAIL, HAS_WEIGHT=HAS_WEIGHT,
-                    HAS_CLAMP=HAS_CLAMP, CLAMP_LIMIT=CLAMP_LIMIT,
-                    WRITE_ORIGIN=WRITE_ORIGIN)
-                want = tl.where(mine, want + tilecnt, want)
-                active = active + tl.where(nonempty, 1, 0)
+            row_factor = tl.load(arg_ptr + 3)
+            want = tileid.to(tl.int32)
+            active = tl.full((), 0, tl.int32)
+            prev = tl.full((), 0, tl.int64)
+            # At most M - prev non-empty experts remain. Stop once this
+            # tile's next active ordinal cannot exist, including after prev == M.
+            lane = tl.full((), 0, tl.int32)
+            while (lane < tile_arg) & (want - active < M - prev):
+                cur = tl.load(group_ptr + lane)
+                if cur > prev:
+                    if active == want:
+                        swiglu_group_quant_expert_rows(
+                            x_ptr, y_ptr, scale_ptr, origin_ptr, prev.to(tl.int32),
+                            tl.minimum(cur, M).to(tl.int32), row_factor,
+                            N_COLS, SCALE_COL, BLOCK_M, BLOCK_N, N_FULL, BLOCK_N_TAIL)
+                        want += tilecnt
+                    active += 1
                 prev = cur
-                # Publish this lane's completion flag for the downstream
-                # grouped matmul (AscendC expert-ready handshake).  The flags
-                # stay a partition of the lane index -- one writer per lane,
-                # empty lanes included -- so the tensor is unchanged.  One-lane
-                # one-hot stores: single computed-address stores are fragile on
-                # the AIGC backend.
-                tl.store(
-                    expert_ptr + lane + tl.arange(0, 1),
-                    tl.full((1,), 1, tl.int64),
-                    mask=(tl.arange(0, 1) >= 0) & (lane % tilecnt == tileid))
+                lane += 1
         else:
             row_start = tileid * tile_arg
             row_lo = row_start
@@ -325,3 +369,54 @@ def swiglu_group_quant_compute(
                 BLOCK_N_TAIL=BLOCK_N_TAIL, HAS_WEIGHT=HAS_WEIGHT,
                 HAS_CLAMP=HAS_CLAMP, CLAMP_LIMIT=CLAMP_LIMIT,
                 WRITE_ORIGIN=WRITE_ORIGIN)
+
+
+@triton.jit
+def swiglu_group_quant_expert_rows(
+    x_ptr, y_ptr, scale_ptr, origin_ptr, start, end, row_factor,
+    N_COLS: tl.constexpr,
+    SCALE_COL: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    N_FULL: tl.constexpr, BLOCK_N_TAIL: tl.constexpr,
+):
+    for window in tl.range(start, end, row_factor):
+        limit = tl.minimum(window + row_factor, end)
+        row = window
+        while row < limit:
+            if BLOCK_M >= 4 and limit - row <= BLOCK_M // 2:
+                # A six-row AscendC window uses a 4-row block and a 2-row
+                # tail. Short experts can use the same smaller block.
+                swiglu_group_quant_expert_block(
+                    x_ptr, y_ptr, scale_ptr, origin_ptr, row, limit, N_COLS,
+                    SCALE_COL, BLOCK_M // 2, BLOCK_N, N_FULL, BLOCK_N_TAIL)
+            else:
+                swiglu_group_quant_expert_block(
+                    x_ptr, y_ptr, scale_ptr, origin_ptr, row, limit, N_COLS,
+                    SCALE_COL, BLOCK_M, BLOCK_N, N_FULL, BLOCK_N_TAIL)
+            row += BLOCK_M
+
+
+@triton.jit
+def swiglu_group_quant_expert_block(
+    x_ptr, y_ptr, scale_ptr, origin_ptr, row, limit,
+    N_COLS: tl.constexpr, SCALE_COL: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, N_FULL: tl.constexpr,
+    BLOCK_N_TAIL: tl.constexpr,
+):
+    rows = row + tl.arange(0, BLOCK_M)
+    row_mask = rows < limit
+    # The registered AscendC tiler always emits a single logical D window.
+    # Specialize the common 1024+64 case without a runtime column loop.
+    if N_FULL == BLOCK_N:
+        swiglu_group_quant_cols(
+            x_ptr, y_ptr, scale_ptr, origin_ptr, rows, row_mask, 0, 0,
+            N_COLS, SCALE_COL, BLOCK_M, BLOCK_N, False, False, False, 0.0, True, True)
+    elif N_FULL > BLOCK_N:
+        for col in tl.range(0, N_FULL, BLOCK_N):
+            swiglu_group_quant_cols(
+                x_ptr, y_ptr, scale_ptr, origin_ptr, rows, row_mask, 0, col,
+                N_COLS, SCALE_COL, BLOCK_M, BLOCK_N, False, False, False, 0.0, True, True)
+    if BLOCK_N_TAIL:
+        swiglu_group_quant_cols(
+            x_ptr, y_ptr, scale_ptr, origin_ptr, rows, row_mask, 0, N_FULL,
+            N_COLS, SCALE_COL, BLOCK_M, BLOCK_N_TAIL,
+            N_FULL + BLOCK_N_TAIL > N_COLS, False, False, 0.0, True, True)

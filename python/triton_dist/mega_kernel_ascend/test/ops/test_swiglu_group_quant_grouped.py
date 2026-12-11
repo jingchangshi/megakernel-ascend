@@ -2,7 +2,7 @@
 #
 # Blade megakernel smoke for the GROUPED swiglu_group_quant entry used by the
 # MoE layer: int64 group_list cumulative expert boundaries + int64
-# expert_depend ready mask in, per-expert `expert` ready flags out.  Dispatch
+# expert_depend and expert graph dependency slots. Dispatch
 # follows the vendor: min(32, experts) tiles, each striping the lanes.
 #
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_swiglu_group_quant_grouped
@@ -12,9 +12,7 @@ import struct
 
 import torch
 
-from triton_dist.mega_kernel_ascend.kernels.swiglu_group_quant import (
-    column_pass,
-)
+from triton_dist.mega_kernel_ascend.swiglu_group_quant_config import column_pass
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
@@ -69,14 +67,15 @@ def main():
     check_codegen(src, op_src=op_src, resolved=resolved)
     assert dict(resolved.tile_geometry) == {}
     assert resolved.tilecnt == min(32, G), resolved.tilecnt
-    assert resolved.runtime.args == {"M": M, "N": N, "GROUPS": G}, (
-        resolved.runtime.args)
-    assert struct.unpack("<3i", resolved.packed_args) == (M, N, G)
+    expected_args = dict(M=M, N=N, GROUPS=G, ROW_FACTOR=26, D_FACTOR=N,
+                         D_LOOP=1, TAIL_D_FACTOR=N)
+    assert resolved.runtime.args == expected_args, resolved.runtime.args
+    assert struct.unpack("<7i", resolved.packed_args) == tuple(expected_args.values())
     print(f"[OK] grouped codegen+tiling: block={dict(resolved.inner_block)} "
           f"{resolved.tilecnt} tiles, "
-          f"packed={struct.unpack('<3i', resolved.packed_args)}")
+          f"packed={struct.unpack('<7i', resolved.packed_args)}")
 
-    builder.run(device_id=device_id)
+    builder.run(device_id=device_id, synchronize=True)
 
     # Lane rows are a partition of [0, M): every row must be quantized from
     # its own SwiGLU value regardless of which lane owned it.
@@ -95,9 +94,8 @@ def main():
     assert bool((err <= tol).all()), (
         f"max dequant err {err.max().item()} exceeds {tol.max().item()}")
 
-    # Every lane publishes its completion flag for the downstream grouped
-    # matmul (AscendC expert-ready handshake).
-    assert bool((expert == 1).all()), expert.cpu()
+    # AscendC uses this output only for tile-graph edges.
+    assert bool((expert == -1).all()), expert.cpu()
 
     print(f"[PASS] grouped swiglu_group_quant ({M}x{N2}, {G} expert lanes)")
 
