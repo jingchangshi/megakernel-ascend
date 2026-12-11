@@ -29,16 +29,18 @@ them to the console. Timings use NPU events around prepared model calls; the
 first cold prefill launch is used for preparation and excluded from the Prefill metric.
 They describe device execution rather than serving latency or MTP token
 acceptance throughput.
-The parent samples both worker groups' driver-reported process memory with
-``npu-smi info`` every second, including native allocations reported by the
-driver. These sampled peaks are lower bounds, separate from PyTorch allocator
-peaks. ``--memory-sample-seconds 0`` disables management queries for timing-only
-runs. Old Golden caches need ``--force-golden`` to collect the same samples.
+Timing runs compare fresh Golden and TD measurements without management queries.
+By default, two additional workers measure driver-reported process memory at a
+target interval of 100 ms. Only peaks and sampling-quality summaries are saved.
+Use ``--memory-sample-seconds 0`` to skip those workers. Sampled peaks are lower
+bounds; the effective interval is limited by management-query latency.
 """
 
 import argparse
 import copy
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, fields, is_dataclass, replace
 import hashlib
 import json
@@ -59,6 +61,7 @@ import unicodedata
 ROOT = Path(__file__).resolve().parents[5]
 TESTS = Path(__file__).resolve().parent
 FORMAT = "glm52-golden-pipeline-v3"
+DEFAULT_MEMORY_SAMPLE_SECONDS = 0.1
 
 # Triton/distributed packages come from the installed environment.  The
 # Golden blockrt worker below explicitly adds its runtime checkout instead.
@@ -169,8 +172,8 @@ def _parser():
     )
     parser.add_argument("--verbose", action="store_true", help="stream full worker and comparison logs")
     parser.add_argument(
-        "--memory-sample-seconds", type=float, default=1.0,
-        help="parent-side npu-smi process memory sampling interval; 0 disables sampling (default: 1)",
+        "--memory-sample-seconds", type=float, default=DEFAULT_MEMORY_SAMPLE_SECONDS,
+        help="target interval for additional Golden/TD peak-memory workers (default: 0.1 s); 0 skips them; latency workers never sample",
     )
     parser.add_argument("--worker", choices=("blockrt", "td"), help=argparse.SUPPRESS)
     parser.add_argument("--case-dir", type=Path, help=argparse.SUPPRESS)
@@ -505,6 +508,23 @@ def _npu_process_memory(text, pids):
     return devices
 
 
+def _npu_proc_memory(text, device, pids):
+    """Parse the faster per-card query; unlike the full table it has no PID aliases."""
+    header = re.search(r"NPU ID\s*:\s*(\d+)\s*$", text, re.MULTILINE)
+    if header is None or header[1] != device:
+        raise ValueError("npu-smi proc-mem returned an unsupported device header")
+    processes = {}
+    for line in text.splitlines():
+        if "Process id:" not in line:
+            continue
+        row = re.search(r"Process id:\s*(\d+).*Process memory\(MB\):\s*(\d+(?:\.\d+)?)\s*$", line)
+        if row is None:
+            raise ValueError("npu-smi proc-mem returned an invalid process row")
+        if int(row[1]) in pids:
+            processes[row[1]] = max(processes.get(row[1], 0), int(float(row[2]) * 2**20))
+    return {device: processes} if processes else {}
+
+
 class _ExternalMemory:
     """Sample management counters outside workers; never initialize an NPU context."""
 
@@ -512,9 +532,13 @@ class _ExternalMemory:
         self.path, self.interval, self.expected_devices = path, interval, expected_devices
         self.stop = threading.Event()
         self.thread = None
-        self.report = dict(version=1, source="npu-smi info process memory(MB)",
+        self.report = dict(version=2, source="npu-smi process memory(MB)",
                            interval_s=interval, expected_devices=expected_devices,
-                           available=False, errors=[], samples=[], peak_bytes_by_device={})
+                           available=False, errors=[], peak_bytes_by_device={},
+                           sample_count=0, query_count=0, query_methods=[],
+                           max_query_s=None, mean_query_s=None,
+                           max_sample_gap_s=None, mean_sample_gap_s=None,
+                           peak_is_lower_bound=True)
 
     def __enter__(self):
         return self
@@ -526,31 +550,82 @@ class _ExternalMemory:
         if not self.interval or not sys.platform.startswith("linux") or not executable:
             self.report["reason"] = "sampling disabled, /proc unavailable, or npu-smi not found"
             return
-        started = time.monotonic()
-
         def sample():
-            while not self.stop.is_set():
-                before = time.monotonic()
-                try:
-                    pids = set(_process_descendants(pid)) | {pid}
-                    result = subprocess.run([executable, "info"], capture_output=True,
-                                            text=True, errors="replace", timeout=5, check=True,
-                                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
-                    self.report.setdefault("first_output", result.stdout)
-                    pids.update(_process_descendants(pid))
-                    devices = _npu_process_memory(result.stdout, pids)
-                    self.report["samples"].append(dict(
-                        elapsed_s=before - started, query_s=time.monotonic() - before,
-                        processes_by_device=devices))
-                    for device, processes in devices.items():
-                        peaks = self.report["peak_bytes_by_device"]
-                        peaks[device] = max(peaks.get(device, 0), sum(processes.values()))
-                except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    # Stop on unsupported output/permissions rather than repeatedly
-                    # spawning a failing management command throughout inference.
-                    self.report["errors"].append(str(error))
-                    break
-                self.stop.wait(max(0, self.interval - (time.monotonic() - before)))
+            query_total, gap_total, last_sample = 0.0, 0.0, None
+            fast_devices, fast_disabled = (), False
+
+            def query(arguments):
+                result = subprocess.run([executable, "info", *arguments], capture_output=True,
+                                        text=True, errors="replace", timeout=5, check=True,
+                                        env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                return result.stdout
+
+            # A round never overlaps the next one. Per-card queries within one
+            # round run in parallel so eight cards do not multiply its latency.
+            with ThreadPoolExecutor(max_workers=min(8, max(1, self.expected_devices))) as pool:
+                while not self.stop.is_set():
+                    before = time.monotonic()
+                    try:
+                        pids = set(_process_descendants(pid)) | {pid}
+                        if fast_devices and not fast_disabled:
+                            futures = {device: pool.submit(query, ["-t", "proc-mem", "-i", device])
+                                       for device in fast_devices}
+                            outputs, failures = {}, []
+                            for device, future in futures.items():
+                                try:
+                                    outputs[device] = future.result()
+                                except (OSError, subprocess.SubprocessError) as error:
+                                    failures.append(error)
+                            pids.update(_process_descendants(pid))
+                            devices = {}
+                            try:
+                                if failures:
+                                    raise failures[0]
+                                for device, output in outputs.items():
+                                    devices.update(_npu_proc_memory(output, device, pids))
+                                if set(devices) != set(fast_devices):
+                                    raise ValueError("proc-mem could not match all worker PIDs (workers exited or PID namespaces differ)")
+                                method = "proc-mem parallel"
+                            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                                fast_disabled = True
+                                self.report["fast_query_fallback"] = str(error)
+                        if not fast_devices or fast_disabled:
+                            output = query([])
+                            pids.update(_process_descendants(pid))
+                            devices = _npu_process_memory(output, pids)
+                            method = "info process table"
+                            # Discover actual management IDs from our workers,
+                            # never assume Torch's logical IDs are npu-smi IDs.
+                            if (not fast_disabled and len(devices) == self.expected_devices
+                                    and all(device.isdigit() for device in devices)):
+                                fast_devices = tuple(sorted(devices))
+                        finished = time.monotonic()
+                        duration = finished - before
+                        self.report["query_count"] += 1
+                        query_total += duration
+                        self.report["max_query_s"] = max(self.report["max_query_s"] or 0, duration)
+                        self.report["mean_query_s"] = query_total / self.report["query_count"]
+                        if method not in self.report["query_methods"]:
+                            self.report["query_methods"].append(method)
+                        if devices:
+                            self.report["sample_count"] += 1
+                            if last_sample is not None:
+                                gap = finished - last_sample
+                                gap_total += gap
+                                self.report["max_sample_gap_s"] = max(self.report["max_sample_gap_s"] or 0, gap)
+                                self.report["mean_sample_gap_s"] = gap_total / (self.report["sample_count"] - 1)
+                            last_sample = finished
+                            if len(devices) == self.expected_devices:
+                                self.report["complete_device_sample_count"] = self.report.get("complete_device_sample_count", 0) + 1
+                        for device, processes in devices.items():
+                            peaks = self.report["peak_bytes_by_device"]
+                            peaks[device] = max(peaks.get(device, 0), sum(processes.values()))
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        # Preserve observed peaks, but do not compare a truncated
+                        # management measurement as if coverage were complete.
+                        self.report["errors"].append(str(error))
+                        break
+                    self.stop.wait(max(0, self.interval - (time.monotonic() - before)))
 
         self.thread = threading.Thread(target=sample, daemon=True)
         self.thread.start()
@@ -562,13 +637,10 @@ class _ExternalMemory:
         if self.path is None:
             return
         peaks = self.report["peak_bytes_by_device"]
-        samples = self.report["samples"]
-        self.report["sample_count"] = len(samples)
-        self.report["max_query_s"] = max((row["query_s"] for row in samples), default=None)
-        self.report["max_sample_gap_s"] = max(
-            (b["elapsed_s"] - a["elapsed_s"] for a, b in zip(samples, samples[1:])), default=None)
-        self.report["available"] = not self.report["errors"] and len(peaks) == self.expected_devices
-        self.report["peak_bytes_per_device_max"] = max(peaks.values()) if self.report["available"] else None
+        self.report["observed_devices"] = len(peaks)
+        self.report["available"] = (not self.report["errors"] and len(peaks) == self.expected_devices
+                                    and self.report.get("complete_device_sample_count", 0) > 0)
+        self.report["peak_bytes_per_device_max"] = max(peaks.values()) if peaks else None
         if not self.report["available"]:
             self.report.setdefault("reason", "did not observe all worker devices, or management query failed")
         try:
@@ -578,7 +650,7 @@ class _ExternalMemory:
 
 
 def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, verbose=False,
-                memory_output=None, memory_interval=1.0, memory_devices=1):
+                memory_output=None, memory_interval=DEFAULT_MEMORY_SAMPLE_SECONDS, memory_devices=1):
     log.parent.mkdir(parents=True, exist_ok=True)
     if verbose:
         print(f"[COMMAND] {json.dumps(command)}", flush=True)
@@ -754,7 +826,7 @@ def _worker_environment(args, kind, result):
     elif not env.get("MEGA_KERNEL_HOME"):
         raise RuntimeError("TD worker requires MEGA_KERNEL_HOME from its prepared TD environment")
     if kind == "td":
-        env["GLM52_TRACE_REPLAY"] = "1"
+        env["GLM52_TRACE_REPLAY"] = "0"  # Pipeline watchdog markers surround the timer.
     inherited = env.get("PYTHONPATH", "")
     if kind == "blockrt":
         runtime_python = str(runtime_home / "python")
@@ -791,7 +863,8 @@ def _execute_workers(args, kind, case, result, reference=None):
         args.heartbeat_seconds,
         launch_timeout=getattr(args, "launch_timeout", 0) if kind == "td" else 0,
         verbose=args.verbose,
-        memory_output=result / "external_memory.json" if args.performance else None,
+        memory_output=(result / "external_memory.json"
+                       if args.performance and args.memory_sample_seconds > 0 else None),
         memory_interval=args.memory_sample_seconds,
         memory_devices=args.tp_size,
     )
@@ -1266,17 +1339,18 @@ class _Performance:
         self.precompile_s = 0.0
         self.setup_s = None
         self.inference_loop_s = None
+        self.memory = None
 
-    def record(self, elapsed_s, phase, step, event):
+    def record(self, elapsed_s, phase, step, event, *, rows=None, spec_steps=1, timing_source=None):
         if not self.enabled:
             return
         self.calls.append(dict(phase=phase, step=step,
                                elapsed_s=elapsed_s,
-                               cache_reused=event["cache_reused"]))
+                               cache_reused=event["cache_reused"],
+                               rows=rows, spec_steps=spec_steps,
+                               timing_source=timing_source))
 
-    def save(self):
-        if not self.enabled:
-            return
+    def _memory_stats(self):
         import resource
         import torch
 
@@ -1284,36 +1358,47 @@ class _Performance:
             function = getattr(torch.npu, name, None)
             return int(function(self.device)) if function is not None else None
 
-        _json(self.output / "performance.json", dict(
-            version=1, kind=self.kind, rank=self.rank, device=self.device,
-            worker_before_cleanup_s=time.perf_counter() - self.started,
-            setup_s=self.setup_s, precompile_s=self.precompile_s,
-            inference_loop_s=self.inference_loop_s, calls=self.calls,
+        return dict(
             npu_peak_allocated_bytes=peak("max_memory_allocated"),
             npu_peak_reserved_bytes=peak("max_memory_reserved"),
             host_peak_rss_bytes=int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024,
+        )
+
+    def save(self):
+        if not self.enabled:
+            return
+        _json(self.output / "performance.json", dict(
+            version=2, kind=self.kind, rank=self.rank, device=self.device,
+            worker_before_cleanup_s=time.perf_counter() - self.started,
+            setup_s=self.setup_s, precompile_s=self.precompile_s,
+            inference_loop_s=self.inference_loop_s, calls=self.calls,
+            **(self.memory if self.memory is not None else self._memory_stats()),
         ))
 
 
 def _device_timed_call(torch, call, *, enabled=True, trace_rank=None):
     """Synchronize *call*, optionally measuring it with two NPU events."""
+    if trace_rank is not None:
+        print(f"[rank{trace_rank}] [TD_REPLAY_BEGIN]", flush=True)
     event_type = getattr(torch.npu, "Event", None) if enabled else None
     if event_type is not None:
         begin = event_type(enable_timing=True)
         end = event_type(enable_timing=True)
         begin.record()
-    started = time.perf_counter()
+    elif enabled:
+        started = time.perf_counter()
     value = call()
     if event_type is not None:
         end.record()
     torch.npu.synchronize()
-    elapsed = (begin.elapsed_time(end) / 1000.0 if event_type is not None
-               else time.perf_counter() - started if enabled else None)
-    # Runtime tracing marks submission, not completion. Close the watchdog
-    # only after the same completion boundary used for Golden measurements.
+    if event_type is not None:
+        elapsed, source = begin.elapsed_time(end) / 1000.0, "npu_event"
+    elif enabled:
+        elapsed, source = time.perf_counter() - started, "host_fallback"
+    else:
+        elapsed, source = None, None
     if trace_rank is not None:
         print(f"[rank{trace_rank}] [TD_REPLAY_END]", flush=True)
-    source = ("npu_event" if event_type is not None else "host_fallback") if enabled else None
     return value, elapsed, source
 
 
@@ -1339,13 +1424,13 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
         history.invalidate_mtp()
 
     def prepare(ids, positions, hidden, infos, steps):
-        fixed = replay.prepare_mtp(
+        return replay.prepare_mtp(
             ids, positions, hidden, infos, steps,
             invalidate=invalidate)
-        ids, positions, hidden, infos = fixed
-        key = ("mtp", ids.numel(), steps,
-               tuple(_batch_key(info.index_rope_positions, info) for info in infos))
-        return ids, positions, hidden, infos, key
+
+    def graph_key(ids, infos, steps):
+        return ("mtp", ids.numel(), steps,
+                tuple(_batch_key(info.index_rope_positions, info) for info in infos))
 
     def snapshot(values):
         outputs.update({prefix + name: value.detach().cpu().clone()
@@ -1370,45 +1455,51 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
                       info.k_cache[layer].view(torch.uint8)})
 
     info = _step_info(cache_info, rope, fixture["prefill_positions"], device)
-    ids, positions, hidden, infos, key = prepare(
-        fixture["prefill_ids"], fixture["prefill_positions"], fixture["prefill_hidden"], (info,), 1)
     options = ({"dump_dir": output / f"{prefix}{phase_name}_graphs"}
                if kind == "td" and retain_storage else {})
-    print(f"[MTP_PHASE] kind={kind} rank={rank} round={step} rows={ids.numel()}", flush=True)
+    print(f"[MTP_PHASE] kind={kind} rank={rank} round={step} rows={fixture['prefill_ids'].numel()}", flush=True)
+
+    def phase_forward():
+        ids, positions, hidden, infos = prepare(
+            fixture["prefill_ids"], fixture["prefill_positions"], fixture["prefill_hidden"], (info,), 1)
+        phase = runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **options)
+        return phase, ids, infos
+
+    trace_rank = rank if kind == "td" else None
     with torch.no_grad():
-        phase, elapsed_s, _ = _device_timed_call(
-            torch,
-            lambda: runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **options),
-            enabled=performance.enabled,
-            trace_rank=rank if kind == "td" else None,
-        )
+        (phase, ids, infos), elapsed_s, source = _device_timed_call(
+            torch, phase_forward, enabled=performance.enabled, trace_rank=trace_rank)
+    key = graph_key(ids, infos, 1)
     graph = _mtp_graph(kind, runner, phase.hidden_states)
     history.record(step, phase_name, key, graph)
-    performance.record(elapsed_s, phase_name, step, history.events[-1])
+    performance.record(elapsed_s, phase_name, step, history.events[-1], rows=ids.numel(), timing_source=source)
     snapshot({phase_name + "_hidden": phase.hidden_states})
     boundaries(phase_name, key, graph, ids.numel(), infos[0])
 
     infos = tuple(_step_info(cache_info, rope, fixture["positions"] + index, device)
                   for index in range(conditions["mtp_steps"]))
-    ids, positions, hidden, infos, key = prepare(
-        fixture["input_ids"], fixture["positions"], fixture["previous_hidden_states"],
-        infos, conditions["mtp_steps"])
+    spec_steps = conditions["mtp_steps"]
     options = ({"dump_dir": output / f"{prefix}mtp_sequence_graphs"}
                if kind == "td" and retain_storage else {})
     print(f"[MTP_SEQUENCE] kind={kind} rank={rank} round={step} "
-          f"rows={ids.numel()} steps={conditions['mtp_steps']}", flush=True)
+          f"rows={fixture['input_ids'].numel()} steps={spec_steps}", flush=True)
+
+    def sequence_forward():
+        ids, positions, hidden, fixed_infos = prepare(
+            fixture["input_ids"], fixture["positions"], fixture["previous_hidden_states"], infos, spec_steps)
+        draft = runner.forward_mtp_sequence(
+            "mtp_decode", fixed_infos[0], ids, positions, hidden, spec_steps,
+            next_batch_infos=fixed_infos[1:], **options)
+        return draft, ids, fixed_infos
+
     with torch.no_grad():
-        draft, elapsed_s, _ = _device_timed_call(
-            torch,
-            lambda: runner.forward_mtp_sequence(
-                "mtp_decode", infos[0], ids, positions, hidden, conditions["mtp_steps"],
-                next_batch_infos=infos[1:], **options),
-            enabled=performance.enabled,
-            trace_rank=rank if kind == "td" else None,
-        )
+        (draft, ids, infos), elapsed_s, source = _device_timed_call(
+            torch, sequence_forward, enabled=performance.enabled, trace_rank=trace_rank)
+    key = graph_key(ids, infos, spec_steps)
     graph = _mtp_graph(kind, runner, draft.final_hidden_states)
     history.record(step, "mtp_sequence", key, graph)
-    performance.record(elapsed_s, "mtp_sequence", step, history.events[-1])
+    performance.record(elapsed_s, "mtp_sequence", step, history.events[-1], rows=ids.numel(),
+                       spec_steps=spec_steps, timing_source=source)
     snapshot(dict(mtp_final_hidden=draft.final_hidden_states,
                   mtp_final_positions=draft.final_positions))
     # The one-step API returns unwritten token placeholders, not samples.
@@ -1524,7 +1615,7 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
     return reports
 
 
-def _worker(args):
+def _worker(args, *, observer=None, audit_outputs=False):
     worker_started = time.perf_counter()
     if args.worker == "blockrt":
         sys.path.insert(0, str(args.runtime_home / "python"))
@@ -1699,38 +1790,40 @@ def _worker(args):
                     "positions": positions.detach().cpu().clone(),
                 }
                 requests.append(name)
-            ids, positions, info = replay_inputs.prepare(
-                ids, positions, info,
-                invalidate=invalidate_target)
             print(f"[FORWARD] kind={kind} rank={rank}/{size} phase={prefix or 'prefill'}", flush=True)
             retain_storage = conditions["scope"] == "boundaries"
             graph_dump = output / f"{prefix or 'prefill'}graphs" if retain_storage else None
-            target_forward = lambda: (
-                model.forward(info, ids, positions, None, None)
-                if kind == "blockrt"
-                else model.forward(ids, positions, info=info, dump_dir=graph_dump)
-            )
+            trace_rank = rank if kind == "td" else None
+
+            def target_forward():
+                fixed_ids, fixed_positions, fixed_info = replay_inputs.prepare(
+                    ids, positions, info, invalidate=invalidate_target)
+                if kind == "blockrt":
+                    logits = model.forward(fixed_info, fixed_ids, fixed_positions, None, None)
+                else:
+                    logits = model.forward(fixed_ids, fixed_positions, info=fixed_info, dump_dir=graph_dump)
+                return logits, fixed_ids, fixed_positions, fixed_info
+
             if step == 0 and args.performance:
                 # Golden needs one unmeasured launch to finish graph/session
                 # capture before the first measured replay. Besides keeping
                 # the Prefill metric free of cold preparation, this keeps all TP ranks on
                 # the same prepared-graph boundary before MTP can switch it.
                 with torch.no_grad():
-                    _device_timed_call(torch, target_forward, enabled=False,
-                                       trace_rank=rank if kind == "td" else None)
+                    _device_timed_call(torch, target_forward, enabled=False, trace_rank=trace_rank)
                 print(f"[PREFILL_PREPARED] kind={kind} rank={rank}/{size}", flush=True)
             with torch.no_grad():
-                logits, elapsed_s, _ = _device_timed_call(
-                    torch,
-                    target_forward,
-                    enabled=performance.enabled,
-                    trace_rank=rank if kind == "td" else None,
-                )
-            history.record(step, "prefill" if step == 0 else "decode",
+                (logits, ids, positions, info), elapsed_s, source = _device_timed_call(
+                    torch, target_forward, enabled=performance.enabled, trace_rank=trace_rank)
+            phase = "prefill" if step == 0 else "decode"
+            history.record(step, phase,
                            ("target", _batch_key(ids, info)),
                            model.last_builder if kind == "td" else model._last_graph)
-            performance.record(elapsed_s,
-                               "prefill" if step == 0 else "decode", step, history.events[-1])
+            performance.record(elapsed_s, phase, step, history.events[-1],
+                               rows=ids.numel(), timing_source=source)
+            if observer is not None:
+                observer.target_complete(step=step, rows=ids.numel(),
+                                         builder=model.last_builder if kind == "td" else None)
             hidden = model.last_hidden_states if kind == "blockrt" else model.last_outputs["final_hidden"]
             outputs[prefix + "logits"] = logits.detach().cpu().clone()
             outputs[prefix + "final_hidden"] = hidden.detach().cpu().clone()
@@ -1758,9 +1851,13 @@ def _worker(args):
                     mtp_request, device_rope, device, bridge, output, outputs,
                     mtp_replay, history, performance)
         performance.inference_loop_s = time.perf_counter() - inference_started
+        if performance.enabled:
+            performance.memory = performance._memory_stats()
         for name, payload in pending_requests.items():
             torch.save(payload, output / name)
         history.finish(conditions)
+        if audit_outputs:
+            _audit_outputs(output, outputs)
         _save_outputs(output, key, rank, outputs, requests)
         print(f"[OUTPUT_DONE] kind={kind} rank={rank} tensors={len(outputs)} output={output}", flush=True)
     finally:
@@ -1845,16 +1942,21 @@ def _latency_stats(seconds):
                 p95_ms=values[math.ceil(len(values) * 0.95) - 1])
 
 
-def _aggregate_performance(directory, size):
+def _read_external_memory(directory):
     memory_path = directory / "external_memory.json"
     try:
         external = json.loads(memory_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         external = dict(available=False, reason=f"external memory samples unavailable: {error}")
-    # Keep the time series in its own artifact, rather than duplicating it in
-    # every summary (a long full-model run can have thousands of samples).
+    # Older artifacts may contain full time series. New samplers retain only
+    # peaks and cadence summaries, independent of workload duration.
     external.pop("samples", None)
     external.pop("first_output", None)
+    return external
+
+
+def _aggregate_performance(directory, size):
+    external = _read_external_memory(directory)
     ranks, missing = [], []
     for rank in range(size):
         path = directory / f"rank_{rank}" / "performance.json"
@@ -1871,9 +1973,13 @@ def _aggregate_performance(directory, size):
     for key, first in by_rank[0].items():
         if all(key in entries for entries in by_rank):
             peers = [entries[key] for entries in by_rank]
+            fields = ("rows", "spec_steps", "timing_source")
+            signature = {field: first.get(field) for field in fields}
+            if any(call.get(field) != signature[field] for call in peers for field in fields):
+                signature = {}
             calls.append(dict(step=first["step"], phase=first["phase"],
                               elapsed_s=max(call["elapsed_s"] for call in peers),
-                              cache_reused=all(call["cache_reused"] for call in peers)))
+                              cache_reused=all(call["cache_reused"] for call in peers), **signature))
     decode = [call for call in calls if call["phase"] == "decode"]
     prefill = [call for call in calls if call["phase"] == "prefill"]
 
@@ -1900,45 +2006,69 @@ def _aggregate_performance(directory, size):
     )
 
 
-def _performance_summary(run, golden, size, cached, started, status):
+def _matched_performance(providers):
+    """Use one sample set across providers after taking the slowest rank."""
+    calls = {provider: {(call["phase"], call["step"]): call for call in report["calls"]}
+             for provider, report in providers.items()}
+    common = sorted(set.intersection(*(set(entries) for entries in calls.values()))) if calls else ()
+    result = {}
+    for phase in ("prefill", "decode", "mtp_decode", "mtp_sequence"):
+        matched = []
+        for key in common:
+            if key[0] != phase:
+                continue
+            samples = [entries[key] for entries in calls.values()]
+            signatures = {(call.get("rows"), call.get("spec_steps"), call.get("timing_source"))
+                          for call in samples}
+            if len(signatures) != 1:
+                continue
+            rows, spec_steps, source = next(iter(signatures))
+            if not rows or not spec_steps or source not in ("npu_event", "host_fallback"):
+                continue
+            if phase == "prefill" or all(call["cache_reused"] for call in samples):
+                matched.append(key)
+        result[phase] = dict(
+            steps=[key[1] for key in matched],
+            **{provider: _latency_stats(entries[key]["elapsed_s"] for key in matched)
+               for provider, entries in calls.items()},
+        )
+    return result
+
+
+def _performance_summary(run, golden, size, cached, started, status, *, fresh_golden,
+                         complete, memory_run, diagnostic, memory_roots=None, memory_complete=False):
     report = dict(
-        version=1, status=status, tp_size=size, golden_cached=cached,
+        version=3, status=status, tp_size=size, golden_cached=cached,
+        fresh_golden_measurement=fresh_golden,
         pipeline_total_s=time.perf_counter() - started,
         measurement=dict(
             prefill=(
                 "NPU event elapsed time for the first target prefill replay after "
                 "one unmeasured preparation forward"
             ),
-            tpot=(
-                "mean NPU event elapsed time for target decode forwards on cache hits. "
-                "TD/Golden compares these means even when cache-hit counts differ."
-            ),
+            tpot="mean of the same decode steps with prior execution on both providers",
             decode_all="all target decode forwards, including cache misses",
-            mtp="phase and sequence call times; no speculative token acceptance throughput is inferred",
-            input_staging=(
-                "Golden and TD both update caller-owned stable request buffers before "
-                "the timed target/MTP call; runtime binding checks remain inside the call"
-            ),
+            mtp="paired decode phase and complete K-step sequence call times",
+            input_staging="both providers include replay input updates inside the timed call",
             npu_memory=(
                 "external npu-smi process memory samples for launcher descendants; "
                 "sum matching processes per device in each sample, then take maximum over samples/devices; "
                 "includes native memory reported by the driver, excludes unrelated processes; "
-                "sampled lower bound, not an exact peak; management queries can perturb timings"
+                "sampled lower bound from the separate memory run"
             ),
             npu_allocator_memory="PyTorch allocator peak since worker device initialization; excludes native ACL/SHMEM allocations",
-            host_memory="process peak RSS, including loading; maximum per rank, not node-wide memory",
+            host_memory="maximum rank RSS high-water mark through inference, including loading",
             total="parent wall time including setup, compilation, workers, teardown and comparison",
             timing_source="torch.npu.Event on the current stream; host wall fallback is used only if the backend has no Event",
             caveat=(
                 "Prefill starts after the unmeasured cold prefill preparation; "
-                "timings exclude caller input staging but can include stream idle time "
-                "while the host validates and submits the timed call; "
-                "not serving latency"
+                "NPU event intervals can include host submission gaps"
             ),
         ),
         golden=_aggregate_performance(golden, size),
         td=_aggregate_performance(run, size),
     )
+
     def duration(value):
         if value is None:
             return "n/a"
@@ -1954,54 +2084,53 @@ def _performance_summary(run, golden, size, cached, started, status):
         return f"{value:+.1f}%" if percent else f"{value:.2f}×"
 
     golden_row, td_row = report["golden"], report["td"]
+    if memory_roots:
+        report["memory_measurement"] = dict(
+            complete=memory_complete,
+            directories={name: str(path) for name, path in memory_roots.items()},
+        )
+        for name, directory in memory_roots.items():
+            report[name]["external_memory"] = _read_external_memory(directory)
     external_golden, external_td = golden_row["external_memory"], td_row["external_memory"]
+    comparable = fresh_golden and complete and not diagnostic
     memory_comparable = (
-        external_golden["available"] and external_td["available"]
+        comparable and (memory_run or (bool(memory_roots) and memory_complete))
+        and external_golden["available"] and external_td["available"]
         and all(external_golden.get(field) == external_td.get(field)
                 for field in ("version", "source", "interval_s", "expected_devices"))
     )
-    report["measurement"]["external_memory_comparable"] = memory_comparable
+    latency_comparable = comparable and not memory_run
+    report["measurement"].update(external_memory_comparable=memory_comparable,
+                                 latency_comparable=latency_comparable, memory_run=memory_run,
+                                 separate_memory_workers=bool(memory_roots))
+    paired = {}
+    if fresh_golden and not memory_run and golden_row["available"] and td_row["available"]:
+        paired = _matched_performance({"golden": golden_row, "td": td_row})
+        report["paired"] = paired
     _json(run / "performance.json", report)
-    if not memory_comparable:
-        print("[PERF] external memory is not comparable; inspect external_memory.json; "
-              "if Golden samples are missing, rerun with --force-golden and sampling enabled", flush=True)
     if golden_row["available"] and td_row["available"]:
-        count_alignment = {
-            "prefill": (
-                len([call for call in golden_row["calls"] if call["phase"] == "prefill"])
-                == len([call for call in td_row["calls"] if call["phase"] == "prefill"])
-            ),
-            "decode_all": (
-                len([call for call in golden_row["calls"] if call["phase"] == "decode"])
-                == len([call for call in td_row["calls"] if call["phase"] == "decode"])
-            ),
-            "decode_cached": (
-                golden_row["decode_cached"]["count"] == td_row["decode_cached"]["count"]
-            ),
-            "mtp_phase": golden_row["mtp_phase"]["count"] == td_row["mtp_phase"]["count"],
-            "mtp_sequence": golden_row["mtp_sequence"]["count"] == td_row["mtp_sequence"]["count"],
-        }
-        report["measurement"]["count_alignment"] = count_alignment
-        _json(run / "performance.json", report)
+        def latency(phase):
+            row = paired.get(phase, {})
+            return (row.get("golden", {}).get("mean_ms"),
+                    row.get("td", {}).get("mean_ms"))
+
         metrics = (
-            ("Prefill", golden_row["prefill_ms"], td_row["prefill_ms"], False, False),
-            ("缓存命中 TPOT", golden_row["decode_cached"]["mean_ms"], td_row["decode_cached"]["mean_ms"], False, False),
-            ("Decode 平均耗时", golden_row["decode_all"]["mean_ms"], td_row["decode_all"]["mean_ms"], False, False),
-            ("MTP phase", golden_row["mtp_phase"]["mean_ms"], td_row["mtp_phase"]["mean_ms"], False, False),
-            ("MTP sequence", golden_row["mtp_sequence"]["mean_ms"], td_row["mtp_sequence"]["mean_ms"], False, False),
-            ("NPU 进程显存采样峰值", external_golden.get("peak_bytes_per_device_max"), external_td.get("peak_bytes_per_device_max"), True, True),
-            ("PyTorch allocated 峰值", golden_row["npu_peak_allocated_bytes_per_rank"], td_row["npu_peak_allocated_bytes_per_rank"], True, True),
-            ("CPU RSS 峰值", golden_row["host_peak_rss_bytes_per_rank"], td_row["host_peak_rss_bytes_per_rank"], True, True),
+            ("Prefill", *latency("prefill"), False, latency_comparable),
+            ("缓存命中 TPOT", *latency("decode"), False, latency_comparable),
+            ("MTP phase（decode）", *latency("mtp_decode"), False, latency_comparable),
+            ("MTP sequence", *latency("mtp_sequence"), False, latency_comparable),
+            ("NPU 进程显存观测峰值（下界）", external_golden.get("peak_bytes_per_device_max"),
+             external_td.get("peak_bytes_per_device_max"), True, memory_comparable),
+            ("PyTorch allocated 峰值", golden_row["npu_peak_allocated_bytes_per_rank"],
+             td_row["npu_peak_allocated_bytes_per_rank"], True, comparable),
+            ("CPU RSS 峰值", golden_row["host_peak_rss_bytes_per_rank"],
+             td_row["host_peak_rss_bytes_per_rank"], True, comparable),
         )
         table_rows = [("指标", "Golden", "TD", "TD/Golden")]
-        for label, golden_value, td_value, is_memory, is_percent in metrics:
+        for label, golden_value, td_value, is_memory, metric_comparable in metrics:
             left = memory(golden_value) if is_memory else duration(golden_value)
             right = memory(td_value) if is_memory else duration(td_value)
-            delta = (
-                "n/a"
-                if label == "NPU 进程显存采样峰值" and not memory_comparable
-                else ratio(td_value, golden_value, percent=is_percent)
-            )
+            delta = ratio(td_value, golden_value, percent=is_memory) if metric_comparable else "n/a"
             table_rows.append((label, left, right, delta))
 
         def display_width(value):
@@ -2032,19 +2161,21 @@ def _performance_summary(run, golden, size, cached, started, status):
         print("[PERF] | " + " | ".join(separators) + " |", flush=True)
         for row in table_rows[1:]:
             print(render(row), flush=True)
-        print(f"[PERF] cache: Golden={'cached' if cached else 'generated'}; "
-              f"Golden cached_steps={golden_row['decode_cached']['count']} "
-              f"misses={golden_row['decode_cache_misses']}; "
-              f"TD cached_steps={td_row['decode_cached']['count']} "
-              f"misses={td_row['decode_cache_misses']}", flush=True)
-        if not all(count_alignment.values()):
-            print(f"[PERF] count_alignment={json.dumps(count_alignment, sort_keys=True)}", flush=True)
     else:
         for name in ("golden", "td"):
             row = report[name]
             label = name + ("(cached measurement)" if name == "golden" and cached else "")
             if not row["available"]:
                 print(f"[PERF] {label}: unavailable; missing ranks={row['missing_ranks']}", flush=True)
+    if memory_roots:
+        for name, external in (("Golden", external_golden), ("TD", external_td)):
+            print(f"[MEMORY] {name}: available={external.get('available', False)} "
+                  f"samples={external.get('sample_count', 0)} "
+                  f"devices={external.get('observed_devices', 0)}/{size} "
+                  f"target_interval_s={external.get('interval_s')} "
+                  f"mean_gap_s={external.get('mean_sample_gap_s')} "
+                  f"max_gap_s={external.get('max_sample_gap_s')} "
+                  f"reason={external.get('reason', 'ok')}", flush=True)
     print(f"[PERF] pipeline_total={report['pipeline_total_s']:.3f}s report={run / 'performance.json'}", flush=True)
 
 
@@ -2130,13 +2261,17 @@ def main(argv=None):
     hit = not args.force_golden and _valid_cache(golden, key, args.tp_size)
     print(f"[GOLDEN_CACHE] {'HIT' if hit else 'MISS'}", flush=True)
     status, comparison, metrics_root = "failed", None, golden
+    fresh_golden = False
+    timing_args = copy.copy(args)
+    timing_args.memory_sample_seconds = 0
+    memory_roots, memory_complete = None, False
     try:
         pending = None
         if not hit:
             pending = args.golden_root / "cases" / (key + ".pending_" + stamp)
             metrics_root = pending
             _prepare_request(args, checkpoint, state, pending)
-            _execute_workers(args, "blockrt", pending, pending)
+            _execute_workers(timing_args, "blockrt", pending, pending)
             _json(pending / "complete.json", {"format": FORMAT, "key": key, "ranks": args.tp_size})
             if not _valid_cache(pending, key, args.tp_size):
                 raise RuntimeError("Golden worker outputs incomplete; cache will not be published")
@@ -2144,12 +2279,24 @@ def main(argv=None):
                 golden.rename(golden.with_name(key + ".previous_" + stamp))
             pending.rename(golden)
             metrics_root = golden
+            fresh_golden = True
             print(f"[GOLDEN_PUBLISHED] {golden}", flush=True)
             print(f"[LOG] {golden / 'blockrt.log'}", flush=True)
+        elif args.performance and not args.generate_only:
+            metrics_root = run / "golden_measurement"
+            _execute_workers(timing_args, "blockrt", golden, metrics_root)
+            fresh_golden = True
         if not args.generate_only:
-            _execute_workers(args, "td", golden, run, reference=golden)
-            comparison = _compare_runs(run, golden, key, args.tp_size, args.atol, args.rtol,
+            _execute_workers(timing_args, "td", golden, run, reference=metrics_root)
+            comparison = _compare_runs(run, metrics_root, key, args.tp_size, args.atol, args.rtol,
                                        verbose=args.verbose)
+            if args.performance and args.memory_sample_seconds > 0:
+                memory_roots = {name: run / "memory_measurement" / name for name in ("golden", "td")}
+                print(f"[MEMORY] separate Golden/TD workers; target_interval_s={args.memory_sample_seconds}; "
+                      "sampled timings excluded from latency comparison", flush=True)
+                _execute_workers(args, "blockrt", golden, memory_roots["golden"])
+                _execute_workers(args, "td", golden, memory_roots["td"], reference=memory_roots["golden"])
+                memory_complete = True
             status = "allpass" if comparison["passed"] else "failed"
         else:
             status = "generated"
@@ -2162,7 +2309,14 @@ def main(argv=None):
         # A failed Golden worker may have only partial measurements in pending.
         if args.performance:
             try:
-                _performance_summary(run, metrics_root, args.tp_size, hit, pipeline_started, status)
+                diagnostic = args.scope != "final" or any(
+                    os.environ.get(name, "").strip().lower() not in ("", "0", "off", "false", "no")
+                    for name in ("ENABLE_PROFILE", "ENABLE_PROFILE_AICORE", "MK_DUMP_ENABLE"))
+                _performance_summary(
+                    run, metrics_root, args.tp_size, hit, pipeline_started, status,
+                    fresh_golden=fresh_golden, complete=comparison is not None,
+                    memory_run=False, diagnostic=diagnostic,
+                    memory_roots=memory_roots, memory_complete=memory_complete)
             except Exception as error:
                 # Optional diagnostics must not replace the worker's original
                 # failure or prevent the precision result from being reported.
@@ -2179,6 +2333,111 @@ def main(argv=None):
             return 1
     return 0
 
+
+
+def _audit_outputs(directory, outputs):
+    """Validate exported outputs without changing model calls or their timers."""
+    import torch
+
+    summary, errors = {}, []
+    for name, value in outputs.items():
+        if not (value.is_floating_point() and name.endswith(("logits", "final_hidden"))):
+            continue
+        x = value.detach().cpu().float()
+        finite = bool(torch.isfinite(x).all())
+        nonzero = int(torch.count_nonzero(x))
+        summary[name] = dict(shape=list(x.shape), finite=finite, nonzero=nonzero, numel=x.numel())
+        if not finite or not nonzero:
+            errors.append(name)
+    _json(directory / "output-audit.json", dict(valid=not errors, errors=errors, outputs=summary))
+    if errors:
+        raise RuntimeError(f"invalid benchmark outputs (nonfinite or all-zero): {errors}")
+
+
+def _observers():
+    if __package__:
+        from . import glm5_2_pipeline_observers
+    else:
+        import glm5_2_pipeline_observers
+    return glm5_2_pipeline_observers
+
+
+class PipelineAPI:
+    """Version 1 of the Python workload interface used by external benchmarks.
+
+    The pipeline owns loading, fixed replay buffers, target/MTP preparation,
+    execution, timing, output persistence and teardown. Callers orchestrate
+    isolated workers and analyze JSON artifacts; they never own a Session.
+    Importing this API needs only the Python standard library.
+
+    An optional observer is a context manager with
+    ``target_complete(*, step, rows, builder)``. It is notified once per target
+    call after device completion, outside the timer, before any subsequent
+    replay. Unmeasured warm-up launches do not notify it. Observer failures
+    fail the workload and still execute the pipeline's ordinary teardown.
+    Native builder handles are borrowed only for the duration of the callback.
+    """
+
+    version = 1
+    create_parser = staticmethod(_parser)
+    validate = staticmethod(_validate)
+    prepare_request = staticmethod(_prepare_request)
+    prepare_mtp_checkpoint = staticmethod(_prepare_mtp_checkpoint)
+    worker_environment = staticmethod(_worker_environment)
+    run_logged = staticmethod(_run_logged)
+    failure_details = staticmethod(_failure_details)
+    aggregate_performance = staticmethod(_aggregate_performance)
+    matched_performance = staticmethod(_matched_performance)
+    mtp_names = staticmethod(_mtp_names)
+    runtime_state = staticmethod(_runtime_state)
+    check_artifact_location = staticmethod(_check_artifact_location)
+    file_hash = staticmethod(_hash)
+
+    @staticmethod
+    def worker_command(args, kind, case, result, reference=None, *, entrypoint=None, extra_args=()):
+        """Build the pipeline launcher, optionally using a client's worker entry."""
+        command = _worker_command(args, kind, case, result, reference)
+        if entrypoint is not None:
+            command[command.index(str(Path(__file__).resolve()))] = str(Path(entrypoint).resolve())
+        return command + list(extra_args)
+
+    @staticmethod
+    def operator_backends(provider):
+        """Resolve the runtime's current operator set without a client-side list."""
+        if provider not in ("ascendc", "td"):
+            raise ValueError("provider must be ascendc or td")
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import ASCENDC_DEBUG_BACKENDS
+        return dict.fromkeys(ASCENDC_DEBUG_BACKENDS, provider)
+
+    @staticmethod
+    def profile_observer(directory, provider, rank, ticks_per_us):
+        """Collect completed target Metrics using the repository's native ABI."""
+        return _observers().ProfileObserver(Path(directory), provider, rank, ticks_per_us)
+
+    @staticmethod
+    def run_worker(args, *, observer=None, audit_outputs=False, reuse_exports=False):
+        """Run exactly the same worker as the pipeline CLI, including teardown."""
+        with ExitStack() as resources:
+            stats = None
+            if reuse_exports and args.worker == "td":
+                stats = _observers().reuse_device_exports(resources)
+            if observer is not None:
+                resources.enter_context(observer)
+            try:
+                _worker(args, observer=observer, audit_outputs=audit_outputs)
+            finally:
+                if stats is not None:
+                    rank = int(os.environ.get("RANK", 0))
+                    _json(args.result_dir / f"rank_{rank}" / "device-exports.json", stats)
+                    print(f"[SUITE_EXPORT_CACHE] rank={rank} {json.dumps(stats)}", flush=True)
+        return 0
+
+
+def get_pipeline_api(version=1):
+    """Reject incompatible clients before weight loading or NPU initialization."""
+    if version != PipelineAPI.version:
+        raise ValueError(f"unsupported pipeline API version {version}; available: {PipelineAPI.version}")
+    return PipelineAPI()
 
 
 if __name__ == "__main__":

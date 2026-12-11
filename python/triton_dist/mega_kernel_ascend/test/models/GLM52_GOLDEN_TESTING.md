@@ -195,8 +195,50 @@ python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/
 
 `--generate-only` 只生成或复用 Golden，不运行 TD，不能作为模型通过证据。
 
+## 性能比较
+
+每轮性能比较都重新运行 Golden，并用该轮请求测 TD。延迟 worker 始终关闭 `npu-smi` 采样。
+Prefill 在双方各准备一次后计时。四项延迟都包含 replay 输入更新和模型调用，
+按同一阶段、step、输入行数、K 和计时来源配对。Decode 和 MTP 只选双方已执行过
+对应图的样本。每个样本取最慢 rank，再计算均值。MTP phase 仅统计 decode，
+MTP sequence 统计完整 K 步。配对 step 可在 `performance.json` 中查看。
+
+默认在延迟和精度测量后，自动额外启动 Golden、TD 两组 worker，以相同工作负载
+采集整个 worker 生命周期内的 NPU 进程显存峰值。目标采样间隔为 100 ms，
+可用 `--memory-sample-seconds` 调整；设为 `0` 跳过这两组额外 worker。
+`--no-performance` 和 `--generate-only` 也不启动额外内存轮。
+额外轮会再次加载权重和准备模型，增加测试总时长；其延迟不进入主表。
+数值精度比较失败仍执行内存轮；worker 执行失败则结束测试，并保留已有测量。
+
+表中的“NPU 进程显存观测峰值（下界）”来自这两组独立 worker：每次查询只统计
+该 launcher 及其子进程，同一卡先相加，再取所有采样、所有卡的最大值，包含驱动
+可见的 native 分配。优先并行执行各卡 `npu-smi info -t proc-mem -i <ID>`；
+不支持、格式不兼容或无法匹配 worker PID 时回退至完整 `npu-smi info` 进程表。
+只保存峰值和采样质量统计，不保存完整时间序列。每轮查询结束后才会开始下一轮，
+实际间隔受管理命令耗时限制，未必达到 100 ms，也不能保证捕获瞬时绝对峰值。
+
+`memory_measurement/{golden,td}/external_memory.json` 记录各卡峰值、有效样本数、
+观测卡数、实际平均/最大间隔、查询耗时及回退原因。主 `performance.json` 引用
+这两组内存结果；worker 未完整退出、卡数不全或查询出错时不计算显存比值，
+已读到的峰值仍保留供诊断。PyTorch allocated 和 CPU RSS 继续取无采样延迟轮
+推理结束时各 rank 峰值的最大值，均包含加载阶段，与独立轮的驱动显存统计范围不同。
+
 ## 失败排查边界
 
 本 pipeline 只判断模型逐层输出，不再承载独立 HCCL、DCCI、参数物理布局或 storage alias 诊断。遇到通信算子自身失败时，使用对应的 `test_ascendc_*` 或 `test_all_gather_blade.py`；遇到模型边界不一致时，使用 `--scope boundaries` 查看最早失败层和边界。
 
 如果多个 rank 没有同时进入 worker，先检查设备占用、CANN runtime 和端口；不要把通信环境诊断混入 Golden 模型验收结果。
+
+## Python 工作负载接口
+
+外部工具可加载本文件并调用 `get_pipeline_api(1)`。该接口只在执行工作负载时加载
+Torch/NPU；参数解析、launcher 构造及 JSON 汇总本身可在无 NPU 环境使用。
+`PipelineAPI.run_worker(args)` 与 CLI 共用 `_worker`，统一管理准备、固定输入缓冲、
+decode/MTP、计时和资源清理。benchmark 不应直接调用或复制私有推理 helper。
+
+可选 observer 是带 `target_complete(*, step, rows, builder)` 方法的 context manager。
+回调发生在正式 target 调用完成等待之后、计时之外，预热不回调；builder 仅可在回调期间借用。
+观察器不得执行模型、替换固定输入或接管 Session；回调失败必须使 workload 失败并进入正常清理。
+`profile_observer()` 提供仓库内维护的 A5 采集器，保存原有 `prefill.json` schema。
+`audit_outputs=True` 启用导出前的有限值/全零检查，`reuse_exports=True` 仅复用当前
+worker 内内容身份一致的不可变编译产物，不共享 Session、SHMEM 或其他进程的设备状态。
