@@ -376,6 +376,21 @@ def rms_norm_rope_scatter_compute(
 
 
 @triton.jit
+def _rotate_heads(src, dst, cos, sin, heads, BLOCK_HEADS: tl.constexpr):
+    offsets = tl.arange(0, BLOCK_HEADS)[:, None] * 128 + tl.arange(0, 64)[None, :]
+    for first in tl.range(0, heads, BLOCK_HEADS):
+        active = (first + tl.arange(0, BLOCK_HEADS))[:, None] < heads
+        x = tl.load(src + first * 128 + offsets, active, other=0)
+        tail = tl.load(src + first * 128 + offsets + 64, active, other=0)
+        even, odd = tl.split(tl.reshape(x.to(tl.float32), (BLOCK_HEADS, 32, 2)))
+        lo = even * cos[None, :] - odd * sin[None, :]
+        hi = odd * cos[None, :] + even * sin[None, :]
+        output = tl.reshape(tl.join(lo, hi), (BLOCK_HEADS, 64)).to(tl.bfloat16)
+        tl.store(dst + first * 128 + offsets, output, active)
+        tl.store(dst + first * 128 + offsets + 64, tail, active)
+
+
+@triton.jit
 def indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
     """Interleaved BF16 RoPE: head=128, rotary prefix=64, compact cache=64.
 
@@ -404,41 +419,15 @@ def indexer_rope_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
         cache_ptr = tl.load(ip + 3).to(tl.pointer_type(tl.bfloat16))
         qo_ptr = tl.load(ip + 4).to(tl.pointer_type(tl.bfloat16))
         ko_ptr = tl.load(ip + 5).to(tl.pointer_type(tl.bfloat16))
-        pairs = tl.arange(0, 32)
-        cols = tl.arange(0, 64)
+        lanes = tl.arange(0, 32)
         start = tileid.to(tl.int64) * TILE_ROWS
-        end = tl.minimum(start + TILE_ROWS, M)
-        for row in tl.range(start, end):
+        for row in tl.range(start, tl.minimum(start + TILE_ROWS, M)):
             position = tl.load(pos_ptr + row)
-            valid = (position >= 0) & (position < P)
-            cos = tl.load(cache_ptr + position * CS + pairs,
-                          mask=valid, other=0).to(tl.float32)
-            sin = tl.load(cache_ptr + position * CS + 32 + pairs,
-                          mask=valid, other=0).to(tl.float32)
-            for head in tl.range(0, QH):
-                h = head.to(tl.int64)
-                offset = row * QS + h * 128
-                raw = tl.load(q_ptr + offset + cols, mask=valid, other=0)
-                nope = tl.load(q_ptr + offset + 64 + cols, mask=valid, other=0)
-                even, odd = tl.split(tl.reshape(raw.to(tl.float32), (32, 2)))
-                out_even = even * cos - odd * sin
-                out_odd = odd * cos + even * sin
-                result = tl.reshape(tl.join(out_even, out_odd), (64,)).to(tl.bfloat16)
-                out_offset = row * QOS + h * 128
-                tl.store(qo_ptr + out_offset + cols, result, mask=valid)
-                tl.store(qo_ptr + out_offset + 64 + cols, nope, mask=valid)
-            for head in tl.range(0, KH):
-                h = head.to(tl.int64)
-                offset = row * KS + h * 128
-                raw = tl.load(k_ptr + offset + cols, mask=valid, other=0)
-                nope = tl.load(k_ptr + offset + 64 + cols, mask=valid, other=0)
-                even, odd = tl.split(tl.reshape(raw.to(tl.float32), (32, 2)))
-                out_even = even * cos - odd * sin
-                out_odd = odd * cos + even * sin
-                result = tl.reshape(tl.join(out_even, out_odd), (64,)).to(tl.bfloat16)
-                out_offset = row * KOS + h * 128
-                tl.store(ko_ptr + out_offset + cols, result, mask=valid)
-                tl.store(ko_ptr + out_offset + 64 + cols, nope, mask=valid)
+            if (position >= 0) & (position < P):
+                cos = tl.load(cache_ptr + position * CS + lanes).to(tl.float32)
+                sin = tl.load(cache_ptr + position * CS + lanes + 32).to(tl.float32)
+                _rotate_heads(q_ptr + row * QS, qo_ptr + row * QOS, cos, sin, QH, 8)
+                _rotate_heads(k_ptr + row * KS, ko_ptr + row * KOS, cos, sin, KH, 1)
 
 
 @triton.jit

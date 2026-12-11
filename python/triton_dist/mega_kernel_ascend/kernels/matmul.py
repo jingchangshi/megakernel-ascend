@@ -112,6 +112,7 @@ def matmul_transpose_compute(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
+    M_SIZE: tl.constexpr, N_SIZE: tl.constexpr, K_SIZE: tl.constexpr, BATCH_SIZE: tl.constexpr,
 ):
     """Batched matmul whose batch axis is interleaved between row and column.
 
@@ -120,56 +121,63 @@ def matmul_transpose_compute(
     kernel's ``transA/transC`` trick: the per-head matrices are addressed
     through strides, so nothing is transposed in memory.
 
-    One tile owns one (batch, M block, N block). The C++ kernel's grid-stride
-    loop over cores has no counterpart here -- the framework dispatches tiles.
+    Workers traverse batch/M/N blocks in grid strides with the Catlass
+    three-block swizzle. Adjacent row panels share one accumulator tile.
     """
     with al.scope(core_mode="cube"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        M = tl.load(arg_ptr + 0)
-        N = tl.load(arg_ptr + 1)
-        K = tl.load(arg_ptr + 2)
-        BATCH = tl.load(arg_ptr + 3)
-        TILE_M = tl.load(arg_ptr + 4)
-        TILE_N = tl.load(arg_ptr + 5)
-        NUM_TILES_M = tl.load(arg_ptr + 6)
-        NUM_TILES_N = tl.load(arg_ptr + 7)
+        M: tl.constexpr = M_SIZE
+        N: tl.constexpr = N_SIZE
+        K: tl.constexpr = K_SIZE
+        BATCH: tl.constexpr = BATCH_SIZE
         a_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
         b_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
         out_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
 
-        per_batch = NUM_TILES_M * NUM_TILES_N
-        batch_id = tileid // per_batch
-        block_id = tileid % per_batch
-        pid_m = block_id // NUM_TILES_N
-        pid_n = block_id % NUM_TILES_N
+        mr = tl.cdiv(M, BLOCK_SIZE_M)
+        nc = tl.cdiv(N, BLOCK_SIZE_N)
+        per_batch = mr * nc
+        for job in range(tileid.to(tl.int32), BATCH * per_batch, tilecnt.to(tl.int32)):
+            batch_id = job // per_batch
+            inner = job % per_batch
+            if M > N:
+                group = inner // (3 * nc)
+                local = inner % (3 * nc)
+                height = tl.minimum(3, mr - group * 3)
+                pid_m = group * 3 + local % height
+                c = local // height
+                pid_n = tl.where(group % 2 != 0, nc - c - 1, c)
+            else:
+                group = inner // (3 * mr)
+                local = inner % (3 * mr)
+                width = tl.minimum(3, nc - group * 3)
+                r = local // width
+                pid_m = tl.where(group % 2 != 0, mr - r - 1, r)
+                pid_n = group * 3 + local % width
+            # Row strides cross the whole batch axis for the interleaved operands;
+            # each batch starts one row-slice in.
+            lda = BATCH * K
+            ldc = BATCH * N
+            a_base = batch_id * K
+            b_base = batch_id * K * N
+            c_base = batch_id * N
 
-        # Row strides cross the whole batch axis for the interleaved operands;
-        # each batch starts one row-slice in.
-        lda = BATCH * K
-        ldc = BATCH * N
-        a_base = batch_id * K
-        b_base = batch_id * K * N
-        c_base = batch_id * N
-
-        for m_inner in tl.range(0, TILE_M, BLOCK_SIZE_M):
-            offs_m = pid_m * TILE_M + m_inner + tl.arange(0, BLOCK_SIZE_M)
-            m_mask = (offs_m < M) & (offs_m < (pid_m + 1) * TILE_M)
-            for n_inner in tl.range(0, TILE_N, BLOCK_SIZE_N):
-                offs_n = pid_n * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
-                n_mask = (offs_n < N) & (offs_n < (pid_n + 1) * TILE_N)
-                accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-                for k in tl.range(0, K, BLOCK_SIZE_K):
-                    offs_k = k + tl.arange(0, BLOCK_SIZE_K)
-                    k_mask = offs_k < K
-                    a = tl.load(a_ptr + a_base + offs_m[:, None] * lda + offs_k[None, :],
-                                mask=m_mask[:, None] & k_mask[None, :], other=0.0)
-                    b = tl.load(b_ptr + b_base + offs_k[:, None] * N + offs_n[None, :],
-                                mask=k_mask[:, None] & n_mask[None, :], other=0.0)
-                    accumulator += tl.dot(a, b)
-                tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
-                out_offsets = c_base + offs_m[:, None] * ldc + offs_n[None, :]
-                tl.store(out_ptr + out_offsets, accumulator.to(tl.bfloat16),
-                        mask=m_mask[:, None] & n_mask[None, :])
+            offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+            m_mask = offs_m < M
+            n_mask = offs_n < N
+            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for k in tl.range(0, K, BLOCK_SIZE_K):
+                offs_k = k + tl.arange(0, BLOCK_SIZE_K)
+                k_mask = offs_k < K
+                a = tl.load(a_ptr + a_base + offs_m[:, None] * lda + offs_k[None, :],
+                            mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+                b = tl.load(b_ptr + b_base + offs_k[:, None] * N + offs_n[None, :],
+                            mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+                accumulator = tl.dot(a, b, accumulator)
+            tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
+            out_offsets = c_base + offs_m[:, None] * ldc + offs_n[None, :]
+            tl.store(out_ptr + out_offsets, accumulator.to(tl.bfloat16),
+                    mask=m_mask[:, None] & n_mask[None, :])
 
 
 @triton.jit

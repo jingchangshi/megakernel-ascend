@@ -7,11 +7,11 @@ from ...kernels.dynamic_mx_quant import dynamic_mx_quant_rows_compute
 
 
 def codegen_dynamic_mx_quant(task: OpTask) -> str:
-    """Runtime geometry stays in args; only inner blocks are compiled."""
+    """Specialize the row width while retaining runtime row windows."""
     return (
         "\ndynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
-        f"BLOCK_N={task.inner_block['BLOCK_N']})\n"
+        f"BLOCK_N={task.inner_block['BLOCK_N']}, COLS={int(task.io_tensors[0][0].shape[-1])})\n"
     )
 
 
