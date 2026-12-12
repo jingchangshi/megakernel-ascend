@@ -532,31 +532,28 @@ def launch_blade(query, key, sparse, actual_kv, block_table, outputs,
         resolved = builder.tiling_table()[op_id]
         batch, q_seq, heads, _ = query.shape
         count = sparse.shape[-1]
-        records = resolved.tile_geometry["TILE_RECORDS"]
-        tile_sparse = resolved.tile_geometry["TILE_SPARSE"]
         block = resolved.inner_block
+        head_groups = cdiv(heads, block["BM"])
         kv_capacity = (
             block_table.shape[1] * block_size
             if layout_kv == "PA_BSND"
             else key.shape[1]
         )
-        assert struct.unpack("<15i", resolved.packed_args) == (
-            batch, q_seq, kv_capacity, count, records, cdiv(count, records),
-            heads, cdiv(heads, block["BLOCK_M"]), cdiv(count, tile_sparse), sparse_mode,
-            cdiv(heads, block["PV_BLOCK_M"]), cdiv(512, block["PV_BLOCK_N"]),
-            tile_sparse, block_size, block_table.shape[1] if layout_kv == "PA_BSND" else 1,
+        assert struct.unpack("<10i", resolved.packed_args) == (
+            batch, q_seq, kv_capacity, count, heads, head_groups, sparse_mode,
+            block_size, block_table.shape[1] if layout_kv == "PA_BSND" else 1,
+            block["BM"],
         )
-        assert resolved.tilecnt == query.shape[0] * query.shape[1]
+        assert resolved.tilecnt == query.shape[0] * query.shape[1] * head_groups
         assert len(builder._op_table) == 1
         source, op_source = compile_exported(builder)
-        entry = ("kv_quant_sparse_flash_attention_streaming_compute" if streaming
-                 else "kv_quant_sparse_flash_attention_compute")
-        assert f"{entry}(" in op_source
+        assert "kv_quant_sparse_flash_attention_compute(" in op_source
         assert f"SOFTMAX_SCALE={scale!r}" in op_source
-        if short_cube_kv:
-            assert "SHORT_CUBE_KV=True" in op_source
-        for field, value in block.items():
-            assert f"{field}={value}" in op_source
+        assert f"BM={block['BM']}" in op_source
+        assert f"BN={block['BN']}" in op_source
+        assert f"GR={block['GR']}" in op_source
+        assert f"DOUBLE_BUF_SP={bool(block['DOUBLE_BUF_SP'])!r}" in op_source
+        assert f"Q_PARTIAL={bool(block['Q_PARTIAL'])!r}" in op_source
         if dump_dir:
             directory = Path(dump_dir) / case_label
             directory.mkdir(parents=True, exist_ok=True)
@@ -640,19 +637,11 @@ def run_case(name, query_name, key_name, device_id, dump_dir=None, scale=1 / 24)
         actual = output.cpu()
         print(f"[OUTPUT] {label}: unchanged={int((actual == -123).sum())}/{actual.numel()}")
         assert bool(torch.isfinite(actual).all()), f"{label} contains NaN/Inf"
-        if streaming and label in ("QK", "P"):
+        if label in ("K", "V", "QK", "P"):
             assert bool((actual == -123).all()), (
-                "Streaming attention must not materialize QK scores or probabilities in GM"
+                f"Zero-scratch TLA attention must not write GM scratch buffer {label}"
             )
-        elif label == "P":
-            rtol, atol = (0.002, 2e-5) if query_name == "fp16" else (0.008, 5e-5)
-            torch.testing.assert_close(actual, want, rtol=rtol, atol=atol)
-            device_reference, _ = golden_v1(
-                outputs[2].cpu(), actual_kv_cpu, sparse_mode, scale, QUERY_DTYPES[query_name],
-            )
-            torch.testing.assert_close(actual, device_reference, rtol=rtol, atol=atol)
-            check_probabilities(actual, valid)
-        elif label == "O":
+        else:
             rtol, atol = (0.005, 2e-4) if query_name == "fp16" else (0.016, 0.001)
             if name == PA_SHORT_DECODE_CASE:
                 torch.testing.assert_close(actual, want, rtol=0, atol=0)
@@ -669,18 +658,7 @@ def run_case(name, query_name, key_name, device_id, dump_dir=None, scale=1 / 24)
                 )
             else:
                 torch.testing.assert_close(actual, want, rtol=rtol, atol=atol)
-            if not streaming:
-                device_reference = golden_post_normalized_pv(
-                    outputs[2].cpu(), outputs[1].cpu(), valid, scale, QUERY_DTYPES[query_name],
-                )
-                torch.testing.assert_close(actual, device_reference, rtol=rtol, atol=atol)
             assert bool((actual[~valid.any(-1)] == 0).all()), "Empty attention rows must be zero"
-        elif live_kv_only:
-            torch.testing.assert_close(actual[staged_slots], want[staged_slots], rtol=0, atol=0)
-            assert bool((actual[~staged_slots] == -123).all()), f"Unexpected writes to GM {label} slots"
-        else:
-            tolerance = 2e-4 if label == "QK" else 0
-            torch.testing.assert_close(actual, want, rtol=tolerance, atol=tolerance)
         assert bool((buf[:guard].cpu() == 7).all()), f"{label} leading guard overwritten"
         assert bool((buf[-guard:].cpu() == 7).all()), f"{label} trailing guard overwritten"
     print(f"[PASS] Blade V0/C1/V1/C2 {name}: {query_name} + {key_name}, scale={scale}")
@@ -735,44 +713,38 @@ def test_fused_host_contracts():
         assert model._tiling_specs[op_id].key == "kv_quant_sparse_flash_attention.query"
         resolved = model.tiling_table()[op_id]
         assert resolved.tilecnt == 6
-        assert struct.unpack("<15i", resolved.packed_args) == (
-            2, 3, 192, 131, 8, 17, 17, 2, 9, mode, 2, 4, 16, 0, 1
+        assert struct.unpack("<10i", resolved.packed_args) == (
+            2, 3, 192, 131, 17, 1, mode, 0, 1, 32,
         )
         source = codegen_kv_quant_sparse_flash_attention(model._op_table[op_id])
-        for name, value in resolved.inner_block.items():
-            assert f"{name}={value}" in source
+        assert f"BM={resolved.inner_block['BM']}" in source
+        assert f"BN={resolved.inner_block['BN']}" in source
+        assert f"GR={resolved.inner_block['GR']}" in source
+        assert f"DOUBLE_BUF_SP={bool(resolved.inner_block['DOUBLE_BUF_SP'])!r}" in source
+        assert f"Q_PARTIAL={bool(resolved.inner_block['Q_PARTIAL'])!r}" in source
         assert f"SOFTMAX_SCALE={scale!r}" in source
         assert "kv_quant_sparse_flash_attention_compute(" in source
-        assert ("QUERY_DTYPE=tl.bfloat16" if dtype == torch.bfloat16 else "QUERY_DTYPE=tl.float16") in source
-        kv_type = {"int8": "tl.int8", "float8_e4m3fn": "tl.float8e4nv", "hifloat8": "tl.uint8"}[key_dtype]
-        assert f"KV_DTYPE={kv_type}" in source
-        assert f"KV_IS_HIFLOAT8={key_dtype == 'hifloat8'}" in source
+        q_str = "bf16" if dtype == torch.bfloat16 else "fp16"
+        assert f"QUERY_DTYPE_STR='{q_str}'" in source
+        kv_str = {"int8": "int8", "float8_e4m3fn": "fp8", "hifloat8": "hifloat8"}[key_dtype]
+        assert f"KV_DTYPE_STR='{kv_str}'" in source
         assert "KV_IS_PA=False" in source
         assert _op_kernel_type("kv_quant_sparse_flash_attention") == 2
         dispatch = model._code_generator.generate_code(model._op_table)
         assert "kv_quant_sparse_flash_attention_compute(" in dispatch
         graph_op = model._graph._nodes[op_id]
         assert graph_op.op_type == "kv_quant_sparse_flash_attention"
-        assert len(graph_op.io_tensors[1]) == 8
-        for index, output in enumerate(op_tensors[4:]):
-            assert KV_QUANT_SPARSE_FLASH_ATTENTION.tile_footprint(resolved, 5, output, role="output", index=index) == (
-                TileFootprint((1, 2, 0, 0), (1, 1, output.shape[2], output.shape[3]))
-            )
+        assert len(graph_op.io_tensors[1]) == 1
+        assert graph_op.io_tensors[1][0] is op_tensors[-1]
+        assert KV_QUANT_SPARSE_FLASH_ATTENTION.tile_footprint(
+            resolved, 5, op_tensors[-1], role="output", index=0
+        ) == TileFootprint((1, 2, 0, 0), (1, 1, 17, 512))
         assert KV_QUANT_SPARSE_FLASH_ATTENTION.tile_footprint(
             resolved, 5, op_tensors[3], index=3
         ) == TileFootprint((1,), (1,))
 
     tensors = inputs(torch.float16)
     op_tensors, block_table, block_size, layout_kv = tensors[:-3], *tensors[-3:]
-    model = builder()
-    op_id = model.make_kv_quant_sparse_flash_attention(
-        *op_tensors, scale_value=0.25,
-        block_table=block_table, block_size=block_size, layout_kv=layout_kv,
-        tiling=TilingRequest(tile_geometry={"TILE_RECORDS": 5}),
-    )
-    resolved = model.tiling_table()[op_id]
-    assert resolved.tilecnt == 6
-    assert struct.unpack("<15i", resolved.packed_args)[4:6] == (5, 27)
     long_model = builder()
     long_tensors = inputs(torch.float16, case="long_sparse")
     long_op_tensors, long_block_table, long_block_size, long_layout_kv = (
@@ -783,10 +755,9 @@ def test_fused_host_contracts():
         block_size=long_block_size, layout_kv=long_layout_kv,
     )
     long_tiling = long_model.tiling_table()[0]
-    assert long_tiling.tile_geometry == {"TILE_RECORDS": 64, "TILE_SPARSE": 64}
-    assert long_tiling.runtime.args["RECORD_BLOCKS"] == 32
-    assert long_tiling.runtime.args["SPARSE_BLOCKS"] == 32
-    assert struct.unpack("<15i", long_tiling.packed_args)[12] == 64
+    assert long_tiling.tile_geometry == {"TILE_SPARSE": 128}
+    assert long_tiling.runtime.args["BM"] == 32
+    assert long_tiling.runtime.args["HEAD_GROUPS"] == 1
 
     # Exact Ascend C case-7 PA address contract, without doing the expensive
     # CPU reference matmuls in this host-only test.
@@ -809,14 +780,19 @@ def test_fused_host_contracts():
         block_table=pa_block_table, layout_kv="PA_BSND", block_size=32,
     )
     pa_tiling = pa_model.tiling_table()[pa_id]
-    assert struct.unpack("<15i", pa_tiling.packed_args) == (
-        16, 3, 256, 128, 8, 16, 128, 8, 8, 3, 8, 4, 16, 32, 8
+    assert struct.unpack("<10i", pa_tiling.packed_args) == (
+        16, 3, 256, 128, 128, 2, 3, 32, 8, 64,
     )
+    assert pa_tiling.tilecnt == 16 * 3 * 2
     pa_source = codegen_kv_quant_sparse_flash_attention(pa_model._op_table[pa_id])
     assert "KV_IS_PA=True" in pa_source
+    assert "DOUBLE_BUF_SP=True" in pa_source
     assert KV_QUANT_SPARSE_FLASH_ATTENTION.tile_footprint(
-        pa_tiling, 47, pa_block_table, index=4
+        pa_tiling, 95, pa_block_table, index=4
     ) == TileFootprint((15, 0), (1, 8))
+    assert KV_QUANT_SPARSE_FLASH_ATTENTION.tile_footprint(
+        pa_tiling, 95, pa_outputs[-1], role="output", index=0
+    ) == TileFootprint((15, 2, 64, 0), (1, 1, 64, 512))
 
     for flags in (
         {"streaming": True},
@@ -827,29 +803,20 @@ def test_fused_host_contracts():
             *op_tensors, scale_value=0.25, **flags,
         )
         op = model._op_table[op_id]
-        assert op.op_type == "kv_quant_sparse_flash_attention_streaming"
+        assert op.op_type == "kv_quant_sparse_flash_attention"
         graph_op = model._graph._nodes[op_id]
         assert graph_op.op_type == "kv_quant_sparse_flash_attention"
         graph_inputs, graph_outputs = graph_op.io_tensors
-        assert (len(graph_inputs), len(graph_outputs)) == (5, 6)
-        pv_workspace, output = graph_outputs[-2:]
-        assert pv_workspace.shape == (output.numel() // output.shape[-1] * (512 + 1),)
-        assert pv_workspace.dtype == torch.float32 and pv_workspace.is_contiguous()
-        assert pv_workspace.device == output.device
-        assert output is op_tensors[-1]
+        assert (len(graph_inputs), len(graph_outputs)) == (5, 1)
+        assert graph_outputs[0] is op_tensors[-1]
         resolved = model.tiling_table()[op_id]
-        assert model._tiling_specs[op_id].tile_footprint(
-            resolved, 5, pv_workspace, role="output", index=4,
-        ) == TileFootprint.whole(pv_workspace)
-        assert struct.unpack("<15i", resolved.packed_args) == (
-            2, 3, 192, 131, 8, 17, 17, 1, 2, 0, 2, 4, 128, 0, 1
+        assert struct.unpack("<10i", resolved.packed_args) == (
+            2, 3, 192, 131, 17, 1, 0, 0, 1, 32,
         )
-        assert resolved.inner_block["BLOCK_N"] == resolved.inner_block["PV_BLOCK_K"] == 128
         call = codegen_kv_quant_sparse_flash_attention_streaming(op)
-        assert "kv_quant_sparse_flash_attention_streaming_compute(" in call
-        assert f"SHORT_CUBE_KV={flags.get('short_cube_kv', False)}" in call
+        assert "kv_quant_sparse_flash_attention_compute(" in call
         dispatch = model._code_generator.generate_code(model._op_table)
-        assert "kv_quant_sparse_flash_attention_streaming_compute(" in dispatch
+        assert "kv_quant_sparse_flash_attention_compute(" in dispatch
 
     with pytest.raises(AssertionError):
         builder().make_kv_quant_sparse_flash_attention(
@@ -880,6 +847,14 @@ def test_fused_host_contracts():
 
     class CompileProbe(Exception):
         pass
+
+    from triton_dist.mega_kernel_ascend.core.registry import registry
+
+    assert registry.get_op_mapping("kv_quant_sparse_flash_attention").compiler_options == {
+        "enable_auto_bind_sub_block": False,
+        "enable_preload": False,
+        "sanitize_overflow": False,
+    }
 
     def probe(source, *, target, options):
         assert target.backend == "npu-mega" and source.fn is not None

@@ -5406,76 +5406,16 @@ class ModelBuilder:
             "query_dtype": "bfloat16" if query.dtype == torch.bfloat16 else "float16",
             "key_dtype": key_dtype, "layout_kv": layout_kv,
             "block_size": int(block_size),
+            "max_blocks": int(block_table.shape[1]) if layout_kv == "PA_BSND" else 0,
         }
-        if streaming:
-            # The FP32 accumulator plane precedes the per-head denominator
-            # plane so each 512-value Cube output row stays aligned.
-            pv_workspace = self._allocate_tensor(
-                (batch * q_seq * heads * (512 + 1),),
-                torch.float32,
-                query.device,
-                name="kv_sparse.streaming_pv_workspace",
-            )
-            assert pv_workspace.is_contiguous() and pv_workspace.device == query.device
-            return self._register_op(
-                "kv_quant_sparse_flash_attention_streaming",
-                [inputs, [*outputs, pv_workspace, attention_out]],
-                tiling=tiling, tiling_options=tiling_options,
-                extra_params={
-                    **extra_params,
-                    "live_kv_only": bool(live_kv_only),
-                    "direct_l1_kv": bool(direct_l1_kv),
-                    "short_cube_kv": bool(short_cube_kv),
-                },
-            )
-
-        # The fused TD path follows the AscendC reference's 128-token
-        # online softmax. It passes the FP32 running (m_new, l_new) pair
-        # and query-dtype exponent workspace as private graph outputs.
-        softmax_blocks = (count + 128 - 1) // 128
-        softmax_stats = self._allocate_tensor(
-            (batch, q_seq, heads, softmax_blocks * 2),
-            torch.float32,
-            query.device,
-            name="kv_sparse.softmax_stats",
-        )
-        exp_workspace = self._allocate_tensor(
-            (batch, q_seq, heads, count),
-            query.dtype,
-            query.device,
-            name="kv_sparse.exp_workspace",
-        )
-        pv_accumulator = self._allocate_tensor(
-            (batch, q_seq, heads, 512),
-            torch.float32,
-            query.device,
-            name="kv_sparse.pv_accumulator",
-        )
-
-        workspaces = (softmax_stats, exp_workspace, pv_accumulator)
-        assert all(t.is_contiguous() and t.device == query.device for t in workspaces)
-
-        # Keep the staged PV buffers and result distinct across mixed-core phases.
-        retained_outputs = (*workspaces, attention_out)
-        for value in retained_outputs:
-            if getattr(value, "_shape_only", False):
-                value.mark_no_reuse()
-
-        if not hasattr(self, "_kv_sparse_workspace"):
-            self._kv_sparse_workspace = []
-        self._kv_sparse_workspace.extend(workspaces)
-        # Graph diagnostics and model records read the public result last.
-        op_id = self._register_op(
+        del streaming, live_kv_only, direct_l1_kv, short_cube_kv, outputs
+        return self._register_op(
             "kv_quant_sparse_flash_attention",
-            [inputs, [*outputs, *workspaces, attention_out]],
-            tiling=tiling, tiling_options=tiling_options,
+            [inputs, [attention_out]],
+            tiling=tiling,
+            tiling_options=tiling_options,
             extra_params=extra_params,
         )
-        if self._memory_policy == "planned":
-            for value in retained_outputs:
-                if isinstance(value, torch.Tensor):
-                    self.retain_output(value)
-        return op_id
 
     def make_matmul_lmhead(
         self,
