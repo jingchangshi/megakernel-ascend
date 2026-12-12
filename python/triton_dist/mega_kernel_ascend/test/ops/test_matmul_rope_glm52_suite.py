@@ -34,6 +34,7 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
 BACKENDS = ("ascendc", "triton")
 BF16_DTYPE_BYTES = 2
 FP32_DTYPE_BYTES = 4
+DEFAULT_REPORT_PATH = Path.home() / ".cache" / "megakernel_matmul_rope" / "latest_suite_report.json"
 
 
 @dataclass(frozen=True)
@@ -657,14 +658,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             entry = dict(res)
             entry.pop("sample_outputs", None)
             serializable[backend] = entry
+        if "ascendc" in mode_results and "triton" in mode_results:
+            a_us = mode_results["ascendc"]["performance"]["mean_us"]
+            t_us = mode_results["triton"]["performance"]["mean_us"]
+            comp: dict[str, Any] = {
+                "triton_over_ascendc_ratio": round(t_us / a_us, 4) if a_us > 0 else None,
+            }
+            a_out0 = mode_results["ascendc"]["sample_outputs"].get(0)
+            t_out0 = mode_results["triton"]["sample_outputs"].get(0)
+            if a_out0 is not None and t_out0 is not None:
+                pair = evaluate_precision(t_out0, a_out0, matmul_n=scenario.matmul_n)
+                comp["pairwise_triton_vs_ascendc"] = {
+                    "full": asdict(pair.full),
+                    "matmul": asdict(pair.matmul),
+                    "rope": asdict(pair.rope),
+                }
+            serializable["comparison"] = comp
         payload["modes"][mode_name] = serializable
 
-    if args.output_json is not None:
-        args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+    env_report = (os.environ.get("MATMUL_ROPE_SUITE_OUTPUT_JSON") or "").strip()
+    output_json = args.output_json or (Path(env_report) if env_report else DEFAULT_REPORT_PATH)
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    output_json.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
     return 0 if all_passed else 1
 
