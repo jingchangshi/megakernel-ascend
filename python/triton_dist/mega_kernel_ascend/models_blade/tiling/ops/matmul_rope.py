@@ -188,10 +188,39 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
                      "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "BLOCK_ROPE": 64}
             geometry = ({"TILE_M": 2, "TILE_HEADS": 8} if m == 50
                         else {"TILE_M": 40, "TILE_HEADS": 1})
-        elif heads == 32 and m == 120 and (n, k, rope) == (512, 192, 64):
-            block = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 512,
+        elif (n, k, rope) == (512, 192, 64):
+            bm = 64 if m >= 48 else (32 if m >= 17 else 16)
+            block = {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 512,
                      "BLOCK_SIZE_K": 32, "BLOCK_ROPE": 64}
-            geometry = {"TILE_M": 120, "TILE_HEADS": 4}
+            aic = (problem.hardware.aic_count or 28) if problem.hardware is not None else 28
+            if heads == 32 and m == 120:
+                geometry = {"TILE_M": 120, "TILE_HEADS": 4}
+            elif m <= 256:
+                target_tiles = min(heads, 16 if (m > 16 and heads >= 64) else 8)
+                geometry = {"TILE_M": m, "TILE_HEADS": max(1, cdiv(heads, target_tiles))}
+            else:
+                best_cost = None
+                best_geom = {"TILE_M": m, "TILE_HEADS": heads}
+                max_m_tiles = max(1, m // 256)
+                for m_tiles in range(1, min(aic, max_m_tiles) + 1):
+                    tile_m = min(m, cdiv(cdiv(m, m_tiles), 64) * 64)
+                    real_m_tiles = cdiv(m, tile_m)
+                    max_h_tiles = max(1, min(heads, aic // real_m_tiles))
+                    for h_tiles in range(1, max_h_tiles + 1):
+                        tile_heads = cdiv(heads, h_tiles)
+                        real_h_tiles = cdiv(heads, tile_heads)
+                        if real_m_tiles * real_h_tiles > aic:
+                            continue
+                        cost = (
+                            cdiv(tile_m, 64)
+                            * tile_heads
+                            * (1.0 + 0.08 * (real_m_tiles - 1))
+                        )
+                        key = (cost, real_m_tiles * real_h_tiles)
+                        if best_cost is None or key < best_cost:
+                            best_cost = key
+                            best_geom = {"TILE_M": tile_m, "TILE_HEADS": tile_heads}
+                geometry = best_geom
         else:
             return None
         if not fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:

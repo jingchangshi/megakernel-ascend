@@ -245,11 +245,12 @@ def matmul_rope_compute(
                 for head_inner in tla.range(0, active_heads):
                     head = head_start + head_inner
                     w_head_base = head * K_VAL * N_VAL
+                    b_bank = (head_inner % B_BANKS) if (N_STEPS == 1 and B_BANKS > 1) else (head_inner * 0)
 
                     # When multiple M-chunks share a head and both N-halves fit in L1,
                     # hoist both W loads outside the M-chunk loop.
                     b0_4d = tla.reshape(
-                        tla.subview(b_l1, (0,), ((BN // 16) * K_BLKS * 256,)),
+                        tla.subview(b_l1, (b_bank * (BN // 16) * K_BLKS * 256,), ((BN // 16) * K_BLKS * 256,)),
                         (BN // 16, K_BLKS, 16, 16),
                     )
                     tla.load_gm_to_l1(
@@ -271,6 +272,7 @@ def matmul_rope_compute(
                         live_m = min(CUBE_BM, active_m - m_inner)
                         step = head_inner * num_m_chunks + m_idx
                         a_bank = step % 2
+                        c_bank = (step % L0C_BANKS) if (N_STEPS == 1 and L0C_BANKS > 1) else (step * 0)
                         a_4d = tla.reshape(
                             tla.subview(a_l1, (a_bank * K_BLKS * CUBE_BM * 16,), (K_BLKS * CUBE_BM * 16,)),
                             (K_BLKS, CUBE_BM // 16, 16, 16),
@@ -281,7 +283,11 @@ def matmul_rope_compute(
                         for cap in tl.static_range(16, CUBE_BM + 1, 16):
                             if live_m <= cap and live_m > cap - 16:
                                 acc0_4d = tla.reshape(
-                                    tla.subview(acc_l0c, (0,), ((BN // 16) * (cap // 16) * 256,)),
+                                    tla.subview(
+                                        acc_l0c,
+                                        (c_bank * (BN // 16) * (CUBE_BM // 16) * 256,),
+                                        ((BN // 16) * (cap // 16) * 256,),
+                                    ),
                                     (BN // 16, cap // 16, 16, 16),
                                 )
                                 tla.cube.mmad(a_4d, b0_4d, acc0_4d, transpose_b=False, clear_accum=True, real_m=cap)
