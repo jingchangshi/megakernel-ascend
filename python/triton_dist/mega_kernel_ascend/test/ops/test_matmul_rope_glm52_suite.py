@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import time
+import traceback
 from typing import Any, Optional, Sequence
 
 import torch
@@ -635,29 +636,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for mode_name, num_layers, check_boundary in modes:
         mode_results: dict[str, dict[str, Any]] = {}
+        mode_errors: dict[str, str] = {}
         for backend in selected_backends:
-            res = run_backend_benchmark(
-                backend=backend,
-                scenario=scenario,
-                num_layers=num_layers,
-                device_id=args.device_id,
-                warmup=args.warmup,
-                iters=args.iters,
-                atol=args.atol,
-                rtol=args.rtol,
-                seed=args.seed,
-                tiling_request=tiling_request if backend == "triton" else None,
-                prune_tiling=args.prune_tiling if backend == "triton" else False,
-                check_boundary=check_boundary,
-            )
-            mode_results[backend] = res
-            all_passed = all_passed and bool(res["passed"])
-        _print_summary(mode_name, mode_results, scenario.matmul_n)
-        serializable = {}
+            print(f"[RUN] mode={mode_name} backend={backend}", flush=True)
+            try:
+                res = run_backend_benchmark(
+                    backend=backend,
+                    scenario=scenario,
+                    num_layers=num_layers,
+                    device_id=args.device_id,
+                    warmup=args.warmup,
+                    iters=args.iters,
+                    atol=args.atol,
+                    rtol=args.rtol,
+                    seed=args.seed,
+                    tiling_request=tiling_request if backend == "triton" else None,
+                    prune_tiling=args.prune_tiling if backend == "triton" else False,
+                    check_boundary=check_boundary,
+                )
+                mode_results[backend] = res
+                all_passed = all_passed and bool(res["passed"])
+            except Exception as exc:
+                tb = traceback.format_exc()
+                print(f"[ERROR] mode={mode_name} backend={backend} failed:\n{tb}", flush=True)
+                mode_errors[backend] = f"{type(exc).__name__}: {exc}\n{tb}"
+                all_passed = False
+        if mode_results:
+            _print_summary(mode_name, mode_results, scenario.matmul_n)
+        serializable: dict[str, Any] = {}
         for backend, res in mode_results.items():
             entry = dict(res)
             entry.pop("sample_outputs", None)
             serializable[backend] = entry
+        for backend, err_text in mode_errors.items():
+            serializable[backend] = {"passed": False, "error": err_text}
         if "ascendc" in mode_results and "triton" in mode_results:
             a_us = mode_results["ascendc"]["performance"]["mean_us"]
             t_us = mode_results["triton"]["performance"]["mean_us"]
