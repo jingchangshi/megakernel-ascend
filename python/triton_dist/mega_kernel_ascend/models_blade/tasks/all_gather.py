@@ -25,7 +25,7 @@ def codegen_all_gather(task: OpTask) -> str:
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"WORLD_SIZE={int(extra.get('world_size', 1))}, "
         f"DATA_DTYPE={_data_dtype(local)}, "
-        f"ELEM_BYTES={int(local.element_size())})\n"
+        f"ELEM_BYTES={int(local.element_size())})"
     )
 
 

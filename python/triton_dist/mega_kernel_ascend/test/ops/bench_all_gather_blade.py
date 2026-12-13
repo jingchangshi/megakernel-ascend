@@ -34,13 +34,7 @@ def parse_args(argv=None):
         "--copy-block",
         choices=("32x256", "16x512", "8x1024", "4x2048", "2x4096"),
         default="32x256",
-        help="TD copy block; wider blocks are experimental",
-    )
-    parser.add_argument(
-        "--tile-rows",
-        type=positive_int,
-        nargs="+",
-        help="TD row windows; default sweeps up to eight tiles",
+        help="TD copy block (BLOCK_M x BLOCK_N within each peer shard)",
     )
     args = parser.parse_args(argv)
     if args.world_size < 2:
@@ -50,23 +44,7 @@ def parse_args(argv=None):
     # The vendor stages one local shard before flags at 99 MiB.
     if args.backend != "td" and args.m * args.n * 2 > 99 * 1024**2:
         parser.error("local shard must fit before the vendor flag area")
-    if args.tile_rows and any(
-        (args.m + rows - 1) // rows > args.block_dim for rows in args.tile_rows
-    ):
-        parser.error("TD tile count must not exceed --block-dim")
     return args
-
-
-def row_windows(args):
-    if args.tile_rows:
-        return list(dict.fromkeys(args.tile_rows))
-    return list(
-        dict.fromkeys(
-            (args.m + tiles - 1) // tiles
-            for tiles in (1, 2, 4, 8)
-            if tiles <= args.block_dim
-        )
-    )
 
 
 def _worker(rank, world_size, args):
@@ -100,7 +78,7 @@ def _worker(rank, world_size, args):
     refs = [torch.empty_like(local) for _ in range(world_size)]
     variants = []
     if args.backend in ("both", "td"):
-        variants.extend(("td", rows) for rows in row_windows(args))
+        variants.append(("td", None))
     if args.backend in ("both", "ascendc"):
         variants.append(("ascendc", None))
 
@@ -113,12 +91,15 @@ def _worker(rank, world_size, args):
             tiling_options=TilingOptions(prune=False),
         )
         if backend == "td":
-            tilecnt = (args.m + rows - 1) // rows
+            # Peer-major with replication: world_size ready counters plus one
+            # epoch per tile, tilecnt <= world_size * block_dim.
             stage = ash.aclshmem_create_tensor(
                 [world_size * args.m * args.n], dtype=dtype, device_id=rank
             )
             sync = ash.aclshmem_create_tensor(
-                [(world_size + tilecnt) * 16], dtype=torch.int32, device_id=rank
+                [(world_size + world_size * args.block_dim) * 16],
+                dtype=torch.int32,
+                device_id=rank,
             )
             buffers.extend((stage, sync))
             sync.zero_()
@@ -128,7 +109,6 @@ def _worker(rank, world_size, args):
                 output,
                 stage,
                 sync,
-                TILE_ROWS=rows,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
             )
@@ -190,7 +170,6 @@ def _worker(rank, world_size, args):
                         dtype=args.dtype,
                         world_size=world_size,
                         block_dim=args.block_dim,
-                        tile_rows=rows,
                         copy_block=args.copy_block if backend == "td" else None,
                         tilecnt=resolved.tilecnt,
                         iters=args.iters,
