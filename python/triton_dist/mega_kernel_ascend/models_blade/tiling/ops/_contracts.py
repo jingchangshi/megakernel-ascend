@@ -18,6 +18,20 @@ def row_contract() -> TilingContract:
     )
 
 
+def all_gather_contract() -> TilingContract:
+    """Create the peer-major all_gather ABI (shape only, no row window).
+
+    Peer-major tiling gives every tile one peer's full ``[M, N]`` shard, so
+    the dispatch geometry carries no row-window choice and the packed runtime
+    ABI is just the shape.
+    """
+    return TilingContract(
+        packed_layout=PackedLayout(fields=("M", "N")),
+        inner_block_fields=frozenset({"BLOCK_M", "BLOCK_N"}),
+        tile_geometry_fields=frozenset(),
+    )
+
+
 def matmul_contract(*, n_only: bool = False) -> TilingContract:
     """Create a matmul parameter-role and packed runtime ABI contract."""
     return TilingContract(

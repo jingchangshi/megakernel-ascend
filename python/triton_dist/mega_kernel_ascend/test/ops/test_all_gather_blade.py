@@ -15,7 +15,7 @@ from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 M, N = 128, 256
-TILE_ROWS, TILECNT = 128, 1
+TILECNT = 1  # world_size=1: no peer groups, no replication
 
 
 def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
@@ -31,9 +31,9 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert "if dispatch_type == 0:" in src
     resolved = builder.tiling_table()[0]
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}
-    assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
+    assert resolved.tile_geometry == {}
     assert resolved.tilecnt == TILECNT
-    assert struct.unpack("<3i", resolved.packed_args) == (M, N, TILE_ROWS)
+    assert struct.unpack("<2i", resolved.packed_args) == (M, N)
 
 
 def main():
@@ -44,10 +44,10 @@ def main():
     local = torch.randn(M, N, dtype=torch.bfloat16, device="npu")
     out = torch.empty(M, N, dtype=torch.bfloat16, device="npu")
     stage = torch.empty(M * N, dtype=torch.bfloat16, device="npu")
-    sync = torch.zeros(16 + 16, dtype=torch.int32, device="npu")
+    sync = torch.zeros(16 + 16, dtype=torch.int32, device="npu")  # peer + epoch
 
     builder = ModelBuilder(rank=0, world_size=1)
-    builder.make_all_gather(local, out, stage, sync, TILE_ROWS=TILE_ROWS)
+    builder.make_all_gather(local, out, stage, sync)
     _, op_src = compile_exported(builder)
     check_codegen(builder, builder._dsl_src, op_src=op_src)
 
