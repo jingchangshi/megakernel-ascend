@@ -20,13 +20,13 @@ cumsum_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}
 def codegen_arg_max_v2(task: OpTask) -> str:
     """Emit row-wise ArgMaxV2 for the logits dtype and vocabulary size."""
     dtype_map = {
-        torch.float16: "tl.float16",
-        torch.bfloat16: "tl.bfloat16",
-        torch.float32: "tl.float32",
+        torch.float16: 0,
+        torch.bfloat16: 1,
+        torch.float32: 2,
     }
     logits = task.io_tensors[0][0]
     return f"""
-arg_max_v2_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]}, DTYPE={dtype_map[logits.dtype]})
+arg_max_v2_compute(ios, args, tileid, tilecnt, BLOCK_M={task.inner_block["BLOCK_M"]}, BLOCK_N={task.inner_block["BLOCK_N"]}, INPUT_TYPE={dtype_map[logits.dtype]})
 """
 
 
