@@ -11,7 +11,7 @@
 #
 # Run:
 #   python -m triton_dist.mega_kernel_ascend.test.ops.test_all_gather_blade_dist
-#   ALLGATHER_WORLD_SIZE=8 ALLGATHER_TILE_ROWS=32 \
+#   ALLGATHER_WORLD_SIZE=8 \
 #     python -m triton_dist.mega_kernel_ascend.test.ops.test_all_gather_blade_dist
 
 import os
@@ -25,15 +25,18 @@ import shmem as ash
 
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.all_gather import (
+    all_gather_replication,
+)
 from triton_dist.test.ascend.api.conftest import run_dist_test
 
 g_ash_size = 1024 * 1024 * 1024
 M, N = 128, 256
-TILE_ROWS = int(os.environ.get("ALLGATHER_TILE_ROWS", "128"))
-TILECNT = (M + TILE_ROWS - 1) // TILE_ROWS
 WORLD_SIZE = int(os.environ.get("ALLGATHER_WORLD_SIZE", "2"))
 NUM_ITERS = int(os.environ.get("ALLGATHER_ITERS", "3"))
 SYNC_STRIDE = 16
+# tilecnt = world_size * reps; the row count caps reps well below this.
+MAX_REPS = 8
 
 
 def _get_ash_ip_port():
@@ -69,13 +72,15 @@ def _worker(rank, world_size):
         [world_size * M * N], dtype=torch.bfloat16, device_id=rank
     )
     sync = ash.aclshmem_create_tensor(
-        [(world_size + TILECNT) * SYNC_STRIDE], dtype=torch.int32, device_id=rank
+        [(world_size + world_size * MAX_REPS) * SYNC_STRIDE],
+        dtype=torch.int32,
+        device_id=rank,
     )
     sync.zero_()
     torch.npu.synchronize()  # counters must read 0 before the first launch
 
     builder = ModelBuilder(rank=rank, world_size=world_size)
-    builder.make_all_gather(local, out, stage, sync, TILE_ROWS=TILE_ROWS)
+    builder.make_all_gather(local, out, stage, sync)
     # Build rank 0 first; each rank uses a private export directory.
     if rank != 0:
         dist.barrier()
@@ -90,10 +95,14 @@ def _worker(rank, world_size):
         "DATA_DTYPE=tl.bfloat16, ELEM_BYTES=2)" in op_src
     )
     resolved = builder.tiling_table()[0]
+    expected_reps = all_gather_replication(
+        M, 32, world_size, builder._intended_block_dim
+    )
     assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}
-    assert resolved.tile_geometry == {"TILE_ROWS": TILE_ROWS}
-    assert resolved.tilecnt == TILECNT
-    assert struct.unpack("<3i", resolved.packed_args) == (M, N, TILE_ROWS)
+    assert resolved.tile_geometry == {}
+    # Peer-major replication: one tile group per peer, reps tiles per group.
+    assert resolved.tilecnt == world_size * expected_reps
+    assert struct.unpack("<2i", resolved.packed_args) == (M, N)
 
     inputs = [
         torch.randn(M, N, dtype=torch.bfloat16, device=f"npu:{rank}")
@@ -127,7 +136,7 @@ def _worker(rank, world_size):
     print(
         f"[rank {rank}] [PASS] megakernel all_gather "
         f"([{M},{N}] -> [{M},{N * world_size}] bf16 x {world_size} ranks, "
-        f"TILE_ROWS={TILE_ROWS}, {NUM_ITERS} iters)"
+        f"tilecnt={resolved.tilecnt}, {NUM_ITERS} iters)"
     )
 
     ash.aclshmem_free_tensor(stage)

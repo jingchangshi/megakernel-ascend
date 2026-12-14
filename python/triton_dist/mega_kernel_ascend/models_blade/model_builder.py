@@ -1547,21 +1547,22 @@ class ModelBuilder:
     ) -> int:
         """Gather every rank's local[M, N] into output[M, N * WORLD_SIZE].
 
-        ``local`` is a regular tensor -- each tile copies its rows into its
-        own symmetric stage slot and peers pull them, so no symmetric
-        placement is required of ``local``. Rank r's
-        shard lands in ``output[:, r * N:(r + 1) * N]``. ``stage_shmem``
-        is symmetric of at least ``world_size * M * N`` elements (every
-        card holds every rank's copy). ``sync_shmem`` is a symmetric
-        int32 flag area of at least ``(world_size + tilecnt) * 16``
-        words after tiling is resolved (default is one tile, so
-        ``(world_size + 1) * 16``). Per-rank ADD counters plus per-tile
-        generation epochs. Multi-rank ``tilecnt`` must fit the resident
-        AIV budget: every tile waits for ``generation * tilecnt``, so
-        extra tiles never get a core and the kernel deadlocks. Zero
-        ``sync_shmem`` before the first launch; serialize rounds with a
-        host barrier between ``run()`` calls, as allreduce does.
-        world_size=1 is a local copy and does not touch the workspaces.
+        Peer-major tiling: tile t serves peer ``t // reps`` and copies one row
+        chunk of it, so tilecnt == world_size * reps. Every tile of a peer
+        group owns the same output window (the full Shard
+        ``output[:, pe*N:(pe+1)*N]``) and reads peer pe's staged buffer.
+        Rank r's shard lands in ``output[:, r * N:(r + 1) * N]``. ``reps``
+        fills the resident AIV budget (see all_gather_replication) and is 1
+        when the shard has no spare rows. ``stage_shmem`` is symmetric of at
+        least ``world_size * M * N`` elements. ``sync_shmem`` is a symmetric
+        int32 flag area of at least ``(world_size + tilecnt) * 16`` words:
+        world_size per-peer ready counters plus one generation epoch per
+        tile. A reader waits for ``generation * world_size`` on its peer's
+        counter, because each peer group's stager signals every peer once
+        and there is one stager per group. Zero ``sync_shmem`` before the
+        first launch; serialize rounds with a host barrier between
+        ``run()`` calls, as allreduce does. world_size=1 is a local copy and
+        does not touch the workspaces.
 
         Planned mode allocates the Triton kernel's symmetric stage and
         generation/counter workspaces directly.
@@ -1576,30 +1577,18 @@ class ModelBuilder:
                 stage_shmem, "all_gather_stage", MemoryPool.ShmemRecyclable,
                 shape=(world_size * m * n,), dtype=local.dtype,
                 device=local.device)
-            # The Triton kernel needs (world_size + tilecnt) * 16 words.
-            # Reserve for the full resident budget so any candidate tiling fits.
-            budget = max(1, int(self._intended_block_dim))
-            sync_words = max(256, (world_size + budget) * 16)
+            # Peer-major tiling: world_size ready counters plus one epoch slot
+            # per tile, tilecnt == world_size * reps with reps <= intended
+            # block dim. Size for that ceiling up front; the exact need is
+            # re-checked against the resolved tilecnt after registration.
+            sync_words = max(256, (world_size + world_size * self._intended_block_dim) * 16)
             sync_shmem = self._comm_tensor(
                 sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
                 shape=(sync_words,), dtype=torch.int32, device=local.device)
         if stage_shmem is None or sync_shmem is None:
             raise ValueError("external all_gather requires caller-allocated stage and sync workspaces")
         m, n = map(int, local.shape)
-        if TILE_ROWS is not None:
-            tile_rows = int(TILE_ROWS)
-            if tile_rows <= 0:
-                raise ValueError(f"TILE_ROWS must be positive, got {tile_rows}")
-        else:
-            geom = (
-                getattr(tiling, "tile_geometry", None) if tiling is not None else None
-            )
-            tile_rows = (
-                int(geom["TILE_ROWS"]) if geom and geom.get("TILE_ROWS") else None
-            )
-        # Minimum covers the default one-tile path; resolved tilecnt is
-        # checked after register().
-        min_tilecnt = 1 if tile_rows is None else (m + tile_rows - 1) // tile_rows
+        # Peer-major with replication; no TILE_ROWS split.
         assert stage_shmem.dtype == local.dtype, (
             f"stage_shmem dtype must match local, got {stage_shmem.dtype} vs "
             f"{local.dtype}"
@@ -1611,9 +1600,10 @@ class ModelBuilder:
         assert (
             sync_shmem.dtype == torch.int32
         ), f"sync_shmem must be int32, got {sync_shmem.dtype}"
-        assert sync_shmem.numel() >= (world_size + min_tilecnt) * 16, (
-            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
-            f"{(world_size + min_tilecnt) * 16} words, got {sync_shmem.numel()}"
+        assert sync_shmem.numel() >= world_size * 16, (
+            f"sync_shmem needs >= world_size * 16 = "
+            f"{world_size * 16} words for peer-ready counters, "
+            f"got {sync_shmem.numel()}"
         )
         assert (
             local.is_contiguous()
@@ -1637,7 +1627,6 @@ class ModelBuilder:
             [[local, stage_shmem, sync_shmem], [output]],
             tiling=tiling,
             tiling_fields={
-                "TILE_ROWS": TILE_ROWS,
                 "BLOCK_M": BLOCK_M,
                 "BLOCK_N": BLOCK_N,
             },
@@ -1646,9 +1635,10 @@ class ModelBuilder:
             extra_params={"rank": rank, "world_size": world_size},
         )
         tilecnt = self.tiling_table()[op_id].tilecnt
-        assert sync_shmem.numel() >= (world_size + tilecnt) * 16, (
+        sync_need = (world_size + int(tilecnt)) * 16
+        assert sync_shmem.numel() >= sync_need, (
             f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
-            f"{(world_size + tilecnt) * 16} words for resolved "
+            f"{sync_need} words for resolved "
             f"tilecnt={tilecnt}, got {sync_shmem.numel()}"
         )
         return op_id

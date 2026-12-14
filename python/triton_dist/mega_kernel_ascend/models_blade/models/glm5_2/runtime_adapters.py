@@ -670,28 +670,14 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         m, n = x.shape
         if self._memory_policy != "planned":
             raise ValueError("executable GLM5.2 TD collectives require planned memory")
-        # Read during graph construction; all ranks must use the same setting.
-        tile_rows_override = os.environ.get("TD_ALL_GATHER_TILE_ROWS")
-        tile_rows = int(m)
-        if tile_rows_override is not None:
-            try:
-                tile_rows = int(tile_rows_override)
-            except ValueError as exc:
-                raise ValueError(
-                    "TD_ALL_GATHER_TILE_ROWS must be a positive integer, "
-                    f"got {tile_rows_override!r}"
-                ) from exc
-            if tile_rows <= 0:
-                raise ValueError(
-                    "TD_ALL_GATHER_TILE_ROWS must be a positive integer, "
-                    f"got {tile_rows_override!r}"
-                )
+        # Peer-major tiling with replication: tilecnt = world_size * reps. Each
+        # peer keeps its own group of tiles serving output column window
+        # [pe*N:(pe+1)*N]; the group splits that peer's row blocks so the copy
+        # work of one peer spans reps AIVs instead of one. This matches the
+        # AscendC reference kernel's one-tile-per-peer geometry at reps=1 while
+        # filling the resident budget when the shard is tall enough.
         output = tensor((m, self._world_size*n), x.dtype)
-        # Planned gather stages ordinary GM and joins remote read completion.
-        # Keep the same 8192-element copy-block capacity, but avoid masked
-        # rows and reduce column-loop trips for the small prefill shape.
-        copy_block = {"BLOCK_M": 8, "BLOCK_N": 1024} if int(m) == 8 else {}
-        ModelBuilder.make_all_gather(self, x, output, TILE_ROWS=tile_rows, **copy_block)
+        ModelBuilder.make_all_gather(self, x, output)
         return output
 
 def _unavailable(op):
