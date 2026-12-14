@@ -32,16 +32,15 @@ CUMSUM_ROWS_CONTRACT = TilingContract(
 
 @dataclass(frozen=True)
 class ArgMaxV2Spec(RowTilingSpec):
-    """Row-parallel argmax with a compiled vector scan width."""
+    """Match the AscendC single-task batch and stream each row through UB."""
 
     key = "arg_max_v2.rows"
-    policy_version = "v1"
+    policy_version = "v2"
     contract = ARG_MAX_V2_ROWS_V1
     engine = "aiv"
-    buffer_depths = MappingProxyType({"ub": 1})
+    buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    fixed_inner_block = MappingProxyType({"BLOCK_M": 4, "BLOCK_N": 256})
-    _row_tiles = (4, 8, 16, 32, 64, 128)
+    fixed_inner_block = MappingProxyType({"BLOCK_M": 1, "BLOCK_N": 16384})
 
     def _shape(self, problem):
         """Read batch and vocabulary dimensions from the logits input."""
@@ -50,6 +49,14 @@ class ArgMaxV2Spec(RowTilingSpec):
             raise ValueError(
                 f"{self.key} expects 2-D logits, got {tuple(logits.shape)}")
         return int(logits.shape[0]), int(logits.shape[1])
+
+    def _default_geometry(self, problem):
+        batch, _ = self._shape(problem)
+        return {"TILE_ROWS": max(1, batch)}
+
+    def _geometry_candidates(self, problem, inner_block):
+        # Pruning must preserve the native batch split unless explicitly pinned.
+        return (self._default_geometry(problem),)
 
     def resolve(self, problem, selection):
         """Pack runtime logits dimensions and row dispatch geometry."""
@@ -67,12 +74,11 @@ class ArgMaxV2Spec(RowTilingSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        """Estimate logits, FP32 compare state, indices, and masks in UB."""
-        block_m = int(inner_block["BLOCK_M"])
+        """Two logits buffers, 64 FP32/index pairs and one output block."""
         block_n = int(inner_block["BLOCK_N"])
         input_bytes = int(problem.inputs[0].element_size())
-        ub_bytes = block_m * block_n * (input_bytes + 4 + 8 + 1)
-        ub_bytes += block_m * (4 * 4 + 4 + 1)
+        ub_bytes = self.buffer_depths["ub"] * block_n * input_bytes
+        ub_bytes += 64 * (4 + 4) + 8 * 4
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=ub_bytes,
@@ -80,22 +86,14 @@ class ArgMaxV2Spec(RowTilingSpec):
                 problem.hardware.aiv_count if problem.hardware else None),
         )
 
-    def _work_tile_volume(self, selection, tile_rows):
-        """Include one compiled vocabulary block per scheduled row."""
-        return tile_rows * int(selection.inner_block["BLOCK_N"])
-
     def estimate_work(self, problem, selection, runtime):
-        """Model padded rows and the block-rounded vocabulary reduction."""
+        """Only live rows execute. The final vector uses a lane mask."""
         batch, vocab_size = self._shape(problem)
-        block_n = int(selection.inner_block["BLOCK_N"])
-        tile_rows = int(selection.tile_geometry["TILE_ROWS"])
-        block_m = int(selection.inner_block["BLOCK_M"])
-        padded_rows = int(runtime.tilecnt) * cdiv(tile_rows, block_m) * block_m
-        rounded_vocab = cdiv(vocab_size, block_n) * block_n
+        tile_rows = min(batch, int(runtime.args["TILE_ROWS"]))
+        rounded_vocab = cdiv(vocab_size, 64) * 64
         logical = batch * vocab_size
-        executed = padded_rows * rounded_vocab
-        return WorkEstimate(logical, executed,
-                            cdiv(tile_rows, block_m) * block_m * rounded_vocab,
+        executed = batch * rounded_vocab
+        return WorkEstimate(logical, executed, tile_rows * rounded_vocab,
                             executed - logical)
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role, index):
@@ -104,6 +102,9 @@ class ArgMaxV2Spec(RowTilingSpec):
         vocab_size = int(resolved.runtime.args["VOCAB_SIZE"])
         tile_rows = int(resolved.runtime.args["TILE_ROWS"])
         row_start = int(tile_id) * tile_rows
+        if row_start >= batch:
+            return None
+        tile_rows = min(tile_rows, batch - row_start)
         shape = tuple(int(extent) for extent in tensor.shape)
         if role == "input" and index == 0 and shape == (batch, vocab_size):
             return TileFootprint((row_start, 0), (tile_rows, vocab_size))
