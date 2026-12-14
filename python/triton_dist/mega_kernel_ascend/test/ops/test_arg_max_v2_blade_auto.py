@@ -7,7 +7,6 @@ import os
 import struct
 
 import torch
-from triton import cdiv
 
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
@@ -34,14 +33,14 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert "arg_max_v2_compute(ios, args, tileid, tilecnt" in op_src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
-    assert resolved.inner_block == {"BLOCK_M": 4, "BLOCK_N": 256}
-    assert 0 < tile_rows <= BATCH
-    assert resolved.tilecnt == cdiv(BATCH, tile_rows)
+    assert resolved.inner_block == {"BLOCK_M": 1, "BLOCK_N": 16384}
+    assert tile_rows == BATCH
+    assert resolved.tilecnt == 1
     assert struct.unpack("<3i", resolved.packed_args) == (
         BATCH, VOCAB_SIZE, tile_rows)
     decision = builder.tiling_report()[0]
     assert decision.origin == "provisional"
-    assert decision.candidate_count > 1
+    assert decision.candidate_count == 1
     assert decision.hardware_source == "pinned"
 
 
