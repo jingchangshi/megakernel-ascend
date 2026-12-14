@@ -3932,9 +3932,21 @@ class ModelBuilder:
             f"got {tuple(output.shape)}")
         assert a.dtype == b.dtype == output.dtype == torch.bfloat16
         assert a.is_contiguous() and b.is_contiguous() and output.is_contiguous()
+        from .tiling.ops.matmul_transpose import transpose_prefetch_workers
+
+        # Only the default grid has a known stride for cross-job prefetch.
+        workers = 0
+        if (tiling is None and TILE_M is None and TILE_N is None and BLOCK_SIZE_M is None
+                and BLOCK_SIZE_N is None and BLOCK_SIZE_K is None and self._selection_source is None
+                and "matmul_transpose" not in self._tiling_spec_overrides
+                and "matmul_transpose" not in self._op_configs
+                and self._effective_options(tiling_options, configs=configs).configs is None):
+            cores = (self._hardware.aic_count if self._hardware else None) or 28
+            workers = transpose_prefetch_workers(m, n, k, batch, cores)
         return self._register_op(
             "matmul_transpose",
             [[a, b], [output]],
+            extra_params={"workers": workers},
             wire_op_name=op_name,
             tiling=tiling,
             tiling_fields={"BLOCK_SIZE_M": BLOCK_SIZE_M,

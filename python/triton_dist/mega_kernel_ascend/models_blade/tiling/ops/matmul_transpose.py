@@ -18,6 +18,7 @@ from ..types import (
     require_pow2,
 )
 from ._base import FixedInnerBlockSpec
+from ._selection import fixed_inner_candidates, fixed_selection
 from .ascendc._footprints import catlass_window
 
 
@@ -35,18 +36,42 @@ MATMUL_TRANSPOSE_BATCHED_V1 = TilingContract(
     tile_geometry_fields=frozenset({"TILE_M", "TILE_N"}),
 )
 
+def transpose_prefetch_workers(m, n, k, batches, cores):
+    """Match the 128-row host grid to the 64-row device traversal."""
+    if not (0 < n <= 256 and n % 16 == 0 and 0 < k <= 1024 and k % 512 == 0):
+        return 0
+    workers = min(batches * cdiv(m, 128), cores)
+    jobs = batches * cdiv(m, 64)
+    # A single job cannot prefetch. Uneven workers cannot safely unroll.
+    if workers <= 0 or jobs % workers or not 2 <= jobs // workers <= 4:
+        return 0
+    return workers
+
+
 @dataclass(frozen=True)
 class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
-    """Batched M-by-N scheduling; one tile is one (batch, M block, N block)."""
+    """Schedule 64-row Cube jobs over the 128-row dispatch grid."""
 
     key = "matmul_transpose.batched.mn"
     policy_version = "v1"
     contract = MATMUL_TRANSPOSE_BATCHED_V1
     engine = "aic"
-    buffer_depths = MappingProxyType({"l1": 2, "l0a": 2, "l0b": 2, "l0c": 1})
+    buffer_depths = MappingProxyType({"l1": 2, "l0a": 2, "l0b": 2, "l0c": 2})
     default_configs = ()
     fixed_inner_block = MappingProxyType(
-        {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64})
+        {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64})
+
+    def _block(self, request):
+        # Explicit older block pins still use the grid-stride TLA kernel.
+        if (request.inner_block or {}).get("BLOCK_SIZE_M") == 128:
+            return {**self.fixed_inner_block, "BLOCK_SIZE_M": 128}
+        return self.fixed_inner_block
+
+    def baseline(self, problem, request):
+        return fixed_selection(request, self.contract, self._block(request), self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(request, self.contract, self._block(request))
 
     def _shape(self, problem: TilingProblem) -> tuple[int, int, int, int]:
         """Return M, N, K and BATCH from the interleaved operand layouts."""
@@ -95,13 +120,19 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
                 f"got {tile_n}")
         num_tiles_m = cdiv(m, tile_m)
         num_tiles_n = cdiv(n, tile_n)
+        cores = (problem.hardware.aic_count if problem.hardware else None) or 28
+        workers = min(batch * num_tiles_m * num_tiles_n, cores)
+        stride = problem.semantic_attrs.get("workers", 0)
+        if stride and (workers != stride or (bm, bn, bk) != (64, 256, 64)
+                       or stride != transpose_prefetch_workers(m, n, k, batch, cores)):
+            raise ValueError("Transpose prefetch requires the selected grid and compiled stride to agree")
         return RuntimeTiling(
             args={
                 "M": m, "N": n, "K": k, "BATCH": batch,
                 "TILE_M": tile_m, "TILE_N": tile_n,
                 "NUM_TILES_M": num_tiles_m, "NUM_TILES_N": num_tiles_n,
             },
-            tilecnt=min(batch * num_tiles_m * num_tiles_n, problem.hardware.aic_count if problem.hardware else 28),
+            tilecnt=workers,
         )
 
     def estimate_resources(self, problem, inner_block):
@@ -118,12 +149,15 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
         bk = int(inner_block["BLOCK_SIZE_K"])
         l0a = bm * bk * dtype_size
         l0b = bk * bn * dtype_size
+        # A ping-pong stage contains four L0 K fragments. Consecutive
+        # jobs alternate between two L0C accumulators.
+        prefetch = problem.semantic_attrs.get("workers", 0)
         return ResourceEstimate(
             engine=self.engine,
-            l1_bytes=(l0a + l0b) * self.buffer_depths["l1"],
+            l1_bytes=(l0a + l0b) * 4 * self.buffer_depths["l1"],
             l0a_bytes=l0a * self.buffer_depths["l0a"],
             l0b_bytes=l0b * self.buffer_depths["l0b"],
-            l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
+            l0c_bytes=bm * bn * 4 * (self.buffer_depths["l0c"] if prefetch else 1),
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
         )
@@ -131,8 +165,8 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
     def estimate_work(self, problem, selection, runtime):
         """Estimate multiply-accumulate work including tile and K padding."""
         m, n, k, batch = self._shape(problem)
-        tile_m = int(selection.tile_geometry["TILE_M"])
-        tile_n = int(selection.tile_geometry["TILE_N"])
+        tile_m = int(selection.inner_block["BLOCK_SIZE_M"])
+        tile_n = int(selection.inner_block["BLOCK_SIZE_N"])
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
         # The K loop steps by BLOCK_SIZE_K, so a K that is not a multiple still
         # executes its final partial block in full.

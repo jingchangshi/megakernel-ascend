@@ -1,114 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#
-# Named matmul compute for blade megakernel (one Graph node -> one op_id branch).
-# Constexpr params are filled in by the matching ``codegen_<op>`` in
-# ``models_blade/tasks/linear.py``; keep the two in sync.
 
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
-import triton.extension.buffer.language as bl
+import triton.language.extra.tla as tla
 
 
-@triton.jit
-def _add_rms_norm_resident(
-    x1_ptr, x2_ptr, gamma, y_ptr, x_out_ptr, rstd_out_ptr,
-    row_base, row_end, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    EPSILON: tl.constexpr, REDUCE_GROUPS: tl.constexpr,
-):
-    rows = row_base + tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, BLOCK_N)
-    mask = (rows[:, None] < row_end) & (cols[None, :] < N)
-    offsets = rows[:, None].to(tl.int64) * N + cols[None, :]
-    x1 = tl.load(x1_ptr + offsets, mask=mask, other=0).to(tl.float32)
-    x2 = tl.load(x2_ptr + offsets, mask=mask, other=0).to(tl.float32)
-    z = x1 + x2
-    tl.store(x_out_ptr + offsets, z.to(tl.bfloat16), mask=mask)
-    scaled = (z * z) * (1.0 / N)
-    accumulated = tl.zeros([BLOCK_M, 64], tl.float32)
-    scaled_buffer = bl.to_buffer(scaled, al.ascend_address_space.UB)
-    for group in tl.static_range(REDUCE_GROUPS):
-        part = bl.to_tensor(bl.subview(
-            scaled_buffer, [0, group * 64], [BLOCK_M, 64], [1, 1]), writable=False)
-        accumulated = accumulated + part
-    mean_sq = tl.sum(accumulated, axis=1)
-    lanes = tl.arange(0, 64)
-    variance = tl.where(lanes[None, :] == 0, mean_sq[:, None] + EPSILON, 1.0)
-    inverse = 1.0 / tl.sqrt(variance)
-    rstd = tl.sum(tl.where(lanes[None, :] == 0, inverse, 0.0), axis=1)
-    tl.store(rstd_out_ptr + rows, rstd, mask=rows < row_end)
-    y = (z * rstd[:, None]) * gamma[None, :]
-    tl.store(y_ptr + offsets, y.to(tl.bfloat16), mask=mask)
-
-
-@triton.jit
-def _add_rms_norm_block(
-    x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr, rstd_out_ptr,
-    row_base, row_end, N, REDUCTION_MODE: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    EPSILON: tl.constexpr,
-):
-    CHUNK: tl.constexpr = BLOCK_N
-    rows = row_base + tl.arange(0, BLOCK_M)
-    row_mask = rows < row_end
-    lanes = tl.arange(0, CHUNK)
-    base = rows.to(tl.int64) * N
-    sum_sq = tl.full([BLOCK_M], 0.0, tl.float32)
-    REDUCE_N: tl.constexpr = 64 if REDUCTION_MODE == 2 else CHUNK
-    lane_sums = tl.zeros([BLOCK_M, REDUCE_N], dtype=tl.float32)
-    for col in tl.range(0, N, CHUNK):
-        cols = col + lanes
-        mask = row_mask[:, None] & (cols[None, :] < N)
-        offs = base[:, None] + cols[None, :]
-        x1 = tl.load(x1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        x2 = tl.load(x2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        z = x1 + x2
-        tl.store(x_out_ptr + offs, z.to(tl.bfloat16), mask=mask)
-        square = z * z
-        if REDUCTION_MODE == 1:
-            sum_sq = sum_sq + tl.sum(square, axis=1)
-        elif REDUCTION_MODE == 2:
-            scaled_square = square * (1.0 / N)
-            # Wider transfers retain the native sequence of additions for
-            # each of the 64 reduction lanes.
-            groups = tl.reshape(scaled_square, [BLOCK_M, CHUNK // 64, 64])
-            for group in tl.static_range(CHUNK // 64):
-                indices = tl.full([BLOCK_M, 1, 64], group, tl.int32)
-                part = tl.reshape(tl.gather(groups, indices, axis=1), [BLOCK_M, 64])
-                lane_sums = lane_sums + part
-        else:
-            lane_sums = lane_sums + square
-    if REDUCTION_MODE == 1:
-        rstd = tl.zeros([BLOCK_M], tl.float32)
-        row_lanes = tl.arange(0, BLOCK_M)
-        for index in tl.static_range(BLOCK_M):
-            row_sum = tl.sum(tl.where(row_lanes == index, sum_sq, 0.0), axis=0)
-            mean_sq = row_sum / N
-            row_rstd = 1.0 / tl.sqrt(mean_sq + EPSILON)
-            rstd = tl.where(row_lanes == index, row_rstd, rstd)
-    else:
-        mean_sq = tl.sum(lane_sums, axis=1)
-        if REDUCTION_MODE == 0:
-            mean_sq = mean_sq * (1.0 / N)
-        reduction_lanes = tl.arange(0, REDUCE_N)
-        variance = tl.where(reduction_lanes[None, :] == 0, mean_sq[:, None] + EPSILON, 1.0)
-        inverse = 1.0 / tl.sqrt(variance)
-        rstd = tl.sum(tl.where(reduction_lanes[None, :] == 0, inverse, 0.0), axis=1)
-    tl.store(rstd_out_ptr + rows, rstd, mask=row_mask)
-    for col in tl.range(0, N, CHUNK):
-        cols = col + lanes
-        mask = row_mask[:, None] & (cols[None, :] < N)
-        offs = base[:, None] + cols[None, :]
-        x1 = tl.load(x1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        x2 = tl.load(x2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        gamma = tl.load(gamma_ptr + cols, mask=cols < N, other=0.0).to(tl.float32)
-        z = x1 + x2
-        normalized = z * rstd[:, None]
-        y = normalized * gamma[None, :]
-        tl.store(y_ptr + offs, y.to(tl.bfloat16), mask=mask)
-
-
-@triton.jit
+@tla.jit
 def add_rms_norm_compute(
     ios,
     args,
@@ -120,68 +18,155 @@ def add_rms_norm_compute(
     REDUCTION_MODE: tl.constexpr,
     RESIDENT_GROUPS: tl.constexpr = 0,
 ):
-    """Fused add + RMS normalization compute kernel (Ascend C compatible).
+    """Normalize the FP32 sum and write the rounded residual independently.
 
-    Computes:
-        y = (x1 + x2) * rstd * gamma
-
-    where:
-        rstd = 1 / sqrt(mean((x1 + x2)^2) + EPSILON)
-
-    Args:
-        ios: pointer to IO tensor array [x1, x2, gamma, y, x, rstd]
-        args: pointer to tiling data
-        tileid: current tile/block index
-        tilecnt: total number of tiles/blocks
-        M/N and TILE_ROWS are loaded from the runtime packed args slot.
-        BLOCK_M: resident row block size
-        BLOCK_N: selected column chunk for the reduction mode
-        REDUCTION_MODE: shape-selected accumulation and division order
-        EPSILON: RMS normalization epsilon
+    Ordered reductions keep a complete row in UB. The general reduction
+    traverses bounded windows twice and obtains its logical width at runtime.
     """
-    # Keep the validated small-row reduction order while allowing wider
-    # chunks for the accumulator-based modes used by larger prefill batches.
-    tl.static_assert(REDUCTION_MODE != 1 or BLOCK_N == 64)
-    with al.scope(core_mode="vector"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        M = tl.load(arg_ptr + 0)
-        N = tl.load(arg_ptr + 1)
-        TILE_ROWS = tl.load(arg_ptr + 2)
+    tl.static_assert(BLOCK_M > 0)
+    lanes: tl.constexpr = 64
+    tl.static_assert(BLOCK_N > 0 and BLOCK_N % lanes == 0)
+    with tla.scope.vector():
+        params = args.to(tl.pointer_type(tl.int32))
+        rows = tla.load_scalar(tla.view(params, (1,)))
+        tile_rows = tla.load_scalar(tla.view(params + 2, (1,)))
+        start = tileid.to(tl.int32) * tile_rows
+        end = tl.minimum(start + tile_rows, rows)
 
-        # Load tensor pointers from ios array
-        x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        gamma_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        y_ptr = tl.load((ios.to(tl.uint64) + 24).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        x_out_ptr = tl.load((ios.to(tl.uint64) + 32).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        rstd_out_ptr = tl.load((ios.to(tl.uint64) + 40).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.float32))
+        table = ios.to(tl.pointer_type(tl.int64))
+        x1 = tla.load_scalar(tla.view(table, (1,))).to(tl.pointer_type(tl.bfloat16))
+        x2 = tla.load_scalar(tla.view(table + 1, (1,))).to(tl.pointer_type(tl.bfloat16))
+        gamma = tla.load_scalar(tla.view(table + 2, (1,))).to(tl.pointer_type(tl.bfloat16))
+        y = tla.load_scalar(tla.view(table + 3, (1,))).to(tl.pointer_type(tl.bfloat16))
+        residual = tla.load_scalar(tla.view(table + 4, (1,))).to(tl.pointer_type(tl.bfloat16))
+        rstd = tla.load_scalar(tla.view(table + 5, (1,))).to(tl.pointer_type(tl.float32))
 
-        row_start = tileid * TILE_ROWS
-        row_end = tl.minimum(row_start + TILE_ROWS, M)
-        if REDUCTION_MODE == 2 and RESIDENT_GROUPS > 0:
-            gamma_cols = tl.arange(0, BLOCK_N)
-            gamma = tl.load(gamma_ptr + gamma_cols, mask=gamma_cols < N, other=0).to(tl.float32)
+        if REDUCTION_MODE == 0:
+            tl.static_assert(BLOCK_N == 128)
+            n = tla.load_scalar(tla.view(params + 1, (1,)))
+            reciprocal = 1.0 / n.to(tl.float32)
+            lhs = tla.alloc((BLOCK_N,), tl.bfloat16)
+            rhs = tla.alloc((BLOCK_N,), tl.bfloat16)
+            weight = tla.alloc((BLOCK_N,), tl.bfloat16)
+            output = tla.alloc((BLOCK_N,), tl.bfloat16)
+            partials = tla.alloc((BLOCK_N,), tl.float32)
+            inverse = tla.alloc((lanes,), tl.float32)
+            for row in range(start, end):
+                base = row.to(tl.int64) * n
+                tla.fill(partials, 0.0)
+                for block in range(tl.cdiv(n, BLOCK_N)):
+                    col = block * BLOCK_N
+                    count = tl.minimum(n - col, BLOCK_N)
+                    tla.load_gm_to_ub(tla.view(x1 + base + col, (count,)), tla.subview(lhs, (0,), (count,)))
+                    tla.load_gm_to_ub(tla.view(x2 + base + col, (count,)), tla.subview(rhs, (0,), (count,)))
+                    with tla.scope.simd():
+                        for part in tla.range(BLOCK_N // lanes):
+                            pos = part * lanes
+                            a = tla.simd.vcvt(tla.simd.vlds(lhs[pos], dist="UNPK_B16"), tl.float32)
+                            b = tla.simd.vcvt(tla.simd.vlds(rhs[pos], dist="UNPK_B16"), tl.float32)
+                            live = tla.simd.vcmps(tla.simd.vci(pos), count, op=tla.simd.CMP.LT)
+                            value = tla.simd.vadd(a, b, mask=live)
+                            rounded = tla.simd.vcvt(value, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
+                            tla.simd.vsts(output[pos], rounded, dist="PK_B32")
+                            sums = tla.simd.vadd(tla.simd.vlds(partials[pos]), tla.simd.vmul(value, value))
+                            tla.simd.vsts(partials[pos], sums, dist="NORM_B32")
+                    tla.store_ub_to_gm(tla.subview(output, (0,), (count,)), tla.view(residual + base + col, (count,)))
+                with tla.scope.simd():
+                    both = tla.simd.vadd(tla.simd.vlds(partials[0]), tla.simd.vlds(partials[lanes]))
+                    total = tla.simd.vdupv(tla.simd.vcadd(both))
+                    mean = tla.simd.vmuls(total, reciprocal)
+                    root = tla.simd.vsqrt(tla.simd.vadds(mean, EPSILON))
+                    scale = tla.simd.vdiv(tla.simd.vdup(1.0, tl.float32), root)
+                    tla.simd.vsts(inverse[0], scale, dist="NORM_B32")
+                tla.store_ub_to_gm(tla.subview(inverse, (0,), (1,)), tla.view(rstd + row, (1,)))
+                for block in range(tl.cdiv(n, BLOCK_N)):
+                    col = block * BLOCK_N
+                    count = tl.minimum(n - col, BLOCK_N)
+                    tla.load_gm_to_ub(tla.view(x1 + base + col, (count,)), tla.subview(lhs, (0,), (count,)))
+                    tla.load_gm_to_ub(tla.view(x2 + base + col, (count,)), tla.subview(rhs, (0,), (count,)))
+                    tla.load_gm_to_ub(tla.view(gamma + col, (count,)), tla.subview(weight, (0,), (count,)))
+                    with tla.scope.simd():
+                        inv = tla.simd.vlds(inverse[0])
+                        for part in tla.range(BLOCK_N // lanes):
+                            pos = part * lanes
+                            a = tla.simd.vcvt(tla.simd.vlds(lhs[pos], dist="UNPK_B16"), tl.float32)
+                            b = tla.simd.vcvt(tla.simd.vlds(rhs[pos], dist="UNPK_B16"), tl.float32)
+                            g = tla.simd.vcvt(tla.simd.vlds(weight[pos], dist="UNPK_B16"), tl.float32)
+                            norm = tla.simd.vmul(tla.simd.vadd(a, b), inv)
+                            result = tla.simd.vcvt(tla.simd.vmul(norm, g), tl.bfloat16,
+                                                   round=tla.simd.ROUND.R, sat=False)
+                            tla.simd.vsts(output[pos], result, dist="PK_B32")
+                    tla.store_ub_to_gm(tla.subview(output, (0,), (count,)), tla.view(y + base + col, (count,)))
+        else:
+            tl.static_assert(REDUCTION_MODE == 1 or REDUCTION_MODE == 2)
+            tl.static_assert(RESIDENT_GROUPS > 0)
+            groups: tl.constexpr = RESIDENT_GROUPS
+            WIDTH: tl.constexpr = groups * lanes
+            tl.static_assert(14 * WIDTH + 4 * lanes <= 191 * 1024)
+            lhs = tla.alloc((WIDTH,), tl.bfloat16)
+            rhs = tla.alloc((WIDTH,), tl.bfloat16)
+            weight = tla.alloc((WIDTH,), tl.bfloat16)
+            added = tla.alloc((WIDTH,), tl.bfloat16)
+            output = tla.alloc((WIDTH,), tl.bfloat16)
+            z = tla.alloc((WIDTH,), tl.float32)
+            inverse = tla.alloc((lanes,), tl.float32)
+            tla.load_gm_to_ub(tla.view(gamma, (WIDTH,)), tla.subview(weight, (0,), (WIDTH,)))
+            for row in range(start, end):
+                offset = row.to(tl.int64) * WIDTH
+                tla.load_gm_to_ub(tla.view(x1 + offset, (WIDTH,)), tla.subview(lhs, (0,), (WIDTH,)))
+                tla.load_gm_to_ub(tla.view(x2 + offset, (WIDTH,)), tla.subview(rhs, (0,), (WIDTH,)))
+                with tla.scope.simd():
+                    first = tla.simd.pset(32, tla.simd.PAT.VL1)
+                    total = tla.simd.vdup(0.0, tl.float32)
+                    for group in tla.range(groups):
+                        pos = group * lanes
+                        a = tla.simd.vcvt(tla.simd.vlds(lhs[pos], dist="UNPK_B16"), tl.float32)
+                        b = tla.simd.vcvt(tla.simd.vlds(rhs[pos], dist="UNPK_B16"), tl.float32)
+                        value = tla.simd.vadd(a, b)
+                        tla.simd.vsts(z[pos], value, dist="NORM_B32")
+                        rounded = tla.simd.vcvt(value, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
+                        tla.simd.vsts(added[pos], rounded, dist="PK_B32")
+                        square = tla.simd.vmul(value, value)
+                        if REDUCTION_MODE == 1:
+                            # SINGLE_N: add the horizontal sums in column order.
+                            partial = tla.simd.vcadd(square)
+                            total = tla.simd.vadd(total, partial, mask=first)
+                        else:
+                            # NORMAL: scale after squaring, then accumulate each
+                            # lane in column order before the horizontal sum.
+                            scaled = tla.simd.vmuls(square, 1.0 / WIDTH)
+                            total = tla.simd.vadd(total, scaled)
 
-        for row_base in tl.range(row_start, row_end, BLOCK_M):
-            if REDUCTION_MODE == 2 and RESIDENT_GROUPS > 0:
-                if N <= BLOCK_N:
-                    _add_rms_norm_resident(
-                        x1_ptr, x2_ptr, gamma, y_ptr, x_out_ptr,
-                        rstd_out_ptr, row_base, row_end, N,
-                        BLOCK_M, BLOCK_N, EPSILON, RESIDENT_GROUPS)
-                else:
-                    _add_rms_norm_block(
-                        x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr,
-                        rstd_out_ptr, row_base, row_end, N, REDUCTION_MODE,
-                        BLOCK_M, BLOCK_N, EPSILON)
-            else:
-                _add_rms_norm_block(
-                    x1_ptr, x2_ptr, gamma_ptr, y_ptr, x_out_ptr,
-                    rstd_out_ptr, row_base, row_end, N, REDUCTION_MODE,
-                    BLOCK_M, BLOCK_N, EPSILON)
+                    if REDUCTION_MODE == 1:
+                        summed = tla.simd.vdupv(total)
+                        mean = tla.simd.vdiv(summed, tla.simd.vdup(WIDTH, tl.float32), precision="exact")
+                    else:
+                        mean = tla.simd.vdupv(tla.simd.vcadd(total))
+                    root = tla.simd.vsqrt(tla.simd.vadds(mean, EPSILON))
+                    one = tla.simd.vdup(1.0, tl.float32)
+                    if REDUCTION_MODE == 1:
+                        # Model the scalar reciprocal with the FP32 0-ULP FTZ path.
+                        scale = tla.simd.vdiv(one, root, precision="exact")
+                    else:
+                        # NORMAL uses vector Div after vector Sqrt.
+                        scale = tla.simd.vdiv(one, root)
+                    tla.simd.vsts(inverse[0], scale, dist="NORM_B32")
+                    tla.simd.membar("VST_VLD")
+                    for block in tla.range(groups):
+                        col = block * lanes
+                        # Normalize the FP32 sum, never the rounded BF16 residual.
+                        normalized = tla.simd.vmul(tla.simd.vlds(z[col]), scale)
+                        g = tla.simd.vcvt(tla.simd.vlds(weight[col], dist="UNPK_B16"), tl.float32)
+                        result = tla.simd.vcvt(
+                            tla.simd.vmul(normalized, g), tl.bfloat16, round=tla.simd.ROUND.R, sat=False
+                        )
+                        tla.simd.vsts(output[col], result, dist="PK_B32")
+                tla.store_ub_to_gm(tla.subview(added, (0,), (WIDTH,)), tla.view(residual + offset, (WIDTH,)))
+                tla.store_ub_to_gm(tla.subview(inverse, (0,), (1,)), tla.view(rstd + row, (1,)))
+                tla.store_ub_to_gm(tla.subview(output, (0,), (WIDTH,)), tla.view(y + offset, (WIDTH,)))
 
 
-@triton.jit
+@tla.jit
 def rms_norm_rope_scatter_compute(
     ios,
     args,
@@ -191,188 +176,157 @@ def rms_norm_rope_scatter_compute(
     BLOCK_R: tl.constexpr,
     BLOCK_T: tl.constexpr,
     EPSILON: tl.constexpr,
+    KV_SIZE: tl.constexpr,
+    ROPE_SIZE: tl.constexpr,
 ):
-    """Fused MLA rms_norm + rope scattered into a paged kv cache.
+    """Write one paired KV and RoPE window, preserving live cache bytes only."""
+    tl.static_assert(BLOCK_N == 128)
+    tl.static_assert(BLOCK_R == 64)
+    tl.static_assert(KV_SIZE > 0)
+    tl.static_assert(ROPE_SIZE > 0 and ROPE_SIZE <= BLOCK_R and ROPE_SIZE % 2 == 0)
+    tl.static_assert(KV_SIZE <= BLOCK_N * BLOCK_T)
+    tl.static_assert(BLOCK_T <= 8)
+    kv: tl.constexpr = KV_SIZE
+    width: tl.constexpr = kv + ROPE_SIZE
+    groups: tl.constexpr = (kv + BLOCK_N - 1) // BLOCK_N
+    padded: tl.constexpr = groups * BLOCK_N
+    reciprocal: tl.constexpr = 1.0 / kv
+    with tla.scope.vector():
+        params = args.to(tl.pointer_type(tl.int32))
+        rows = tla.load_scalar(tla.view(params, (1,)))
+        tile_rows = tla.load_scalar(tla.view(params + 3, (1,)))
+        pitch = tla.load_scalar(tla.view(params + 4, (1,)))
+        start = (tileid.to(tl.int32) // 2) * tile_rows
+        end = tl.minimum(start + tile_rows, rows)
 
-    One activation row holds ``[kv | kr]``: the leading ``RMS_HEAD`` fp32
-    columns are normalized and quantized to E4M3, the trailing ``ROPE_HEAD``
-    fp32 columns are rotated and written as bf16. Both land in the cache row
-    that ``CacheIndex`` names for that source row, whose byte layout is::
+        table = ios.to(tl.pointer_type(tl.int64))
+        x = tla.load_scalar(tla.view(table, (1,))).to(tl.pointer_type(tl.float32))
+        slots = tla.load_scalar(tla.view(table + 5, (1,))).to(tl.pointer_type(tl.int64))
+        cache = tla.load_scalar(tla.view(table + 6, (1,)))
 
-        [0, RMS_HEAD)                     E4M3 kv
-        [RMS_HEAD, SCALE_OFF)             bf16 kr
-        [SCALE_OFF, SCALE_OFF + 4*tiles)  fp32 quant scale, one per BLOCK_N
-
-    Ascend C splits that work across two consecutive core ids, so a Blade
-    dispatch pairs two tiles per row window: ``tileid // 2`` picks the window
-    and ``tileid % 2`` picks the half. The halves touch disjoint columns of
-    the activation and disjoint bytes of the cache row.
-
-    Rows are walked one at a time rather than in a compiled row block. Each
-    row lands in whichever cache slot ``CacheIndex`` names for it, so a row
-    block would have to build a vector of unrelated base addresses and store
-    through it. Reading the slot as a scalar keeps every cache write a
-    contiguous run at a computed base, which is what the Ascend C kernel
-    does as well: it loops over rows and copies each one out on its own.
-
-    Args:
-        ios: pointer to [x, gamma, sin, cos, kv_cache, cache_index,
-            kv_cache_update]. ``kv_cache`` is the in-place alias of the
-            output and is never read.
-        args: ROW, RMS_HEAD, ROPE_HEAD, TILE_ROWS, D_TILE.
-        tileid: paired tile index; ``tileid % 2`` selects norm or rope.
-        tilecnt: total paired tiles, always ``2 * cdiv(ROW, TILE_ROWS)``.
-        BLOCK_N: compiled column block of the norm half. It doubles as the
-            quant tile width, so one column block reduces to one scale and
-            the cache row holds ``cdiv(RMS_HEAD, BLOCK_N)`` scales.
-        BLOCK_R: compiled block over the whole rope width; its halves
-            index the de-interleaved pairs.
-        BLOCK_T: compiled bound on the quant tiles one cache row holds, so
-            a row's scales leave as one contiguous run.
-        EPSILON: rms epsilon, added after the mean like Ascend C does.
-    """
-    with al.scope(core_mode="vector"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        ROW = tl.load(arg_ptr + 0)
-        RMS_HEAD = tl.load(arg_ptr + 1)
-        ROPE_HEAD = tl.load(arg_ptr + 2)
-        TILE_ROWS = tl.load(arg_ptr + 3)
-        D_TILE = tl.load(arg_ptr + 4)
-
-        width = RMS_HEAD + ROPE_HEAD
-        scale_off = RMS_HEAD + ROPE_HEAD * 2
-
-        base = ios.to(tl.uint64)
-        x_ptr = tl.load(base.to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.float32))
-        gamma_ptr = tl.load((base + 8).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.bfloat16))
-        sin_ptr = tl.load((base + 16).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.bfloat16))
-        cos_ptr = tl.load((base + 24).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.bfloat16))
-        # ios + 32 is the cache input; it aliases the output and is never read.
-        index_ptr = tl.load((base + 40).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.int64))
-        cache = tl.load((base + 48).to(tl.pointer_type(tl.int64))).to(tl.uint64)
-
-        # Three views of one cache row, each based at its own byte offset so
-        # a slot index scales by the pitch measured in that view's elements.
-        kv_ptr = cache.to(tl.pointer_type(tl.float8e4nv))
-        kr_ptr = (cache + RMS_HEAD.to(tl.uint64)).to(
-            tl.pointer_type(tl.bfloat16))
-        scale_ptr = (cache + scale_off.to(tl.uint64)).to(
-            tl.pointer_type(tl.float32))
-        kr_pitch = D_TILE // 2
-        scale_pitch = D_TILE // 4
-
-        row_block = tileid // 2
-        is_rope = tileid % 2
-        row_start = row_block.to(tl.int64) * TILE_ROWS
-        row_end = tl.minimum(row_start + TILE_ROWS, ROW)
-
-        if is_rope == 0:
-            avg_factor = 1.0 / RMS_HEAD.to(tl.float32)
-            tile_offs = tl.arange(0, BLOCK_T)
-            num_tiles = (RMS_HEAD + BLOCK_N - 1) // BLOCK_N
-            tile_mask = tile_offs < num_tiles
-            for row in tl.range(row_start, row_end):
-                # A scalar slot, so every write below is a contiguous run at
-                # a computed base rather than a vector of base addresses.
-                slot = tl.load(index_ptr + row)
-                x_row = x_ptr + row * width
-
-                sum_sq = tl.zeros([BLOCK_N], dtype=tl.float32)
-                for col in tl.range(0, RMS_HEAD, BLOCK_N):
-                    cols = col + tl.arange(0, BLOCK_N)
-                    mask = cols < RMS_HEAD
-                    x = (
-                        tl.load(x_row + cols, mask=mask, other=0.0)
-                        .to(tl.bfloat16)
-                        .to(tl.float32)
-                    )
-                    sum_sq += x * x
-
-                # Ascend C takes sqrt then divides; mirror that rather than
-                # multiplying by a reciprocal, which rounds differently.
-                denom = tl.sqrt(tl.sum(sum_sq) * avg_factor + EPSILON)
-
-                # A row's scales are collected here and stored once below,
-                # because they sit contiguously in the cache row.
-                scales = tl.zeros([BLOCK_T], dtype=tl.float32)
-                kv_row = kv_ptr + slot * D_TILE
-                for col in tl.range(0, RMS_HEAD, BLOCK_N):
-                    cols = col + tl.arange(0, BLOCK_N)
-                    mask = cols < RMS_HEAD
-                    x = (
-                        tl.load(x_row + cols, mask=mask, other=0.0)
-                        .to(tl.bfloat16)
-                        .to(tl.float32)
-                    )
-                    gamma = tl.load(gamma_ptr + cols, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    y = ((x / denom) * gamma).to(tl.bfloat16).to(tl.float32)
-
-                    # One scale per column block, clamped exactly like the
-                    # per-tile quantizer so an all-zero tile stays finite.
-                    amax = tl.maximum(tl.max(tl.abs(y)), 1e-4)
-                    # FP32-rounded 1/448 (FP8 E4M3 maximum finite value). Multiply
-                    # by the reciprocal to match AscendC Muls rounding, not division.
-                    alpha = tl.full((), 0.0022321429569274187, tl.float32)
-                    scale = amax * alpha
-                    tl.store(kv_row + cols,
-                             (y / scale).to(tl.float8e4nv), mask=mask)
-                    scales = tl.where(tile_offs == col // BLOCK_N,
-                                      scale, scales)
-
-                tl.store(scale_ptr + slot * scale_pitch + tile_offs,
-                         scales, mask=tile_mask)
+        if tileid % 2 == 0:
+            gamma = tla.load_scalar(tla.view(table + 1, (1,))).to(tl.pointer_type(tl.bfloat16))
+            # 11 * padded + 256 B of UB. Keep the full activation in UB for both
+            # passes and stage gamma once per window, independent of slot order.
+            weight = tla.alloc((padded,), tl.bfloat16)
+            source = tla.alloc((padded,), tl.float32)
+            rounded = tla.alloc((padded,), tl.float32)
+            quant = tla.alloc((padded,), tl.float8e4nv)
+            scales = tla.alloc((64,), tl.float32)
+            if kv != padded:
+                tla.fill(weight, 0.0)
+                tla.fill(source, 0.0)
+            tla.load_gm_to_ub(tla.view(gamma, (kv,)), weight if kv == padded else tla.subview(weight, (0,), (kv,)))
+            for row in range(start, end):
+                slot = tla.load_scalar(tla.view(slots + row, (1,)))
+                address = cache + slot * pitch
+                tla.load_gm_to_ub(tla.view(x + row.to(tl.int64) * width, (kv,)),
+                                  source if kv == padded else tla.subview(source, (0,), (kv,)))
+                with tla.scope.simd():
+                    first = tla.simd.pset(32, tla.simd.PAT.VL1)
+                    total = tla.simd.vdup(0.0, tl.float32)
+                    # Match the 64-lane AscendC accumulation before ReduceSum.
+                    for part in tla.range(padded // 64):
+                        col = part * 64
+                        raw = tla.simd.vlds(source[col])
+                        if kv != padded:
+                            live = tla.simd.vcmps(tla.simd.vci(col), kv, op=tla.simd.CMP.LT)
+                            raw = tla.simd.vsel(live, raw, tla.simd.vdup(0.0, tl.float32))
+                        bf = tla.simd.vcvt(raw, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
+                        value = tla.simd.vcvt(bf, tl.float32)
+                        tla.simd.vsts(rounded[col], value, dist="NORM_B32")
+                        total = tla.simd.vadd(total, tla.simd.vmul(value, value))
+                    mean = tla.simd.vmuls(tla.simd.vcadd(total), reciprocal, mask=first)
+                    root = tla.simd.vsqrt(tla.simd.vadds(mean, EPSILON, mask=first), mask=first)
+                    denom = tla.simd.vdupv(root)
+                    tla.simd.membar("VST_VLD")
+                    for group in tla.range(groups):
+                        offset = group * BLOCK_N
+                        g0 = tla.simd.vcvt(tla.simd.vlds(weight[offset], dist="UNPK_B16"), tl.float32)
+                        g1 = tla.simd.vcvt(tla.simd.vlds(weight[offset + 64], dist="UNPK_B16"), tl.float32)
+                        y0 = tla.simd.vmul(tla.simd.vdiv(tla.simd.vlds(rounded[offset]), denom), g0)
+                        y1 = tla.simd.vmul(tla.simd.vdiv(tla.simd.vlds(rounded[offset + 64]), denom), g1)
+                        # The second BF16 boundary precedes both amax and FP8 conversion.
+                        b0 = tla.simd.vcvt(y0, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
+                        b1 = tla.simd.vcvt(y1, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
+                        f0 = tla.simd.vcvt(b0, tl.float32)
+                        f1 = tla.simd.vcvt(b1, tl.float32)
+                        if kv != padded:
+                            zero = tla.simd.vdup(0.0, tl.float32)
+                            mask0 = tla.simd.vcmps(tla.simd.vci(offset), kv, op=tla.simd.CMP.LT)
+                            mask1 = tla.simd.vcmps(tla.simd.vci(offset + 64), kv, op=tla.simd.CMP.LT)
+                            f0 = tla.simd.vsel(mask0, f0, zero)
+                            f1 = tla.simd.vsel(mask1, f1, zero)
+                        maxima = tla.simd.vmax(tla.simd.vabs(f0), tla.simd.vabs(f1))
+                        peak = tla.simd.vmaxs(tla.simd.vcmax(maxima), 1.0e-4)
+                        scale = tla.simd.vmuls(peak, 0.0022321429569274187)
+                        index = tla.simd.vbitcast(tla.simd.vdup(group, tl.int32), "uint32")
+                        tla.simd.vscatter(scale, scales, index, mask=first)
+                        factor = tla.simd.vdupv(scale)
+                        q0 = tla.simd.vcvt(tla.simd.vdiv(f0, factor), tl.float8e4nv,
+                                           round=tla.simd.ROUND.R, sat=True)
+                        q1 = tla.simd.vcvt(tla.simd.vdiv(f1, factor), tl.float8e4nv,
+                                           round=tla.simd.ROUND.R, sat=True)
+                        tla.simd.vsts(quant[offset], q0, dist="PK4_B32")
+                        tla.simd.vsts(quant[offset + 64], q1, dist="PK4_B32")
+                kv_dst = address.to(tl.pointer_type(tl.float8e4nv))
+                scale_dst = (address + kv + ROPE_SIZE * 2).to(tl.pointer_type(tl.float32))
+                tla.store_ub_to_gm(quant if kv == padded else tla.subview(quant, (0,), (kv,)), tla.view(kv_dst, (kv,)))
+                # Only live scale bytes belong to the slot. Never write UB padding.
+                tla.store_ub_to_gm(tla.subview(scales, (0,), (groups,)), tla.view(scale_dst, (groups,)))
         else:
-            half = ROPE_HEAD // 2
-            # BLOCK_R spans the whole rope width; its halves index the
-            # de-interleaved pairs and the cache row's two output halves.
-            HALF_R: tl.constexpr = BLOCK_R // 2
-            offs = tl.arange(0, BLOCK_R)
-            half_offs = tl.arange(0, HALF_R)
-            span_mask = offs < ROPE_HEAD
-            mask = half_offs < half
-            for row in tl.range(row_start, row_end):
-                slot = tl.load(index_ptr + row)
-
-                # Read the interleaved rope span contiguously and split the
-                # pairs apart, rather than gathering every other element: a
-                # strided lane index spans twice the block it is sized for.
-                span = (
-                    tl.load(
-                        x_ptr + row * width + RMS_HEAD + offs, mask=span_mask, other=0.0
-                    )
-                    .to(tl.bfloat16)
-                    .to(tl.float32)
-                )
-                even, odd = tl.split(tl.reshape(span, (HALF_R, 2)))
-
-                # Half-width lanes from here on, so no load reaches past the
-                # end of a cos or sin row.
-                c_row = row * ROPE_HEAD
-                cos_lo = tl.load(cos_ptr + c_row + half_offs,
-                                 mask=mask, other=0.0).to(tl.float32)
-                cos_hi = tl.load(cos_ptr + c_row + half + half_offs,
-                                 mask=mask, other=0.0).to(tl.float32)
-                sin_lo = tl.load(sin_ptr + c_row + half_offs,
-                                 mask=mask, other=0.0).to(tl.float32)
-                sin_hi = tl.load(sin_ptr + c_row + half + half_offs,
-                                 mask=mask, other=0.0).to(tl.float32)
-
-                # Ascend C folds the minus sign into the low half of sin and
-                # adds; subtracting from the unmodified sin is the same value.
-                out_lo = (even * cos_lo - odd * sin_lo).to(tl.bfloat16)
-                out_hi = (odd * cos_hi + even * sin_hi).to(tl.bfloat16)
-
-                # Match SplitHalfToInterleavedBf16 in the AscendC reference.
-                rotated = tl.reshape(tl.join(out_lo, out_hi), (BLOCK_R,))
-                kr_row = kr_ptr + slot * kr_pitch
-                tl.store(kr_row + offs, rotated, mask=span_mask)
+            sin = tla.load_scalar(tla.view(table + 2, (1,))).to(tl.pointer_type(tl.bfloat16))
+            cos = tla.load_scalar(tla.view(table + 3, (1,))).to(tl.pointer_type(tl.bfloat16))
+            tail = tla.alloc((BLOCK_R,), tl.float32)
+            sine = tla.alloc((BLOCK_R,), tl.bfloat16)
+            cosine = tla.alloc((BLOCK_R,), tl.bfloat16)
+            rotated = tla.alloc((BLOCK_R,), tl.bfloat16)
+            if ROPE_SIZE != BLOCK_R:
+                tla.fill(tail, 0.0)
+                tla.fill(sine, 0.0)
+                tla.fill(cosine, 0.0)
+            for row in range(start, end):
+                slot = tla.load_scalar(tla.view(slots + row, (1,)))
+                kr_dst = (cache + slot * pitch + kv).to(tl.pointer_type(tl.bfloat16))
+                pos = row.to(tl.int64)
+                tla.load_gm_to_ub(tla.view(x + pos * width + kv, (ROPE_SIZE,)),
+                                  tail if ROPE_SIZE == BLOCK_R else tla.subview(tail, (0,), (ROPE_SIZE,)))
+                tla.load_gm_to_ub(tla.view(sin + pos * ROPE_SIZE, (ROPE_SIZE,)),
+                                  sine if ROPE_SIZE == BLOCK_R else tla.subview(sine, (0,), (ROPE_SIZE,)))
+                tla.load_gm_to_ub(tla.view(cos + pos * ROPE_SIZE, (ROPE_SIZE,)),
+                                  cosine if ROPE_SIZE == BLOCK_R else tla.subview(cosine, (0,), (ROPE_SIZE,)))
+                with tla.scope.simd():
+                    raw_tail = tla.simd.vlds(tail[0])
+                    tail_bf = tla.simd.vcvt(raw_tail, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
+                    values = tla.simd.vcvt(tail_bf, tl.float32)
+                    sin_f = tla.simd.vcvt(tla.simd.vlds(sine[0], dist="UNPK_B16"), tl.float32)
+                    cos_f = tla.simd.vcvt(tla.simd.vlds(cosine[0], dist="UNPK_B16"), tl.float32)
+                    # Keep X interleaved. Lanes 2i and 2i+1 use coefficients i
+                    # and ROPE_SIZE/2+i respectively; only the low half of sin is negated.
+                    lanes = tla.simd.vbitcast(tla.simd.vci(0), "uint32")
+                    one = tla.simd.vdup(1, tl.uint32)
+                    if ROPE_SIZE == BLOCK_R:
+                        half = tla.simd.vshls(tla.simd.vand(lanes, one), 5)
+                        coeff = tla.simd.vor(tla.simd.vshrs(lanes, 1), half)
+                        partner = tla.simd.vselr(values, tla.simd.vxor(lanes, one))
+                        lo = tla.simd.pset(32, tla.simd.PAT.VL32)
+                        signed_sin = tla.simd.vsel(lo, tla.simd.vneg(sin_f), sin_f)
+                        direct = tla.simd.vmul(values, tla.simd.vselr(cos_f, coeff))
+                        cross = tla.simd.vmul(partner, tla.simd.vselr(signed_sin, coeff))
+                    else:
+                        even = tla.simd.vcmps(tla.simd.vand(lanes, one), 0, op=tla.simd.CMP.EQ)
+                        idx = tla.simd.vshrs(lanes, 1)
+                        coeff = tla.simd.vsel(even, idx, tla.simd.vadds(idx, ROPE_SIZE // 2))
+                        partner = tla.simd.vselr(values, tla.simd.vxor(lanes, one))
+                        sine_coeff = tla.simd.vselr(sin_f, coeff)
+                        signed_sin = tla.simd.vsel(even, tla.simd.vneg(sine_coeff), sine_coeff)
+                        direct = tla.simd.vmul(values, tla.simd.vselr(cos_f, coeff))
+                        cross = tla.simd.vmul(partner, signed_sin)
+                    result = tla.simd.vcvt(tla.simd.vadd(direct, cross), tl.bfloat16,
+                                           round=tla.simd.ROUND.R, sat=False)
+                    tla.simd.vsts(rotated[0], result, dist="PK_B32")
+                tla.store_ub_to_gm(rotated if ROPE_SIZE == BLOCK_R else tla.subview(rotated, (0,), (ROPE_SIZE,)),
+                                   tla.view(kr_dst, (ROPE_SIZE,)))
 
 
 @triton.jit
