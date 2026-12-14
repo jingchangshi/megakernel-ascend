@@ -7,15 +7,27 @@ from ...kernels.matmul_rope import matmul_rope_compute
 
 
 def codegen_matmul_rope(task: OpTask) -> str:
-    """Emit only compiled InnerBlock values; geometry remains runtime data."""
+    """Emit compiled InnerBlock and static matrix dimensions for TLA specialization."""
     block = task.inner_block
+    inputs, _ = task.io_tensors
+    if len(inputs) >= 3 and len(inputs[1].shape) == 3:
+        k_val = int(inputs[1].shape[1])
+        n_val = int(inputs[1].shape[2])
+        r_val = int(inputs[2].shape[1])
+    else:
+        k_val = 0
+        n_val = 0
+        r_val = 0
     return f"""
 matmul_rope_compute(
     ios, args, tileid, tilecnt,
     BLOCK_SIZE_M={block["BLOCK_SIZE_M"]},
     BLOCK_SIZE_N={block["BLOCK_SIZE_N"]},
     BLOCK_SIZE_K={block["BLOCK_SIZE_K"]},
-    BLOCK_ROPE={block["BLOCK_ROPE"]})
+    BLOCK_ROPE={block["BLOCK_ROPE"]},
+    K_VAL={k_val},
+    N_VAL={n_val},
+    R_VAL={r_val})
 """
 
 

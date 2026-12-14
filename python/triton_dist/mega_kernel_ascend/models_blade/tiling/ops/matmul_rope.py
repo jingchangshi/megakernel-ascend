@@ -181,13 +181,47 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
     def _recorded_selection(self, problem):
         """Return an operator-owned measured A5 configuration, if applicable."""
         m, heads, n, k, rope = _shapes(problem)
-        if m not in (50, 120) or (heads, n, k, rope) != (8, 512, 192, 64):
-            return None
-        block = {"BLOCK_SIZE_M": 2 if m == 50 else 8,
-                 "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "BLOCK_ROPE": 64}
-        geometry = ({"TILE_M": 2, "TILE_HEADS": 8} if m == 50
-                    else {"TILE_M": 40, "TILE_HEADS": 1})
         if problem.hardware is None or (problem.hardware.ub_bytes or 0) < 512 * 1024:
+            return None
+        if heads == 8 and m in (50, 120) and (n, k, rope) == (512, 192, 64):
+            block = {"BLOCK_SIZE_M": 2 if m == 50 else 8,
+                     "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "BLOCK_ROPE": 64}
+            geometry = ({"TILE_M": 2, "TILE_HEADS": 8} if m == 50
+                        else {"TILE_M": 40, "TILE_HEADS": 1})
+        elif (n, k, rope) == (512, 192, 64):
+            bm = 64 if m >= 48 else (32 if m >= 17 else 16)
+            block = {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 512,
+                     "BLOCK_SIZE_K": 32, "BLOCK_ROPE": 64}
+            aic = (problem.hardware.aic_count or 28) if problem.hardware is not None else 28
+            if heads == 32 and m == 120:
+                geometry = {"TILE_M": 120, "TILE_HEADS": 4}
+            elif m <= 256:
+                target_tiles = min(heads, 16 if (m > 16 and heads >= 64) else 8)
+                geometry = {"TILE_M": m, "TILE_HEADS": max(1, cdiv(heads, target_tiles))}
+            else:
+                best_cost = None
+                best_geom = {"TILE_M": m, "TILE_HEADS": heads}
+                max_m_tiles = max(1, m // 256)
+                for m_tiles in range(1, min(aic, max_m_tiles) + 1):
+                    tile_m = min(m, cdiv(cdiv(m, m_tiles), 64) * 64)
+                    real_m_tiles = cdiv(m, tile_m)
+                    max_h_tiles = max(1, min(heads, aic // real_m_tiles))
+                    for h_tiles in range(1, max_h_tiles + 1):
+                        tile_heads = cdiv(heads, h_tiles)
+                        real_h_tiles = cdiv(heads, tile_heads)
+                        if real_m_tiles * real_h_tiles > aic:
+                            continue
+                        cost = (
+                            cdiv(tile_m, 64)
+                            * tile_heads
+                            * (1.0 + 0.08 * (real_m_tiles - 1))
+                        )
+                        key = (cost, real_m_tiles * real_h_tiles)
+                        if best_cost is None or key < best_cost:
+                            best_cost = key
+                            best_geom = {"TILE_M": tile_m, "TILE_HEADS": tile_heads}
+                geometry = best_geom
+        else:
             return None
         if not fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:
             return None
@@ -206,6 +240,9 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
         _shapes(problem)
         return _matching_blocks(request, self.contract, (
             self.fixed_inner_block,
+            *({"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn,
+               "BLOCK_SIZE_K": 32 if bn == 512 else 64, "BLOCK_ROPE": 64}
+              for bm in (32, 64) for bn in (256, 512)),
             *({"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn,
                "BLOCK_SIZE_K": bk, "BLOCK_ROPE": 64}
               for bn, bk in ((128, 64), (128, 128), (256, 32),
@@ -300,24 +337,26 @@ class MatmulRopeSpec(FixedInnerBlockSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        _, _, _, _, rope_k = _shapes(problem)
+        _, _, _, k, _ = _shapes(problem)
         bm = int(inner_block["BLOCK_SIZE_M"])
         bn = int(inner_block["BLOCK_SIZE_N"])
         bk = int(inner_block["BLOCK_SIZE_K"])
         block_rope = int(inner_block["BLOCK_ROPE"])
-        l0a = bm * bk * 2
-        l0b = bk * bn * 2
-        rope_width = block_rope
-        # CastX and RoPE run sequentially. CastX holds FP32 input and BF16
-        # output blocks; the GM workspace does not occupy UB in its entirety.
-        ub = max(bm * 256 * (4 + 2), bm * rope_width * (4 * 4 + 2))
+        cube_bm = max(16, bm)
+        half_bm = cube_bm // 2
+        # TLA stages X(fp32) + NZ A-panel(bf16) + Sin/Cos/RoPE(bf16) in UB.
+        ub = half_bm * (k + block_rope) * 4 + half_bm * k * 2 + half_bm * block_rope * 6
+        l1_a = 2 * cube_bm * k * 2
+        b_banks = 2 if (2 * k * bn * 2 <= 416 * 1024) else 1
+        l1_b = b_banks * k * bn * 2
+        l0c_banks = 2 if (2 * cube_bm * bn * 4 <= 256 * 1024) else 1
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=ub * self.buffer_depths["ub"],
-            l1_bytes=(l0a + l0b) * self.buffer_depths["l1"],
-            l0a_bytes=l0a * self.buffer_depths["l0a"],
-            l0b_bytes=l0b * self.buffer_depths["l0b"],
-            l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
+            ub_bytes=ub,
+            l1_bytes=l1_a + l1_b,
+            l0a_bytes=cube_bm * bk * 2 * self.buffer_depths["l0a"],
+            l0b_bytes=bk * bn * 2 * self.buffer_depths["l0b"],
+            l0c_bytes=cube_bm * bn * 4 * l0c_banks,
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
         )
