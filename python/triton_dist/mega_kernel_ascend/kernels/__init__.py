@@ -21,8 +21,8 @@ from .grouped_matmul_w4a8_swiglu_quant import grouped_matmul_w4a8_swiglu_quant_c
 from .matmul import (matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute,
                      matmul_transpose_compute)
 from .matmul_mxfp8 import (
-    matmul_mxfp8_compute,
-    matmul_mxfp8_colmajor_compute,
+    mxfp8_pipeline as matmul_mxfp8_compute,
+    mxfp8_pipeline as matmul_mxfp8_colmajor_compute,
 )
 from .grouped_matmul_w4a8 import grouped_matmul_w4a8_compute
 from .matmul_rope import matmul_rope_compute

@@ -25,7 +25,20 @@ def _codegen_matmul(task: OpTask, compute_name: str) -> str:
 
 
 def codegen_matmul_colmajor(task: OpTask) -> str:
-    return _codegen_matmul(task, "matmul_colmajor_compute")
+    block = task.inner_block
+    m, k = map(int, task.io_tensors[0][0].shape)
+    n = int(task.io_tensors[0][1].shape[0])
+    # A short NextN projection reads each BF16 weight once. Keep the
+    # default cache policy for small weights and multi-row-block prefill.
+    stream_weight = (task.op_type == "matmul_colmajor" and m <= block["BLOCK_SIZE_M"]
+                     and n * k * 2 >= 128 * 1024 * 1024)
+    return f"""
+matmul_colmajor_compute(ios, args, tileid, tilecnt,
+                        BLOCK_SIZE_M={block["BLOCK_SIZE_M"]},
+                        BLOCK_SIZE_N={block["BLOCK_SIZE_N"]},
+                        BLOCK_SIZE_K={block["BLOCK_SIZE_K"]},
+                        K={k}, STREAM_WEIGHT={stream_weight})
+"""
 
 
 def codegen_matmul(task: OpTask) -> str:
@@ -74,7 +87,12 @@ matmul_transpose_compute(ios, args, tileid, tilecnt,
 """
 
 
+# The shared TLA kernel owns its L1 bank and Fixpipe events. Do not inject
+# additional synchronization or infer UnitFlag pairs across K tails.
+_COLMAJOR_OPTIONS = {"unit_flag": False, "disable_hivm_auto_inject_sync": True}
+
 registry.register_op(op_type="matmul_colmajor", compute=matmul_colmajor_compute,
+                     compiler_options=_COLMAJOR_OPTIONS,
                      codegen_func=codegen_matmul_colmajor, wire_op_name="Matmul",
                      device_core="aic",
                      tiling_spec_key="matmul.mn.nk",
@@ -82,6 +100,7 @@ registry.register_op(op_type="matmul_colmajor", compute=matmul_colmajor_compute,
                          external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="mlp_fc1", compute=matmul_colmajor_compute,
+                     compiler_options=_COLMAJOR_OPTIONS,
                      codegen_func=codegen_mlp_fc1, wire_op_name="Matmul",
                      device_core="aic",
                      tiling_spec_key="matmul.mn.nk.fc1",
@@ -89,6 +108,7 @@ registry.register_op(op_type="mlp_fc1", compute=matmul_colmajor_compute,
                          external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="mlp_fc2", compute=matmul_colmajor_compute,
+                     compiler_options=_COLMAJOR_OPTIONS,
                      codegen_func=codegen_mlp_fc2, wire_op_name="Matmul",
                      device_core="aic",
                      tiling_spec_key="matmul.mn.nk.fc2",
@@ -96,6 +116,7 @@ registry.register_op(op_type="mlp_fc2", compute=matmul_colmajor_compute,
                          external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="qkv_proj", compute=matmul_colmajor_compute,
+                     compiler_options=_COLMAJOR_OPTIONS,
                      codegen_func=codegen_qkv_proj, wire_op_name="Matmul",
                      device_core="aic",
                      tiling_spec_key="matmul.mn.nk",
@@ -103,6 +124,7 @@ registry.register_op(op_type="qkv_proj", compute=matmul_colmajor_compute,
                          external=True, weight_input_indices=frozenset({1}), requires_bf16_io=True))
 
 registry.register_op(op_type="o_proj", compute=matmul_colmajor_compute,
+                     compiler_options=_COLMAJOR_OPTIONS,
                      codegen_func=codegen_o_proj, wire_op_name="Matmul",
                      device_core="aic",
                      tiling_spec_key="matmul.mn.nk",

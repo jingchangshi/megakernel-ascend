@@ -4049,9 +4049,12 @@ class ModelBuilder:
         TILE_N: Optional[int] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
+        tile_count: Optional[int] = None,
     ) -> int:
         """Register A[M,K] times model-side contiguous weight [N,K].T."""
         del layer_id
+        if tile_count is not None and (type(tile_count) is not int or tile_count <= 0):
+            raise ValueError("MXFP8 matmul tile_count must be a positive integer")
         _assert_same_npu(
             "matmul_mxfp8_colmajor",
             (a, weight, a_scale, weight_scale, output),
@@ -4059,6 +4062,7 @@ class ModelBuilder:
         return self._register_op(
             "matmul_mxfp8_colmajor",
             [[a, weight, a_scale, weight_scale], [output]],
+            extra_params={"tile_count": tile_count},
             tiling=tiling,
             tiling_fields={
                 "BLOCK_SIZE_M": BLOCK_SIZE_M,
@@ -4085,8 +4089,11 @@ class ModelBuilder:
         TILE_N: Optional[int] = None,         # runtime outer column extent
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
+        tile_count: Optional[int] = None,
     ) -> int:
         del layer_id
+        if tile_count is not None and (type(tile_count) is not int or tile_count <= 0):
+            raise ValueError("matmul_colmajor tile_count must be a positive integer")
         assert input.ndim == 2 and weight.ndim == 2 and output.ndim == 2
         M, K = input.shape
         N, wK = weight.shape
@@ -4094,6 +4101,7 @@ class ModelBuilder:
         return self._register_op(
             "matmul_colmajor",
             [[input, weight], [output]],
+            extra_params={"tile_count": tile_count} if tile_count is not None else {},
             wire_op_name=self._default_matmul_wire_name(),
             tiling=tiling,
             tiling_fields={"BLOCK_SIZE_M": BLOCK_SIZE_M,

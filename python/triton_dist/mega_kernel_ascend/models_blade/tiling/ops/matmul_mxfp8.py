@@ -76,6 +76,51 @@ def _round_up(value: int, alignment: int) -> int:
     return cdiv(value, alignment) * alignment
 
 
+def _mx_block_k(bm, bn, l1_k):
+    """A power-of-two L0 step dividing the transfer window, per 32 KiB bank."""
+    limit = 32768 // max(bm, bn)
+    return min(l1_k & -l1_k, 1 << (limit.bit_length() - 1))
+
+
+def use_cached_a(nz, m, n, k, block):
+    """Load complete A and scale rows once for long colmajor reductions.
+
+    One 16-row MX scale block has contiguous K slices. Reserve 2 KiB for
+    allocation alignment and keep the uncached path for smaller projections.
+    """
+    bm, bn, bk = (int(block[key]) for key in (
+        "BLOCK_SIZE_M", "BLOCK_SIZE_N", "L1_BLOCK_SIZE_K"))
+    if nz or bm != 16 or k < 2048 or k < 2 * bk:
+        return False
+    padded_k = _round_up(k, bk)
+    resident = (bm * padded_k + 2 * bn * bk) * 33 // 32
+    return resident + 2048 <= 512 * 1024
+
+
+def _provider_geometry(problem, nz):
+    """Use the same vendor tiler as the AscendC replacement baseline.
+
+    Forward semantic attributes (in particular tile_count) so prefill, decode
+    and MTP use one policy rather than a table of token-count exceptions.
+    The helper only resolves host metadata; compute remains exclusively TLA.
+    """
+    from .ascendc._ext_loader import load_op_tiling_ext, make_ctx
+    name = "matmul_mxfp8" if nz else "matmulA5_fp8_transB"
+    keys = ("base_n",) if nz else ("tile_count",)
+    attrs = {key: problem.semantic_attrs[key] for key in keys
+             if problem.semantic_attrs.get(key) is not None}
+    ctx = make_ctx(name, list(problem.inputs), list(problem.outputs), attrs=attrs)
+    ext = load_op_tiling_ext(name)
+    td, _ = getattr(ext, name + "_tiling")(ctx)
+    return {"TILE_M": int(td.TM), "TILE_N": int(td.TN)}
+
+
+def _provider_selection(spec, problem):
+    geometry = _provider_geometry(problem, spec.weight_layout == "nz")
+    block = spec._inner_block(problem)
+    return TilingSelection(block, geometry)
+
+
 @dataclass(frozen=True)
 class MatmulMxfp8Spec(MatmulMNSpec):
     """MN decomposition for E4M3 matrices with per-32 E8M0 scales."""
@@ -85,22 +130,27 @@ class MatmulMxfp8Spec(MatmulMNSpec):
 
     def _inner_block(self, problem):
         """Reuse A rows within one native-width MX Cube task."""
-        m, _, k = self._logical_shapes(problem)
-        block_m = max(16, min(128, 1 << (m - 1).bit_length()))
-        # Narrow A tiles leave room for a larger double-buffered K window.
-        # Reduce DMA/scale setup while preserving the outer MN task split.
-        block_k = min(1024 if block_m <= 32 else 512, k & -k)
-        # A whole short-K tile needs only one slot. A 1536-wide window
-        # uses 495 KiB at M32/N128 with both slots for a longer reduction.
-        l1_k = (k if block_m <= 32 and k <= 2048 else
-                1536 if block_m <= 32 and k % 1536 == 0 else block_k)
+        m, _, k = self._validate_problem(problem)
+        # Balance rows across the minimum number of <=128-row Cube blocks,
+        # as grouped W4A8 balances GetTileM. For M=129, two 80-row blocks
+        # replace two padded 128-row blocks without another weight reload.
+        block_m = _round_up(cdiv(m, cdiv(m, 128)), 16)
+        # Balance K across the minimum number of double-buffered transfers.
+        # Each pair of scale groups covers 64 values. Only the final DMA
+        # and MMADMX use the remaining extent when it is shorter.
+        capacity = (512 * 1024 * 32) // (2 * (block_m + 128) * 33)
+        panels = cdiv(k, capacity // 64 * 64)
+        l1_k = _round_up(cdiv(k, panels), 64)
+        block_k = _mx_block_k(block_m, 128, l1_k)
         return {
             "BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": 128,
-            "BLOCK_SIZE_K": 512 if l1_k == 1536 else block_k,
+            "BLOCK_SIZE_K": block_k,
             "L1_BLOCK_SIZE_K": l1_k,
         }
 
     def baseline(self, problem, request):
+        if not request.inner_block and not request.tile_geometry:
+            return _provider_selection(self, problem)
         blocks = self.generate_inner_blocks(problem, request)
         pins = request.tile_geometry or {}
         compatible = [block for block in blocks if all(
@@ -114,6 +164,13 @@ class MatmulMxfp8Spec(MatmulMNSpec):
     def generate_inner_blocks(self, problem, request):
         default = self._inner_block(problem)
         candidates = [default]
+        # Preserve the former exact-divisor block for explicit tiling pins.
+        k = int(problem.inputs[0].shape[1])
+        bm = default["BLOCK_SIZE_M"]
+        if k % default["L1_BLOCK_SIZE_K"]:
+            legacy = next((v for v in range(default["L1_BLOCK_SIZE_K"], 0, -64) if k % v == 0), 64)
+            candidates.append({**default, "BLOCK_SIZE_K": _mx_block_k(bm, 128, legacy),
+                               "L1_BLOCK_SIZE_K": legacy})
         for bm in (16, 32, 64, 128):
             for bk in (64, 128, 256, 512, 1024):
                 candidates.append({**default, "BLOCK_SIZE_M": bm,
@@ -130,11 +187,8 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         return _matching_blocks(request, self.contract, candidates)
 
     def generate_tile_geometries(self, problem, inner_block, request):
-        # Analytical utilization prefers many 16-row tasks, but that repeats
-        # NZ/scale transfers. Keep the row-reuse pair for automatic selection;
-        # explicit block/geometry requests can still explore every candidate.
-        if self._logical_shapes(problem)[0] <= 128 and not request.inner_block and not request.tile_geometry:
-            return ((self._geometry_for_inner(problem, inner_block),)
+        if not request.inner_block and not request.tile_geometry:
+            return ((_provider_geometry(problem, True),)
                     if dict(inner_block) == self._inner_block(problem) else ())
         return super().generate_tile_geometries(problem, inner_block, request)
 
@@ -254,11 +308,7 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         l1_block_k = int(selection.inner_block["L1_BLOCK_SIZE_K"])
         tile_m = int(selection.tile_geometry["TILE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
-        for name, value in (
-            ("BLOCK_SIZE_M", block_m),
-            ("BLOCK_SIZE_N", block_n),
-        ):
-            require_pow2(name, value)
+        require_pow2("BLOCK_SIZE_N", block_n)
         if block_m % 16:
             raise ValueError(
                 f"{self.key} requires BLOCK_SIZE_M divisible by 16, "
@@ -272,11 +322,11 @@ class MatmulMxfp8Spec(MatmulMNSpec):
             raise ValueError(
                 f"{self.key} requires BLOCK_SIZE_N divisible by "
                 f"{MXFP8_GROUP_SIZE}, got {block_n}")
-        if tile_m <= 0 or tile_m % block_m:
+        if tile_m <= 0:
             raise ValueError(
                 f"TILE_M must be a positive multiple of "
                 f"BLOCK_SIZE_M={block_m}, got {tile_m}")
-        if tile_n <= 0 or tile_n % block_n:
+        if tile_n <= 0 or tile_n % 32:
             raise ValueError(
                 f"TILE_N must be a positive multiple of "
                 f"BLOCK_SIZE_N={block_n}, got {tile_n}")
@@ -357,7 +407,7 @@ class MatmulMxfp8Spec(MatmulMNSpec):
             # The path stays Cube-only; GM loads are materialized in L1.
             ub_bytes=0,
             l1_bytes=(l1_a_bytes + l1_b_bytes + l1_scale_bytes)
-            * (1 if int(problem.inputs[0].shape[1]) <= l1_bk else self.buffer_depths["l1"]),
+            * (1 if int(problem.inputs[0].shape[1]) <= l1_bk else 2),
             l0a_bytes=l0_a_bytes * self.buffer_depths["l0a"],
             l0b_bytes=l0_b_bytes * self.buffer_depths["l0b"],
             l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
@@ -373,13 +423,14 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         tile_n = int(selection.tile_geometry["TILE_N"])
         block_m = int(selection.inner_block["BLOCK_SIZE_M"])
         block_n = int(selection.inner_block["BLOCK_SIZE_N"])
-        block_k = int(selection.inner_block["BLOCK_SIZE_K"])
-        # NZ stops its MN loops at the valid extent of each outer tile.
-        padded_m = _round_up(m, block_m)
-        padded_n = _round_up(n, block_n)
-        padded_k = _round_up(k, block_k)
+        n_step = 64 if block_n % 64 == 0 else 16
+        # Each outer task pads its own final M block; real_n clips the final
+        # N block to a compact L0C prefix, and real_k clips the last K panel.
+        padded_m = (m // tile_m) * _round_up(tile_m, block_m) + _round_up(m % tile_m, block_m)
+        padded_n = (n // tile_n) * _round_up(tile_n, n_step) + _round_up(n % tile_n, n_step)
+        padded_k = k
         max_tile_m = _round_up(min(m, tile_m), block_m)
-        max_tile_n = _round_up(min(n, tile_n), block_n)
+        max_tile_n = _round_up(min(n, tile_n), n_step)
         logical = m * n * k
         executed = padded_m * padded_n * padded_k
         return WorkEstimate(
@@ -397,31 +448,33 @@ class MatmulMxfp8Spec(MatmulMNSpec):
         tile_n = int(resolved.runtime.args["TILE_N"])
         num_tiles_n = max(int(resolved.runtime.args["NUM_TILES_N"]), 1)
         m_idx, n_idx = divmod(int(tile_id), num_tiles_n)
+        nr = min(tile_m, int(resolved.runtime.args["M"]) - m_idx * tile_m)
+        nc = min(tile_n, int(resolved.runtime.args["N"]) - n_idx * tile_n)
         shape = tuple(int(x) for x in tensor.shape)
         if index == 1 and self.weight_layout == "nz" and len(shape) == 4:
             # One logical N window selects whole 32-column blocks from the
             # leading NZ axis and consumes all physical K blocks/lanes.
             return TileFootprint(
                 (n_idx * tile_n // MXFP8_GROUP_SIZE, 0, 0, 0),
-                (tile_n // MXFP8_GROUP_SIZE, *shape[1:]),
+                (cdiv(nc, MXFP8_GROUP_SIZE), *shape[1:]),
             )
         if len(shape) != 2:
             return TileFootprint.whole(tensor)
         if role == "output":
             return TileFootprint(
-                (m_idx * tile_m, n_idx * tile_n), (tile_m, tile_n))
+                (m_idx * tile_m, n_idx * tile_n), (nr, nc))
         if index == 0:
             return TileFootprint(
-                (m_idx * tile_m, 0), (tile_m, shape[1]))
+                (m_idx * tile_m, 0), (nr, shape[1]))
         if index == 1:
             return TileFootprint(
-                (n_idx * tile_n, 0), (tile_n, shape[1]))
+                (n_idx * tile_n, 0), (nc, shape[1]))
         if index == 2:
             return TileFootprint(
-                (m_idx * tile_m, 0), (tile_m, shape[1]))
+                (m_idx * tile_m, 0), (nr, shape[1]))
         if index == 3:
             return TileFootprint(
-                (n_idx * tile_n, 0), (tile_n, shape[1]))
+                (n_idx * tile_n, 0), (nc, shape[1]))
         return TileFootprint.whole(tensor)
 
 
@@ -455,12 +508,9 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         return TilingSelection(block, geometry)
 
     def generate_tile_geometries(self, problem, inner_block, request):
-        recorded = self._recorded_selection(problem)
-        if recorded is not None and not request.inner_block and not request.tile_geometry:
-            # Automatic selection uses the measured pair. Other blocks remain
-            # available to explicit requests and config-driven searches.
-            return ((recorded.tile_geometry,) if dict(inner_block) == dict(recorded.inner_block)
-                    else ())
+        if not request.inner_block and not request.tile_geometry:
+            return ((_provider_geometry(problem, False),)
+                    if dict(inner_block) == self._inner_block(problem) else ())
         return super().generate_tile_geometries(problem, inner_block, request)
 
     def _validate_problem(self, problem):
@@ -528,22 +578,58 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
     def resolve(self, problem, selection):
         """Validate MXFP8 tensors before deriving the shared matmul ABI."""
         self._validate_problem(problem)
-        runtime = super().resolve(problem, selection)
+        m, n, k = self._validate_problem(problem)
+        tm, tn = (int(selection.tile_geometry[key]) for key in ("TILE_M", "TILE_N"))
+        if tm <= 0 or tn <= 0:
+            raise ValueError("TILE_M and TILE_N must be positive")
+        require_pow2("BLOCK_SIZE_M", int(selection.inner_block["BLOCK_SIZE_M"]))
+        for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N"):
+            if int(selection.inner_block[key]) % 16:
+                raise ValueError(f"{key} must be a multiple of 16")
+        runtime = RuntimeTiling(
+            args={"M": m, "N": n, "K": k, "TILE_M": tm, "TILE_N": tn,
+                  "NUM_TILES_N": cdiv(n, tn)}, tilecnt=cdiv(m, tm) * cdiv(n, tn))
         block_k = int(selection.inner_block["BLOCK_SIZE_K"])
         l1_block_k = int(selection.inner_block["L1_BLOCK_SIZE_K"])
-        _validate_k_hierarchy(self.key, block_k, l1_block_k)
+        _validate_k_hierarchy(self.key, block_k, l1_block_k, native_mx=True)
         return runtime
 
     def _inner_block(self, problem):
-        """Keep the verified direct-transB path for contiguous model weights."""
+        """Use resident K for narrow windows, otherwise pipeline K panels."""
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
-        del m, n, k
+        tn = _provider_geometry(problem, False)["TILE_N"]
+        bn = min(384, _round_up(tn, 16))
+        resident = (16 + bn) * k * 33 // 32 <= 512 * 1024
+        if m <= 16 and k == 2048 and tn == 192:
+            # Two smaller N panels use fuller L0 banks than resident N192,
+            # and start computing before the entire K2048 weight arrives.
+            bn, l1_k = 128, 1536
+        elif k == 2048 and tn == 192 and m > 16:
+            # Catlass N192 stages K512. Full-K residency stalls the first
+            # multi-row-block prefill transfer instead of overlapping it.
+            l1_k = 512
+        elif k == 2048 and tn == 384:
+            # A shorter first transfer improves span at the same worker count;
+            # the final K128 panel is consumed through real_k.
+            l1_k = 384
+        elif resident:
+            l1_k = k
+        elif k >= 4096:
+            # The measured long-K path benefits from fewer DMA/scale calls.
+            bn = min(128, bn)
+            capacity = (512 * 1024 * 32) // (2 * (16 + bn) * 33)
+            l1_k = max(v for v in range(64, min(k, capacity) + 1, 64) if k % v == 0)
+        else:
+            l1_k = min(512, max(64, k & -k))
+        bk = _mx_block_k(16, bn, l1_k)
         return {
-            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128,
-            "BLOCK_SIZE_K": 256, "L1_BLOCK_SIZE_K": 256,
+            "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn,
+            "BLOCK_SIZE_K": bk, "L1_BLOCK_SIZE_K": l1_k,
         }
 
     def baseline(self, problem, request):
+        if not request.inner_block and not request.tile_geometry:
+            return _provider_selection(self, problem)
         recorded = self._recorded_selection(problem)
         blocks = self.generate_inner_blocks(problem, request)
         pins = request.tile_geometry or {}
@@ -635,80 +721,60 @@ class _ColmajorMatmulMxfp8Spec(MatmulMNSpec):
         l1_a_bytes = bm * l1_bk
         l1_b_bytes = l1_bk * bn
         l1_scale_bytes = (bm + bn) * (l1_bk // self.scale_group_size)
-        l0_a_bytes = bm * bk
-        l0_b_bytes = bk * bn
-        if bk >= 512 and bn == 128:
-            # L1Mmad subdivides wide K operands into physical L0 tiles.
-            l0_a_bytes = min(l0_a_bytes, 32 * 1024)
-            l0_b_bytes = min(l0_b_bytes, 32 * 1024)
+        l0_a_bytes = min(bm * bk, 32 * 1024)
+        l0_b_bytes = min(bk * bn, 32 * 1024)
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        l1_bytes = (l1_a_bytes + l1_b_bytes + l1_scale_bytes) * (1 if k <= l1_bk else 2)
+        if use_cached_a(False, m, n, k, inner_block):
+            l1_bytes = (bm * _round_up(k, l1_bk) + 2 * bn * l1_bk) * 33 // 32
         return ResourceEstimate(
             engine=self.engine,
-            l1_bytes=(l1_a_bytes + l1_b_bytes + l1_scale_bytes)
-            * self.buffer_depths["l1"],
+            l1_bytes=l1_bytes,
             l0a_bytes=l0_a_bytes * self.buffer_depths["l0a"],
             l0b_bytes=l0_b_bytes * self.buffer_depths["l0b"],
-            # The runtime N window can share A across four independent
-            # accumulators; all four C fragments remain live across K.
-            l0c_bytes=4 * bm * bn * 4 * self.buffer_depths["l0c"],
+            # One accumulator spans the selected N panel.
+            l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Model full compiled K blocks, including the masked final block."""
+        """Count Catlass 16-row work blocks and compact N-tail accumulators."""
         self._validate_problem(problem)
-        del runtime
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
-        tile_m = int(selection.tile_geometry["TILE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
-        block_k = int(selection.inner_block["BLOCK_SIZE_K"])
-        padded_m = cdiv(m, tile_m) * tile_m
-        padded_n = cdiv(n, tile_n) * tile_n
-        padded_k = cdiv(k, block_k) * block_k
+        block_m = int(selection.inner_block["BLOCK_SIZE_M"])
+        block_n = int(selection.inner_block["BLOCK_SIZE_N"])
+        n_step = 64 if block_n % 64 == 0 else 16
+        padded_m = cdiv(m, 16) * block_m
+        padded_n = (n // tile_n) * _round_up(tile_n, n_step) + _round_up(n % tile_n, n_step)
+        padded_k = k
         logical = m * n * k
         executed = padded_m * padded_n * padded_k
+        work_per_task = cdiv(cdiv(m, 16) * cdiv(n, tile_n), runtime.tilecnt)
         return WorkEstimate(
             logical_work=logical,
             executed_work=executed,
-            tile_volume=tile_m * tile_n * padded_k,
+            tile_volume=work_per_task * block_m * _round_up(min(n, tile_n), n_step) * padded_k,
             padding=executed - logical,
         )
 
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Map each tile to A/B, per-row scales, or its output MN window."""
-        tile_m = int(resolved.runtime.args["TILE_M"])
-        tile_n = int(resolved.runtime.args["TILE_N"])
-        num_tiles_n = max(int(resolved.runtime.args["NUM_TILES_N"]), 1)
-        from .ascendc._footprints import swizzle_coord
-        m = int(resolved.runtime.args["M"])
-        n = int(resolved.runtime.args["N"])
-        m_idx, n_idx = swizzle_coord(
-            int(tile_id), cdiv(m, tile_m), num_tiles_n, 0 if m > n else 1)
-        shape = tuple(int(x) for x in tensor.shape)
-        if len(shape) != 2:
-            return TileFootprint.whole(tensor)
-        if role == "output":
-            return TileFootprint(
-                (m_idx * tile_m, n_idx * tile_n), (tile_m, tile_n))
-        if index == 0:
-            return TileFootprint(
-                (m_idx * tile_m, 0), (tile_m, shape[1]))
-        if index == 1:
-            if self.weight_layout == "kn":
-                return TileFootprint(
-                    (0, n_idx * tile_n), (shape[0], tile_n))
-            return TileFootprint(
-                (n_idx * tile_n, 0), (tile_n, shape[1]))
-        if index == 2:
-            return TileFootprint(
-                (m_idx * tile_m, 0), (tile_m, shape[1]))
-        if index == 3:
-            return TileFootprint(
-                (n_idx * tile_n, 0), (tile_n, shape[1]))
-        return TileFootprint.whole(tensor)
-
+        """Bound the same strided 16-row blocks as the AscendC worker."""
+        from types import SimpleNamespace
+        from .ascendc._footprints import catlass_matmul_footprint
+        args = resolved.runtime.args
+        native = SimpleNamespace(
+            runtime=SimpleNamespace(args={
+                "M": args["M"], "N": args["N"], "K": args["K"],
+                "TM": args["TILE_M"], "TN": args["TILE_N"],
+            }), tilecnt=resolved.runtime.tilecnt,
+        )
+        footprint = catlass_matmul_footprint(
+            native, tile_id, tensor, role=role, index=index, variant="fp8_transB")
+        return footprint if footprint is not None else TileFootprint.whole(tensor)
 
 _MXFP8_NZ_INNER_BLOCK = {
     "BLOCK_SIZE_M": 128,
@@ -731,7 +797,7 @@ MATMUL_MXFP8 = MatmulMxfp8Spec(
     fixed_inner_block=_MXFP8_NZ_INNER_BLOCK,
     buffer_depths={"l1": 2, "l0a": 2, "l0b": 2, "l0c": 1},
     default_configs=(),
-    policy_version="mxfp8.nz.v7-resident-short-k",
+    policy_version="mxfp8.nz.v12-balanced-k",
 )
 
 MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(
@@ -741,7 +807,7 @@ MATMUL_MXFP8_COLMAJOR = _ColmajorMatmulMxfp8Spec(
     output_dtype="bfloat16",
     fixed_inner_block=_MXFP8_COLMAJOR_INNER_BLOCK,
     default_configs=(),
-    policy_version="mxfp8.colmajor-native-traversal.v9-native-provider-tiles",
+    policy_version="mxfp8.colmajor.v18-resident-a",
 )
 
 TILING_SPECS = (MATMUL_MXFP8, MATMUL_MXFP8_COLMAJOR)

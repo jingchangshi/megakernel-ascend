@@ -29,6 +29,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in op_src
     assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
     assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
+    assert f"K={K}" in op_src
     assert resolved.inner_block == {
         "BLOCK_SIZE_M": BLOCK_SIZE_M,
         "BLOCK_SIZE_N": BLOCK_SIZE_N,
@@ -36,6 +37,32 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     }
     assert resolved.tile_geometry == {"TILE_M": TILE_M, "TILE_N": TILE_N}
     assert resolved.tilecnt == cdiv(M, TILE_M) * cdiv(N, TILE_N)
+
+
+def check_tails(device_id):
+    # Reuse one dispatch with different tail shapes. The last case has
+    # one valid column in its last tile and a partial second K panel.
+    cases = ((17, 131, 267, 8, 10), (7, 35, 99, 32, 3), (33, 193, 579, 4, 6))
+    builder = ModelBuilder()
+    checks = []
+    try:
+        for m, n, k, budget, count in cases:
+            a = torch.randint(-4, 5, (m, k)).bfloat16().npu()
+            weight = torch.randint(-4, 5, (n, k)).bfloat16().npu()
+            output = torch.empty((m, n), dtype=torch.bfloat16, device="npu")
+            op = builder.make_matmul_colmajor(a, weight, output, tile_count=budget)
+            assert builder.tiling_table()[op].tilecnt == count
+            checks.append((output, a @ weight.t()))
+        compile_exported(builder)
+        for _ in range(5):
+            for output, _expected in checks:
+                output.fill_(float("nan"))
+            builder.run(device_id=device_id)
+            for output, expected in checks:
+                torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    finally:
+        builder.finalize()
+    print("[PASS] matmul_colmajor provider windows and M/N/K tails")
 
 
 def main():
@@ -63,6 +90,7 @@ def main():
 
     torch.testing.assert_close(torch.matmul(a, weight.t()), output, atol=0, rtol=0)
     print(f"[PASS] matmul_colmajor precision check passed ({M}x{K}) @ ({N}x{K}).T")
+    check_tails(device_id)
 
 
 if __name__ == "__main__":

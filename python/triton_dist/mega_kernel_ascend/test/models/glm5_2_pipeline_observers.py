@@ -28,16 +28,17 @@ def install_routes(variant, changes):
     provider = runtime_adapters.RuntimeProviderBuilder
     operators = tuple(runtime_adapters.ASCENDC_DEBUG_BACKENDS)
 
-    def decorate(name, method):
+    def decorate(name, method, provider_names=None):
         @wraps(method)
         def call(self, *args, **kwargs):
             outer = getattr(self, "_perf_call", None)
             if outer is not None:
                 return method(self, *args, **kwargs)
             expected_provider = variant
-            actual = self.provider(name)
-            if actual != expected_provider or self.provider_policy[name] != expected_provider:
-                raise RuntimeError(f"{name}: expected {expected_provider}, got {actual}; no auto fallback allowed")
+            for provider_name in provider_names or (name,):
+                actual = self.provider(provider_name)
+                if actual != expected_provider or self.provider_policy[provider_name] != expected_provider:
+                    raise RuntimeError(f"{provider_name}: expected {expected_provider}, got {actual}; no auto fallback allowed")
             invocation = getattr(self, "_perf_invocations", 0)
             self._perf_invocations = invocation + 1
             self._perf_call = dict(operator=name, invocation=invocation, provider=actual)
@@ -50,6 +51,16 @@ def install_routes(variant, changes):
     for name in operators:
         method = getattr(provider, "make_" + name)
         replacement = decorate(name, method)
+        changes.enter_context(patch.object(provider, "make_" + name, replacement))
+
+    # The native UB helpers bypass the routed unfused methods. Give each fused
+    # call one label, while checking every provider that selects that fusion.
+    for name, dependencies in (
+        ("grouped_matmul_gateup_swiglu_ub", ("grouped_matmul_gateup_swiglu_quant",)),
+        ("grouped_matmul_finalize_ub", ("grouped_matmul_w4a8", "moe_finalize_routing_v2")),
+    ):
+        method = getattr(provider, "make_" + name)
+        replacement = decorate(name, method, dependencies)
         changes.enter_context(patch.object(provider, "make_" + name, replacement))
 
     original_register = runtime.RuntimeModelBuilder._register_op
