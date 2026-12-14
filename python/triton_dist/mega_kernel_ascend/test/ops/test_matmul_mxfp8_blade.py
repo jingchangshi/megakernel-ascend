@@ -68,13 +68,10 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     if op_src is None:
         op_src = src
     resolved = builder.tiling_table()[0]
-    assert "matmul_mxfp8_compute(ios, args, tileid, tilecnt," in op_src
-    assert "WEIGHT_NK=False" in op_src
-    assert "WEIGHT_NZ=True" in op_src
-    assert "OUTPUT_BF16=False" in op_src
-    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in op_src
-    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
-    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
+    assert "mxfp8_pipeline(ios, args, tileid, tilecnt," in op_src
+    assert f"BM={BLOCK_SIZE_M}" in op_src
+    assert f"BN={BLOCK_SIZE_N}" in op_src
+    assert f"BK={BLOCK_SIZE_K}" in op_src
     assert cdiv(M, TILE_M) > 1 and cdiv(N, TILE_N) > 1
     assert resolved.tilecnt == cdiv(M, TILE_M) * cdiv(N, TILE_N)
     assert struct.unpack("<6i", resolved.packed_args) == (

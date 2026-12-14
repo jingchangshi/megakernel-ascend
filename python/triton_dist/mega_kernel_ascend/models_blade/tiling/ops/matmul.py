@@ -124,6 +124,9 @@ class MatmulMNSpec(FixedInnerBlockSpec):
             for tile_m, tile_n in _MATMUL_GEOMETRIES
         )
 
+    def _validate_block_size(self, name, value):
+        require_pow2(name, value)
+
     def _valid_tile_extent(self, tile, block):
         return tile > 0 and tile % block == 0
 
@@ -142,7 +145,7 @@ class MatmulMNSpec(FixedInnerBlockSpec):
             ("BLOCK_SIZE_N", bn),
             ("BLOCK_SIZE_K", bk),
         ):
-            require_pow2(name, value)
+            self._validate_block_size(name, value)
         if not self._valid_tile_extent(tile_m, bm):
             raise ValueError(
                 f"TILE_M={tile_m} is incompatible with BLOCK_SIZE_M={bm}")
@@ -233,8 +236,38 @@ class MatmulMNSpec(FixedInnerBlockSpec):
 class MatmulColmajorSpec(MatmulMNSpec):
     """Use narrow parallel Cube tiles for small-token indexer projections."""
 
+    def _validate_block_size(self, name, value):
+        # TLA uses aligned NZ panels without tl.arange's power-of-two limit.
+        if value <= 0 or value % 16:
+            raise ValueError(f"{name} must be a positive multiple of 16")
+
+    def _valid_tile_extent(self, tile, block):
+        # A vendor window can be smaller than, or end inside, a Cube block.
+        return tile > 0
+
     def _recorded_selection(self, problem):
-        """Use native spatial windows with operator-owned A5 load blocks."""
+        """Keep the provider's outer geometry independent of the TLA panels."""
+        if problem.semantic_attrs.get("tile_count") is not None:
+            from .ascendc.ascendc_matmul_lmheadA5 import ROWS
+            args = ROWS.resolve(problem, TilingSelection({}, {})).args
+            tn = args["TN"]
+            # Fit two BF16 A/B panels in 512 KiB. Cover NextN's 192 and
+            # 608-column windows in one and two equal panels respectively.
+            if tn == 608:
+                bn, bk = 304, 384
+            elif tn == 192:
+                bn, bk = 192, 512
+            elif tn > 64:
+                # Two 128-column weight panels at K512 leave room for
+                # both activation banks and halve DMA launches for full K.
+                bn, bk = 128, 512 if args["K"] % 512 == 0 else 256
+            else:
+                bn = next(size for size in (16, 32, 64) if tn <= size)
+                bk = 32768 // bn
+            block = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk}
+            return TilingSelection(block, {"TILE_M": args["TM"], "TILE_N": tn})
+
+        # Preserve the standalone unhinted policy and explicit block pins.
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
         if m not in (50, 120) or k != 6144 or n not in (32, 128):
             return None
@@ -288,6 +321,8 @@ class MatmulColmajorSpec(MatmulMNSpec):
     def generate_inner_blocks(self, problem, request):
         _matmul_shapes(self.key, self.weight_layout, problem)
         candidates = [self._inner_block(problem), self.fixed_inner_block]
+        if problem.semantic_attrs.get("tile_count") is not None:
+            candidates.insert(0, self._recorded_selection(problem).inner_block)
         candidates.extend(
             {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk}
             for bn, bk in ((16, 2048), (16, 1024), (16, 512),
@@ -646,7 +681,7 @@ MATMUL_MN_NK = MatmulColmajorSpec(
         "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128,
     },
     default_configs=(),
-    policy_version="colmajor-candidates.v7-native-provider-tiles",
+    policy_version="colmajor-candidates.v9-wide-k",
 )
 MATMUL_MN_NK_FC1 = MatmulMNSpec(
     key="matmul.mn.nk.fc1",

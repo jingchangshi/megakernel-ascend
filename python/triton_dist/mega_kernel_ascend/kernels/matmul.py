@@ -8,6 +8,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.tla as tla
 import triton.language.extra.cann.extension as al
+import triton.language.extra.tla as tla
+from triton.language.extra.tla.sync import PIPE, set_flag, wait_flag
 
 
 @triton.jit
@@ -56,52 +58,98 @@ def matmul_compute(
                         mask=m_mask[:, None] & n_mask[None, :])
 
 
-@triton.jit
+@tla.jit
 def matmul_colmajor_compute(
     ios,
     args,
     tileid,
     tilecnt,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_SIZE_M: tla.constexpr,
+    BLOCK_SIZE_N: tla.constexpr,
+    BLOCK_SIZE_K: tla.constexpr,
+    K: tla.constexpr,
+    STREAM_WEIGHT: tla.constexpr = False,
 ):
-    """One tile of A[M,K] @ W[N,K].T with column-major weights."""
-    with al.scope(core_mode="cube"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        M = tl.load(arg_ptr + 0)
-        N = tl.load(arg_ptr + 1)
-        K = tl.load(arg_ptr + 2)
-        TILE_M = tl.load(arg_ptr + 3)
-        TILE_N = tl.load(arg_ptr + 4)
-        NUM_TILES_N = tl.load(arg_ptr + 5)
-        a_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        weight_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
-        out_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.bfloat16))
+    """BF16 A[M,K] @ W[N,K].T with FP32 accumulation and BF16 writeback."""
+    BM: tla.constexpr = BLOCK_SIZE_M
+    BN: tla.constexpr = BLOCK_SIZE_N
+    BK: tla.constexpr = BLOCK_SIZE_K
+    tl.static_assert(BM % 16 == 0 and BN % 16 == 0 and BK % 16 == 0 and K > 0)
+    with tla.scope.cube():
+        ap = args.to(tl.pointer_type(tl.int32))
+        m = tla.load_scalar(tla.view(ap, (1,)))
+        n = tla.load_scalar(tla.view(ap + 1, (1,)))
+        tm = tla.load_scalar(tla.view(ap + 3, (1,)))
+        tn = tla.load_scalar(tla.view(ap + 4, (1,)))
+        cols = tla.load_scalar(tla.view(ap + 5, (1,)))
+        ip = ios.to(tl.pointer_type(tl.int64))
+        x = tla.load_scalar(tla.view(ip, (1,))).to(tl.pointer_type(tl.bfloat16))
+        w = tla.load_scalar(tla.view(ip + 1, (1,))).to(tl.pointer_type(tl.bfloat16))
+        y = tla.load_scalar(tla.view(ip + 2, (1,))).to(tl.pointer_type(tl.bfloat16))
 
-        pid_m = tileid // NUM_TILES_N
-        pid_n = tileid % NUM_TILES_N
-        active_m = tl.minimum(TILE_M, M - pid_m * TILE_M)
-        active_n = tl.minimum(TILE_N, N - pid_n * TILE_N)
-        for m_inner in tl.range(0, active_m, BLOCK_SIZE_M):
-            offs_m = pid_m * TILE_M + m_inner + tl.arange(0, BLOCK_SIZE_M)
-            m_mask = (offs_m < M) & (offs_m < (pid_m + 1) * TILE_M)
-            for n_inner in tl.range(0, active_n, BLOCK_SIZE_N):
-                offs_n = pid_n * TILE_N + n_inner + tl.arange(0, BLOCK_SIZE_N)
-                n_mask = (offs_n < N) & (offs_n < (pid_n + 1) * TILE_N)
-                accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-                for k in tl.range(0, K, BLOCK_SIZE_K):
-                    offs_k = k + tl.arange(0, BLOCK_SIZE_K)
-                    k_mask = offs_k < K
-                    a = tl.load(a_ptr + offs_m[:, None] * K + offs_k[None, :],
-                                mask=m_mask[:, None] & k_mask[None, :], other=0.0)
-                    weight = tl.load(weight_ptr + offs_n[:, None] * K + offs_k[None, :],
-                                    mask=n_mask[:, None] & k_mask[None, :], other=0.0)
-                    accumulator = tl.dot(a, weight.T, acc=accumulator)
-                tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
-                out_offsets = offs_m[:, None] * N + offs_n[None, :]
-                tl.store(out_ptr + out_offsets, accumulator.to(tl.bfloat16),
-                        mask=m_mask[:, None] & n_mask[None, :])
+        BANKS: tla.constexpr = 2 if K > BK else 1
+        tl.static_assert(BANKS * (BM + BN) * BK * 2 <= 512 * 1024)
+        aa = tla.alloc((BANKS * BM * BK,), tl.bfloat16, space="l1")
+        bb = tla.alloc((BANKS * BN * BK,), tl.bfloat16, space="l1")
+        acc = tla.alloc((BN // 16, BM // 16, 16, 16), tl.float32, space="l0c")
+        # L1 MMAD consumes the two L0 free events, even with one L1 panel.
+        # Events 2 and 3 guard reuse of each L1 bank by the DMA engines.
+        for bank in tl.static_range(2):
+            set_flag(PIPE.M, PIPE.MTE1, bank)
+        for bank in tl.static_range(BANKS):
+            set_flag(PIPE.MTE1, PIPE.MTE2, bank + 2)
+        row0 = (tileid // cols).to(tl.int64) * tm
+        col0 = (tileid % cols).to(tl.int64) * tn
+        row_end = tl.minimum(row0 + tm, m)
+        col_end = tl.minimum(col0 + tn, n)
+        for row in range(row0, row_end, BM):
+            rows = tl.minimum(BM, row_end - row)
+            for col in range(col0, col_end, BN):
+                width = tl.minimum(BN, col_end - col)
+                # Peel the first pair to initialize L0C once. Issue both
+                # transfers before consuming either bank, as in grouped W4A8.
+                for phase in tl.static_range(2):
+                    for base in range(0 if phase == 0 else BANKS * BK, BANKS * BK if phase == 0 else K, BANKS * BK):
+                        for stage in tl.static_range(2):
+                            for bank in tl.static_range(BANKS):
+                                ki = base + bank * BK
+                                if ki < K:
+                                    a = tla.reshape(tla.subview(aa, (bank * BM * BK,), (BM * BK,)),
+                                                    (BK // 16, BM // 16, 16, 16))
+                                    b = tla.reshape(tla.subview(bb, (bank * BN * BK,), (BN * BK,)),
+                                                    (BK // 16, BN // 16, 16, 16))
+                                    if stage == 0:
+                                        live_k = tl.minimum(K - ki, BK)
+                                        wait_flag(PIPE.MTE1, PIPE.MTE2, bank + 2)
+                                        tla.load_gm_to_l1(tla.view(x + row * K + ki, (rows, live_k), strides=(K, 1)), a)
+                                        rhs = tla.view(w + col * K + ki, (width, live_k), strides=(K, 1))
+                                        if STREAM_WEIGHT:
+                                            # CANN CACHE_MODE_DISABLE for W only. Other workers reuse X.
+                                            tla.load_gm_to_l1(rhs, b, tla.LoadGM2L1Params(l2_cache_ctrl=4))
+                                        else:
+                                            tla.load_gm_to_l1(rhs, b)
+                                        set_flag(PIPE.MTE2, PIPE.MTE1, bank + 2)
+                                    else:
+                                        wait_flag(PIPE.MTE2, PIPE.MTE1, bank + 2)
+                                        # ND2NZ pads the final BF16 group to 16 elements.
+                                        if K % BK and ki + BK > K:
+                                            tla.cube.mmad(a, b, acc, transpose_b=True, clear_accum=phase == 0 and bank == 0,
+                                                          real_k=((K % BK + 15) // 16) * 16)
+                                        else:
+                                            tla.cube.mmad(a, b, acc, transpose_b=True, clear_accum=phase == 0 and bank == 0)
+                                        set_flag(PIPE.MTE1, PIPE.MTE2, bank + 2)
+                set_flag(PIPE.M, PIPE.F, 2)
+                wait_flag(PIPE.M, PIPE.F, 2)
+                tla.store_l0c_to_gm(
+                    acc, tla.view(y + row * n + col, (rows, width), strides=(n, 1)),
+                    tla.FixpipeL0C2GMParams(dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                           pre_quant=tla.FixpipePreQuantMode.F322BF16))
+                set_flag(PIPE.F, PIPE.M, 2)
+                wait_flag(PIPE.F, PIPE.M, 2)
+        for bank in tl.static_range(2):
+            wait_flag(PIPE.M, PIPE.MTE1, bank)
+        for bank in tl.static_range(BANKS):
+            wait_flag(PIPE.MTE1, PIPE.MTE2, bank + 2)
 
 
 @tla.jit

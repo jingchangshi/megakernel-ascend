@@ -11,10 +11,11 @@ from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 
 
-# Deliberately irregular dimensions exercise both outer tile axes and tails.
+# Deliberately irregular M/N dimensions exercise both outer tile axes and
+# tails. K remains MXFP8 pair-aligned and leaves a 64-element L0 tail.
 # The fixed geometry dispatches 17 x 3 = 51 tiles.
-M, K, N = 257, 289, 259
-BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 16, 128, 256
+M, K, N = 257, 320, 259
+BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 16, 128, 128
 TILE_M, TILE_N = 16, 128
 
 
@@ -47,13 +48,13 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     if op_src is None:
         op_src = src
     resolved = builder.tiling_table()[0]
-    assert "matmul_mxfp8_colmajor_compute(ios, args, tileid, tilecnt," in op_src
+    assert "mxfp8_pipeline(ios, args, tileid, tilecnt," in op_src
+    assert "MANUAL=True" in op_src
     assert "WEIGHT_NK=" not in op_src
     assert "WEIGHT_NZ=" not in op_src
-    assert "OUTPUT_BF16=True" in op_src
-    assert f"BLOCK_SIZE_M={BLOCK_SIZE_M}" in op_src
-    assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
-    assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
+    assert f"BM={BLOCK_SIZE_M}" in op_src
+    assert f"BN={BLOCK_SIZE_N}" in op_src
+    assert f"BK={BLOCK_SIZE_K}" in op_src
     assert cdiv(M, TILE_M) > 1 and cdiv(N, TILE_N) > 1
     assert resolved.tilecnt == cdiv(M, TILE_M) * cdiv(N, TILE_N)
     assert struct.unpack("<6i", resolved.packed_args) == (

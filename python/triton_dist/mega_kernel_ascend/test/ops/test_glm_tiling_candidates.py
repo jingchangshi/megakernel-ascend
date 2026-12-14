@@ -15,6 +15,7 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.scatter_update impor
 from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import generate_candidates
 from triton_dist.mega_kernel_ascend.models_blade.tiling.types import (
     TilingProblem,
+    cdiv,
     resolve_tiling,
     validate_resolved_tiling,
 )
@@ -30,6 +31,22 @@ def problem(spec, inputs, outputs):
 
 
 class GlmTilingCandidateTests(unittest.TestCase):
+    def test_colmajor_streams_only_large_single_block_weights(self):
+        from types import SimpleNamespace
+        from triton_dist.mega_kernel_ascend.models_blade.tasks.linear import codegen_matmul_colmajor
+
+        block = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=192, BLOCK_SIZE_K=512)
+        for name, m, n, k, stream in (
+            ("matmul_colmajor", 1, 6144, 12288, True),
+            ("matmul_colmajor", 16, 8192, 8192, True),
+            ("matmul_colmajor", 17, 6144, 12288, False),
+            ("matmul_colmajor", 1, 128, 6144, False),
+            ("mlp_fc1", 1, 6144, 12288, False),
+        ):
+            inputs = [SimpleNamespace(shape=(m, k)), SimpleNamespace(shape=(n, k))]
+            task = SimpleNamespace(op_type=name, io_tensors=[inputs], inner_block=block)
+            self.assertIn(f"STREAM_WEIGHT={stream}", codegen_matmul_colmajor(task))
+
     def test_scatter_keeps_row_windows_and_scales_the_inner_block(self):
         spec = SCATTER_UPDATE
         data = empty((256, 128))
@@ -149,14 +166,62 @@ class GlmTilingCandidateTests(unittest.TestCase):
                     selected = builder.tiling_table()[op]
                     self.assertEqual(selected.tilecnt, count)
                     self.assertEqual(selected.inner_block['BLOCK_SIZE_M'], 32 if m == 20 else 128)
-                    expected_k = (1536 if k == 6144 else 2048) if m == 20 else 512
+                    # The pipeline reserves two panels within the 512 KiB L1 budget.
+                    expected_k = {(20, 6144): 1536, (20, 2048): 1024,
+                                  (120, 6144): 896, (120, 2048): 704}[m, k]
                     self.assertEqual(selected.inner_block['L1_BLOCK_SIZE_K'], expected_k)
             finally:
                 builder.finalize()
 
+    def test_colmajor_glm_provider_windows(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.graph_builder import tensor
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import RuntimeProviderBuilder
+        from triton_dist.mega_kernel_ascend.models_blade.tiling import TilingOptions
+
+        # Both indexer budgets and the unhinted NextN projection use the
+        # native provider's spatial windows, including its short last tile.
+        for options in (TilingOptions(), TilingOptions(prune=True), TilingOptions(autotune=False)):
+            for m in (1, 7, 16, 17, 50, 120, 129, 513):
+                for n, k, budget in ((32, 6144, 4), (128, 6144, 8), (6144, 12288, None)):
+                    windows = []
+                    for provider in ("ascendc", "td"):
+                        builder = RuntimeProviderBuilder(
+                            hardware=HardwareProfile.pinned("950"), tiling_options=options,
+                            auto_declare=True, op_backends={"matmul_colmajor": provider})
+                        try:
+                            builder.make_linear(tensor((m, k), torch.bfloat16),
+                                                tensor((n, k), torch.bfloat16), tile_count=budget)
+                            resolved = builder.tiling_table()[0]
+                            args = resolved.runtime.args
+                            windows.append((resolved.tilecnt, args.get("TM", args.get("TILE_M")),
+                                            args.get("TN", args.get("TILE_N"))))
+                        finally:
+                            builder.finalize()
+                    self.assertEqual(*windows, msg=(m, n, k, budget))
+
+    def test_balanced_nz_panels_retain_explicit_divisor_pins(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import MATMUL_MXFP8
+        for k, old, new in ((6144, 768, 896), (2048, 512, 704)):
+            m, n = 120, 576
+            p = problem(MATMUL_MXFP8, (
+                empty((m, k), torch.float8_e4m3fn), empty((n//32, k//16, 16, 32), torch.float8_e4m3fn),
+                empty((m, k//32), torch.uint8), empty((n, k//32), torch.uint8)),
+                (empty((m, n), torch.float32),))
+            default = MATMUL_MXFP8.baseline(p, TilingRequest())
+            self.assertEqual(default.inner_block["L1_BLOCK_SIZE_K"], new)
+            self.assertEqual(cdiv(k, new), cdiv(k, old) - 1)
+            self.assertEqual((k % new) % 64, 0)
+            self.assertLessEqual(MATMUL_MXFP8.estimate_resources(p, default.inner_block).l1_bytes,
+                                 p.hardware.l1_bytes)
+            pinned = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=256, L1_BLOCK_SIZE_K=old)
+            request = TilingRequest(inner_block=pinned, tile_geometry=default.tile_geometry)
+            selected = MATMUL_MXFP8.baseline(p, request)
+            self.assertEqual(dict(selected.inner_block), pinned)
+            self.assertEqual(MATMUL_MXFP8.resolve(p, selected).tilecnt, 5)
+
     def test_plain_mxfp8_native_k_windows_fit_l1(self):
         from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.matmul_mxfp8 import MATMUL_MXFP8
-        for k, l1_k, slots in ((6144, 1536, 2), (2048, 2048, 1), (320, 320, 1)):
+        for k, l1_k, slots in ((6144, 1536, 2), (2048, 1024, 2), (320, 320, 1)):
             m, n = 20, 2048
             p = problem(MATMUL_MXFP8,
                 (empty((m, k), torch.float8_e4m3fn), empty((n//32, k//16, 16, 32), torch.float8_e4m3fn),
@@ -185,7 +250,8 @@ class GlmTilingCandidateTests(unittest.TestCase):
                               (120, 512, 16, 512), (256, 32, 16, 16)):
             rows, cols = (m + tm - 1) // tm, (n + tn - 1) // tn
             resolved = SimpleNamespace(runtime=SimpleNamespace(args={
-                'M': m, 'N': n, 'TILE_M': tm, 'TILE_N': tn, 'NUM_TILES_N': cols}))
+                'M': m, 'N': n, 'K': 6144, 'TILE_M': tm, 'TILE_N': tn,
+                'NUM_TILES_N': cols}, tilecnt=rows * cols))
             covered = torch.zeros((m, n), dtype=torch.int32)
             for tile in range(rows * cols):
                 footprint = MATMUL_MXFP8_COLMAJOR.tile_footprint(
@@ -214,8 +280,7 @@ class GlmTilingCandidateTests(unittest.TestCase):
                     tensor(x.shape, torch.bfloat16), tensor(x.shape, torch.bfloat16),
                     tensor((m, 1), torch.float32))
                 self.assertEqual(builder.tiling_table()[op].tilecnt, norm_count)
-                for n, count in ((32, 16 if m == 120 else (m+15)//16),
-                                 (128, 32 if m == 120 else 8)):
+                for n, count in ((32, 16 if m == 120 else 8), (128, 32)):
                     builder.make_matmul_colmajor(x, tensor((n, 6144), torch.bfloat16),
                         tensor((m, n), torch.bfloat16))
                     self.assertEqual(list(builder.tiling_table().values())[-1].tilecnt, count)
@@ -227,7 +292,7 @@ class GlmTilingCandidateTests(unittest.TestCase):
                         tensor((m, k//32), torch.uint8), tensor((n, k//32), torch.uint8),
                         tensor((m, n), torch.bfloat16))
                     self.assertEqual(builder.tiling_table()[op].tilecnt,
-                                     (32 if m == 120 else 8) if count is None else ((m+15)//16)*count)
+                                     32 if count is None else ((m+15)//16)*count)
                     if m == 120 and (n,k) in ((6144,2048),(512,6144)):
                         selected = builder.tiling_table()[op]
                         self.assertEqual(selected.tile_geometry['TILE_M'],16)
