@@ -53,13 +53,21 @@ class AddRMSNormSpec(RowTilingSpec):
     _row_tiles = (1, 2, 4, 8, 16)
     _include_default_candidate = True
 
+    def _default_geometry(self, problem):
+        # AscendC computes blockFactor from at most 16 workers.
+        rows, _ = self._validate_problem(problem)
+        return {"TILE_ROWS": cdiv(rows, 16)}
+
+    def _geometry_candidates(self, problem, inner_block):
+        return (self._default_geometry(problem),)
+
     def _recorded_selection(self, problem):
-        """Return an operator-owned measured A5 configuration, if applicable."""
+        """Use the matched 64-lane reduction for full resident rows on A5."""
         rows, width = self._validate_problem(problem)
-        if width != 6144 or rows not in (50, 120):
+        if not reduction_mode(rows, width):
             return None
-        block = {"BLOCK_M": 1, "BLOCK_N": 8192}
-        geometry = {"TILE_ROWS": 4 if rows == 50 else 8}
+        block = self._inner_block(problem)
+        geometry = self._default_geometry(problem)
         if problem.hardware is None or (problem.hardware.ub_bytes or 0) < 512 * 1024:
             return None
         if not fits_hardware(problem.hardware, self.estimate_resources(problem, block))[0]:
@@ -191,12 +199,16 @@ class AddRMSNormSpec(RowTilingSpec):
         cols = int(inner_block["BLOCK_N"])
         depth = int(self.buffer_depths["ub"])
         cells = rows * cols
+        # Cover the TLA allocations even for narrow explicit block pins.
+        # Retain the compiled block budget for hardware filtering.
+        resident_bytes = (14 * width + 256 if reduction_mode(problem_rows, width)
+                          else 12 * cols + 256)
         if reduction_mode(problem_rows, width) == 2 and cols >= width:
             # Resident path keeps the FP32 residual live through reduction;
             # estimate its vector state separately from the chunked path.
             return ResourceEstimate(
                 engine=self.engine,
-                ub_bytes=cells * 20 + cols * 4 + rows * 64 * 4,
+                ub_bytes=max(resident_bytes, cells * 20 + cols * 4 + rows * 64 * 4),
                 aiv_parallelism_limit=(
                     problem.hardware.aiv_count if problem.hardware else None))
         converted_inputs = cells * 2 * 4
@@ -212,7 +224,7 @@ class AddRMSNormSpec(RowTilingSpec):
         row_metadata = rows * (8 + 1)
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=pipelined * depth + reduction_state + row_metadata,
+            ub_bytes=max(resident_bytes, pipelined * depth + reduction_state + row_metadata),
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None),
         )

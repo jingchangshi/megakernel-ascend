@@ -13,15 +13,14 @@ def codegen_add_rms_norm(task: OpTask) -> str:
 
     rms_eps = task.extra_params.get("rms_eps", 1e-6)
     rows, width = map(int, task.io_tensors[0][0].shape)
-    resident_groups = ((width + 63) // 64
-                       if reduction_mode(rows, width) == 2
-                       and task.inner_block['BLOCK_N'] >= width else 0)
+    mode = reduction_mode(rows, width)
+    resident_groups = width // 64 if mode else 0
     code = (
         f"\nadd_rms_norm_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"EPSILON={rms_eps}, "
-        f"REDUCTION_MODE={reduction_mode(rows, width)}, RESIDENT_GROUPS={resident_groups})\n"
+        f"REDUCTION_MODE={mode}, RESIDENT_GROUPS={resident_groups})\n"
     )
     return code
 
@@ -39,12 +38,15 @@ registry.register_op(op_type="add_rms_norm", compute=add_rms_norm_compute,
 
 def codegen_rms_norm_rope_scatter(task: OpTask) -> str:
     rms_eps = task.extra_params.get("rms_eps", 1e-6)
+    inputs, _ = task.io_tensors
+    kv = int(inputs[1].shape[0])
+    rope = int(inputs[0].shape[-1]) - kv
     code = (
         f"\nrms_norm_rope_scatter_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_N={task.inner_block['BLOCK_N']}, "
         f"BLOCK_R={task.inner_block['BLOCK_R']}, "
         f"BLOCK_T={task.inner_block['BLOCK_T']}, "
-        f"EPSILON={rms_eps})\n"
+        f"EPSILON={rms_eps}, KV_SIZE={kv}, ROPE_SIZE={rope})\n"
     )
     return code
 
