@@ -323,6 +323,33 @@ class MatmulColmajorSpec(MatmulMNSpec):
         return estimate
 
 
+def _lmhead_tile_n(m, n):
+    """Match the native column-major tiler's physical Cube windows."""
+    cores = 32
+    align_n = 16 if n <= 64 * cores else 32
+    m_tiles = max(cdiv(m, 16), 1)
+    n_tiles = max(cores // m_tiles, 1)
+    tile_n = cdiv(cdiv(n, n_tiles), align_n) * align_n
+    supported = (16, 32, 64, 128, 192, 256, 320, 608)
+    tile_n = max(value for value in supported if value <= max(tile_n, 16))
+    return min(tile_n, n)
+
+
+def lmhead_panels(m, n, k, inner_block):
+    """Size a panel pair for the native window. Runtime pins clip each pair."""
+    bm = inner_block["BLOCK_SIZE_M"]
+    bk = inner_block["BLOCK_SIZE_K"]
+    pn = max(16, cdiv(_lmhead_tile_n(m, n), 32) * 16)
+    # Two activation stages and one BF16 weight buffer per N panel.
+    # Prefer a complete reduction. MMAD handles any short final panel.
+    limit = min(bk, 512 * 1024 // (4 * (bm + pn)))
+    limit = min(max(16, cdiv(k, 16) * 16), limit // 16 * 16)
+    for pk in range(limit, 0, -16):
+        if k % pk == 0:
+            return pn, pk
+    return pn, limit
+
+
 @dataclass(frozen=True)
 class MatmulNSpec(MatmulMNSpec):
     """Independent M/N windows for the column-major vocabulary projection."""
@@ -345,14 +372,7 @@ class MatmulNSpec(MatmulMNSpec):
     def _default_geometry(self, problem):
         """Match the native column-major tiler's physical Cube windows."""
         m, n, _ = _matmul_shapes(self.key, self.weight_layout, problem)
-        cores = 32
-        align_n = 16 if n <= 64 * cores else 32
-        m_tiles = max(cdiv(m, 16), 1)
-        n_tiles = max(cores // m_tiles, 1)
-        tile_n = cdiv(cdiv(n, n_tiles), align_n) * align_n
-        supported = (16, 32, 64, 128, 192, 256, 320, 608)
-        tile_n = max(value for value in supported if value <= max(tile_n, 16))
-        return {"TILE_M": 16, "TILE_N": min(tile_n, n)}
+        return {"TILE_M": 16, "TILE_N": _lmhead_tile_n(m, n)}
 
     def generate_tile_geometries(self, problem, inner_block, request):
         _, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
@@ -391,10 +411,9 @@ class MatmulNSpec(MatmulMNSpec):
         m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
         block_m = int(selection.inner_block["BLOCK_SIZE_M"])
         tile_n = int(selection.tile_geometry["TILE_N"])
-        block_k = int(selection.inner_block["BLOCK_SIZE_K"])
         tile_m = int(selection.tile_geometry["TILE_M"])
         padded_m = cdiv(m, tile_m) * cdiv(tile_m, block_m) * block_m
-        block_n = int(selection.inner_block["BLOCK_SIZE_N"])
+        block_n, block_k = lmhead_panels(m, n, k, selection.inner_block)
         padded_n = cdiv(n, tile_n) * cdiv(tile_n, block_n) * block_n
         padded_k = cdiv(k, block_k) * block_k
         logical = m * n * k
@@ -407,15 +426,13 @@ class MatmulNSpec(MatmulMNSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        """Separate the L1 reduction block from compiler-managed L0 tiling.
-
-        On A5, mma_tile_* lowers to L1Mmad, which subdivides the L1 K block
-        using the full 64 KiB L0A/L0B ping-pong regions. BLOCK_SIZE_K is the
-        L1 load extent; treating it as an unsplit L0 block rejects valid
-        512-element loads. Reserve both complete L0 regions conservatively.
-        """
+        """Reserve both MMAD operand banks and the two FP32 accumulators."""
         estimate = super().estimate_resources(problem, inner_block)
-        return replace(estimate, l0a_bytes=64 * 1024, l0b_bytes=64 * 1024)
+        m, n, k = _matmul_shapes(self.key, self.weight_layout, problem)
+        bm = inner_block["BLOCK_SIZE_M"]
+        pn, pk = lmhead_panels(m, n, k, inner_block)
+        return replace(estimate, l1_bytes=4 * (bm + pn) * pk, l0c_bytes=8 * bm * pn,
+                       l0a_bytes=64 * 1024, l0b_bytes=64 * 1024)
 
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0

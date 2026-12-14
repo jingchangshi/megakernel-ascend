@@ -71,9 +71,14 @@ class RmsNormRopeScatterSpec(RowTilingSpec):
     # BLOCK_T bounds the scales a cache row holds, which leave in one run.
     fixed_inner_block = MappingProxyType(
         {"BLOCK_N": 128, "BLOCK_R": 64, "BLOCK_T": 8})
-    _row_tiles = (1, 2, 4, 8, 16, 32)
 
-    # -- problem geometry ---------------------------------------------------
+    # One row receives a pair of tasks, as in AscendC. Explicit window
+    # pins are still applied by FixedInnerBlockSpec for wider row windows.
+    def _default_geometry(self, problem):
+        return {"TILE_ROWS": 1}
+
+    def _geometry_candidates(self, problem, inner_block):
+        return (self._default_geometry(problem),)
 
     def _shape(self, problem):
         """Return the source row count and the packed head width.
@@ -181,28 +186,18 @@ class RmsNormRopeScatterSpec(RowTilingSpec):
     # -- cost models --------------------------------------------------------
 
     def estimate_resources(self, problem, inner_block):
-        """Estimate UB for whichever half of the pair is the more resident.
-
-        A tile runs one branch, never both, and walks one row at a time, so
-        the pair needs the larger of the two halves for a single row.
-        """
-        cols = int(inner_block["BLOCK_N"])
-        span = int(inner_block["BLOCK_R"])
-        half = span // 2
-        tiles = int(inner_block["BLOCK_T"])
-        depth = int(self.buffer_depths["ub"])
-        # Norm half: the fp32 activation block, its running square sum, an
-        # fp32 gamma block, the normalized values, the quantized bytes, and
-        # the row of scales the column loop collects.
-        norm = cols * (4 + 4 + 4 + 4 + 1) + tiles * _SCALE_BYTES
-        # Rope half: the interleaved fp32 span, the two halves split out of
-        # it, fp32 cos and sin, and the bf16 result.
-        rope = span * 4 + half * (2 * 4 + 4 * 4 + 2 * _ROPE_BYTES)
+        """Budget both halves, including the last partial quant group."""
+        kv, _ = self._heads(problem)
+        group = int(inner_block["BLOCK_N"])
+        padded = cdiv(kv, group) * group
+        # BF16 gamma, FP32 source and rounded copy, FP8 output, FP32 scales.
+        norm = 11 * padded + 256
+        # FP32 activation and BF16 sine, cosine and rotated result.
+        rope = 10 * int(inner_block["BLOCK_R"])
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=max(norm, rope) * depth,
-            aiv_parallelism_limit=(
-                problem.hardware.aiv_count if problem.hardware else None),
+            ub_bytes=norm + rope,
+            aiv_parallelism_limit=problem.hardware.aiv_count if problem.hardware else None,
         )
 
     def estimate_work(self, problem, selection, runtime):
