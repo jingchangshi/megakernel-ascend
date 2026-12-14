@@ -35,7 +35,7 @@ class ArgMaxV2Spec(RowTilingSpec):
     """Match the AscendC single-task batch and stream each row through UB."""
 
     key = "arg_max_v2.rows"
-    policy_version = "v2"
+    policy_version = "v1"
     contract = ARG_MAX_V2_ROWS_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})

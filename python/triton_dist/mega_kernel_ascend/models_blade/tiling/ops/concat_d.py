@@ -32,16 +32,17 @@ class ConcatDRowsSpec(RowTilingSpec):
     policy_version = "v1"
     contract = CONCAT_D_ROWS_V1
     engine = "aiv"
-    buffer_depths = MappingProxyType({"ub": 1})
+    buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    fixed_inner_block = MappingProxyType({"BLOCK_M": 32, "BLOCK_N": 256})
-    _row_tiles = (32, 64, 96, 128, 160, 192, 224)
+    fixed_inner_block = MappingProxyType({"BLOCK_M": 8, "BLOCK_N": 2048})
 
     def _default_geometry(self, problem):
-        """Round the baseline row window to complete compiled row blocks."""
-        rows = int(super()._default_geometry(problem)["TILE_ROWS"])
-        block_m = int(self.fixed_inner_block["BLOCK_M"])
-        return {"TILE_ROWS": cdiv(rows, block_m) * block_m}
+        """Mirror AscendC's split across at most 24 row windows."""
+        rows, _ = self._shape(problem)
+        return {"TILE_ROWS": max(1, cdiv(rows, 24))}
+
+    def _geometry_candidates(self, problem, inner_block):
+        return (self._default_geometry(problem),)
 
     @staticmethod
     def _dimensions(problem):
@@ -65,31 +66,22 @@ class ConcatDRowsSpec(RowTilingSpec):
         )
 
     def estimate_resources(self, problem, inner_block):
-        """Estimate one streamed BF16 input/output block and index metadata."""
-        rows = int(inner_block["BLOCK_M"])
+        """Two BF16 DMA buffers, independent of the runtime row count."""
         cols = int(inner_block["BLOCK_N"])
         element_bytes = int(problem.inputs[0].element_size())
-        cells = rows * cols
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=cells * element_bytes * 2 + cells * (8 + 1),
+            ub_bytes=self.buffer_depths["ub"] * int(inner_block["BLOCK_M"]) * cols * element_bytes,
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None),
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Model the two independently rounded column-copy loops."""
+        """Each live element is copied once, including partial chunks."""
         m, n1, n2 = self._dimensions(problem)
-        block_m = int(selection.inner_block["BLOCK_M"])
-        block_n = int(selection.inner_block["BLOCK_N"])
-        tile_rows = int(selection.tile_geometry["TILE_ROWS"])
-        executed_rows = int(runtime.tilecnt) * cdiv(tile_rows, block_m) * block_m
-        rounded_width = cdiv(n1, block_n) * block_n + cdiv(n2, block_n) * block_n
         logical = m * (n1 + n2)
-        executed = executed_rows * rounded_width
-        return WorkEstimate(logical, executed,
-                            cdiv(tile_rows, block_m) * block_m * rounded_width,
-                            executed - logical)
+        rows = min(m, int(runtime.args["TILE_ROWS"]))
+        return WorkEstimate(logical, logical, rows * (n1 + n2), 0)
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role, index):
         """Map one tile to the same row window for each differently-wide tensor."""
@@ -98,9 +90,9 @@ class ConcatDRowsSpec(RowTilingSpec):
         tile_rows = int(resolved.runtime.args["TILE_ROWS"])
         row_start = int(tile_id) * tile_rows
         shape = tuple(int(extent) for extent in tensor.shape)
-        if len(shape) != 2 or shape[0] != m:
+        if len(shape) != 2 or shape[0] != m or row_start >= m:
             return None
-        return TileFootprint((row_start, 0), (tile_rows, shape[1]))
+        return TileFootprint((row_start, 0), (min(tile_rows, m - row_start), shape[1]))
 
 
 CONCAT_D_ROWS = ConcatDRowsSpec()

@@ -20,27 +20,36 @@ def main() -> None:
     device_id = 0
     torch.npu.set_device(device_id)
 
-    rows, x1_cols, x2_cols = 53, 2051, 3073
-    x1 = torch.randn(rows, x1_cols, dtype=torch.bfloat16, device="npu")
-    x2 = torch.randn(rows, x2_cols, dtype=torch.bfloat16, device="npu")
-    output = torch.empty(rows, x1_cols + x2_cols,
-                         dtype=torch.bfloat16, device="npu")
-
     builder = ModelBuilder()
-    builder.make_concat_d(x1, x2, output)
+    cases = []
+    for rows, n1, n2, tile_rows, tiles in (
+        (8, 6144, 6144, 1, 8),
+        (120, 6144, 6144, 5, 24),
+        (53, 2051, 3073, 3, 18),
+        (1, 4103, 17, 1, 1),
+        (2, 31, 4096, 1, 2),
+        (211, 33, 2051, 9, 24),
+    ):
+        x1 = torch.randn(rows, n1, dtype=torch.bfloat16, device="npu")
+        x2 = torch.randn(rows, n2, dtype=torch.bfloat16, device="npu")
+        output = torch.empty(rows, n1 + n2, dtype=torch.bfloat16, device="npu")
+        op_id = builder.make_concat_d(x1, x2, output)
+        resolved = builder.tiling_table()[op_id]
+        assert resolved.tilecnt == tiles
+        assert resolved.tile_geometry["TILE_ROWS"] == tile_rows
+        assert struct.unpack("<4i", resolved.packed_args) == (rows, n1, n2, tile_rows)
+        cases.append((x1, x2, output))
+
     _, op_src = compile_exported(builder)
     assert "concat_d_compute(ios, args, tileid, tilecnt" in op_src
     assert "if dispatch_type == 0:" in builder._dsl_src
     assert "N1=" not in op_src
-    resolved = builder.tiling_table()[0]
-    tile_rows = resolved.tile_geometry["TILE_ROWS"]
-    assert struct.unpack("<4i", resolved.packed_args) == (
-        rows, x1_cols, x2_cols, tile_rows)
 
     builder.run(device_id=device_id)
-    expected = torch.cat((x1, x2), dim=1)
-    torch.testing.assert_close(output, expected, atol=0, rtol=0)
-    print(f"[PASS] concat_d precision check passed ({rows}x{x1_cols} + {rows}x{x2_cols})")
+    for x1, x2, output in cases:
+        torch.testing.assert_close(output, torch.cat((x1, x2), dim=1), atol=0, rtol=0)
+        print(f"[PASS] concat_d rows={x1.shape[0]} widths={x1.shape[1]}+{x2.shape[1]}")
+    builder.finalize()
 
 
 if __name__ == "__main__":

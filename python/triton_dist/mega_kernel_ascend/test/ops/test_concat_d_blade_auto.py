@@ -37,14 +37,14 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert "N1=" not in op_src
     resolved = builder.tiling_table()[0]
     tile_rows = resolved.tile_geometry["TILE_ROWS"]
-    assert resolved.inner_block == {"BLOCK_M": 32, "BLOCK_N": 256}
-    assert 0 < tile_rows <= ROWS
+    assert resolved.inner_block == {"BLOCK_M": 8, "BLOCK_N": 2048}
+    assert tile_rows == cdiv(ROWS, 24)
     assert resolved.tilecnt == cdiv(ROWS, tile_rows)
     assert struct.unpack("<4i", resolved.packed_args) == (
         ROWS, X1_COLS, X2_COLS, tile_rows)
     decision = builder.tiling_report()[0]
     assert decision.origin == "provisional"
-    assert decision.candidate_count > 1
+    assert decision.candidate_count == 1
     assert decision.hardware_source == "pinned"
 
 
