@@ -11,6 +11,8 @@ from ...kernels.matmul import (
     matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute,
     matmul_transpose_compute,
 )
+from ..tiling.ops.matmul import lmhead_panels
+
 
 def _codegen_matmul(task: OpTask, compute_name: str) -> str:
     """Emit a matmul call; shape and outer geometry arrive in ``args``."""
@@ -47,7 +49,16 @@ def codegen_o_proj(task: OpTask) -> str:
 
 
 def codegen_matmul_lmhead(task: OpTask) -> str:
-    return _codegen_matmul(task, "matmul_lmhead_compute")
+    a, b = task.io_tensors[0][:2]
+    m, k = map(int, a.shape)
+    pn, pk = lmhead_panels(m, int(b.shape[0]), k, task.inner_block)
+    return f"""
+matmul_lmhead_compute(ios, args, tileid, tilecnt,
+                      BLOCK_SIZE_M={task.inner_block["BLOCK_SIZE_M"]},
+                      BLOCK_SIZE_N={task.inner_block["BLOCK_SIZE_N"]},
+                      BLOCK_SIZE_K={task.inner_block["BLOCK_SIZE_K"]},
+                      K_SIZE={k}, PANEL_N={pn}, PANEL_K={pk})
+"""
 
 
 def codegen_matmul_transpose(task: OpTask) -> str:
@@ -58,7 +69,8 @@ matmul_transpose_compute(ios, args, tileid, tilecnt,
                          BLOCK_SIZE_M={task.inner_block["BLOCK_SIZE_M"]},
                          BLOCK_SIZE_N={task.inner_block["BLOCK_SIZE_N"]},
                          BLOCK_SIZE_K={task.inner_block["BLOCK_SIZE_K"]},
-                         M_SIZE={m}, N_SIZE={int(b.shape[2])}, K_SIZE={k}, BATCH_SIZE={batches})
+                         M_SIZE={m}, N_SIZE={int(b.shape[2])}, K_SIZE={k}, BATCH_SIZE={batches},
+                         WORKERS={task.extra_params.get("workers", 0)})
 """
 
 

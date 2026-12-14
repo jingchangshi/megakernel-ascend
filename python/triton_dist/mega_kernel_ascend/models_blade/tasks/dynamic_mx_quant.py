@@ -3,15 +3,30 @@
 
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
+from ...dynamic_mx_quant_config import MAX_UB_GROUPS
 from ...kernels.dynamic_mx_quant import dynamic_mx_quant_rows_compute
+from ..tiling.ops.dynamic_mx_quant import DYNAMIC_MX_QUANT
 
 
 def codegen_dynamic_mx_quant(task: OpTask) -> str:
     """Specialize the row width while retaining runtime row windows."""
+    shape = task.io_tensors[0][0].shape
+    cols = int(shape[-1])
+    capacity = int(task.inner_block["BLOCK_M"]) * int(task.inner_block["BLOCK_N"])
+    # A hint for the default row distribution only. Geometry pins and auto
+    # tiling may choose another window, so the kernel checks the actual ABI.
+    window_rows = 0
+    if len(shape) == 2 and cols > 0 and cols % 64 == 0:
+        rows = int(shape[0])
+        workers = min(rows, DYNAMIC_MX_QUANT.default_cores)
+        if workers and rows % workers == 0:
+            span = (rows // workers) * cols
+            if span % 256 == 0 and span <= min(MAX_UB_GROUPS * 32, capacity):
+                window_rows = rows // workers
     return (
         "\ndynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_M={task.inner_block['BLOCK_M']}, "
-        f"BLOCK_N={task.inner_block['BLOCK_N']}, COLS={int(task.io_tensors[0][0].shape[-1])})\n"
+        f"BLOCK_N={task.inner_block['BLOCK_N']}, COLS={cols}, WINDOW_ROWS={window_rows})\n"
     )
 
 
