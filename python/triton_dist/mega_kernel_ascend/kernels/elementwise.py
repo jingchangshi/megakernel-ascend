@@ -8,6 +8,7 @@
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+import triton.language.extra.tla as tla
 
 @triton.jit
 def add_1d_compute(ios, args, tileid, tilecnt, BLOCK_N: tl.constexpr):
@@ -88,38 +89,52 @@ def abs_compute(ios, args, tileid, tilecnt,
             tl.store(output_ptr + start + indices, tl.abs(values), mask=indices < count)
 
 
-@triton.jit
+@tla.jit
 def concat_d_compute(ios, args, tileid, tilecnt,
                      BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    """Concatenate two BF16 matrices along columns over one row window."""
-    with al.scope(core_mode="vector"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        M = tl.load(arg_ptr + 0)
-        N1 = tl.load(arg_ptr + 1)
-        N2 = tl.load(arg_ptr + 2)
-        TILE_ROWS = tl.load(arg_ptr + 3)
-        x1_ptr = tl.load(ios.to(tl.uint64).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.bfloat16))
-        x2_ptr = tl.load((ios.to(tl.uint64) + 8).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.bfloat16))
-        output_ptr = tl.load((ios.to(tl.uint64) + 16).to(tl.pointer_type(tl.int64))).to(
-            tl.pointer_type(tl.bfloat16))
-
-        output_width = N1 + N2
-        row_start = tileid * TILE_ROWS
-        for row in tl.range(0, TILE_ROWS, BLOCK_M):
-            rows = row_start + row + tl.arange(0, BLOCK_M)
-            row_mask = (rows < M) & (rows < row_start + TILE_ROWS)
-            for col in tl.range(0, N1, BLOCK_N):
-                cols = col + tl.arange(0, BLOCK_N)
-                mask = row_mask[:, None] & (cols[None, :] < N1)
-                values = tl.load(x1_ptr + rows[:, None] * N1 + cols[None, :], mask=mask)
-                tl.store(output_ptr + rows[:, None] * output_width + cols[None, :], values, mask=mask)
-            for col in tl.range(0, N2, BLOCK_N):
-                cols = col + tl.arange(0, BLOCK_N)
-                mask = row_mask[:, None] & (cols[None, :] < N2)
-                values = tl.load(x2_ptr + rows[:, None] * N2 + cols[None, :], mask=mask)
-                tl.store(output_ptr + rows[:, None] * output_width + N1 + cols[None, :], values, mask=mask)
+    """Copy BF16 row segments directly through two independent UB buffers."""
+    with tla.scope.vector():
+        params = args.to(tl.pointer_type(tl.int32))
+        rows = tla.load_scalar(tla.view(params, (1,)))
+        n1 = tla.load_scalar(tla.view(params + 1, (1,)))
+        n2 = tla.load_scalar(tla.view(params + 2, (1,)))
+        tile_rows = tla.load_scalar(tla.view(params + 3, (1,)))
+        table = ios.to(tl.pointer_type(tl.int64))
+        x1 = tla.load_scalar(tla.view(table, (1,))).to(tl.pointer_type(tl.bfloat16))
+        x2 = tla.load_scalar(tla.view(table + 1, (1,))).to(tl.pointer_type(tl.bfloat16))
+        out = tla.load_scalar(tla.view(table + 2, (1,))).to(tl.pointer_type(tl.bfloat16))
+        left = tla.alloc((BLOCK_M, BLOCK_N), tl.bfloat16)
+        right = tla.alloc((BLOCK_M, BLOCK_N), tl.bfloat16)
+        start = tileid.to(tl.int32) * tile_rows
+        end = tl.minimum(start + tile_rows, rows)
+        width = n1 + n2
+        paired = tl.minimum(n1, n2) // BLOCK_N
+        for row in range(start, end, BLOCK_M):
+            a = row.to(tl.int64) * n1
+            b = row.to(tl.int64) * n2
+            dst = a + b
+            # Batch independent row bursts within this tile into a single
+            # strided DMA per input, preserving the 2048-element burst width.
+            live = tl.minimum(end - row, BLOCK_M)
+            lhs = tla.subview(left, (0, 0), (live, BLOCK_N))
+            rhs = tla.subview(right, (0, 0), (live, BLOCK_N))
+            for block in range(paired):
+                col = block * BLOCK_N
+                tla.load_gm_to_ub(tla.view(x1 + a + col, (live, BLOCK_N), strides=(n1, 1)), lhs)
+                tla.load_gm_to_ub(tla.view(x2 + b + col, (live, BLOCK_N), strides=(n2, 1)), rhs)
+                tla.store_ub_to_gm(lhs, tla.view(out + dst + col, (live, BLOCK_N), strides=(width, 1)))
+                tla.store_ub_to_gm(rhs, tla.view(out + dst + n1 + col, (live, BLOCK_N), strides=(width, 1)))
+            # The two tails may have different lengths, including zero.
+            for col1 in range(paired * BLOCK_N, n1, BLOCK_N):
+                count1 = tl.minimum(n1 - col1, BLOCK_N)
+                part1 = tla.subview(left, (0, 0), (live, count1))
+                tla.load_gm_to_ub(tla.view(x1 + a + col1, (live, count1), strides=(n1, 1)), part1)
+                tla.store_ub_to_gm(part1, tla.view(out + dst + col1, (live, count1), strides=(width, 1)))
+            for col2 in range(paired * BLOCK_N, n2, BLOCK_N):
+                count2 = tl.minimum(n2 - col2, BLOCK_N)
+                part2 = tla.subview(right, (0, 0), (live, count2))
+                tla.load_gm_to_ub(tla.view(x2 + b + col2, (live, count2), strides=(n2, 1)), part2)
+                tla.store_ub_to_gm(part2, tla.view(out + dst + n1 + col2, (live, count2), strides=(width, 1)))
 
 
 @triton.jit
