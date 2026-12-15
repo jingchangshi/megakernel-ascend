@@ -67,6 +67,15 @@ class ModelArgsGLM5:
     tp_size: int = 1
     tp_rank: int = 0
     mlp_quantization_plan: Optional[Dict[str, str]] = None
+    # Fused extend owns the recurrent seed. Standalone callers inherit the
+    # ordinary MTP policy unless the integration configures the two separately.
+    fused_extend_index_share: Optional[bool] = None
+
+    @property
+    def uses_fused_extend_index_share(self) -> bool:
+        if self.fused_extend_index_share is not None:
+            return self.fused_extend_index_share
+        return self.index_share_for_mtp_iteration
 
     def __post_init__(self) -> None:
         """Create an instance-local rope parameter mapping."""

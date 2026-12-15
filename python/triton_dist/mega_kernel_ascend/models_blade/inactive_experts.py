@@ -5,10 +5,12 @@ expert rows cannot be described by static row footprints: consecutive stages
 share a lane, while consumers outside the chain wait for its terminal stage.
 This graph must also be used by storage planning, before binding addresses.
 """
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import replace
 
 from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge
+
+from .tile_optimizer import VIRTUAL_OP_ID
 
 
 def remap_expert_groups(groups, registration_to_phase):
@@ -156,6 +158,38 @@ def build_inactive_tilegraph(builder, graph):
         result.coarse_bindings = tuple((src, dst) for src, dst in graph.coarse_bindings
                                        if counts[src, dst] == len(by_op[src]) * len(by_op[dst]))
     return result
+
+
+def validate_callback_tilegraph(graph, groups):
+    """Check the native skip callback's fanout and scoreboard before selecting it."""
+    members = {op for producer, up, down in groups for op in (producer, *range(up, down + 1))}
+    tiles, successors, pending = defaultdict(list), defaultdict(set), Counter()
+    for node in graph.nodes:
+        if node.op_id in members:
+            tiles[node.op_id].append(node.id)
+    for edge in graph.edges:
+        if graph.nodes[edge.src].op_id in members:
+            successors[edge.src].add(edge.dst)
+        if graph.nodes[edge.dst].op_id in members:
+            pending[edge.dst] += 1
+
+    for producer, up, down in groups:
+        up_tiles = set(tiles[up])
+        if (not tiles[producer] or not up_tiles
+                or any(successors[tile] != up_tiles for tile in tiles[producer])
+                or any(pending[tile] != len(tiles[producer]) for tile in up_tiles)):
+            raise ValueError("skip callback requires up lanes to depend only on init-routing")
+        for op in range(up, down):
+            if len(tiles[op + 1]) != len(up_tiles):
+                raise ValueError("skip callback requires uniform expert lanes")
+            for src, dst in zip(tiles[op], tiles[op + 1], strict=True):
+                if successors[src] != {dst} or pending[dst] != 1:
+                    raise ValueError("skip callback requires matching-lane expert dependencies")
+        # A virtual destination cannot be marked skipPreDispatch by the driver.
+        fanout = successors[tiles[down][0]]
+        if (any(graph.nodes[dst].op_id == VIRTUAL_OP_ID for dst in fanout)
+                or any(successors[tile] != fanout for tile in tiles[down][1:])):
+            raise ValueError("skip callback requires uniform down-lane fanout to real ops")
 
 
 def skip_pre_dispatch_ops(graph, groups):
