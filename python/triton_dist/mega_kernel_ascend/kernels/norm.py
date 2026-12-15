@@ -394,11 +394,25 @@ def _rms_ptr(ios, slot: tl.constexpr, dtype: tl.constexpr):
 @triton.jit
 def _rms_mean_segment(src, avg, SIZE: tl.constexpr, LANES: tl.constexpr):
     cols = tl.arange(0, LANES)
-    total = tl.full((), 0, tl.float32)
-    for part in range(tl.cdiv(SIZE, LANES)):
-        idx = part * LANES + cols
-        values = tl.load(src + idx, idx < SIZE, other=0).to(tl.float32)
-        total += tl.sum((values * values) * avg, 0)
+    if src.dtype.element_ty == tl.bfloat16 and SIZE > 256 and SIZE <= LANES and LANES <= 8192:
+        # AscendC ReduceSum on A5 reduces each 64-element FP32 vector,
+        # then reduces the partial sums in groups of 64 before merging them.
+        values = tl.load(src + cols, cols < SIZE, other=0).to(tl.float32)
+        scaled_squares = (values * values) * avg
+        partials = tl.sum(tl.reshape(scaled_squares, (LANES // 64, 64)), 1)
+        if LANES > 4096:
+            group = tl.arange(0, LANES // 64)
+            lower = tl.sum(tl.where(group < 64, partials, 0.0), 0)
+            upper = tl.sum(tl.where(group >= 64, partials, 0.0), 0)
+            total = lower + upper
+        else:
+            total = tl.sum(partials, 0)
+    else:
+        total = tl.full((), 0, tl.float32)
+        for part in range(tl.cdiv(SIZE, LANES)):
+            idx = part * LANES + cols
+            values = tl.load(src + idx, idx < SIZE, other=0).to(tl.float32)
+            total += tl.sum((values * values) * avg, 0)
     return total
 
 

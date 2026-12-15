@@ -40,6 +40,10 @@ def transpose_prefetch_workers(m, n, k, batches, cores):
     """Match the 128-row host grid to the 64-row device traversal."""
     if not (0 < n <= 256 and n % 16 == 0 and 0 < k <= 1024 and k % 512 == 0):
         return 0
+    # Cross-job lookahead is only safe with full 64-row panels.
+    # The independent-job path handles the last partial panel.
+    if m % 64:
+        return 0
     workers = min(batches * cdiv(m, 128), cores)
     jobs = batches * cdiv(m, 64)
     # A single job cannot prefetch. Uneven workers cannot safely unroll.

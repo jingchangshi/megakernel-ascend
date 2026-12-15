@@ -1037,14 +1037,9 @@ def _coarse_tree(graph, bindings, producers):
     return root, filtered
 
 
-def _record_coarse_nodes(graph, root, producers, managed, complete_bindings, tiles, op_tiles):
+def _record_coarse_nodes(graph, root, producers, managed, complete_bindings, workspaces, fully_ordered):
     consumers = {}
     refs = Counter(t for op in graph.ops for t in op.inputs)
-    workspaces = {
-        op.id: tuple(t for t in op.workspaces if managed[t])
-        for op in graph.ops if any(managed[t] for t in op.workspaces)
-    }
-    fully_ordered = _fully_ordered_ops(tiles, op_tiles, workspaces)
     for op in graph.ops:
         for tid in op.inputs:
             consumers.setdefault(tid, set()).add(op.id)
@@ -1081,15 +1076,10 @@ def _record_coarse_nodes(graph, root, producers, managed, complete_bindings, til
                     if managed[tid]:
                         node.consume.add(tid)
                 node.consume.update(t for t in op.inputs if managed[t] and t not in producers)
-        # A workspace is eligible only after every tile of its owner is
-        # ordered before every tile of this coarse node. This avoids using a
-        # partially completed QSFA workspace while retaining reuse after the
-        # owner has fully retired.
-        owners = [owner for owner in workspaces
-                  if owner == node.op_id or (owner, node.op_id) in fully_ordered]
-        target = node.produce if node.producer else node.consume
-        for owner in owners:
-            target.update(workspaces[owner])
+        if node.producer:
+            for owner, tensors in workspaces.items():
+                if owner == node.op_id or (owner, node.op_id) in fully_ordered:
+                    node.produce.update(tensors)
     # Source removes duplicate sets using the original records, then commits
     # all records together. Mutating them during traversal changes the policy.
     records = {}
@@ -1105,10 +1095,9 @@ def _record_coarse_nodes(graph, root, producers, managed, complete_bindings, til
             node.produce = values
         else:
             node.consume = values
-    return fully_ordered
 
 
-def _greedy_match(node, predecessors, blocks):
+def _greedy_match(node, predecessors, blocks, producers, workspace_owners, fully_ordered):
     # Source priority is descending (current block size, tensor ID), with
     # heaps captured before matching. Do not re-sort after a merge.
     consume = sorted(((blocks[t].size, t) for t in node.consume if t in blocks), reverse=True)
@@ -1125,6 +1114,12 @@ def _greedy_match(node, predecessors, blocks):
             predecessor.produce.discard(producer)
             continue
         if pb.active != producer or len(cb.members) != 1:
+            continue
+        # Coarse matching can reach a workspace through an earlier consumer.
+        # Its storage is available only after all its owners have retired.
+        writer = producers.get(consumer)
+        if any((owner, writer) not in fully_ordered
+               for tid in pb.members for owner in workspace_owners.get(tid, ())):
             continue
         if consumer_size > producer_size:
             cb.members.extend(pb.members)
@@ -1202,14 +1197,26 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
                     not any(producers.get(t) == pair[0] for t in graph.ops[pair[1]].inputs)):
                 raise ValueError("invalid coarse binding; expected real producer/consumer op IDs")
     root, filtered = _coarse_tree(graph, bindings, producers)
-    fully_ordered = _record_coarse_nodes(graph, root, producers, managed, set(filtered), tiles, op_tiles)
+    workspaces = {
+        op.id: tuple(t for t in op.workspaces if managed[t])
+        for op in graph.ops if any(managed[t] for t in op.workspaces)
+    }
+    workspace_owners = {}
+    for owner, tensors in workspaces.items():
+        for tid in tensors:
+            workspace_owners.setdefault(tid, set()).add(owner)
+    fully_ordered = _fully_ordered_ops(tiles, op_tiles, workspaces)
+    _record_coarse_nodes(graph, root, producers, managed, set(filtered), workspaces, fully_ordered)
     def _seed():
         return {i: _MemoryBlock(size, i, [i]) for i, size in enumerate(sizes) if managed[i]}
     blocks = _seed()
+    # Scratch is live for the entire owner task. Matching it as an ordinary
+    # coarse consumer can alias it with an input still read by that same task.
     _reuse_ordered_workspaces(graph, blocks, fully_ordered)
     for node in _walk(root, "posts"):
         if not node.producer:
-            _greedy_match(node, _role_neighbors(node, producer=True, recurse=True), blocks)
+            _greedy_match(node, _role_neighbors(node, producer=True, recurse=True),
+                          blocks, producers, workspace_owners, fully_ordered)
     enabled = bool(reuse) and not tensor_dump_enabled and os.environ.get("MK_DISABLE_MEMORY_REUSE") != "1"
     if not enabled:
         blocks = _seed()
