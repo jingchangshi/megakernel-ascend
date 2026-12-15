@@ -11,6 +11,12 @@ from .graph_builder import ReferenceModelBuilder, tensor
 from ...model_builder import ModelBuilder
 from ...tiling.ops.allreduce import ALLREDUCE_BLOCK_N
 
+# The fused UB entry points currently have only AscendC implementations.
+ASCENDC_MOE_UB = {
+    "grouped_matmul_gateup_swiglu_ub": ("grouped_matmul_gateup_swiglu_quant",),
+    "grouped_matmul_finalize_ub": ("grouped_matmul_w4a8", "moe_finalize_routing_v2"),
+}
+
 ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "gather_v2", "add_rms_norm", "matmul", "matmul_colmajor",
     "matmul_lmhead", "matmul_mxfp8", "matmul_mxfp8_colmajor", "matmul_f32_bf16", "matmul_w4a8",
@@ -23,6 +29,7 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "moe_finalize_routing_v2", "quant_lightning_indexer", "kv_quant_sparse_flash_attention",
     "add", "abs", "equal_scalar_1d", "select_v2", "concat_d", "arg_max_v2",
     "index_rows", "index_3d", "zeros_like", "swiglu", "scatter_update_scalar", "allreduce", "all_gather",
+    *ASCENDC_MOE_UB,
 ), "ascendc")
 
 # Operators whose TD kernel ABI does not match the model stay here and raise
@@ -173,6 +180,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
         self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS)
         self.provider_policy.update(op_backends or {})
+        self._explicit_moe_ub = ASCENDC_MOE_UB.keys() & (op_backends or {})
         unknown = set(self.provider_policy) - set(ASCENDC_DEBUG_BACKENDS)
         if unknown:
             raise ValueError(f"unknown model operators: {sorted(unknown)}")
@@ -184,9 +192,30 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
 
     def provider(self, op):
         value = self.provider_policy[op]
+        if op in ASCENDC_MOE_UB:
+            return "ascendc"
         if value == "auto":
             return "td" if op in self.TD_ADAPTERS else "ascendc"
         return value
+
+    def provider_metadata(self, op):
+        """Return provider selection without exposing route details to callers."""
+        requested = self.provider_policy[op]
+        actual = self.provider(op)
+        fallback = requested != actual
+        return dict(
+            requested_provider=requested,
+            provider=actual,
+            fallback=fallback,
+            fallback_reason="implementation_unavailable" if fallback else None,
+        )
+
+    def use_moe_ub(self, op):
+        # An explicit UB route selects the fused entry and its provider fallback.
+        # Otherwise preserve the existing controls on the unfused providers.
+        return op in self._explicit_moe_ub or all(
+            self.provider(name) == "ascendc" for name in ASCENDC_MOE_UB[op]
+        )
 
     def _backend(self, op, td_op=None, ascendc_op=None, *, td_compatible=True):
         del td_op, ascendc_op
