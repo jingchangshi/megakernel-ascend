@@ -38,6 +38,7 @@ def main() -> None:
     block = resolved.inner_block
     tile = resolved.tile_geometry
     assert "matmul_f32_bf16_compute(ios, args, tileid, tilecnt," in op_src
+    assert f"K={K})" in op_src
     assert f"BLOCK_SIZE_M={block['BLOCK_SIZE_M']}" in op_src
     assert f"BLOCK_SIZE_N={block['BLOCK_SIZE_N']}" in op_src
     assert f"BLOCK_SIZE_K={block['BLOCK_SIZE_K']}" in op_src
