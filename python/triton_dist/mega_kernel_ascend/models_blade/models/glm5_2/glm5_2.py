@@ -70,6 +70,11 @@ class Glm52MTPMegaKernel:
             phase, first_batch_info, input_ids, positions, previous_hidden_states,
             num_forward_steps, next_batch_infos)
 
+    sglang_fused_extend_abi = 2
+
+    def forward_mtp_fused_extend(self, **kwargs):
+        return self.runtime.forward_mtp_fused_extend(**kwargs)
+
     def forward_mtp_phase(self, phase, batch_info, input_ids, positions,
                           previous_hidden_states, prev_dsa_topk_indices=None,
                           capture_dsa_topk_indices=False):

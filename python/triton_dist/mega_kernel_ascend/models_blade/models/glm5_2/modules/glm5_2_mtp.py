@@ -19,6 +19,7 @@ class Glm52MTPDraftOutput:
     first_topk_indices: torch.Tensor | None
     step_logits: tuple | None = None
     token_ids_storage: torch.Tensor | None = None
+    first_hidden_states: torch.Tensor | None = None
 
 
 @dataclass
@@ -166,6 +167,11 @@ class Glm52MTPModel:
         return (self.builder.make_all_gather(logits)
                 if self.builder is not None and self.args.tp_size > 1 else logits)
 
+    def project_normalized_logits(self, hidden_states, spec_step_idx):
+        logits = self._layer(spec_step_idx).shared_head.head(hidden_states)
+        return (self.builder.make_all_gather(logits)
+                if self.args.tp_size > 1 else logits)
+
     def __call__(self, info, input_ids, positions, previous_hidden,
                  *, prev_topk=None, force_reuse_topk=False,
                  position_zero=None, spec_step_idx=0,
@@ -305,6 +311,61 @@ class Glm52MTPProposer:
             tuple(step_logits) if return_step_logits else None, draft_token_ids_tensor)
 
     forward = __call__
+
+
+class Glm52FusedMTPProposer(Glm52MTPProposer):
+    """Fixed-width extend followed by the greedy one-token draft suffix."""
+
+    def __call__(self, first_batch_info, input_ids, positions,
+                 target_hidden_states, token_indices_to_sample, num_spec_steps,
+                 *, next_batch_infos, draft_token_ids_tensor,
+                 later_sample_indices, position_zero=None, return_step_logits=False):
+        infos = (first_batch_info, *next_batch_infos)
+        ids, hidden = input_ids, target_hidden_states
+        first_hidden = first_topk = recurrent_topk = None
+        step_logits = []
+        for step, info in enumerate(infos):
+            pos = positions if step == 0 else info.index_rope_positions
+            _, hidden, topk = self.mtp_model.forward(
+                info, pos, self.token_embedder(ids), hidden,
+                position_zero=position_zero, spec_step_idx=step,
+                prev_topk_indices=recurrent_topk, force_reuse_topk=step > 1,
+                mask_position_zero=False,
+            )
+            if step < 2:
+                if topk is None or topk.dtype != torch.int32:
+                    raise RuntimeError("Fused MTP requires INT32 indexer top-k")
+                indices = token_indices_to_sample if step == 0 else later_sample_indices
+                _, selected_topk = self.builder.make_index_3d(
+                    topk.reshape(-1, 1, topk.shape[-1]), indices
+                )
+                if step == 0:
+                    first_topk = selected_topk
+                    hidden = self._select_rows(self.builder, hidden, indices)
+                    first_hidden = hidden
+                    retain_output(first_hidden)
+                    retain_output(first_topk)
+                else:
+                    recurrent_topk = selected_topk
+                    retain_output(recurrent_topk)
+            if step + 1 == num_spec_steps:
+                retain_output(hidden)
+            logits = self.mtp_model.project_normalized_logits(hidden, step)
+            if return_step_logits:
+                retain_output(logits)
+                step_logits.append(logits)
+            ids = tensor((1,), torch.int32)
+            self.builder.make_arg_max_v2(
+                logits, self.builder.context.workspace("argmax", 1), ids
+            )
+            self.builder.make_scatter_update_scalar(
+                draft_token_ids_tensor, step, ids.reshape(1, 1)
+            )
+        return Glm52MTPDraftOutput(
+            draft_token_ids_tensor.swapaxes(0, 1), hidden, pos, first_topk,
+            tuple(step_logits) if return_step_logits else None,
+            draft_token_ids_tensor, first_hidden,
+        )
 
 
 class Glm52SGLangMTPProposer(Glm52MTPProposer):

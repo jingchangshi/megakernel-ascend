@@ -3,6 +3,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 import json
+import logging
 import os
 from pathlib import Path
 import weakref
@@ -29,6 +30,7 @@ from ...tiling import HardwareProfile, TilingOptions
 
 REFERENCE_COMMIT = "b3d366423633c05d2530e5b39a048c6b9a566ea0"
 DEFAULT_MODEL_PATH = os.environ.get("GLM52_MODEL_PATH")
+logger = logging.getLogger(__name__)
 
 
 
@@ -176,9 +178,36 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             if writers and writers[-1][1] >= 0:
                 self.retain_output(self._graph._write_tensor(writers[-1]))
 
-    def _configure_dispatch(self):
-        self.runtime_plan = self.runtime_plan.for_graph(
-            has_moe=bool(self._inactive_expert_groups))
+    def _configure_dispatch(self, *, fused_extend=False):
+        plan = self.runtime_plan
+        has_groups = bool(self._inactive_expert_groups)
+        # The TD driver needs a callback even for a statically fused program.
+        # Keep its ordinary scheduler in that case unless explicitly overridden.
+        self.runtime_plan = plan.for_graph(
+            has_moe=has_groups and not (fused_extend and plan.static_fusion))
+        auto_skip = (
+            fused_extend and plan.callback is None and has_groups and not plan.static_fusion
+            and plan.num_experts == 0 and plan.skip_steps == 0 and plan.moe_experts_per_tile == 1
+        )
+        if auto_skip:
+            from ...inactive_experts import execution_groups, validate_callback_tilegraph
+
+            try:
+                self._configure_callback()
+                lanes = self._callback_metadata["moe_experts_per_tile"]
+                if not 0 < lanes <= self._callback_metadata["num_experts"]:
+                    raise ValueError("skip callback lane count exceeds the expert range")
+                # Also check that the final tile graph can express the callback's
+                # matching-lane dependencies before compiling or binding memory.
+                validate_callback_tilegraph(self._tilegraph(), execution_groups(self))
+            except ValueError as exc:
+                logger.info("TD fused extend uses default MoE dispatch: %s", exc)
+                self.runtime_plan = plan.for_graph(has_moe=False)
+            else:
+                return
+        self._configure_callback()
+
+    def _configure_callback(self):
         self._callback_metadata = self.configure_inactive_expert_dispatch(
             Path(self.runtime_plan.callback).name == "libskip_inactive_callback.so")
         if self._inactive_experts_enabled:
@@ -212,14 +241,17 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def _compile_exported(self):
         return compile_exported(self, options=self.export_options, directory=self.export_root)
 
-    def compile_pipeline(self, dump_dir=None, *, outputs=()):
+    def compile_pipeline(self, dump_dir=None, *, outputs=(), fused_extend=False):
         if self._compiled:
             return
-        self._configure_dispatch()
+        if not fused_extend:
+            self._configure_dispatch()
         try:
             for output in (*outputs, *self.context.retained_outputs):
                 self._retain_captured_output(output)
             self._apply_fusion_groups()
+            if fused_extend:
+                self._configure_dispatch(fused_extend=True)
             self._compile_exported()
             report = self.prepare(plan_only=True)
             if report["pools"]["ShmemPersistent"] or report["pools"]["ShmemRecyclable"]:
@@ -967,7 +999,7 @@ class Glm52Runtime:
         # heap is finalized, including buffers owned by the MTP runners.
         for cache in (self.cache, self.mtp_cache):
             cache.close()
-        for name in ("_mtp_runner", "_mtp_phase_runner"):
+        for name in ("_mtp_runner", "_mtp_phase_runner", "_mtp_fused_extend_runner"):
             runner = getattr(self, name, None)
             if runner is not None:
                 runner.graph_cache.close()
@@ -977,6 +1009,7 @@ class Glm52Runtime:
         self.context.scratch.clear()
         self.communication.close()
         self._mtp_runner = self._mtp_phase_runner = None
+        self._mtp_fused_extend_runner = None
         self._mtp_proposer = self._mtp_phase_proposer = None
         self.mtp_model = None
         self.model = None
@@ -1002,7 +1035,7 @@ class Glm52Runtime:
     def clear_mtp_graph_cache(self):
         """Retire MTP captures before changing their external storage."""
         self.mtp_cache.clear()
-        for name in ("_mtp_runner", "_mtp_phase_runner"):
+        for name in ("_mtp_runner", "_mtp_phase_runner", "_mtp_fused_extend_runner"):
             runner = getattr(self, name, None)
             if runner is not None:
                 runner.clear()
@@ -1120,6 +1153,35 @@ class Glm52Runtime:
             token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
             return_step_logits=return_step_logits, position_zero=position_zero,
             dump_dir=dump_dir)
+
+    def forward_mtp_fused_extend(
+        self, *, first_batch_info, input_ids, positions, target_hidden_states,
+        token_indices_to_sample, num_spec_steps, next_batch_infos,
+        return_step_logits=False, prepare_only=False,
+    ):
+        """Capture/replay a BS1 fused window with caller-owned fixed buffers.
+
+        With prepare_only, create the same Session without submitting it.
+        Replacing bound addresses requires clearing the MTP graph cache even
+        if the corresponding Session was evicted.
+        """
+        if self.mtp_args is None or self.mtp_args.num_nextn_predict_layers != 1:
+            raise ValueError("TD fused extend requires one NextN layer")
+        if not self.mtp_args.uses_fused_extend_index_share:
+            raise ValueError("TD fused extend requires TD-owned recurrent IndexShare")
+        if num_spec_steps <= 1 or len(next_batch_infos or ()) != num_spec_steps - 1:
+            raise ValueError("TD fused extend requires N>1 and exactly N-1 decode steps")
+        runner = getattr(self, "_mtp_fused_extend_runner", None)
+        if runner is None:
+            from .modules.glm5_2_mtp_graph import Glm52MTPGraphRunner
+
+            runner = self._mtp_fused_extend_runner = Glm52MTPGraphRunner(
+                runtime=self, cache_capacity=self.mtp_cache.capacity, fused_extend=True)
+        run = runner.prepare if prepare_only else runner.forward
+        return run(
+            first_batch_info, input_ids, positions, target_hidden_states,
+            token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
+            return_step_logits=return_step_logits)
 
     def _validate_mtp_inputs(self, input_ids, positions, hidden):
         if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
