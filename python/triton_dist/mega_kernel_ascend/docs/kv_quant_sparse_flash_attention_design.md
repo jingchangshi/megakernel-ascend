@@ -10,7 +10,9 @@ execution paths, and the scheduling and validation evidence from A5.
 - [Fused Triton Implementation](#fused-triton-implementation)
 - [Current GLM 5.2 Streaming Path](#current-glm-52-streaming-path)
 - [Optimization History and A5 Results](#optimization-history-and-a5-results)
+  - [Standalone TP8 Rank Measurements](#standalone-tp8-rank-measurements)
 - [End-to-End GLM 5.2 Performance](#end-to-end-glm-52-performance)
+  - [Two-NPU Prefill Without Decode or MTP](#two-npu-prefill-without-decode-or-mtp)
 - [Background: How Triton-D QSFA Runs in GLM-5.2](#background-how-triton-d-qsfa-runs-in-glm-52)
 
 ## Implementations and Coverage
@@ -969,12 +971,12 @@ to select the same path.
 | 0–16 | 16 | 64 | 512 | Direct L1 | Vector UB |
 | 17–32 | 32 | 64 | 512 | Direct L1 | Vector UB |
 | 33–64 | 64 | 64 | 256 | Direct L1 | Vector UB |
-| 65–128 | 128 | 32 | 128 | Direct L1 | Global memory |
+| 65–128 | 128 | [8 or 32](#four-heads-per-vector-worker-for-compact-128-key-tiles) | 128 | Direct L1 | Vector UB with up to 16 local heads, GM otherwise |
 | More than 128 | 128 | 32 | 128 | Global memory | Global memory |
 
 Streaming keeps QK scores and PV weights on chip in every path. With BF16
 queries, Vector rounds the block-local exponentials with ties away from zero.
-For the width-128 path it then applies the block correction and casts the
+For the general 128-key path it then applies the block correction and casts the
 result for Cube PV. After PV, Vector divides the FP32 result by the FP32
 softmax sum and rounds the final output with ties away from zero.
 [Sparse-attention kernel](../kernels/kv_quant_sparse_flash_attention.py)
@@ -991,8 +993,8 @@ The matched TP1 timings and exact validation are in
 
 ### Early Milestones
 
-The Blade implementation began with [PR 297](https://gitcode.com/Ascend/Triton-distributed-ascend/pull/297).
-The first round of optimizations produced a two-pass streaming prototype.
+The first optimizations to the [Blade implementation](https://gitcode.com/Ascend/Triton-distributed-ascend/pull/297)
+produced a two-pass streaming prototype.
 
 | Step | Optimization | What Changed |
 | ---: | --- | --- |
@@ -1302,6 +1304,135 @@ operator span in this case. All four Stage 4 GLM captures passed all
 `max_abs_error=0.0` for every tensor. The `short_cube` test passed with
 32-head groups, and the `short_softmax` test passed with both geometries.
 
+### A5 On-Chip PV Normalization for 128-Key Prefill Tiles
+
+The direct-L1 streaming path uses compact PV normalization for queries with
+65–128 live keys and at most 16 local query heads. Cube sends each FP32 PV
+panel directly to the paired Vector UB buffers through row-split Fixpipe.
+Vector keeps the FP32 softmax denominator in UB, divides each panel there,
+and casts the final output to BF16 before storing it in GM.
+Cube reuses the rounded weights in L1 across four 128-column panels. This
+removes the GM workspace round trip for the FP32 numerator and denominator.
+Rows with more than 128 live keys or more than 16 local heads continue to use
+the general width-128 path when selected. [Runtime selection](../kernels/kv_quant_sparse_flash_attention.py#L2121) · [Cube-to-Vector PV handoff](../kernels/kv_quant_sparse_flash_attention.py#L1696)
+
+### Balanced KV Preparation for Compact 128-Key Tiles
+
+Splitting a 128-key tile at slot 64 would leave one Vector worker with
+only one key when 65 keys are live. The per-key path splits the live
+prefix at `ceil(live_keys / 2)`. The workers prepare 33 and 32 keys for
+a 65-key prefix, or 60 each for a 120-key prefix. Both write each key to
+its original L1 slot, preserving the order Cube reads.
+[Grouped loads](#four-key-loads-for-sequential-paged-prefill) round the
+split up to a multiple of four.
+
+All slots below 64 hold live keys on this route. When padding is present,
+worker 1 clears slots 64–127 before writing its live keys. Worker 0 skips the
+clear and writes only slots below 64, so its writes stay disjoint from
+worker 1's clear and writes. With 128 live keys, the two workers overwrite all
+slots and skip clearing. Cube waits on the existing L1-ready event.
+[Clear ownership](../kernels/kv_quant_sparse_flash_attention.py#L1916) · [Live-key split](../kernels/kv_quant_sparse_flash_attention.py#L1974) · [L1-ready signal](../kernels/kv_quant_sparse_flash_attention.py#L2253)
+
+### Grouped Probability Copies for Compact 128-Key Tiles
+
+After softmax, each Vector worker copies its packed weights from UB to L1.
+For a 32-row Cube group, each worker writes 16 rows across eight 16-key
+fractals. Two strided copies per worker cover all eight fractals, one
+copy for each physical row position. Each worker writes 4,096 bytes of
+BF16 weights to its own L1 addresses.
+[Strided probability copies](../kernels/kv_quant_sparse_flash_attention.py#L1529)
+
+### Four Heads per Vector Worker for Compact 128-Key Tiles
+
+With eight local BF16 query heads, paged FP8 E4M3 KV and 65–128 live keys,
+Cube uses eight logical rows for QK and PV. Row-split Fixpipe gives each
+Vector worker four heads for softmax and normalization. The weights still
+occupy a 16-row L1 fractal for alignment. Each worker publishes its four
+rows across all eight key fractals in one strided copy. Other 128-key
+tiles use 32 rows per Cube group.
+[Tile selection](../kernels/kv_quant_sparse_flash_attention.py#L2126) · [Eight-head packing](../kernels/kv_quant_sparse_flash_attention.py#L1492)
+
+### Four-Key Loads for Sequential Paged Prefill
+
+For eight local BF16 query heads and paged E4M3 KV, the 32-, 64- and
+compact 128-key tiles can prepare four consecutive keys together. This
+covers 17–128 live keys. GLM's indexer produces a zero-based sequence for
+fresh prefill below TopK. Each Vector worker checks that the entire live
+prefix equals `0..live_keys-1` and fits on the first logical page. It
+looks up that page in the batch's block table once. Reordered indices,
+nonzero starts and cross-page rows retain per-key lookup.
+
+Each group uses three strided loads for the FP8 latent, FP32 scales and
+BF16 RoPE data. Vector applies each scale to 128 features in FP32, rounds
+to BF16, and packs four keys per 16-feature slab for two UB-to-L1 copies.
+For 32- and 64-key tiles, each worker owns half the slots. Compact
+128-key tiles split at `4 * ceil(live_keys / 8)`, so worker 0 ends on a
+four-key boundary at or below slot 64. Worker 1 owns the padded suffix.
+The per-key loop handles up to three remaining keys. Cube sees the same
+key order and waits on the same event.
+[Four-key loads](../kernels/kv_quant_sparse_flash_attention.py#L1872) · [Eligibility and L1 copies](../kernels/kv_quant_sparse_flash_attention.py#L1980)
+
+### Standalone TP8 Rank Measurements
+
+The standalone test runs QSFA on **one A5/950 NPU**. It generates inputs
+with the shapes and data types of one GLM 5.2 rank at TP=8. Each rank
+sees all 120 prompt tokens and eight of the model's 64 query heads.
+The test uses BF16 queries, paged FP8 E4M3 KV, 128 tokens per page,
+`TopK=2048` and seed 7.
+With no cached prefix, the causal mask gives successive queries 1 through
+120 live keys. The last 56 queries exercise the compact 128-key path.
+
+| Metric (µs) | Ascend C | TritonD | TritonD vs Ascend C |
+| --- | ---: | ---: | ---: |
+| Warmed replay | 411.61 | 407.88 | −0.9% |
+| Operator span | 162.06 | 159.36 | −1.7% |
+| Sum of 120 tile durations | 1,376.38 | 1,198.53 | −12.9% |
+| Mean tile duration for 65–120 live keys | 12.11 | 9.04 | −25.4% |
+
+TritonD spent **25.4% less time per tile** on average for the 56 longest
+prefixes. Tiles overlap, so the time saved on individual tiles does not
+translate directly into elapsed time. The two implementations had similar
+operator spans. The observed ranges were 147.97–174.71 µs for TritonD and
+151.95–170.50 µs for Ascend C.
+
+- **Warmed replay** includes runtime overhead. Each of three runs used 10
+  warmups and 100 NPU-event timings with profiling off. The table reports
+  the median of the three run medians.
+- **Profiled measurements** are medians of five captures per backend.
+  Operator span runs from the first worker start to the last worker finish
+  across all 120 tiles. Each tile duration uses the same rule for its one
+  Cube and two Vector workers. The last row averages the 56 tile durations
+  within each capture before taking the median.
+- **Accuracy checks** compared each output with the CPU reference.
+  Each backend passed all eight checks. The largest absolute error was
+  `6.10352e-05` with `atol=0.001` and `rtol=0.016`.
+
+The [two-NPU prefill test](#two-npu-prefill-without-decode-or-mtp) checks
+model integration with 32 local heads. Measuring the eight-head path in
+the full model requires a separate 78-layer run on eight NPUs with 120
+prefill tokens, zero decode steps and zero MTP steps.
+
+#### Running the Standalone Benchmark
+
+From the repository root, use the A5 runtime environment configured for
+GLM. Set `--device` to an available NPU.
+
+```sh
+export TRITON_DISABLE_FFTS=1
+export TRITON_MEGAKERNEL=1
+if [ -z "${MEGA_RUNTIME_HOME:-}" ] && [ -n "${MEGA_KERNEL_DIR:-}" ]; then
+    export MEGA_RUNTIME_HOME="$MEGA_KERNEL_DIR"
+fi
+
+python3 -u -B -m triton_dist.mega_kernel_ascend.test.ops.test_kv_quant_sparse_flash_attention_tp8 \
+  --device 0 --tokens 120 --backend both --warmup 10 --iters 100
+```
+
+For [AI Core profiling](aicore_profiling.md), replace `--backend both`
+with `--backend td --profile` or `--backend ascendc --profile`. Each
+invocation captures a single launch. Export the events before the next
+launch and convert them with the matching `profile_metadata.json`.
+
 ### A5 Streaming Decode After the BF16 Precision Fixes
 
 #### BF16 Precision Baseline
@@ -1398,6 +1529,31 @@ Record the following for each measurement.
 - correctness result and tolerance.
 
 ## End-to-End GLM 5.2 Performance
+
+### Two-NPU Prefill Without Decode or MTP
+
+The 20-layer GLM 5.2 test ran on two A5/950 NPUs with TP=2, zero decode
+steps and zero MTP steps. Each rank had 32 query heads. In the 120-token
+test, the final 56 queries used the general 128-key path. The
+[standalone TP8 rank test](#standalone-tp8-rank-measurements) exercises
+the eight-head specialization.
+
+| Prefill tokens | Ascend C (ms) | TritonD (ms) | TritonD vs Ascend C |
+| ---: | ---: | ---: | ---: |
+| 50 | 35.941 | 36.100 | +0.44% |
+| 120 | 72.688 | 74.328 | +2.26% |
+
+For each prompt length, the two runs used the same checkpoint and inputs.
+Only the QSFA backend changed. In `test_glm5_2_golden_pipeline.py`, use
+`--td kv_quant_sparse_flash_attention` for TritonD or
+`--op-backends '{"kv_quant_sparse_flash_attention":"ascendc"}'` for Ascend C.
+All four runs matched the Golden final outputs exactly on both ranks
+(`--scope final --atol 0 --rtol 0`).
+
+Each value is the slower rank's NPU-event time for **full model prefill**
+in the test pipeline. Each configuration had one measured replay after
+preparation with profiling off. Small differences may reflect run-to-run
+variation.
 
 ### Two NPUs with MTP
 
@@ -1708,7 +1864,7 @@ if LIVE_KV_ONLY:
     )
 ```
 
-Source · [kv_quant_sparse_flash_attention.py, lines 1984–2000](../kernels/kv_quant_sparse_flash_attention.py#L1984)
+Source · [kv_quant_sparse_flash_attention.py, lines 2098–2114](../kernels/kv_quant_sparse_flash_attention.py#L2098)
 
 ```python
 def _live_sparse_prefix_count(row_ptr, limit):
@@ -1741,7 +1897,7 @@ def _live_sparse_prefix_count(row_ptr, limit):
     return count
 ```
 
-Source · [kv_quant_sparse_flash_attention.py, lines 1809–1823](../kernels/kv_quant_sparse_flash_attention.py#L1809)
+Source · [kv_quant_sparse_flash_attention.py, lines 1854–1869](../kernels/kv_quant_sparse_flash_attention.py#L1854)
 
 ### Choose the Geometry and Memory Path
 
@@ -1752,7 +1908,7 @@ The GLM provider activates the live-key, direct-L1, and short-block options in M
 | 0–16 | 16 | 64 | 512 | L1 | Vector UB |
 | 17–32 | 32 | 64 | 512 | L1 | Vector UB |
 | 33–64 | 64 | 64 | 256 | L1 | Vector UB |
-| 65–128 | 128 | 32 | 128 | L1 | GM |
+| 65–128 | 128 | [8 or 32](#four-heads-per-vector-worker-for-compact-128-key-tiles) | 128 | L1 | Vector UB with up to 16 local heads, GM otherwise |
 | 129+ | 128 | 32 | 128 | GM | GM |
 
 ```python
@@ -1760,10 +1916,10 @@ The GLM provider activates the live-key, direct-L1, and short-block options in M
 use_short_tile = False
 # The next flag will allow the 32-key variant if the live count fits.
 use_32_key_tile = False
-# The last compact flag covers the 64-key variant.
+# This flag covers the 64-key variant.
 use_64_key_tile = False
 # Choose the smallest eligible compiled key width at runtime. Compact widths handle
-# 16, 32, or 64 slots. The standard streaming configuration uses 128 slots.
+# 16, 32, or 64 slots. The wider branches use 128 slots.
 if SHORT_CUBE_KV:
     # The compact schedules require prepared K and V in L1.
     tl.static_assert(DIRECT_L1_KV)
@@ -1784,9 +1940,9 @@ if use_short_tile:
     )
 ```
 
-Source · [kv_quant_sparse_flash_attention.py, lines 2002–2016](../kernels/kv_quant_sparse_flash_attention.py#L2002)
+Source · [kv_quant_sparse_flash_attention.py, lines 2116–2137](../kernels/kv_quant_sparse_flash_attention.py#L2116)
 
-The inner block loop advances only over the needed slots and masks the tail. An empty row still goes through one fully masked block so the mixed-core events stay in step and the result is zero. Compact tiles cut padded work and use a 64-head group. The output panel width controls how much of the latent vector Cube handles at once. [GLM option defaults](../models_blade/model_builder.py#L5322) · [Default streaming tiling spec](../models_blade/tiling/ops/kv_quant_sparse_flash_attention.py#L493) · [Remaining width branches](../kernels/kv_quant_sparse_flash_attention.py#L2017) · [L1 eligibility](../kernels/kv_quant_sparse_flash_attention.py#L2093) · [Shared sparse loop bound](../kernels/kv_quant_sparse_flash_attention.py#L1447) · [Geometry and memory table](#current-glm-52-streaming-path)
+The inner block loop advances only over the needed slots and masks the tail. An empty row still goes through one fully masked block so the mixed-core events stay in step and the result is zero. Compact widths of 16, 32, and 64 keys use a 64-head Cube group. The compact 128-key route uses eight logical rows for eight BF16 heads with paged E4M3 KV and a 32-row group for the other supported head counts up to 16. The output panel width controls how much of the latent vector Cube handles at once. [GLM option defaults](../models_blade/model_builder.py#L5322) · [Default streaming tiling spec](../models_blade/tiling/ops/kv_quant_sparse_flash_attention.py#L493) · [Remaining width branches](../kernels/kv_quant_sparse_flash_attention.py#L2138) · [L1 eligibility](../kernels/kv_quant_sparse_flash_attention.py#L2235) · [Shared sparse loop bound](../kernels/kv_quant_sparse_flash_attention.py#L1447) · [Geometry and memory table](#current-glm-52-streaming-path)
 
 ---
 
@@ -1809,13 +1965,19 @@ flowchart TD
 
 ### Follow a Token Through the Cache
 
+The example below shows the per-key path. [Sequential paged prefill](#four-key-loads-for-sequential-paged-prefill) handles complete groups of four before this loop.
+
 In paged KV (`PA_BSND`), `token // block_size` chooses the logical page and `token % block_size` chooses the slot in it. The table is indexed by batch and logical page. In contiguous KV (`BSND`), the record index is the batch offset plus the token position. Vector only visits live entries in its share of the direct-L1 block.
 
 ```python
-# Read only live token positions in this worker's half. The block table resolves each
-# position to its cache record when the cache is paged.
-row_end = tl.minimum(effective_count, row_start + HALF_ROWS)
-# Visit only the live selected tokens in this worker's half of the block.
+# Choose this worker's live key range. Keep the fixed split for other direct-L1 paths.
+if BALANCE_LIVE_KEYS:
+    split = tl.cdiv(effective_count, 2)
+    row_start = tl.where(worker == 0, 0, split)
+    row_end = tl.where(worker == 0, split, effective_count)
+else:
+    row_end = tl.minimum(effective_count, row_start + HALF_ROWS)
+# The block table resolves each selected position to a record in the paged cache.
 for row in tl.range(row_start, row_end):
     # Read the logical token position from the selected slot in the Top-K row.
     token = tl.load(sparse_ptr + tileid * sparse_count + row)
@@ -1838,7 +2000,7 @@ for row in tl.range(row_start, row_end):
     )
 ```
 
-Source · [kv_quant_sparse_flash_attention.py, lines 1900–1913](../kernels/kv_quant_sparse_flash_attention.py#L1900)
+Source · [Live-key ranges and packed record lookup](../kernels/kv_quant_sparse_flash_attention.py#L1974)
 
 ### Read and Dequantize the Record
 
@@ -1848,7 +2010,7 @@ Source · [kv_quant_sparse_flash_attention.py, lines 1900–1913](../kernels/kv_
 | 512–639 | 64 RoPE values in the query dtype | K |
 | 640–655 | Four FP32 scales, one per 128 latent features | Latent dequantization |
 
-The cache dtype determines how to interpret the encoded bytes. FP8 E4M3 and INT8 both occupy one byte. The GLM adapter can preserve FP8 storage as an INT8 byte view while carrying the real dtype in metadata. The kernel multiplies each latent value by its scale in FP32 and rounds to the query dtype before QK or PV. The RoPE values are read directly in the query dtype. [Packed-cache byte view](../models_blade/models/glm5_2/runtime_adapters.py#L367) · [Record constants](../kernels/kv_quant_sparse_flash_attention.py#L15) · [RoPE load and copy](../kernels/kv_quant_sparse_flash_attention.py#L1934) · [Numbered dtype coverage](#implementations-and-coverage)
+The cache dtype determines how to interpret the encoded bytes. FP8 E4M3 and INT8 both occupy one byte. The GLM adapter can preserve FP8 storage as an INT8 byte view while carrying the real dtype in metadata. The kernel multiplies each latent value by its scale in FP32 and rounds to the query dtype before QK or PV. The RoPE values are read directly in the query dtype. [Packed-cache byte view](../models_blade/models/glm5_2/runtime_adapters.py#L367) · [Record constants](../kernels/kv_quant_sparse_flash_attention.py#L15) · [RoPE load and copy](../kernels/kv_quant_sparse_flash_attention.py#L1947) · [Numbered dtype coverage](#implementations-and-coverage)
 
 ```python
 def _dequant_quantized_latent(
@@ -1900,10 +2062,10 @@ Source · [kv_quant_sparse_flash_attention.py, lines 57–88](../kernels/kv_quan
 
 ### Prepare and Hand Off the Operands
 
-- **Direct L1.** The workers clear their own slots, gather the live records, and pack latent and RoPE into separate L1 tiles in the layout Cube expects. Cube reads both tiles for QK and reuses the latent tile for PV.
+- **Direct L1.** Each worker gathers its live range and packs latent and RoPE into separate L1 tiles in the layout Cube expects. On the compact 128-key route, worker 1 clears the second 64 slots when padding is present. Other direct-L1 routes clear each worker’s own slots. Cube reads both tiles for QK and reuses the latent tile for PV.
 - **GM fallback.** Workers alternate gather blocks. The live count clips the last block, while the full Top-K capacity still determines workspace strides. Vector writes the latent into both selected K and V and appends RoPE to selected K. Streaming still keeps QK scores and weights on chip.
 
-The event identifies the memory path and tells Cube when it can read prepared data. This happens inside one query task. [L1 gather and packing](../kernels/kv_quant_sparse_flash_attention.py#L1827) · [GM output layout](../kernels/kv_quant_sparse_flash_attention.py#L172) · [KV preparation and ready signal](../kernels/kv_quant_sparse_flash_attention.py#L2108) · [QK uses both buffers](../kernels/kv_quant_sparse_flash_attention.py#L1229) · [PV reuses latent](../kernels/kv_quant_sparse_flash_attention.py#L1700)
+The event identifies the memory path and tells Cube when it can read prepared data. This happens inside one query task. [L1 gather and packing](../kernels/kv_quant_sparse_flash_attention.py#L1892) · [GM output layout](../kernels/kv_quant_sparse_flash_attention.py#L172) · [KV preparation and ready signal](../kernels/kv_quant_sparse_flash_attention.py#L2253) · [QK uses both buffers](../kernels/kv_quant_sparse_flash_attention.py#L1229) · [PV reuses latent](../kernels/kv_quant_sparse_flash_attention.py#L1700)
 
 ```python
 # On Cube, wait for the gather event matching the chosen storage path.
@@ -1917,7 +2079,7 @@ with al.scope(core_mode="cube"):
         al.sync_block_wait("vector", "cube", 0)
 ```
 
-Source · [kv_quant_sparse_flash_attention.py, lines 2134–2138](../kernels/kv_quant_sparse_flash_attention.py#L2134)
+Source · [kv_quant_sparse_flash_attention.py, lines 2273–2277](../kernels/kv_quant_sparse_flash_attention.py#L2273)
 
 ---
 
@@ -1992,7 +2154,7 @@ Softmax assigns more weight to keys with higher scores. For one attention head, 
 %%{init: {"themeVariables": {"fontSize": "17px"}, "flowchart": {"padding": 20, "rankSpacing": 34}}}%%
 flowchart TD
     A["Receive this worker's QK score rows in UB<br/>Scale scores and mask invalid keys"]
-    B{"Compact or width-128 path?"}
+    B{"Compact or general path?"}
     C["Compact path, one key block<br/>Find each row maximum and sum exp(score − max)<br/>Retain the FP32 denominator in Vector"]
     D["Width 128, pass 1<br/>Find each block's maximum<br/>Merge maxima across live keys for each head"]
     E["Width 128, pass 2<br/>Reuse scores for one block or replay QK for many<br/>Shift every block to the same row maximum"]
@@ -2000,8 +2162,8 @@ flowchart TD
     G["Round the weights for Cube and pack in L1<br/>Keep the denominator for final normalization"]
     H["Cube consumes the L1 weights for PV<br/>Vector divides the FP32 PV result in Chart 6"]
     A --> B
-    B -->|16, 32, or 64 keys per block| C
-    B -->|128 keys per block| D
+    B -->|Compact, including eligible 128-key tiles| C
+    B -->|General width 128| D
     D --> E --> F --> G --> H
     C --> G
 ```
@@ -2047,7 +2209,7 @@ block_correction = exp(m_block - m_row)
 denominator    += sum(local_exp_i) * block_correction
 ```
 
-The **denominator** uses unrounded FP32 exponentials. The **Cube operand** rounds local exponentials to the query dtype, applies the block correction, then casts the corrected weights for PV. The denominator is calculated once for the first output panel because every panel uses the same set of scores. A 65–128-live-key row uses the width-128 path with one score block, so it reuses the block already in UB.
+The **denominator** uses unrounded FP32 exponentials. The **Cube operand** rounds local exponentials to the query dtype, applies the block correction, then casts the corrected weights for PV. The denominator is calculated once for the first output panel because every panel uses the same set of scores. The general path also reuses the score block already in UB when the row has 65–128 live keys.
 
 ```python
 # Read the QK scores from Vector UB and apply the softmax scale.
@@ -2138,13 +2300,13 @@ flowchart TD
     B["Cube multiplies weights by a panel of V<br/>Reduce over live keys in FP32<br/>Repeat for the remaining latent columns"]
     C{"Where does the FP32 result go?"}
     D["Compact path<br/>Fixpipe sends the panel to Vector UB<br/>Event 5 publishes it with the same head split as QK"]
-    E["Width-128 path<br/>Cube stores the numerator in GM<br/>Vector has saved the matching denominator in GM"]
+    E["General width-128 path<br/>Cube stores the numerator in GM<br/>Vector has saved the matching denominator in GM"]
     F["Vector waits on event 3 for the GM result<br/>Load numerator and denominator for each head"]
     G["Normalize and cast<br/>Divide by the FP32 denominator<br/>Use 1 as the divisor for an empty row"]
     H["Store the attention output in global memory<br/>GLM can consume the completed tensor"]
     A --> B --> C
-    C -->|16, 32, or 64 slots per block| D
-    C -->|128 slots per block| E
+    C -->|Compact, including eligible 128-key tiles| D
+    C -->|General width 128| E
     D --> G
     E --> F --> G --> H
 ```
@@ -2153,7 +2315,7 @@ flowchart TD
 
 The weights have shape **[heads, key slots]**. A V panel has shape **[key slots, output columns]**. Their product is **[heads, output columns]**. The key axis disappears in the sum. PV reads the **latent** data prepared in Chart 3.
 
-In the compact widths, 16 and 32 keys use one 512-column panel, while width 64 uses two 256-column panels. Vector publishes the weights once for the head group, and Cube reuses them across panels. Cube releases the L1 weight buffer after the last panel has used it. [Compact PV and L1 weight reuse](../kernels/kv_quant_sparse_flash_attention.py#L1695)
+In the compact widths, 16 and 32 keys use one 512-column panel, width 64 uses two 256-column panels, and compact width 128 uses four 128-column panels. Vector publishes the weights once for the head group, and Cube reuses them across panels. Cube releases the L1 weight buffer after the last panel has used it. [Compact PV and L1 weight reuse](../kernels/kv_quant_sparse_flash_attention.py#L1695)
 
 ```python
 # Wait for the L1 weights before the first panel, then reuse them for the other panels.
@@ -2208,7 +2370,7 @@ Source · [kv_quant_sparse_flash_attention.py, lines 1695–1725](../kernels/kv_
 ### Store the Result for the Two Output Paths
 
 - **Compact widths.** Cube row-splits the FP32 result into the two Vector UB buffers. Vector divides within UB and writes the final output. This removes the intermediate GM write and reread for the numerator and denominator.
-- **Width 128.** Cube stores FP32 output panels in GM. That workspace starts with the numerator rows and then holds one denominator per query/head. A 65–128-live-key row can still read selected KV from L1. Longer rows read selected V from GM, accumulating across all key blocks before storing the numerator.
+- **General width 128.** Cube stores FP32 output panels in GM. That workspace starts with the numerator rows and then holds one denominator per query/head. A 65–128-live-key row can still read selected KV from L1. Longer rows read selected V from GM, accumulating across all key blocks before storing the numerator.
 
 ```python
 # Vector can normalize one PV output panel at a time. Every panel for the same head uses
@@ -2280,9 +2442,9 @@ for head in tl.range(al.sub_vec_id(), heads, 2):
         )
 ```
 
-Source · [kv_quant_sparse_flash_attention.py, lines 2045–2063](../kernels/kv_quant_sparse_flash_attention.py#L2045)
+Source · [kv_quant_sparse_flash_attention.py, lines 2182–2200](../kernels/kv_quant_sparse_flash_attention.py#L2182)
 
-For the width-128 path, the wrapper waits for Cube's event 3 before running final Vector normalization. The output cast follows the division. For BF16, the helper rounds finite ties away from zero. [Single-block width-128 PV](../kernels/kv_quant_sparse_flash_attention.py#L1726) · [Multi-block PV accumulation](../kernels/kv_quant_sparse_flash_attention.py#L1747) · [FP32 numerator stores](../kernels/kv_quant_sparse_flash_attention.py#L1309) · [Event 3 and final normalization](../kernels/kv_quant_sparse_flash_attention.py#L2152) · [Output rounding helper](../kernels/kv_quant_sparse_flash_attention.py#L25)
+For the general width-128 path, the wrapper waits for Cube's event 3 before running final Vector normalization. The output cast follows the division. For BF16, the helper rounds finite ties away from zero. [Single-block width-128 PV](../kernels/kv_quant_sparse_flash_attention.py#L1726) · [Multi-block PV accumulation](../kernels/kv_quant_sparse_flash_attention.py#L1747) · [FP32 numerator stores](../kernels/kv_quant_sparse_flash_attention.py#L1309) · [Event 3 and final normalization](../kernels/kv_quant_sparse_flash_attention.py#L2292) · [Output rounding helper](../kernels/kv_quant_sparse_flash_attention.py#L25)
 
 ---
 
@@ -2302,11 +2464,11 @@ flowchart TD
     E["Cube computes PV<br/>Reuse a single block's weights across output panels<br/>Replay QK for multi-block rows as needed"]
     F{"Where is the FP32 PV result normalized?"}
     G["Compact path<br/>Cube publishes FP32 PV panels to Vector UB<br/>Vector divides and casts there"]
-    H["Width 128<br/>GM holds the FP32 numerator and denominator<br/>Vector waits, reloads, divides, and casts"]
+    H["General width 128<br/>GM holds the FP32 numerator and denominator<br/>Vector waits, reloads, divides, and casts"]
     I["GM output<br/>Write the final attention tensor for GLM"]
     A --> B --> C --> D --> E --> F
     F -->|Compact| G --> I
-    F -->|128 slots| H --> I
+    F -->|General width 128| H --> I
 ```
 
 ### Which Signal Protects Which Buffer
@@ -2321,9 +2483,9 @@ These events belong to the Cube and Vector workers running **one query task**. T
 | 5 | Cube → Vector | A QK score tile is ready, or a compact FP32 PV panel is ready during the output phase. |
 | 6 | Cube → Vector | The L1 weight buffer is available for Vector to write again. |
 | 7 | Vector → Cube | The rounded, packed weights in L1 are ready to read. |
-| 3 | Cube → Vector | The width-128 FP32 PV result is ready in GM for final normalization. Also used for staged PV completion. |
+| 3 | Cube → Vector | The general width-128 FP32 PV result is ready in GM for final normalization. Also used for staged PV completion. |
 
-Vector and Cube drain the final buffer-release events before reusing event IDs for later work. The streaming task opts out of automatically injected block sync to preserve the explicit protocol. [Events 4–7](../kernels/kv_quant_sparse_flash_attention.py#L1454) · [Vector's final weight-buffer wait](../kernels/kv_quant_sparse_flash_attention.py#L1648) · [Cube's final UB-release wait](../kernels/kv_quant_sparse_flash_attention.py#L1802) · [Preparation events](../kernels/kv_quant_sparse_flash_attention.py#L2108) · [Final normalization event](../kernels/kv_quant_sparse_flash_attention.py#L2152) · [Streaming task registration](../models_blade/tasks/kv_quant_sparse_flash_attention.py#L168)
+Vector and Cube drain the final buffer-release events before reusing event IDs for later work. The streaming task opts out of automatically injected block sync to preserve the explicit protocol. [Events 4–7](../kernels/kv_quant_sparse_flash_attention.py#L1454) · [Vector's final weight-buffer wait](../kernels/kv_quant_sparse_flash_attention.py#L1648) · [Cube's final UB-release wait](../kernels/kv_quant_sparse_flash_attention.py#L1802) · [Preparation events](../kernels/kv_quant_sparse_flash_attention.py#L2246) · [Final normalization event](../kernels/kv_quant_sparse_flash_attention.py#L2292) · [Streaming task registration](../models_blade/tasks/kv_quant_sparse_flash_attention.py#L168)
 
 ```python
 # Pack the weight tile in the Cube L1 operand's zN order.
@@ -2382,10 +2544,12 @@ Source · [kv_quant_sparse_flash_attention.py, lines 1614–1647](../kernels/kv_
 | Keep the score handoff in UB | Row-split Fixpipe moves scores from Cube directly to two Vector workers. | The score workspace remains in the calling interface. Streaming reads its scores from UB. [QK Fixpipe](../kernels/kv_quant_sparse_flash_attention.py#L1262) |
 | Keep the weight handoff in L1 | Vector packs rounded weights in the Cube operand layout and publishes them with event 7. | The probability buffer remains in the interface. Streaming publishes weights through L1. [Compact weight packing](../kernels/kv_quant_sparse_flash_attention.py#L1484) · [Width-128 weight packing](../kernels/kv_quant_sparse_flash_attention.py#L1614) |
 | Stream or replay QK | A long row computes its maximum over score blocks, then replays QK blocks as PV consumes them. | Trades recomputation for a bounded on-chip score buffer. Output panels can repeat this work for multi-block rows. [Score pass](../kernels/kv_quant_sparse_flash_attention.py#L1666) · [Replay and PV](../kernels/kv_quant_sparse_flash_attention.py#L1754) |
-| Bound gather and compute by live keys | Use the causal limit and the valid Top-K prefix to limit record blocks and attention loops. | The physical row stride still uses Top-K capacity. Padding in the last block is masked. [Live-key limit](../kernels/kv_quant_sparse_flash_attention.py#L1984) · [Live record-block bound](../kernels/kv_quant_sparse_flash_attention.py#L2119) |
-| Direct-L1 K/V handoff and reuse | Vector dequantizes and packs latent plus RoPE into L1. Cube reuses latent as V. | Active when the live keys fit in one block. Longer rows prepare K/V in GM. [L1 gather](../kernels/kv_quant_sparse_flash_attention.py#L1827) · [Direct-path condition](../kernels/kv_quant_sparse_flash_attention.py#L2093) |
+| Bound gather and compute by live keys | Use the causal limit and the valid Top-K prefix to limit record blocks and attention loops. | The physical row stride still uses Top-K capacity. Padding in the last block is masked. [Live-key limit](../kernels/kv_quant_sparse_flash_attention.py#L2098) · [Live record-block bound](../kernels/kv_quant_sparse_flash_attention.py#L2260) |
+| Direct-L1 K/V handoff and reuse | Vector dequantizes and packs latent plus RoPE into L1. Cube reuses latent as V. | Active when the live keys fit in one block. Longer rows prepare K/V in GM. [L1 gather](../kernels/kv_quant_sparse_flash_attention.py#L1892) · [Direct-path condition](../kernels/kv_quant_sparse_flash_attention.py#L2235) |
+| Balance compact 128-key KV preparation | Divide the live prefix between Vector workers and clear the second half only when padding exists. | Keeps each selected record in its original L1 slot and reuses the existing ready event. [Balanced KV preparation](#balanced-kv-preparation-for-compact-128-key-tiles) |
+| Group sequential paged KV loads | Verify the live prefix, resolve one page and prepare four keys per iteration. | Uses two UB-to-L1 copies for each group and retains per-key lookup for irregular indices. [Four-key loads](#four-key-loads-for-sequential-paged-prefill) |
 | Wider feature chunks for direct-L1 QK | Process latent features in 128-feature chunks and RoPE in one 64-feature chunk. | Uses the L1 layout to reduce the number of dot operations needed across 576 features. [Direct QK geometry](../kernels/kv_quant_sparse_flash_attention.py#L1229) · [Historical QK measurement context](#stage-3-short-row-cube-tiling) |
-| Compact 16-, 32-, and 64-key tiles | Choose a smaller width at runtime. The compact geometry uses 64 heads per Cube group and wider PV output panels. | Less padded math and smaller KV buffers for short rows. [Runtime width selection](../kernels/kv_quant_sparse_flash_attention.py#L2002) |
+| Compact 16-, 32-, and 64-key tiles | Choose a smaller width at runtime. The compact geometry uses 64 heads per Cube group and wider PV output panels. | Less padded math and smaller KV buffers for short rows. [Runtime width selection](../kernels/kv_quant_sparse_flash_attention.py#L2116) |
 | Short-row Vector softmax | Reduce the compact score rows directly in UB. A 16-key tile can copy one already ordered key group to L1. | Avoids the multi-block max/sum machinery on compact rows. [Compact weights](../kernels/kv_quant_sparse_flash_attention.py#L1468) · [Compact packing](../kernels/kv_quant_sparse_flash_attention.py#L1487) |
 | Reuse weights across output panels | Publish one compact or single-block set of weights and keep it live until Cube reads the final panel. | Cuts repeated QK or weight packing when a query fits in one key block. [Score-pass count](../kernels/kv_quant_sparse_flash_attention.py#L1450) · [Compact Cube panel reuse](../kernels/kv_quant_sparse_flash_attention.py#L1695) · [Width-128 panel reuse](../kernels/kv_quant_sparse_flash_attention.py#L1726) |
 | Normalize compact PV on chip | Row-split the FP32 PV panel back to Vector UB and divide there. | Removes the intermediate GM numerator and denominator traffic for compact paths. [PV Fixpipe](../kernels/kv_quant_sparse_flash_attention.py#L1719) · [Compact divide and store](../kernels/kv_quant_sparse_flash_attention.py#L1520) |
@@ -2397,4 +2561,9 @@ A streaming QSFA task always owns one query. The live count can change its key-b
 
 ### How to Read the Performance Evidence
 
-The design notes report **QSFA operator spans** for a matched A5 workload at TP=1 and for a separate TP=2 workload with MTP. The GLM performance section reports end-to-end measurements. The operator tests exercise the L1 and GM paths, empty rows, partial head groups, the 16/17-key compact-width boundary, and the 128/129-key GM fallback boundary. [TP1 workload and measurements](#matched-a5-measurements) · [TP2 workload and measurements](#tp2-operator-timings-with-mtp) · [End-to-end GLM performance](#end-to-end-glm-52-performance) · [Live-prefix and L1 test setup](../test/ops/test_kv_quant_sparse_flash_attention_blade.py#L590) · [Compact path variants](../test/ops/test_kv_quant_sparse_flash_attention_blade.py#L325)
+The [standalone TP8 rank test](#standalone-tp8-rank-measurements) measures
+one QSFA call on one NPU. The [two-NPU prefill test](#two-npu-prefill-without-decode-or-mtp)
+times the entire 20-layer pipeline. Compare the backends within each test
+because the two configurations use different head counts and timing scopes.
+
+The operator tests exercise the L1 and GM paths, empty rows, partial head groups, the 16/17-key compact-width boundary, and the 128/129-key GM fallback boundary. [TP1 workload and measurements](#matched-a5-measurements) · [TP2 workload and measurements](#tp2-operator-timings-with-mtp) · [End-to-end GLM performance](#end-to-end-glm-52-performance) · [Live-prefix and L1 test setup](../test/ops/test_kv_quant_sparse_flash_attention_blade.py#L590) · [Compact path variants](../test/ops/test_kv_quant_sparse_flash_attention_blade.py#L325)
