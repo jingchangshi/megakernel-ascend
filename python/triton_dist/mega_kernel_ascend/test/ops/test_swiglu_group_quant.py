@@ -198,10 +198,60 @@ def case_unaligned():
     run_case("unaligned", x3)
 
 
+def check_grouped_payload(cols):
+    torch.npu.set_device(DEVICE_ID)
+    rows = 6
+    gate = torch.ones((rows, cols), dtype=torch.bfloat16, device="npu")
+    up = torch.empty_like(gate)
+    up[:, 0::2] = 2.625
+    up[:, 1::2] = -2.625
+    # One non-finite value should zero all 32 payload bytes in its group.
+    up[:, 0] = float("nan")
+    up[:, 32] = float("inf")
+    x = torch.cat((gate, up), dim=1)
+    group = torch.tensor([rows], dtype=torch.int64, device="npu")
+    depend = torch.ones_like(group)
+    ready = torch.empty_like(group)
+    y = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device="npu")
+    scale = torch.empty((rows, cols // 64, 2), dtype=torch.uint8, device="npu")
+    origin = torch.empty_like(gate)
+
+    builder = ModelBuilder()
+    try:
+        builder.make_swiglu_group_quant(
+            x, y, scale, origin, group_list=group, expert_depend=depend, expert=ready)
+        compile_exported(builder)
+        builder.run(device_id=DEVICE_ID)
+        # The BF16 origin is +/-1.921875, so scale byte 119 maps it to
+        # +/-492 before the E4M3 conversion. Both signs must saturate.
+        bits = y.view(torch.uint8).cpu()
+        scale_bytes = scale.cpu().reshape(rows, cols // 32)
+        assert (bits[:, :64] == 0x00).all()
+        assert (scale_bytes[:, :2] == 255).all()
+        assert (bits[:, 64::2] == 0x7E).all()
+        assert (bits[:, 65::2] == 0xFE).all()
+        assert (scale_bytes[:, 2:] == 119).all()
+        origin_cpu = origin.cpu().float()
+        assert origin_cpu[:, 0].isnan().all()
+        assert origin_cpu[:, 32].isposinf().all()
+    finally:
+        builder.finalize()
+
+
+def case_grouped_saturation():
+    check_grouped_payload(2048)  # SIMD on Ascend 950.
+
+
+def case_grouped_scalar_payload():
+    check_grouped_payload(256)  # Below the 512-column SIMD threshold.
+
+
 CASES = {
     "basic": case_basic,
     "weight_clamp": case_weight_clamp,
     "unaligned": case_unaligned,
+    "grouped_saturation": case_grouped_saturation,
+    "grouped_scalar_payload": case_grouped_scalar_payload,
 }
 
 

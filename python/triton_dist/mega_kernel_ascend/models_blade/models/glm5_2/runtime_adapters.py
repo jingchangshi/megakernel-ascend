@@ -98,6 +98,8 @@ def _kv_sparse_td_compatible(
 def _grouped_matmul_w4a8_td_compatible(
         x, weight, group_list, xs, ws, *, active_experts, expert_depend,
         expert_tile_count=None):
+    if expert_depend is active_experts:
+        expert_depend = group_list
     return (x.ndim == 2 and weight.ndim == 5
             and expert_depend.dtype == torch.int64
             and expert_depend.shape == (weight.shape[0],)
@@ -105,14 +107,17 @@ def _grouped_matmul_w4a8_td_compatible(
 
 
 def _swiglu_group_quant_td_compatible(x, group_list=None, expert_depend=None):
-    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 128:
+    if (x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] % 128
+            or min(x.shape) <= 0
+            or not x.is_contiguous()):
         return False
     if group_list is None:
         return expert_depend is None
     return (group_list.ndim == 1 and group_list.dtype == torch.int64
-            and group_list.numel() > 0 and expert_depend is not None
-            and expert_depend.dtype == torch.int64
-            and expert_depend.shape == group_list.shape)
+             and group_list.numel() > 0 and expert_depend is not None
+             and expert_depend.dtype == torch.int64
+             and expert_depend.shape == group_list.shape
+             and group_list.is_contiguous() and expert_depend.is_contiguous())
 
 
 class RuntimeProviderBuilder(ReferenceModelBuilder):
@@ -400,15 +405,19 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             raise NotImplementedError(
                 "TD swiglu_group_quant requires BF16 [M, 2*N] with N divisible "
                 "by 64; grouped calls also require INT64 [experts] cumulative "
-                "counts and matching INT64 producer-ready flags")
+                "counts and matching INT64 graph dependencies")
         width = x.shape[1] // 2
+        if group_list is None:
+            group_list = tensor((1,), torch.int64, value=x.shape[0])
+            expert_depend = tensor((1,), torch.int64, value=1)
         y = tensor((x.shape[0], width), torch.float8_e4m3fn)
-        scale = tensor((x.shape[0], width // 64, 2), torch.float8_e8m0fnu)
+        scale = tensor((x.shape[0], width // 64, 2), torch.uint8)
         origin = tensor(y.shape, torch.bfloat16)
-        ready = None if group_list is None else tensor(group_list.shape, torch.int64)
+        ready = tensor(group_list.shape, torch.int64)
         ModelBuilder.make_swiglu_group_quant(
             self, x, y, scale, origin, group_list=group_list,
-            expert_depend=expert_depend, expert=ready)
+            expert_depend=expert_depend, expert=ready,
+            expert_tile_count=min(int(x.shape[0]), int(group_list.shape[0]), 32))
         return y, scale, origin, ready
 
     @routed("grouped_matmul_w4a8", compatible=_grouped_matmul_w4a8_td_compatible)
@@ -419,8 +428,12 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
                 expert_depend=expert_depend, expert_tile_count=expert_tile_count):
             raise NotImplementedError(
                 "TD grouped_matmul_w4a8 requires 2D X, 5D packed weights, "
-                "INT64 [experts] producer dependencies and the native worker count; "
-                "keep fused gate/up enabled for explicit TD down projection")
+                "INT64 [experts] producer dependencies and the native worker count")
+        # Unfused gate/up receives the compact active list as its dependency.
+        # It is already an input; use the same sort/count op's INT64 endpoints
+        # for the graph-only dependency port required by the TD matmul ABI.
+        if expert_depend is active_experts:
+            expert_depend = group_list
         y = tensor((x.shape[0], weight.shape[2] * 16), torch.bfloat16)
         ready = tensor((weight.shape[0],), torch.int64)
         ModelBuilder.make_grouped_matmul_w4a8(

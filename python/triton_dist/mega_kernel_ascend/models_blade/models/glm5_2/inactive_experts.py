@@ -31,8 +31,9 @@ def validate_inactive_expert_ops(builder, metadata):
                     "tiled_grouped_matmul_gateup_w4a8")))
                 or down_op.type != "tiled_grouped_matmul_down_w4a8"):
             raise ValueError("unsupported native expert chain for skip callback")
-        if not fused and graph.ops[up + 1].type != "ascendc_swiglu_group_quant":
-            raise ValueError("skip callback requires native expert-lane SwiGLU")
+        if not fused and graph.ops[up + 1].type not in (
+                "ascendc_swiglu_group_quant", "swiglu_group_quant"):
+            raise ValueError("skip callback requires expert-lane SwiGLU")
         if (len(up_op.inputs) < 7 or len(down_op.inputs) < 7 or len(init_op.outputs) < 2
                 or up_op.inputs[0] != init_op.outputs[0]
                 or up_op.inputs[3] != init_op.outputs[1]

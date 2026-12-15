@@ -199,17 +199,16 @@ class SwigluGroupQuantFallbackTests(unittest.TestCase):
         self.assertEqual(SWIGLU_GROUP_QUANT.resolve(single, selection).tilecnt,
                          1)
 
-    def test_grouped_column_block_matches_the_dense_default(self):
+    def test_grouped_column_block_uses_the_full_width_window(self):
         problem = grouped_problem(lanes=32)
         blocks = SWIGLU_GROUP_QUANT_GROUPED.generate_inner_blocks(
             problem, TilingRequest())
         self.assertEqual([dict(block) for block in blocks],
-                         [{"BLOCK_M": 8, "BLOCK_N": 512},
-                          {"BLOCK_M": 8, "BLOCK_N": 256}])
+                         [{"BLOCK_M": 8, "BLOCK_N": 1024}])
         selection = SWIGLU_GROUP_QUANT_GROUPED.baseline(
             problem, TilingRequest())
         self.assertEqual(dict(selection.inner_block),
-                         {"BLOCK_M": 8, "BLOCK_N": 512})
+                         {"BLOCK_M": 8, "BLOCK_N": 1024})
 
     def test_grouped_tile_count_is_the_vendor_tile_width(self):
         problem = grouped_problem(lanes=32)
@@ -218,14 +217,14 @@ class SwigluGroupQuantFallbackTests(unittest.TestCase):
         resolved = SWIGLU_GROUP_QUANT_GROUPED.resolve(problem, selection)
         self.assertEqual(resolved.tilecnt, 32)
         self.assertEqual(dict(selection.inner_block),
-                         {"BLOCK_M": 8, "BLOCK_N": 512})
+                         {"BLOCK_M": 8, "BLOCK_N": 1024})
         self.assertEqual(dict(resolved.args),
-                         {"M": 256, "N": 1088, "GROUPS": 32})
-        pinned = SWIGLU_GROUP_QUANT_GROUPED.baseline(
-            problem, TilingRequest(inner_block={"BLOCK_N": 256}))
-        self.assertEqual(int(pinned.inner_block["BLOCK_N"]), 256)
-        self.assertEqual(SWIGLU_GROUP_QUANT_GROUPED.resolve(
-            problem, pinned).tilecnt, 32)
+                         {"M": 256, "N": 1088, "GROUPS": 32,
+                          "ROW_FACTOR": 12, "D_FACTOR": 1088, "D_LOOP": 1,
+                          "TAIL_D_FACTOR": 1088})
+        with self.assertRaises(ValueError):
+            SWIGLU_GROUP_QUANT_GROUPED.baseline(
+                problem, TilingRequest(inner_block={"BLOCK_N": 256}))
 
     def test_grouped_tile_count_never_exceeds_the_expert_count(self):
         # expertTileCount = min(32, experts): a four-expert layer dispatches
@@ -238,14 +237,14 @@ class SwigluGroupQuantFallbackTests(unittest.TestCase):
 
     def test_grouped_resolve_rejects_blocks_the_profile_cannot_hold(self):
         problem = grouped_problem(lanes=32, hardware=SMALL_UB)
-        narrow = SWIGLU_GROUP_QUANT_GROUPED.baseline(
-            problem, TilingRequest())
-        self.assertEqual(int(narrow.inner_block["BLOCK_N"]), 256)
-        self.assertEqual(SWIGLU_GROUP_QUANT_GROUPED.resolve(
-            problem, narrow).tilecnt, 32)
         wide = TilingSelection({"BLOCK_M": 8, "BLOCK_N": 512}, {})
         with self.assertRaises(ValueError):
             SWIGLU_GROUP_QUANT_GROUPED.resolve(problem, wide)
+        selection = SWIGLU_GROUP_QUANT_GROUPED.baseline(problem, TilingRequest())
+        self.assertEqual(dict(selection.inner_block), {"BLOCK_M": 8, "BLOCK_N": 256})
+        resolved = SWIGLU_GROUP_QUANT_GROUPED.resolve(problem, selection)
+        self.assertEqual(resolved.args["ROW_FACTOR"], 12)
+        self.assertEqual(resolved.args["D_FACTOR"], 1088)
 
     def test_column_pass_covers_the_width_in_whole_groups(self):
         self.assertEqual(column_pass(2048, 2048), (2048, 0))

@@ -84,7 +84,9 @@ def callback_metadata(builder):
             raise ValueError("skip callback requires full-output quantized init-routing completion")
         allowed_prefixes = (("ascendc_grouped_matmul_gateup_swiglu",),
                             ("grouped_matmul_w4a8_swiglu_quant",)) if down - up == 1 else (
-                                ("ascendc_grouped_matmul_down", "ascendc_swiglu_group_quant"),)
+                                ("ascendc_grouped_matmul_down", "ascendc_swiglu_group_quant"),
+                                ("ascendc_grouped_matmul_down", "swiglu_group_quant_grouped"),
+                                ("grouped_matmul_w4a8", "swiglu_group_quant_grouped"),)
         if (tuple(tasks[i].op_type for i in chain[:-1]) not in allowed_prefixes
                 or tasks[down].op_type not in ("ascendc_grouped_matmul_down", "grouped_matmul_w4a8")):
             raise ValueError("skip callback requires a compatible fused or native unfused expert-lane chain; "
