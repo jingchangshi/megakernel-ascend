@@ -1,29 +1,35 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Transpose All2All with blockwise GET and four reusable source slots.
+"""Transpose All2All with blockwise GET and four reusable source staging slots.
 
 Input [S, P*H, 128] is packed into symmetric [slot, peer, block_rows, H, 128]
 staging; output [P*S, H, 128] is ordinary device memory. Packing and GET
 run concurrently on separate vector lanes. Within a node, whole blocks rotate
-across all QPs. Across nodes, each four-block group uses one QP pair in 3:1
-order and consecutive groups rotate through the pairs.
-H=1 uses 4096-row communication blocks by default; other H use 512 rows.
-Packing uses 512-row tiles and staging has at most four reusable slots.
+across active QPs (1:1 by default). Across nodes and frames, scheduling windows
+weight QP pairs by INTER_NODE_QP_CHUNK0/1 and INTER_FRAME_QP_CHUNK0/1 (default
+3:1) and rotate across pairs. Packing uses 512-row tiles and staging has at most
+four reusable slots.
 
-Select 1, 2 (default), 4 or 8 QPs per peer with --qp-num.
-Call set_udma_qp_num() before SHMEM initialization. Pass the same qp_count
-to the kernel launcher. One QP uses QP0. On a single eight-rank node, blocks
-rotate across the configured QPs. Each (peer, QP) owns a GET lane: 7, 14,
-28 or 56 lanes for 1, 2, 4 or 8 QPs. The remaining cores pack.
+Multi-QP / multilink environment variables (call set_udma_qp_num() before SHMEM
+initialization):
+  QP_NUM                 Allocated UDMA QPs per peer (default 2).
+  QP_SET_NET_LAYER       0 (default, SHMEM default) or 1 (explicit per-QP layer).
+  QP_NET_LAYERS          Comma-separated 0/1 layer IDs per allocated QP when
+                         QP_SET_NET_LAYER=1 (defaults to all 0s if unset).
+  INTRA_NODE_QP_NUM      Active QPs for intra-node peers (default QP_NUM).
+  INTER_NODE_QP_NUM      Active QPs for intra-frame inter-node peers (default QP_NUM).
+  INTER_FRAME_QP_NUM     Active QPs for inter-frame peers (default QP_NUM).
+  NODES_PER_FRAME        Nodes per frame (default: all nodes in one frame).
+  INTRA_NODE_UDMA_CORES / INTER_NODE_UDMA_CORES / INTER_FRAME_UDMA_CORES
+                         GET lanes per tier; remaining vector cores pack.
+  INTRA_NODE_QP_CHUNK0/1, INTER_NODE_QP_CHUNK0/1, INTER_FRAME_QP_CHUNK0/1
+                         Per-window QP pair block ratios (defaults 1:1, 3:1, 3:1).
+
 All ranks must finish an invocation before its ready/consumed signals are
-reset, then synchronize those resets across ranks before launching again. The launcher is asynchronous
-and does not insert host barriers or reset signals. Staging and signals must
-be symmetric allocations in identical order on every rank.
-For 64 vector cores and two QPs, the intra-node/inter-node/pack splits are
-14/0/50 on one eight-rank node, 16/16/32 on 16 ranks and 8/24/32 on 32 ranks in one frame.
-LOCAL_WORLD_SIZE and NODES_PER_FRAME describe contiguous node/frame boundaries.
+reset, then synchronize those resets across ranks before launching again. The
+launcher is asynchronous and does not insert host barriers or reset signals.
+Staging and signals must be symmetric allocations in identical order on every rank.
 """
 import os
-import argparse
 import torch
 import torch_npu  # noqa: F401
 import shmem as ash
@@ -34,13 +40,19 @@ import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
 from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
-from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
+from utils import (
+    ACLSHMEM_MAX_LOCAL_SIZE,
+    SHMEM_PAGE_SIZE,
+    configure_udma_qps,
+    init_aclshmem,
+)
 
 HEAD_DIM = 128
 DEFAULT_BLOCK_ROWS = 512
 COMM_BLOCK_D = HEAD_DIM
 BUFFER_NUM = 4
 SIGNAL_STRIDE = 8
+INTRA_NODE_QP_NUM = os.environ.get("INTRA_NODE_QP_NUM")
 
 S_RANGES = (
     list(range(2040, 2049))  # 2040 to 2048 (9 values)
@@ -55,66 +67,59 @@ def _parse_int_list(name, default_values):
     raw = os.environ.get(name)
     if raw is None:
         return list(default_values)
-    values = [int(value.strip()) for value in raw.split(",") if value.strip()]
-    if not values or min(values) < 1:
-        raise ValueError(f"{name} must contain positive integers")
-    return values
+    return [int(value.strip()) for value in raw.split(",") if value.strip()]
 
 
 def bench_shapes():
     return _parse_int_list("A2A_BENCH_S", S_RANGES), _parse_int_list("A2A_BENCH_H", H_LIST)
 
 
-def comm_block_rows(heads_per_rank):
-    return 4096 if heads_per_rank == 1 else DEFAULT_BLOCK_ROWS
+def staging_slots(sequence_length, comm_block_s=DEFAULT_BLOCK_ROWS):
+    return min(BUFFER_NUM, triton.cdiv(sequence_length, comm_block_s))
 
 
-def staging_slots(sequence_length, heads_per_rank):
-    return min(BUFFER_NUM, triton.cdiv(sequence_length, comm_block_rows(heads_per_rank)))
-
-
-def workspace_sizes(sequence_length, heads_per_rank, ranks):
+def workspace_sizes(sequence_length, heads_per_rank, ranks, *, comm_block_s=DEFAULT_BLOCK_ROWS):
     """Element counts for BF16 staging and int64 ready/consumed signals."""
-    if min(sequence_length, heads_per_rank, ranks) <= 0:
-        raise ValueError("S, H and ranks must be positive")
-    slots = staging_slots(sequence_length, heads_per_rank)
+    slots = staging_slots(sequence_length, comm_block_s)
     return (
-        slots * ranks * comm_block_rows(heads_per_rank) * heads_per_rank * COMM_BLOCK_D,
+        slots * ranks * comm_block_s * heads_per_rank * COMM_BLOCK_D,
         2 * slots * ranks * SIGNAL_STRIDE,
     )
 
 
-def ash_pool_bytes(world_size, s_values, h_values):
-    sizes = (workspace_sizes(s, h, world_size) for s in s_values for h in h_values)
-    required = max(staging * 2 + signals * 8 for staging, signals in sizes)
-    size = triton.cdiv(required, SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+def ash_pool_bytes(world_size, s_values, h_values, *, block_rows_fn=None):
+    sizes = (
+        workspace_sizes(
+            s,
+            h,
+            world_size,
+            comm_block_s=block_rows_fn(h, s) if block_rows_fn is not None else DEFAULT_BLOCK_ROWS,
+        )
+        for s in s_values
+        for h in h_values
+    )
+    size = max(
+        triton.cdiv(staging * 2, SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+        + triton.cdiv(signals * 8, SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+        for staging, signals in sizes
+    )
     if size > ACLSHMEM_MAX_LOCAL_SIZE:
         raise ValueError(f"Required symmetric heap exceeds the SHMEM limit: {size} bytes")
     return size
 
 
-def parse_qp_num():
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--qp-num", "--qp_num", type=int, choices=(1, 2, 4, 8), default=2)
-    return parser.parse_known_args()[0].qp_num
-
-
-def set_udma_qp_num(qp_count=2):
-    if qp_count not in (1, 2, 4, 8):
-        raise ValueError("qp_count must be 1, 2, 4 or 8")
-    if ash.aclshmemx_set_qp_num(ash.OpEngineType.UDMA, qp_count) != 0:
-        raise RuntimeError(f"Failed to allocate {qp_count} UDMA QP(s) per peer")
-
-
-def torch_transpose_pack(tensor, dsp_size, packed):
-    s, heads, d = tensor.shape
-    packed.copy_(tensor.view(s, dsp_size, heads // dsp_size, d).permute(1, 0, 2, 3))
-    return packed.view(dsp_size * s, heads // dsp_size, d)
+def set_udma_qp_num():
+    qp_num = int(os.environ.get("QP_NUM", "2"))
+    if not 1 <= qp_num <= 31:
+        raise ValueError(f"QP_NUM must be between 1 and 31, got {qp_num}")
+    return qp_num, configure_udma_qps(qp_num)
 
 
 def torch_transpose_a2a(tensor, dsp_size, group=None, *, packed, recv):
     """Transpose and HCCL All2All into caller-owned buffers (no allocation)."""
-    send = torch_transpose_pack(tensor, dsp_size, packed)
+    s, heads, d = tensor.shape
+    packed.copy_(tensor.view(s, dsp_size, heads // dsp_size, d).permute(1, 0, 2, 3))
+    send = packed.view(dsp_size * s, heads // dsp_size, d)
     dist.all_to_all_single(recv, send, group=group)
     return recv
 
@@ -174,18 +179,19 @@ def _transpose_get_tier(
     tier_peers,
     COMM_BLOCK_S: tl.constexpr,
     QP_COUNT: tl.constexpr = 2,
+    QP_CHUNK0: tl.constexpr = 1,
+    QP_CHUNK1: tl.constexpr = 1,
 ):
     READY_ELEMENTS: tl.constexpr = SLOTS * P * SIG_STRIDE
+    QPS_PER_WINDOW: tl.constexpr = 2
+    QP_CHUNK: tl.constexpr = QP_CHUNK0 + QP_CHUNK1
     blocks = tl.cdiv(S, COMM_BLOCK_S)
     output_peer_elements = tl.cast(S, tl.int64) * H * D
     for block in range(blocks):
-        if QP_COUNT == 1:
-            qp_id = 0
-        elif TIER_ID == 0:
-            qp_id = block % QP_COUNT
-        else:
-            pair = (block // 4) % (QP_COUNT // 2)
-            qp_id = 2 * pair + (block % 4 == 3).to(tl.int32)
+        qp_id = (
+            (block // QP_CHUNK) * QPS_PER_WINDOW
+            + ((block % QP_CHUNK) >= QP_CHUNK0).to(tl.int32)
+        ) % QP_COUNT
         buffer_id = block % SLOTS
         generation = tl.cast(block // SLOTS, tl.int64)
         start = tl.cast(block, tl.int64) * COMM_BLOCK_S * H * D
@@ -246,24 +252,24 @@ def kernel_transpose_get_double_buffer(
     PACK_BLOCK_S: tl.constexpr,
     RANKS_PER_NODE: tl.constexpr = 8,
     NODES_PER_FRAME: tl.constexpr = 1,
-    QP_COUNT: tl.constexpr = 2,
+    INTRA_LANES: tl.constexpr = 7,
+    NODE_LANES: tl.constexpr = 0,
+    FRAME_LANES: tl.constexpr = 0,
+    INTRA_QP_NUM: tl.constexpr = 1,
+    INTER_NODE_QP_NUM: tl.constexpr = 2,
+    INTER_FRAME_QP_NUM: tl.constexpr = 2,
+    INTRA_QP_CHUNK0: tl.constexpr = 1,
+    INTRA_QP_CHUNK1: tl.constexpr = 1,
+    INTER_NODE_QP_CHUNK0: tl.constexpr = 3,
+    INTER_NODE_QP_CHUNK1: tl.constexpr = 1,
+    INTER_FRAME_QP_CHUNK0: tl.constexpr = 3,
+    INTER_FRAME_QP_CHUNK1: tl.constexpr = 1,
 ):
     READY_ELEMENTS: tl.constexpr = SLOTS * P * SIG_STRIDE
-    tl.static_assert(QP_COUNT == 1 or QP_COUNT == 2 or QP_COUNT == 4 or QP_COUNT == 8)
     intra_peers, node_peers, frame_peers = _udma_tier_peers(rank, P, RANKS_PER_NODE, NODES_PER_FRAME)
-    # Only the split between same-frame and cross-frame lanes depends on rank.
-    if P == 8 and RANKS_PER_NODE == 8:
-        INTRA_LANES: tl.constexpr = 7 * QP_COUNT
-    else:
-        INTRA_LANES: tl.constexpr = (16 if P <= 16 else 8) if RANKS_PER_NODE > 1 else 0
-    REMOTE_PEERS: tl.constexpr = P - RANKS_PER_NODE
-    REMOTE_LANES: tl.constexpr = min(24, max(2, QP_COUNT) * REMOTE_PEERS)
-    UDMA_CORES: tl.constexpr = INTRA_LANES + REMOTE_LANES
+    UDMA_CORES: tl.constexpr = INTRA_LANES + NODE_LANES + FRAME_LANES
     MTE_CORES: tl.constexpr = VEC_CORES - UDMA_CORES
     tl.static_assert(MTE_CORES > 0, "Insufficient vector cores for transpose packing")
-    node_lanes = REMOTE_LANES * node_peers // max(1, REMOTE_PEERS)
-    node_lanes = tl.where((node_peers > 0) & (frame_peers > 0),
-                          tl.maximum(1, tl.minimum(REMOTE_LANES - 1, node_lanes)), node_lanes)
     global_vec_id = tl.program_id(axis=0) + sub_vec_id()
     s64 = tl.cast(S, tl.int64)
     blocks = tl.cdiv(S, COMM_BLOCK_S)
@@ -346,9 +352,11 @@ def kernel_transpose_get_double_buffer(
             tier_lanes=INTRA_LANES,
             tier_peers=intra_peers,
             COMM_BLOCK_S=COMM_BLOCK_S,
-            QP_COUNT=QP_COUNT,
+            QP_COUNT=INTRA_QP_NUM,
+            QP_CHUNK0=INTRA_QP_CHUNK0,
+            QP_CHUNK1=INTRA_QP_CHUNK1,
         )
-    elif global_vec_id < INTRA_LANES + node_lanes:
+    elif global_vec_id < INTRA_LANES + NODE_LANES:
         _transpose_get_tier(
             output,
             staging,
@@ -364,10 +372,12 @@ def kernel_transpose_get_double_buffer(
             RANKS_PER_NODE=RANKS_PER_NODE,
             NODES_PER_FRAME=NODES_PER_FRAME,
             TIER_ID=1,
-            tier_lanes=node_lanes,
+            tier_lanes=NODE_LANES,
             tier_peers=node_peers,
             COMM_BLOCK_S=COMM_BLOCK_S,
-            QP_COUNT=QP_COUNT,
+            QP_COUNT=INTER_NODE_QP_NUM,
+            QP_CHUNK0=INTER_NODE_QP_CHUNK0,
+            QP_CHUNK1=INTER_NODE_QP_CHUNK1,
         )
     elif global_vec_id < UDMA_CORES:
         _transpose_get_tier(
@@ -376,7 +386,7 @@ def kernel_transpose_get_double_buffer(
             ready,
             rank,
             S,
-            tier_lane=global_vec_id - INTRA_LANES - node_lanes,
+            tier_lane=global_vec_id - INTRA_LANES - NODE_LANES,
             P=P,
             H=H,
             D=D,
@@ -385,31 +395,102 @@ def kernel_transpose_get_double_buffer(
             RANKS_PER_NODE=RANKS_PER_NODE,
             NODES_PER_FRAME=NODES_PER_FRAME,
             TIER_ID=2,
-            tier_lanes=REMOTE_LANES - node_lanes,
+            tier_lanes=FRAME_LANES,
             tier_peers=frame_peers,
             COMM_BLOCK_S=COMM_BLOCK_S,
-            QP_COUNT=QP_COUNT,
+            QP_COUNT=INTER_FRAME_QP_NUM,
+            QP_CHUNK0=INTER_FRAME_QP_CHUNK0,
+            QP_CHUNK1=INTER_FRAME_QP_CHUNK1,
         )
 
 
 def _topology(rank_size):
     ranks_per_node = int(os.environ.get("LOCAL_WORLD_SIZE", rank_size))
-    if ranks_per_node < 1 or rank_size % ranks_per_node:
-        raise ValueError("LOCAL_WORLD_SIZE must be positive and divide the world size")
-    nodes_per_frame = int(os.environ.get("NODES_PER_FRAME", rank_size // ranks_per_node))
-    if nodes_per_frame < 1:
-        raise ValueError("NODES_PER_FRAME must be positive")
-
+    if rank_size % ranks_per_node:
+        raise ValueError("LOCAL_WORLD_SIZE must divide the world size")
+    nodes_per_frame_env = os.environ.get("NODES_PER_FRAME")
+    nodes_per_frame = (
+        int(nodes_per_frame_env)
+        if nodes_per_frame_env is not None
+        else rank_size // ranks_per_node
+    )
     return ranks_per_node, nodes_per_frame
 
 
-def hccl_transpose_a2a_kernel_launcher(x, output, staging, rank, ranks, ready, *, qp_count=2):
+def _resolve_udma_config(ranks, vec_cores, *, intra_qp_num=None):
+    qp_num = int(os.environ.get("QP_NUM", "2"))
+    if not 1 <= qp_num <= 31:
+        raise ValueError(f"QP_NUM must be between 1 and 31, got {qp_num}")
+    ranks_per_node, nodes_per_frame = _topology(ranks)
+    intra_qp_env = os.environ.get("INTRA_NODE_QP_NUM")
+    intra_qp = (
+        int(intra_qp_env)
+        if intra_qp_env is not None
+        else (intra_qp_num if intra_qp_num is not None else qp_num)
+    )
+    inter_node_qp = int(os.environ.get("INTER_NODE_QP_NUM", str(qp_num)))
+    inter_frame_qp = int(os.environ.get("INTER_FRAME_QP_NUM", str(qp_num)))
+    for name, val in (
+        ("INTRA_NODE_QP_NUM", intra_qp),
+        ("INTER_NODE_QP_NUM", inter_node_qp),
+        ("INTER_FRAME_QP_NUM", inter_frame_qp),
+    ):
+        if not 1 <= val <= qp_num:
+            raise ValueError(f"{name}={val} must satisfy 1 <= {name} <= QP_NUM={qp_num}")
+
+    intra_peers = ranks_per_node - 1
+    node_peers = max(0, min(ranks, ranks_per_node * nodes_per_frame) - ranks_per_node)
+    frame_peers = max(0, ranks - ranks_per_node * nodes_per_frame)
+
+    intra_default = min(14 if ranks <= 16 else 8, intra_peers * intra_qp) if intra_peers > 0 else 0
+    node_default = min(16, node_peers * inter_node_qp) if node_peers > 0 else 0
+    frame_default = min(16, frame_peers * inter_frame_qp) if frame_peers > 0 else 0
+    if ranks == ranks_per_node:
+        intra_default = min(vec_cores - 8, intra_peers * intra_qp) if intra_peers > 0 else 0
+
+    intra_cores_env = os.environ.get("INTRA_NODE_UDMA_CORES")
+    node_cores_env = os.environ.get("INTER_NODE_UDMA_CORES")
+    frame_cores_env = os.environ.get("INTER_FRAME_UDMA_CORES")
+    intra_lanes = int(intra_cores_env) if intra_cores_env is not None else intra_default
+    node_lanes = int(node_cores_env) if node_cores_env is not None else node_default
+    frame_lanes = int(frame_cores_env) if frame_cores_env is not None else frame_default
+    for tier_name, tier_peers, tier_lanes in (
+        ("INTRA_NODE", intra_peers, intra_lanes),
+        ("INTER_NODE", node_peers, node_lanes),
+        ("INTER_FRAME", frame_peers, frame_lanes),
+    ):
+        if tier_peers > 0 and tier_lanes == 0:
+            raise ValueError(
+                f"{tier_name}_UDMA_CORES={tier_lanes} cannot serve {tier_peers} peers"
+            )
+    if intra_lanes + node_lanes + frame_lanes >= vec_cores:
+        raise ValueError("UDMA cores must leave at least 1 vector core for packing")
+    return dict(
+        RANKS_PER_NODE=ranks_per_node,
+        NODES_PER_FRAME=nodes_per_frame,
+        INTRA_LANES=intra_lanes,
+        NODE_LANES=node_lanes,
+        FRAME_LANES=frame_lanes,
+        INTRA_QP_NUM=intra_qp,
+        INTER_NODE_QP_NUM=inter_node_qp,
+        INTER_FRAME_QP_NUM=inter_frame_qp,
+        INTRA_QP_CHUNK0=int(os.environ.get("INTRA_NODE_QP_CHUNK0", "1")),
+        INTRA_QP_CHUNK1=int(os.environ.get("INTRA_NODE_QP_CHUNK1", "1")),
+        INTER_NODE_QP_CHUNK0=int(os.environ.get("INTER_NODE_QP_CHUNK0", "3")),
+        INTER_NODE_QP_CHUNK1=int(os.environ.get("INTER_NODE_QP_CHUNK1", "1")),
+        INTER_FRAME_QP_CHUNK0=int(os.environ.get("INTER_FRAME_QP_CHUNK0", "3")),
+        INTER_FRAME_QP_CHUNK1=int(os.environ.get("INTER_FRAME_QP_CHUNK1", "1")),
+    )
+
+
+def hccl_transpose_a2a_kernel_launcher(
+    x, output, staging, rank, ranks, ready, *, comm_block_s=DEFAULT_BLOCK_ROWS, intra_qp_num=None
+):
     """One communication block per GET; caller supplies workspaces and resets."""
     cores = driver.active.utils.get_aivector_core_num()
-    ranks_per_node, nodes_per_frame = _topology(ranks)
     s, heads, d = x.shape
     h = heads // ranks
-    block_rows = comm_block_rows(h)
+    udma_cfg = _resolve_udma_config(ranks, cores, intra_qp_num=intra_qp_num)
     kernel_transpose_get_double_buffer[(cores,)](
         x,
         output,
@@ -421,16 +502,14 @@ def hccl_transpose_a2a_kernel_launcher(x, output, staging, rank, ranks, ready, *
         STRIDE_H=x.stride(1),
         STRIDE_D=x.stride(2),
         P=ranks,
-        COMM_BLOCK_S=block_rows,
+        COMM_BLOCK_S=comm_block_s,
         PACK_BLOCK_S=DEFAULT_BLOCK_ROWS,
         H=h,
         D=d,
         VEC_CORES=cores,
-        SLOTS=staging_slots(s, h),
+        SLOTS=staging_slots(s, comm_block_s),
         SIG_STRIDE=SIGNAL_STRIDE,
-        RANKS_PER_NODE=ranks_per_node,
-        NODES_PER_FRAME=nodes_per_frame,
-        QP_COUNT=qp_count,
+        **udma_cfg,
         multibuffer=False,
     )
     return cores
@@ -449,7 +528,7 @@ def _check_accuracy(C_golden, C_local, rank, S, H):
         raise AssertionError(f"Transpose All2All verification failed at S={S}, H={H}")
 
 
-def run_test_distributed(qp_num=2):
+def run_test_distributed():
     pe = dist.get_rank()
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
@@ -458,15 +537,20 @@ def run_test_distributed(qp_num=2):
     pool_bytes = ash_pool_bytes(world_size, bench_s, bench_h)
 
     vec_num = driver.active.utils.get_aivector_core_num()
-    set_udma_qp_num(qp_num)
-    ranks_per_node, nodes_per_frame = _topology(world_size)
+    qp_num, layer_mode = set_udma_qp_num()
+    cfg = _resolve_udma_config(world_size, vec_num)
     total_cases = len(bench_s) * len(bench_h)
     if pe == 0:
         print(
             f"CONFIG engine=transpose-a2a ranks={world_size} "
             f"pool={pool_bytes >> 20}MB vector_cores={vec_num} "
-            f"ranks_per_node={ranks_per_node} nodes_per_frame={nodes_per_frame} "
+            f"ranks_per_node={cfg['RANKS_PER_NODE']} nodes_per_frame={cfg['NODES_PER_FRAME']} "
             f"qp_num={qp_num} "
+            f"tier_qp_num=intra:{cfg['INTRA_QP_NUM']}"
+            f"/node:{cfg['INTER_NODE_QP_NUM']}"
+            f"/frame:{cfg['INTER_FRAME_QP_NUM']} "
+            f"net_layer={layer_mode} "
+            f"buffer_num={BUFFER_NUM} "
             f"cases={total_cases}",
             flush=True,
         )
@@ -518,7 +602,7 @@ def run_test_distributed(qp_num=2):
                     torch.npu.synchronize()
                     dist.barrier()
                     hccl_transpose_a2a_kernel_launcher(
-                        A_local, C_local, staging, pe, world_size, ready, qp_count=qp_num
+                        A_local, C_local, staging, pe, world_size, ready
                     )
                     torch.npu.synchronize()
                     dist.barrier()
@@ -541,6 +625,6 @@ if __name__ == "__main__":
     torch.npu.set_device(local_pe)
     dist.init_process_group(backend="hccl")
     dist.barrier()
-    run_test_distributed(parse_qp_num())
+    run_test_distributed()
     if local_pe == 0:
         print("\n[SUCCESS] four-slot GET transpose All2All sweep verified.")
