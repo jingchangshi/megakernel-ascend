@@ -236,13 +236,12 @@ class Glm52MoEExpert:
             MoeEPCommunication(builder, global_experts=self.global_experts,
                                ep_size=self.ep_size, ep_rank=self.ep_rank)
             if self.ep_size > 1 else None)
-        provider = getattr(builder, "provider", lambda op: "ascendc")
+        use_moe_ub = getattr(builder, "use_moe_ub", lambda op: True)
         self.fuse_gateup_ub = (self.fuse_gateup_swiglu
-            and provider("grouped_matmul_gateup_swiglu_quant") == "ascendc"
+            and use_moe_ub("grouped_matmul_gateup_swiglu_ub")
             and os.getenv("MK_GLM52_FUSED_GATEUP_UB", "1") == "1")
         self.fuse_down_finalize = (self.ep_size == 1
-            and provider("grouped_matmul_w4a8") == "ascendc"
-            and provider("moe_finalize_routing_v2") == "ascendc"
+            and use_moe_ub("grouped_matmul_finalize_ub")
             and os.getenv("MK_GLM52_FUSED_DOWN_FINALIZE", "1") == "1")
 
     def __call__(self, x: ShapeTensor, topk: ShapeTensor, expert_idx: ShapeTensor, *, skip1=None):

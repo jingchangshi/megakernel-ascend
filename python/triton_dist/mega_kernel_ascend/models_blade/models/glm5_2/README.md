@@ -238,8 +238,8 @@ automatic callback selection and `static_fusion=False`: graphs without MoE use
 `libdefault_callback.so` with the ordinary callback context; graphs with MoE use
 `libskip_inactive_callback.so` with the complete `SkipInactiveCtx`. Selection
 uses the captured expert groups, not the configured expert count or target
-layer count, and applies independently to target and MTP captures. Each captured
-MoE registers its init-routing, up and down op IDs. The framework derives the expert
+layer count, and applies independently to target and MTP captures. Compatible
+MoE chains register their init-routing, up and down op IDs. The framework derives the expert
 count, actual lane count and up-to-down offset (1 for fused compute, 2 for
 separate SwiGLU), builds matching-lane dependencies, and uses that same graph
 for storage planning. Skip graphs retain capture-order dispatch IDs because the
@@ -258,11 +258,13 @@ Skip dispatch supports native AscendC expert-lane chains and the TD fused
 Native AscendC and TD fused/down projections use
 `min(routed_rows, num_experts, 32)` lanes, matching Golden; each lane owns
 complete experts at compact active ordinals `lane_id + k * lane_count`.
-The skip callback requires one lane count across its registered expert chains;
-a multi-step graph with different lane counts is rejected rather than padding
-its tiling to 32 lanes.
+The skip callback requires one lane count across its registered expert chains.
+Fused extend with automatic callback selection uses skip dispatch only for
+compatible dynamic graphs. Mixed lane counts, no registered expert chains (as
+with the default UB path), or static fusion use the ordinary callback. An
+explicit callback choice stays in effect and is validated against the graph.
 Other TD chains still require the ordinary callback. Static launch-plan fusion
-remains unsupported; fused gate/up+SwiGLU compute is a separate feature.
+cannot absorb routing or expert ops required by the skip callback.
 Driver source and callback
 headers participate in its JIT cache key, so this change rebuilds the host
 extension on first use; it does not replace the runtime's callback `.so`.
