@@ -147,12 +147,12 @@ def _worker_env(runtime_home, out):
     return env
 
 
-def _batch(config, request, batch_type, device):
+def _batch(config, request, batch_type, device, *, min_cache_blocks=0):
     """Preserve fresh-prefill cache bytes using BlockRT's input shape contract."""
     import torch
     count = request["input_ids"].numel()
     blocks = (count + 127) // 128
-    cache_blocks = (request["index_rope"].shape[0] + 127) // 128
+    cache_blocks = max(min_cache_blocks, (request["index_rope"].shape[0] + 127) // 128)
     layers = int(config["num_hidden_layers"])
     latent, rope = int(config["kv_lora_rank"]), int(config["qk_rope_head_dim"])
     if latent % 128:
@@ -192,6 +192,20 @@ def _semantic_tensors(model, config):
             mapping.update({"self_attn.indexer.rope_q": "attention_indexer_query",
                             "self_attn.indexer.rope_k": "attention_indexer_key"})
         source = layer._semantic_dump_tensors
+        if layer.self_attn.indexer is not None and any(
+                source.get(name) is None for name in
+                ("attention_indexer_query", "attention_indexer_key")):
+            # Older BlockRT models omit these semantic aliases. Read the live
+            # outputs of this graph's captured node. Dump mode preserves them.
+            nodes = [node for node in model._last_graph._nodes
+                     if node.op_name.endswith("indexer_rope")
+                     and node.layer_id == f"layer{index}"]
+            if len(nodes) != 1 or len(nodes[0].outputs) != 2:
+                raise RuntimeError(f"BlockRT has no unique Indexer RoPE boundary for layer{index}")
+            source = dict(source)
+            for name, value in zip(("attention_indexer_query", "attention_indexer_key"), nodes[0].outputs):
+                if source.get(name) is None:
+                    source[name] = value
         for suffix, name in mapping.items():
             if name not in source or source[name] is None:
                 raise RuntimeError(f"BlockRT is missing required boundary layer{index}:{name}")
@@ -202,6 +216,8 @@ def _semantic_tensors(model, config):
                 value = value.reshape(config["_tokens"], -1)
             if suffix == "self_attn.indexer.rope_k":
                 value = value.reshape(config["_tokens"], 1, config["index_head_dim"])
+            if suffix == "self_attn.indexer.rope_q":
+                value = value.reshape(config["_tokens"], config["index_n_heads"], config["index_head_dim"])
             values[f"model.layers.{index}.{suffix}"] = value
     return values
 

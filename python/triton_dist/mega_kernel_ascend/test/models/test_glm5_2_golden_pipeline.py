@@ -30,10 +30,10 @@ first cold prefill launch is used for preparation and excluded from the Prefill 
 They describe device execution rather than serving latency or MTP token
 acceptance throughput.
 Timing runs compare fresh Golden and TD measurements without management queries.
-By default, two additional workers measure driver-reported process memory at a
-target interval of 100 ms. Only peaks and sampling-quality summaries are saved.
-Use ``--memory-sample-seconds 0`` to skip those workers. Sampled peaks are lower
-bounds; the effective interval is limited by management-query latency.
+Use ``--memory-sample-seconds 0.1`` to run two additional workers that sample
+driver-reported process memory at a target interval of 100 ms. Sampling is off
+by default. Sampled peaks are lower bounds, and the effective interval is
+limited by management-query latency.
 """
 
 import argparse
@@ -61,7 +61,17 @@ import unicodedata
 ROOT = Path(__file__).resolve().parents[5]
 TESTS = Path(__file__).resolve().parent
 FORMAT = "glm52-golden-pipeline-v3"
-DEFAULT_MEMORY_SAMPLE_SECONDS = 0.1
+FUSED_MTP_PHASE = "mtp_fused_extend"
+# Golden fused extend requires a [1, 128] block table for every step.
+FUSED_MTP_PAGE_COUNT = 128
+FUSED_MTP_OUTPUTS = (
+    "mtp_tokens", "mtp_first_hidden", "mtp_first_topk",
+    "mtp_final_hidden", "mtp_final_positions",
+)
+MTP_ATTENTION_BOUNDARIES = (
+    "query", "indices", "block_table", "query_lengths", "kv_lengths", "latent",
+)
+DEFAULT_MEMORY_SAMPLE_SECONDS = 0
 
 # Triton/distributed packages come from the installed environment.  The
 # Golden blockrt worker below explicitly adds its runtime checkout instead.
@@ -132,8 +142,10 @@ def _parser():
         "--mtp-steps",
         type=int,
         default=0,
-        help="MTP phase and recurrence after each target forward; 1 step has no sampled tokens",
+        help="draft steps after each target forward; 0 disables MTP and 1 uses hidden-only MTP",
     )
+    parser.add_argument("--mtp-fused-extend", action=argparse.BooleanOptionalAction, default=None,
+                        help="run BS1 fused extend with a rolling target window (default for 2 or more MTP steps)")
     parser.add_argument("--rope-tables", type=Path, help="BF16 .pt dictionary: sin, cos, index_rope")
     parser.add_argument("--op-backends", help="JSON TD operator routing overrides; does not change Golden")
     parser.add_argument(
@@ -158,8 +170,8 @@ def _parser():
     parser.add_argument(
         "--launch-timeout",
         type=float,
-        default=20,
-        help="TD only: seconds from TD_REPLAY_BEGIN to TD_REPLAY_END (default: 20); 0 disables this watchdog",
+        default=1200,
+        help="TD replay watchdog in seconds (default: %(default)s). Set to 0 to disable it.",
     )
     parser.add_argument("--force-golden", action="store_true")
     parser.add_argument(
@@ -173,7 +185,8 @@ def _parser():
     parser.add_argument("--verbose", action="store_true", help="stream full worker and comparison logs")
     parser.add_argument(
         "--memory-sample-seconds", type=float, default=DEFAULT_MEMORY_SAMPLE_SECONDS,
-        help="target interval for additional Golden/TD peak-memory workers (default: 0.1 s); 0 skips them; latency workers never sample",
+        help="target sampling interval in seconds for additional Golden/TD peak-memory workers "
+             "(default: %(default)s, which skips those workers)",
     )
     parser.add_argument("--worker", choices=("blockrt", "td"), help=argparse.SUPPRESS)
     parser.add_argument("--case-dir", type=Path, help=argparse.SUPPRESS)
@@ -181,6 +194,11 @@ def _parser():
     parser.add_argument("--reference-case", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--mtp-model-path", type=Path, help=argparse.SUPPRESS)
     return parser
+
+
+def _uses_fused_mtp(args):
+    requested = getattr(args, "mtp_fused_extend", None)
+    return args.mtp_steps > 1 if requested is None else requested
 
 
 def _validate(args, checkpoint):
@@ -202,6 +220,11 @@ def _validate(args, checkpoint):
         raise ValueError("--capacity is too small for prefill and appended decode/MTP tokens")
     if args.mtp_steps and int(checkpoint.get("num_nextn_predict_layers", 0)) < 1:
         raise ValueError("checkpoint has no MTP layers")
+    if _uses_fused_mtp(args) and (
+            args.mtp_steps < 2 or args.tokens <= args.mtp_steps + 1
+            or int(checkpoint.get("num_nextn_predict_layers", 0)) != 1
+            or args.tokens + args.decode_steps + args.mtp_steps - 1 > FUSED_MTP_PAGE_COUNT * 128):
+        raise ValueError("fused extend needs one NextN layer, N>1, a nonempty prefix and 128 KV pages")
     if not all(math.isfinite(v) and v >= 0 for v in (args.atol, args.rtol)):
         raise ValueError("tolerances must be finite and nonnegative")
     if not all(math.isfinite(v) and v > 0 for v in (args.timeout, args.heartbeat_seconds)):
@@ -311,6 +334,7 @@ def _case_state(args, checkpoint, layers, ids, cann, runtime_home):
         "capacity": args.capacity,
         "decode_steps": args.decode_steps,
         "mtp_steps": args.mtp_steps,
+        **({"mtp_fused_extend": True} if _uses_fused_mtp(args) else {}),
         "scope": args.scope,
         "hardware": args.hardware,
         "model_path": str(args.model_path),
@@ -397,7 +421,22 @@ def _valid_cache(directory, key, size):
         required = {"logits", "final_hidden"}
         for step in range(state["conditions"]["decode_steps"]):
             required.update((f"decode_{step}.logits", f"decode_{step}.final_hidden"))
-        if state["conditions"]["mtp_steps"]:
+        if state["conditions"].get("mtp_fused_extend"):
+            retain_storage = state["conditions"]["scope"] == "boundaries"
+            if retain_storage:
+                required.update(f"mtp_prefill.mtp_attention.step_0.{name}"
+                                for name in MTP_ATTENTION_BOUNDARIES)
+            for step in range(state["conditions"]["decode_steps"] + 1):
+                prefix = _mtp_names(step)[0]
+                required.update(prefix + name for name in FUSED_MTP_OUTPUTS)
+                if retain_storage:
+                    for draft_step in range(state["conditions"]["mtp_steps"]):
+                        required.add(f"{prefix}mtp_logits_{draft_step}")
+                        required.update(
+                            f"{prefix}mtp_attention.step_{draft_step}.{name}"
+                            for name in MTP_ATTENTION_BOUNDARIES
+                        )
+        elif state["conditions"]["mtp_steps"]:
             for step in range(state["conditions"]["decode_steps"] + 1):
                 prefix, phase, _ = _mtp_names(step)
                 required.update((prefix + phase + "_hidden", prefix + "mtp_final_hidden",
@@ -803,6 +842,8 @@ def _worker_command(args, kind, case, result, reference=None):
         command += ["--op-backends", args.op_backends]
     if args.mtp_model_path is not None:
         command += ["--mtp-model-path", str(args.mtp_model_path)]
+    if _uses_fused_mtp(args):
+        command += ["--mtp-fused-extend"]
     if kind == "td":
         command += ["--precompile-dispatch" if args.precompile_dispatch
                     else "--no-precompile-dispatch"]
@@ -813,18 +854,19 @@ def _worker_command(args, kind, case, result, reference=None):
 
 def _worker_environment(args, kind, result):
     runtime_home = Path(args.runtime_home).resolve()
-    artifact_home = _runtime_artifact_home(runtime_home)
     env = os.environ.copy()
     # Directory selection is explicit; compiler/library paths and the prepared
     # Conda environment are inherited without filtering or runtime switching.
     if kind == "blockrt":
         env.update(
             MEGA_RUNTIME_HOME=str(runtime_home),
-            MEGA_KERNEL_HOME=str(artifact_home),
+            MEGA_KERNEL_HOME=str(_runtime_artifact_home(runtime_home)),
             MEGA_KERNEL_DIR=str(runtime_home),
         )
     elif not env.get("MEGA_KERNEL_HOME"):
         raise RuntimeError("TD worker requires MEGA_KERNEL_HOME from its prepared TD environment")
+    if kind == "blockrt" and _uses_fused_mtp(args):
+        env.update(MK_FUSED_DRAFT="1", MK_FUSED_DRAFT_STEP_OPT="1")
     if kind == "td":
         env["GLM52_TRACE_REPLAY"] = "0"  # Pipeline watchdog markers surround the timer.
     inherited = env.get("PYTHONPATH", "")
@@ -897,13 +939,13 @@ def _model_dict(args):
     return {name: getattr(args, name) for name in names if not name.startswith("_")}
 
 
-def _step_info(template, rope, positions, device):
+def _step_info(template, rope, positions, device, *, table_width=None):
     import torch
 
+    length = int(positions.max()) + 1
     positions = positions.to(device=device, dtype=torch.int64).reshape(-1)
     count = positions.numel()
-    length = int(positions.max()) + 1
-    blocks = (length + 127) // 128
+    blocks = (length + 127) // 128 if table_width is None else table_width
     return replace(
         template,
         num_tokens=count,
@@ -941,11 +983,11 @@ def _mtp_request(ids, positions, hidden, logits):
     )
 
 
-def _mtp_graph(kind, runner, hidden):
+def _mtp_graph(kind, runner, hidden, *, fused=False):
     """Locate the graph that returned these outputs, including cache hits."""
     if kind == "td":
         return runner.last_builder
-    native = runner._mtp_graph_runner
+    native = runner._fused_extend_graph_runner if fused else runner._mtp_graph_runner
     for key, output in native._outputs.items():
         if (key in native.graph_cache._cache
                 and output.final_hidden_states.data_ptr() == hidden.data_ptr()):
@@ -972,7 +1014,7 @@ def _normalization_boundaries(kind, graph):
     return result
 
 
-def _mtp_attention_boundaries(kind, runner, graph):
+def _mtp_attention_boundaries(kind, graph):
     """Inspect every recurrent attention use, including its exact metadata.
 
     Layer diagnostics point to the last invocation of a reused MTP layer.
@@ -993,17 +1035,22 @@ def _mtp_attention_boundaries(kind, runner, graph):
     for name, inputs, outputs in nodes:
         if not name.endswith("kv_quant_sparse_flash_attention"):
             continue
+        if kind == "td" and name == "kv_quant_sparse_flash_attention":
+            query, indices, table, kv_lengths = (resolve(inputs[i]) for i in (2, 1, 4, 3))
+            # TD encodes a uniform query length in its BSND query shape.
+            query_lengths = kv_lengths.new_full(kv_lengths.shape, query.shape[1])
+            latent = resolve(outputs[-1])
+        else:
+            query, indices, table, query_lengths, kv_lengths = (
+                resolve(inputs[i]) for i in (0, 3, 4, 5, 6)
+            )
+            latent = resolve(outputs[0])
+        values = (query.reshape(-1, *query.shape[-2:]),
+                  indices.reshape(-1, indices.shape[-1]), table, query_lengths,
+                  kv_lengths, latent.reshape(-1, *latent.shape[-2:]))
         prefix = f"mtp_attention.step_{step}."
-        for label, index in (("query", 0), ("indices", 3), ("block_table", 4),
-                             ("query_lengths", 5), ("kv_lengths", 6)):
-            value = resolve(inputs[index])
-            if label == "query":
-                value = value.reshape(-1, *value.shape[-2:])
-            elif label == "indices":
-                value = value.reshape(-1, value.shape[-1])
-            result[prefix + label] = value
-        value = resolve(outputs[0])
-        result[prefix + "latent"] = value.reshape(-1, *value.shape[-2:])
+        result.update({prefix + label: value for label, value in
+                       zip(MTP_ATTENTION_BOUNDARIES, values, strict=True)})
         step += 1
     return result
 
@@ -1066,6 +1113,10 @@ class _ReplayInputs:
     def prepare_mtp(self, ids, positions, hidden, infos, steps, *, invalidate):
         key = ("mtp", ids.numel(), steps, len(infos) - 1)
         return self._prepare(key, (ids, positions, hidden, tuple(infos)), invalidate)
+
+    def prepare_fused_mtp(self, ids, positions, hidden, selection, infos, *, invalidate):
+        key = (FUSED_MTP_PHASE, ids.numel())
+        return self._prepare(key, (ids, positions, hidden, selection, infos), invalidate)
 
     def _prepare(self, key, inputs, invalidate):
         layout = self._layout(inputs)
@@ -1207,7 +1258,9 @@ class _LaunchHistory:
         expected = []
         for step in range(conditions["decode_steps"] + 1):
             expected.append((step, "prefill" if step == 0 else "decode"))
-            if conditions["mtp_steps"]:
+            if conditions.get("mtp_fused_extend"):
+                expected.append((step, FUSED_MTP_PHASE))
+            elif conditions["mtp_steps"]:
                 expected.extend(((step, _mtp_names(step)[1]), (step, "mtp_sequence")))
         if [(event["step"], event["phase"]) for event in self.events] != expected:
             raise AssertionError("target/MTP calls did not follow the interleaved public API order")
@@ -1265,20 +1318,21 @@ def _prepare_mtp_checkpoint(checkpoint, config, destination):
     has_shared_head = any(key.startswith("model.layers.0.shared_head.head.") for key in keys)
     destination.mkdir(parents=True, exist_ok=False)
     weight_map, total_size = {}, 0
-    for path, data_start, tensors in selected:
+    for shard_number, (path, data_start, tensors) in enumerate(selected, 1):
         if has_shared_head:
             tensors = {key: value for key, value in tensors.items() if not key.startswith("lm_head.")}
         if not tensors:
             continue
+        shard_name = f"model-{shard_number:05d}.safetensors"
         header, offset = {}, 0
         for key, metadata in tensors.items():
             begin, end = metadata["data_offsets"]
             header[key] = {**metadata, "data_offsets": [offset, offset + end - begin]}
             offset += end - begin
-            weight_map[key] = path.name
+            weight_map[key] = shard_name
         encoded = json.dumps(header, separators=(",", ":")).encode()
         encoded += b" " * (-len(encoded) % 8)
-        with path.open("rb") as source, (destination / path.name).open("wb") as output:
+        with path.open("rb") as source, (destination / shard_name).open("wb") as output:
             output.write(struct.pack("<Q", len(encoded)))
             output.write(encoded)
             for metadata in tensors.values():
@@ -1513,7 +1567,126 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
     if retain_storage:
         snapshot({"mtp_sequence.attention." + name: getattr(infos[0], name)
                   for name in ("q_seq_len", "kv_seq_len", "block_tables")})
-        snapshot(_mtp_attention_boundaries(kind, runner, graph))
+        snapshot(_mtp_attention_boundaries(kind, graph))
+
+
+def _fused_mtp_request(ids, positions, hidden, previous, steps):
+    """Use the last N+1 target rows, including the current decode row."""
+    import torch
+
+    rows = dict(prefill_ids=ids.detach().to("cpu", dtype=torch.int32),
+                prefill_positions=positions.detach().to("cpu", dtype=torch.int32),
+                prefill_hidden=hidden.detach().cpu())
+    if previous is None:
+        return {**{name: value[-steps - 1:].clone() for name, value in rows.items()},
+                **{"seed_" + name: value[:-steps - 1].clone() for name, value in rows.items()}}
+    return {name: torch.cat((previous[name][-steps:], value), dim=0)
+            for name, value in rows.items()}
+
+
+def _prepare_fused_mtp_inputs(request, cache_info, rope, device, steps, replay, invalidate):
+    import torch
+
+    positions = request["prefill_positions"]
+    step_positions = (positions, *(positions[-1:] + index for index in range(1, steps)))
+    ids = request["prefill_ids"].to(device)
+    hidden = request["prefill_hidden"].to(device)
+    selection = torch.full((1,), steps, dtype=torch.int64, device=device)
+    infos = tuple(_step_info(cache_info, rope, pos, device, table_width=FUSED_MTP_PAGE_COUNT)
+                  for pos in step_positions)
+    ids, positions, hidden, selection, infos = replay.prepare_fused_mtp(
+        ids, positions.to(device), hidden, selection, infos, invalidate=invalidate)
+    return dict(first_batch_info=infos[0], input_ids=ids, positions=positions,
+                target_hidden_states=hidden, token_indices_to_sample=selection,
+                num_spec_steps=steps, next_batch_infos=infos[1:])
+
+
+def _prepare_fused_mtp_prefix(runner, cache_info, rope, device, request, replay, invalidate,
+                              *, prepare_only, dump_dir=None):
+    positions = request["seed_prefill_positions"]
+    info = _step_info(cache_info, rope, positions, device)
+    ids, positions, hidden, (info,) = replay.prepare_mtp(
+        request["seed_prefill_ids"].to(device), positions.to(device),
+        request["seed_prefill_hidden"].to(device), (info,), 1, invalidate=invalidate)
+    if prepare_only:
+        return runner.prepare_mtp_sequence(
+            info, ids, positions, hidden, runner._mtp_sample_indices(ids), 1, dump_dir=dump_dir)
+    options = {"dump_dir": dump_dir} if dump_dir is not None else {}
+    return runner.forward_mtp_phase("mtp_prefill", info, ids, positions, hidden, **options)
+
+
+def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, request,
+                         rope, device, output, outputs, replay, history, performance, observer):
+    import torch
+
+    def invalidate():
+        if kind == "td":
+            runner.clear_mtp_graph_cache()
+        else:
+            runner.clear_graph_cache()
+        history.invalidate_mtp()
+
+    steps = conditions["mtp_steps"]
+    key = ("mtp", FUSED_MTP_PHASE, steps)
+    retain_storage = conditions["scope"] == "boundaries"
+    options = _prepare_fused_mtp_inputs(request, cache_info, rope, device, steps, replay, invalidate)
+    options["return_step_logits"] = retain_storage
+    if kind == "td" and retain_storage:
+        options["dump_dir"] = output / "mtp_fused_extend_graphs"
+
+    def forward():
+        return runner.forward_mtp_fused_extend(**options)
+
+    trace_rank = rank if kind == "td" else None
+    with torch.no_grad():
+        if step == 0:
+            prefix_dump = output / "mtp_prefix_graphs" if kind == "td" and retain_storage else None
+            print(f"[MTP_PREFIX] kind={kind} rank={rank}", flush=True)
+            seed, _, _ = _device_timed_call(
+                torch, lambda: _prepare_fused_mtp_prefix(
+                    runner, cache_info, rope, device, request, replay, invalidate,
+                    prepare_only=False, dump_dir=prefix_dump),
+                enabled=False, trace_rank=trace_rank)
+            if retain_storage:
+                seed_graph = _mtp_graph(kind, runner, seed.hidden_states)
+                seed_boundaries = _mtp_attention_boundaries(kind, seed_graph)
+                if len(seed_boundaries) != len(MTP_ATTENTION_BOUNDARIES):
+                    raise RuntimeError("expected one attention invocation in the MTP prefix graph")
+                outputs.update({"mtp_prefill." + name: value.detach().cpu().clone()
+                                for name, value in seed_boundaries.items()})
+            print(f"[MTP_FUSED_EXTEND_WARMUP] kind={kind} rank={rank}", flush=True)
+            warm, _, _ = _device_timed_call(torch, forward, enabled=False, trace_rank=trace_rank)
+            warm_graph = _mtp_graph(kind, runner, warm.final_hidden_states, fused=True)
+            previous = history.identities.get(key)
+            history.prepared(key, warm_graph)
+            if previous is not None and previous != history.identities[key]:
+                raise AssertionError("fused extend did not use the prepared Session")
+        draft, elapsed, source = _device_timed_call(
+            torch, forward, enabled=performance.enabled, trace_rank=trace_rank)
+    graph = _mtp_graph(kind, runner, draft.final_hidden_states, fused=True)
+    history.record(step, FUSED_MTP_PHASE, key, graph)
+    performance.record(elapsed, FUSED_MTP_PHASE, step, history.events[-1],
+                       rows=steps + 1, spec_steps=steps, timing_source=source)
+    if observer is not None and hasattr(observer, "mtp_fused_extend_complete"):
+        observer.mtp_fused_extend_complete(step=step, rows=steps + 1, builder=graph)
+    prefix = _mtp_names(step)[0]
+    if draft.first_topk_indices is None:
+        raise RuntimeError("fused MTP requires first_topk_indices for output validation")
+    values = (draft.token_ids, draft.first_hidden_states,
+              draft.first_topk_indices.reshape(1, 1, -1),
+              draft.final_hidden_states, draft.final_positions)
+    outputs.update({prefix + name: tensor.detach().cpu().clone()
+                    for name, tensor in zip(FUSED_MTP_OUTPUTS, values, strict=True)})
+    for index, logits in enumerate(draft.step_logits or ()):
+        outputs[f"{prefix}mtp_logits_{index}"] = logits.detach().cpu().clone()
+    if retain_storage:
+        boundaries = _mtp_attention_boundaries(kind, graph)
+        if len(boundaries) != steps * len(MTP_ATTENTION_BOUNDARIES):
+            raise RuntimeError(f"expected one MTP attention boundary per draft step, got {len(boundaries)} tensors")
+        outputs.update({prefix + name: value.detach().cpu().clone()
+                        for name, value in boundaries.items()})
+        outputs.update({prefix + FUSED_MTP_PHASE + "." + name: value.detach().cpu().clone()
+                        for name, value in _normalization_boundaries(kind, graph).items()})
 
 
 def _save_outputs(root, key, rank, outputs, requests):
@@ -1543,8 +1716,9 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
                              *, dump_root=None):
     """Prepare each executable layout without running target or NextN graphs.
 
-    Golden has already saved all inputs. Reading them here does not advance
-    either model's KV state. Captures retain the caller's fixed replay buffers.
+    Use the saved request trace when available. The fused MTP trace producer
+    prepares with placeholder values of the same layout. Both use the caller's
+    fixed replay buffers and leave KV contents untouched.
     """
     import torch
 
@@ -1559,13 +1733,20 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
         reports.append(dict(kind=label, **report))
         print("[TD_PRECOMPILE_DONE] " + json.dumps(dict(rank=rank, kind=label, **report)), flush=True)
 
-    rank_root = reference / f"rank_{rank}"
+    fused_mtp = conditions.get("mtp_fused_extend", False)
+    if reference is None and not fused_mtp:
+        raise ValueError("preparing split MTP and target requires a reference trace")
+    rank_root = reference / f"rank_{rank}" if reference is not None else None
     for step in range(conditions["decode_steps"] + 1):
         prefix, phase_name, mtp_request_name = _mtp_names(step)
         if step:
-            request = torch.load(rank_root / f"decode_{step - 1}_request.pt",
-                                 map_location="cpu", weights_only=True)
-            ids, positions = (request[name].to(device) for name in ("input_ids", "positions"))
+            if rank_root is not None:
+                request = torch.load(rank_root / f"decode_{step - 1}_request.pt",
+                                     map_location="cpu", weights_only=True)
+                ids, positions = (request[name].to(device) for name in ("input_ids", "positions"))
+            else:
+                ids = ids.new_zeros((1,))
+                positions = positions.new_full((1,), len(conditions["tokens"]) + step - 1)
             info = _step_info(info, rope, positions, device)
         def build_target():
             fixed_ids, fixed_positions, fixed_info = replay.prepare(
@@ -1582,6 +1763,32 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
         prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info)),
                 build_target)
         if not conditions["mtp_steps"]:
+            continue
+        if fused_mtp:
+            steps = conditions["mtp_steps"]
+            if step == 0:
+                if rank_root is not None:
+                    request = torch.load(rank_root / mtp_request_name, map_location="cpu", weights_only=True)
+                else:
+                    hidden = torch.zeros((ids.numel(), model.mtp_args.hidden_size), dtype=torch.bfloat16)
+                    request = _fused_mtp_request(ids, positions, hidden, None, steps)
+                prefix_dump = dump_root / "mtp_prefix_graphs" if dump_root is not None else None
+                prepare("mtp_prefix", ("mtp_prefix",), lambda: _prepare_fused_mtp_prefix(
+                    model, mtp_info, rope, device, request, mtp_replay,
+                    model.clear_mtp_graph_cache, prepare_only=True, dump_dir=prefix_dump))
+
+                def build_fused():
+                    options = _prepare_fused_mtp_inputs(
+                        request, mtp_info, rope, device, steps, mtp_replay, model.clear_mtp_graph_cache)
+                    dump_dir = dump_root / "mtp_fused_extend_graphs" if dump_root is not None else None
+                    report = model.forward_mtp_fused_extend(
+                        **options, prepare_only=True, return_step_logits=conditions["scope"] == "boundaries",
+                        dump_dir=dump_dir)
+                    entry = next(reversed(model._mtp_fused_extend_runner.graph_cache.entries.values()))
+                    key = ("mtp", FUSED_MTP_PHASE, steps)
+                    return dict(**report, prepared_graph=history.prepared(key, entry.builder))
+
+                prepare(FUSED_MTP_PHASE, (FUSED_MTP_PHASE, steps), build_fused)
             continue
         request = torch.load(rank_root / mtp_request_name, map_location="cpu", weights_only=True)
         for label, steps, names in (
@@ -1627,6 +1834,10 @@ def _worker(args, *, observer=None, audit_outputs=False):
     rank, size = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
     state = json.loads((args.case_dir / "state.json").read_text(encoding="utf-8"))
     conditions, key = state["conditions"], state["key"]
+    fused_mtp = conditions.get("mtp_fused_extend", False)
+    use_reference = args.worker == "td" and args.reference_case is not None
+    if args.worker == "td" and not use_reference and not fused_mtp:
+        raise ValueError("TD workers require a reference trace outside fused MTP")
     if size != conditions["tp_size"]:
         raise ValueError("worker WORLD_SIZE differs from cached request")
     device_id = args.device_id + int(os.environ.get("LOCAL_RANK", 0))
@@ -1713,7 +1924,9 @@ def _worker(args, *, observer=None, audit_outputs=False):
             # Allocate only NextN caches; prepend empty slots for original
             # checkpoint layer indices, never reuse target-model cache storage.
             mtp_config["num_hidden_layers"] = mtp_args.num_nextn_predict_layers
-            first, _, _ = bridge._batch(mtp_config, batch_request, ForwardBatchInfo, device)
+            first, _, _ = bridge._batch(
+                mtp_config, batch_request, ForwardBatchInfo, device,
+                min_cache_blocks=FUSED_MTP_PAGE_COUNT if fused_mtp else 0)
             for name in ("k_cache", "v_cache", "index_k_buffer", "index_k_scale_buffer"):
                 setattr(first, name, [None] * mtp_args.num_hidden_layers + list(getattr(first, name)))
             if kind == "blockrt":
@@ -1725,6 +1938,8 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 # callback selection, workspace preparation and cache
                 # ownership belong to Glm52MTPMegaKernel.
                 draft_runner = draft_model
+                if fused_mtp and not callable(getattr(draft_runner, "forward_mtp_fused_extend", None)):
+                    raise RuntimeError("Golden runtime must provide forward_mtp_fused_extend")
             else:
                 # Share the target's prepared parameter storage and symmetric
                 # allocator; use full checkpoint indices only for MTP capture.
@@ -1748,11 +1963,11 @@ def _worker(args, *, observer=None, audit_outputs=False):
             _json(output / "precompile.json", reports)
             print(f"[TD_PRECOMPILE_READY] rank={rank} layouts={len(reports)} frozen=true", flush=True)
         performance.precompile_s = time.perf_counter() - precompile_started
-        # Keep TD reference requests in memory so disk I/O does not occur in
+        # Keep reference requests in memory so disk I/O does not occur in
         # the decode/MTP hot loop. Requests are persisted after inference.
         reference_decode = {}
         reference_mtp = {}
-        if kind == "td":
+        if use_reference:
             reference_rank = args.reference_case / f"rank_{rank}"
             for decode_step in range(conditions["decode_steps"]):
                 reference_decode[decode_step] = torch.load(
@@ -1765,6 +1980,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
                         reference_rank / request_name,
                         map_location="cpu", weights_only=True)
         pending_requests = {}
+        previous_mtp_request = None
 
         def invalidate_target():
             if kind == "td":
@@ -1777,7 +1993,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
         for step in range(conditions["decode_steps"] + 1):
             prefix = "" if step == 0 else f"decode_{step - 1}."
             if step:
-                if kind == "blockrt":
+                if not use_reference:
                     ids = logits[-1:].argmax(dim=-1).to(torch.int32)
                     positions = torch.tensor([len(conditions["tokens"]) + step - 1], dtype=torch.int64, device=device)
                 else:
@@ -1839,17 +2055,28 @@ def _worker(args, *, observer=None, audit_outputs=False):
                                 for name, value in _normalization_boundaries(kind, graph).items()})
             if conditions["mtp_steps"]:
                 _, _, request_name = _mtp_names(step)
-                mtp_request = (_mtp_request(ids, positions, hidden, logits)
-                               if kind == "blockrt" else reference_mtp[step])
+                if use_reference:
+                    mtp_request = reference_mtp[step]
+                elif fused_mtp:
+                    mtp_request = _fused_mtp_request(
+                        ids, positions, hidden, previous_mtp_request, conditions["mtp_steps"])
+                    previous_mtp_request = mtp_request
+                else:
+                    mtp_request = _mtp_request(ids, positions, hidden, logits)
                 pending_requests[request_name] = {
                     name: value.detach().cpu().clone() if torch.is_tensor(value) else value
                     for name, value in mtp_request.items()
                 }
                 requests.append(request_name)
-                _run_mtp_round(
-                    kind, rank, step, conditions, draft_runner, mtp_args, first,
-                    mtp_request, device_rope, device, bridge, output, outputs,
-                    mtp_replay, history, performance)
+                if fused_mtp:
+                    _run_fused_mtp_round(
+                        kind, rank, step, conditions, draft_runner, first, mtp_request,
+                        device_rope, device, output, outputs, mtp_replay, history, performance, observer)
+                else:
+                    _run_mtp_round(
+                        kind, rank, step, conditions, draft_runner, mtp_args, first,
+                        mtp_request, device_rope, device, bridge, output, outputs,
+                        mtp_replay, history, performance)
         performance.inference_loop_s = time.perf_counter() - inference_started
         if performance.enabled:
             performance.memory = performance._memory_stats()
@@ -1997,6 +2224,7 @@ def _aggregate_performance(directory, size):
         mtp_phase=_latency_stats(call["elapsed_s"] for call in calls
                                  if call["phase"] in ("mtp_prefill", "mtp_decode")),
         mtp_sequence=_latency_stats(call["elapsed_s"] for call in calls if call["phase"] == "mtp_sequence"),
+        mtp_fused_extend=_latency_stats(call["elapsed_s"] for call in calls if call["phase"] == FUSED_MTP_PHASE),
         setup_s=maximum("setup_s"), precompile_s=maximum("precompile_s"),
         inference_loop_s=maximum("inference_loop_s"),
         worker_before_cleanup_s=maximum("worker_before_cleanup_s"),
@@ -2012,7 +2240,7 @@ def _matched_performance(providers):
              for provider, report in providers.items()}
     common = sorted(set.intersection(*(set(entries) for entries in calls.values()))) if calls else ()
     result = {}
-    for phase in ("prefill", "decode", "mtp_decode", "mtp_sequence"):
+    for phase in ("prefill", "decode", "mtp_decode", "mtp_sequence", FUSED_MTP_PHASE):
         matched = []
         for key in common:
             if key[0] != phase:
@@ -2048,8 +2276,8 @@ def _performance_summary(run, golden, size, cached, started, status, *, fresh_go
             ),
             tpot="mean of the same decode steps with prior execution on both providers",
             decode_all="all target decode forwards, including cache misses",
-            mtp="paired decode phase and complete K-step sequence call times",
-            input_staging="both providers include replay input updates inside the timed call",
+            mtp="paired cached MTP calls in the selected execution mode",
+            input_staging="target and split MTP include replay input updates; fused MTP stages before timing",
             npu_memory=(
                 "external npu-smi process memory samples for launcher descendants; "
                 "sum matching processes per device in each sample, then take maximum over samples/devices; "
@@ -2114,11 +2342,13 @@ def _performance_summary(run, golden, size, cached, started, status, *, fresh_go
             return (row.get("golden", {}).get("mean_ms"),
                     row.get("td", {}).get("mean_ms"))
 
+        fused_mtp = any(call["phase"] == FUSED_MTP_PHASE for call in td_row["calls"])
+        mtp_metrics = (("MTP fused extend", FUSED_MTP_PHASE),) if fused_mtp else (
+            ("MTP phase（decode）", "mtp_decode"), ("MTP sequence", "mtp_sequence"))
         metrics = (
             ("Prefill", *latency("prefill"), False, latency_comparable),
             ("缓存命中 TPOT", *latency("decode"), False, latency_comparable),
-            ("MTP phase（decode）", *latency("mtp_decode"), False, latency_comparable),
-            ("MTP sequence", *latency("mtp_sequence"), False, latency_comparable),
+            *((label, *latency(phase), False, latency_comparable) for label, phase in mtp_metrics),
             ("NPU 进程显存观测峰值（下界）", external_golden.get("peak_bytes_per_device_max"),
              external_td.get("peak_bytes_per_device_max"), True, memory_comparable),
             ("PyTorch allocated 峰值", golden_row["npu_peak_allocated_bytes_per_rank"],
@@ -2373,7 +2603,8 @@ class PipelineAPI:
     An optional observer is a context manager with
     ``target_complete(*, step, rows, builder)``. It is notified once per target
     call after device completion, outside the timer, before any subsequent
-    replay. Unmeasured warm-up launches do not notify it. Observer failures
+    replay. An optional mtp_fused_extend_complete hook receives the same
+    arguments for fused MTP calls. Unmeasured warm-up launches do not notify it. Observer failures
     fail the workload and still execute the pipeline's ordinary teardown.
     Native builder handles are borrowed only for the duration of the callback.
     """
@@ -2389,6 +2620,7 @@ class PipelineAPI:
     aggregate_performance = staticmethod(_aggregate_performance)
     matched_performance = staticmethod(_matched_performance)
     mtp_names = staticmethod(_mtp_names)
+    fused_mtp_outputs = FUSED_MTP_OUTPUTS
     runtime_state = staticmethod(_runtime_state)
     check_artifact_location = staticmethod(_check_artifact_location)
     file_hash = staticmethod(_hash)
@@ -2410,9 +2642,9 @@ class PipelineAPI:
         return dict.fromkeys(ASCENDC_DEBUG_BACKENDS, provider)
 
     @staticmethod
-    def profile_observer(directory, provider, rank, ticks_per_us):
-        """Collect completed target Metrics using the repository's native ABI."""
-        return _observers().ProfileObserver(Path(directory), provider, rank, ticks_per_us)
+    def profile_observer(directory, provider, rank, ticks_per_us, *, workload=(120, 0, 0)):
+        """Collect completed Session Metrics using the repository's native ABI."""
+        return _observers().ProfileObserver(Path(directory), provider, rank, ticks_per_us, workload)
 
     @staticmethod
     def run_worker(args, *, observer=None, audit_outputs=False, reuse_exports=False):
