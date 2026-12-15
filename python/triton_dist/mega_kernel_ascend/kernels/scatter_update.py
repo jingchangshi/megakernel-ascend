@@ -27,14 +27,27 @@ def scatter_update_compute(
 
         row_start = tileid * TILE_ROWS
         row_end = tl.minimum(row_start + TILE_ROWS, K)
-        for row_base in tl.range(row_start, row_end, BLOCK_M):
-            rows = row_base + tl.arange(0, BLOCK_M)
-            row_mask = rows < row_end
-            target_rows = tl.load(indices_ptr + rows, mask=row_mask, other=0)
-            for col in tl.range(0, N, BLOCK_N):
-                cols = col + tl.arange(0, BLOCK_N)
-                mask = row_mask[:, None] & (cols[None, :] < N)
-                values = tl.load(updates_ptr + rows[:, None] * N + cols[None, :],
-                                 mask=mask, other=update_zero)
-                tl.store(data_ptr + target_rows[:, None] * N + cols[None, :],
-                         values, mask=mask)
+        if BLOCK_M == 1:
+            for row in tl.range(row_start, row_end):
+                target = tl.load(indices_ptr + row)
+                if N == 1:
+                    value = tl.load(updates_ptr + row)
+                    tl.store(data_ptr + target, value)
+                else:
+                    for col in tl.range(0, N, BLOCK_N):
+                        cols = col + tl.arange(0, BLOCK_N)
+                        values = tl.load(updates_ptr + row * N + cols,
+                                         mask=cols < N, other=update_zero)
+                        tl.store(data_ptr + target * N + cols, values, mask=cols < N)
+        else:
+            for row_base in tl.range(row_start, row_end, BLOCK_M):
+                rows = row_base + tl.arange(0, BLOCK_M)
+                row_mask = rows < row_end
+                target_rows = tl.load(indices_ptr + rows, mask=row_mask, other=0)
+                for col in tl.range(0, N, BLOCK_N):
+                    cols = col + tl.arange(0, BLOCK_N)
+                    mask = row_mask[:, None] & (cols[None, :] < N)
+                    values = tl.load(updates_ptr + rows[:, None] * N + cols[None, :],
+                                     mask=mask, other=update_zero)
+                    tl.store(data_ptr + target_rows[:, None] * N + cols[None, :],
+                             values, mask=mask)

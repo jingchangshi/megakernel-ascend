@@ -25,7 +25,7 @@ class ScatterUpdateSpec(RowTilingSpec):
     """Tile the update rows; target rows are selected by runtime indices."""
 
     key = "scatter_update.rows"
-    policy_version = "v4-ascendc-geometry"
+    policy_version = "v5-single-row"
     contract = SCATTER_UPDATE_ROWS_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -71,9 +71,9 @@ class ScatterUpdateSpec(RowTilingSpec):
         if tile_rows is not None:
             k, _ = self._shape(problem)
             rows = max(1, min(k, tile_rows))
-            inner["BLOCK_M"] = min(128, max(8, 1 << (rows - 1).bit_length()))
+            inner["BLOCK_M"] = min(128, max(1, 1 << (rows - 1).bit_length()))
         pinned = request.inner_block.get("BLOCK_M")
-        if pinned in (8, 16, 32, 64, 128):
+        if pinned in (1, 2, 4, 8, 16, 32, 64, 128):
             inner["BLOCK_M"] = pinned
         geometry = (self._default_geometry(problem) if tile_rows is None
                     else {"TILE_ROWS": tile_rows})
