@@ -15,7 +15,7 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 
 
 def main() -> None:
-    """Validate multi-chunk columns and a partial final row tile."""
+    """Validate contiguous single rows, strided windows and partial tiles."""
     os.environ["TRITON_MEGAKERNEL"] = "1"
     device_id = 0
     torch.npu.set_device(device_id)
@@ -23,8 +23,14 @@ def main() -> None:
     builder = ModelBuilder()
     cases = []
     for rows, n1, n2, tile_rows, tiles in (
+        (9, 6144, 6144, 1, 9),
+        (1, 6144, 6144, 1, 1),
         (8, 6144, 6144, 1, 8),
         (120, 6144, 6144, 5, 24),
+        (25, 4097, 2050, 2, 13),
+        (1, 16384, 16384, 1, 1),
+        (1, 16385, 2047, 1, 1),
+        (2, 17, 16385, 1, 2),
         (53, 2051, 3073, 3, 18),
         (1, 4103, 17, 1, 1),
         (2, 31, 4096, 1, 2),

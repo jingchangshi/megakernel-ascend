@@ -107,6 +107,21 @@ def concat_d_compute(ios, args, tileid, tilecnt,
         right = tla.alloc((BLOCK_M, BLOCK_N), tl.bfloat16)
         start = tileid.to(tl.int32) * tile_rows
         end = tl.minimum(start + tile_rows, rows)
+        # A single live row can use the entire contiguous UB allocation per
+        # input, including when it is the tail of a wider row window.
+        capacity: tl.constexpr = BLOCK_M * BLOCK_N
+        if (end - start == 1) & (n1 > 0) & (n2 > 0) & (n1 <= capacity) & (n2 <= capacity):
+            off1 = start.to(tl.int64) * n1
+            off2 = start.to(tl.int64) * n2
+            row_out = out + off1 + off2
+            part_left = tla.subview(tla.reshape(left, (capacity,)), (0,), (n1,))
+            part_right = tla.subview(tla.reshape(right, (capacity,)), (0,), (n2,))
+            tla.load_gm_to_ub(tla.view(x1 + off1, (n1,)), part_left)
+            tla.load_gm_to_ub(tla.view(x2 + off2, (n2,)), part_right)
+            tla.store_ub_to_gm(part_left, tla.view(row_out, (n1,)))
+            tla.store_ub_to_gm(part_right, tla.view(row_out + n1, (n2,)))
+            start = end
+
         width = n1 + n2
         paired = tl.minimum(n1, n2) // BLOCK_N
         for row in range(start, end, BLOCK_M):

@@ -17,7 +17,7 @@ from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuild
 # head dim. M is deliberately not a multiple of TILE_M so the last row tile is
 # partial, and N is smaller than one compiled column block.
 M, BATCH, K, N = 37, 8, 512, 128
-BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 128, 256, 64
+BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K = 64, 256, 64
 TILE_M, TILE_N = 128, 256
 TILECNT = BATCH * cdiv(M, TILE_M) * cdiv(N, TILE_N)
 
@@ -42,6 +42,7 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert f"BLOCK_SIZE_N={BLOCK_SIZE_N}" in op_src
     assert f"BLOCK_SIZE_K={BLOCK_SIZE_K}" in op_src
     assert "if dispatch_type == 0:" in src
+    assert "WORKERS=0" in op_src  # A partial M panel must not prefetch across jobs.
     assert resolved.inner_block == {
         "BLOCK_SIZE_M": BLOCK_SIZE_M,
         "BLOCK_SIZE_N": BLOCK_SIZE_N,
@@ -65,6 +66,18 @@ def main():
 
     builder = ModelBuilder()
     builder.make_matmul_transpose(a, b, out)
+    # Two jobs share each worker. The second M panel and final K panel are partial.
+    x = torch.randn(97, BATCH, 640, dtype=torch.bfloat16, device="npu")
+    w = torch.randn(BATCH, 640, N, dtype=torch.bfloat16, device="npu")
+    tail = torch.empty(97, BATCH, N, dtype=torch.bfloat16, device="npu")
+    op_id = builder.make_matmul_transpose(x, w, tail)
+    assert builder.tiling_table()[op_id].tilecnt == BATCH
+    # Nine independent jobs on six workers. Only three have a second weight panel to prefetch.
+    u = torch.randn(157, 3, 512, dtype=torch.bfloat16, device="npu")
+    v = torch.randn(3, 512, 256, dtype=torch.bfloat16, device="npu")
+    uneven = torch.empty(157, 3, 256, dtype=torch.bfloat16, device="npu")
+    op_id = builder.make_matmul_transpose(u, v, uneven)
+    assert builder.tiling_table()[op_id].tilecnt == 6
     src, op_src = compile_exported(builder)
     check_codegen(builder, src, op_src=op_src)
 
@@ -77,6 +90,8 @@ def main():
     # accumulates in fp32 exactly as the kernel does.
     torch.testing.assert_close(
         out.float(), reference(a, b), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(tail.float(), reference(x, w), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(uneven.float(), reference(u, v), atol=2e-2, rtol=2e-2)
     print(f"[PASS] matmul_transpose precision check passed "
           f"({M}x{BATCH}x{K} @ {BATCH}x{K}x{N}, bf16)")
 

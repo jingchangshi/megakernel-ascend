@@ -248,14 +248,20 @@ def matmul_transpose_compute(
                         dma_mode=tla.FixpipeDMAMode.NZ2ND, pre_quant=tla.FixpipePreQuantMode.F322BF16))
         else:
             # Multi-column, short or uneven grids retain Catlass ownership.
-            # Issue each job independently, without cross-job lookahead.
+            # Activations always use the current job's live row count.
             TAIL: tl.constexpr = K_SIZE % SEG
             # DMA uses the live extent. MMAD consumes complete 16-element NZ fragments.
             MMAD_TAIL: tl.constexpr = (TAIL + 15) // 16 * 16
             a_l1 = tla.alloc((SEG // 16, BM // 16, 16, 16), tl.bfloat16, space="l1")
             b_l1 = tla.alloc((BN // 16, SEG // 16, 16, 16), tl.bfloat16, space="l1")
-            acc = tla.alloc((BN // 16, BM // 16, 16, 16), tl.float32, space="l0c")
-            if K_SIZE > 4 * SEG:
+            # Keep Fixpipe writeback independent of the next job's MMAD.
+            tl.static_assert(8 * BM * BN <= 256 * 1024)
+            acc0 = tla.alloc((BN // 16, BM // 16, 16, 16), tl.float32, space="l0c")
+            acc1 = tla.alloc((BN // 16, BM // 16, 16, 16), tl.float32, space="l0c")
+            if SEG < K_SIZE and K_SIZE <= 4 * SEG:
+                a_next = tla.alloc((SEG // 16, BM // 16, 16, 16), tl.bfloat16, space="l1")
+                b_next = tla.alloc((BN // 16, SEG // 16, 16, 16), tl.bfloat16, space="l1")
+            elif K_SIZE > 4 * SEG:
                 tla.annotate_multi_buffer(a_l1, 2)
                 tla.annotate_multi_buffer(b_l1, 2)
             mr = tl.cdiv(M_SIZE, BM)
@@ -264,14 +270,27 @@ def matmul_transpose_compute(
             # Every worker traverses the same waves. Mask only the last
             # incomplete wave, without changing the Catlass job ownership.
             stride = tilecnt.to(tl.int32)
+            # For one column and complete K pairs the last MMAD uses b_next.
+            # Keep the first weight panel of the following job in the free bank.
+            PIPE_B: tl.constexpr = N_SIZE <= BN and K_SIZE <= 4 * SEG and K_SIZE % PAIR == 0
+            if PIPE_B:
+                if tileid < BATCH_SIZE * per_head:
+                    h0 = (tileid.to(tl.int32) // per_head).to(tl.int64)
+                    w0 = b_ptr + h0 * K_SIZE * N_SIZE
+                    tla.load_gm_to_l1(tla.view(w0, (SEG, N_SIZE), strides=(N_SIZE, 1)), b_l1)
             for wave in range(0, BATCH_SIZE * per_head, 2 * stride):
                 for step in tl.static_range(2):
+                    acc = acc0 if step == 0 else acc1
                     job = wave + tileid.to(tl.int32) + step * stride
                     if job < BATCH_SIZE * per_head:
                         head = (job // per_head).to(tl.int64)
                         inner = job % per_head
                         # GemmIdentityBlockSwizzle<3, direction>, including the short final group.
-                        if M_SIZE > N_SIZE:
+                        if N_SIZE <= BN:
+                            # Both swizzles traverse rows in order for a single column.
+                            pid_m = inner
+                            pid_n = tl.full((), 0, tl.int32)
+                        elif M_SIZE > N_SIZE:
                             group = inner // (3 * nc)
                             local = inner % (3 * nc)
                             height = tl.minimum(3, mr - group * 3)
@@ -296,19 +315,45 @@ def matmul_transpose_compute(
                         b = b_ptr + head * K_SIZE * N_SIZE + col
                         c = c_ptr + (row * BATCH_SIZE + head) * N_SIZE + col
 
-                        # Keep the short reduction straight-line so every job completes
-                        # the same sequence of Cube operations before advancing.
                         if K_SIZE <= 4 * SEG:
+                            first = min(SEG, K_SIZE)
+                            if not PIPE_B:
+                                tla.load_gm_to_l1(tla.view(b, (first, live_n), strides=(N_SIZE, 1)), b_l1)
+                            # Never prefetch a partial activation panel.
+                            if not PIPE_B or job < stride or live_m < BM:
+                                tla.load_gm_to_l1(tla.view(a, (live_m, first), strides=(BATCH_SIZE * K_SIZE, 1)), a_l1)
                             for offset in tl.static_range(0, K_SIZE, SEG):
-                                extent = min(SEG, K_SIZE - offset)
-                                x = tla.view(a + offset, (live_m, extent), strides=(BATCH_SIZE * K_SIZE, 1))
-                                w = tla.view(b + offset * N_SIZE, (extent, live_n), strides=(N_SIZE, 1))
-                                tla.load_gm_to_l1(x, a_l1)
-                                tla.load_gm_to_l1(w, b_l1)
-                                if offset + SEG <= K_SIZE:
-                                    tla.cube.mmad(a_l1, b_l1, acc, clear_accum=offset == 0)
+                                if offset + SEG < K_SIZE:
+                                    ki = offset + SEG
+                                    extent = min(SEG, K_SIZE - ki)
+                                    x = tla.view(a + ki, (live_m, extent), strides=(BATCH_SIZE * K_SIZE, 1))
+                                    w = tla.view(b + ki * N_SIZE, (extent, live_n), strides=(N_SIZE, 1))
+                                    if offset % PAIR == 0:
+                                        tla.load_gm_to_l1(w, b_next)
+                                        tla.load_gm_to_l1(x, a_next)
+                                    else:
+                                        tla.load_gm_to_l1(w, b_l1)
+                                        tla.load_gm_to_l1(x, a_l1)
+                                elif PIPE_B:
+                                    if job + stride < BATCH_SIZE * per_head:
+                                        h = ((job + stride) // per_head).to(tl.int64)
+                                        weight = b_ptr + h * K_SIZE * N_SIZE
+                                        tla.load_gm_to_l1(tla.view(weight, (SEG, N_SIZE),
+                                                                  strides=(N_SIZE, 1)), b_l1)
+                                        next_row = ((job + stride) % per_head).to(tl.int64) * BM
+                                        if next_row + BM <= M_SIZE:
+                                            activation = a_ptr + (next_row * BATCH_SIZE + h) * K_SIZE
+                                            tla.load_gm_to_l1(tla.view(activation, (BM, SEG),
+                                                                      strides=(BATCH_SIZE * K_SIZE, 1)), a_l1)
+                                if offset % PAIR == 0:
+                                    if offset + SEG <= K_SIZE:
+                                        tla.cube.mmad(a_l1, b_l1, acc, clear_accum=offset == 0)
+                                    else:
+                                        tla.cube.mmad(a_l1, b_l1, acc, real_k=MMAD_TAIL, clear_accum=offset == 0)
+                                elif offset + SEG <= K_SIZE:
+                                    tla.cube.mmad(a_next, b_next, acc)
                                 else:
-                                    tla.cube.mmad(a_l1, b_l1, acc, real_k=MMAD_TAIL, clear_accum=offset == 0)
+                                    tla.cube.mmad(a_next, b_next, acc, real_k=MMAD_TAIL)
                         else:
                             # Keep full and partial panels on the same DMA pipeline.
                             # The first multiply clears the accumulator for each job.
