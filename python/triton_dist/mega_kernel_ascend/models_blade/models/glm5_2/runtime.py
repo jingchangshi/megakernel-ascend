@@ -1157,7 +1157,7 @@ class Glm52Runtime:
     def forward_mtp_fused_extend(
         self, *, first_batch_info, input_ids, positions, target_hidden_states,
         token_indices_to_sample, num_spec_steps, next_batch_infos,
-        return_step_logits=False, prepare_only=False,
+        return_step_logits=False, prepare_only=False, dump_dir=None,
     ):
         """Capture/replay a BS1 fused window with caller-owned fixed buffers.
 
@@ -1181,7 +1181,7 @@ class Glm52Runtime:
         return run(
             first_batch_info, input_ids, positions, target_hidden_states,
             token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
-            return_step_logits=return_step_logits)
+            return_step_logits=return_step_logits, dump_dir=dump_dir)
 
     def _validate_mtp_inputs(self, input_ids, positions, hidden):
         if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):

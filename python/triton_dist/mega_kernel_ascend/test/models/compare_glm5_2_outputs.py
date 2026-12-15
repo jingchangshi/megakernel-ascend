@@ -66,20 +66,19 @@ def _boundary_order(name):
         phase, name = 1, "final_hidden"
     elif name.startswith("mtp"):
         phase = 2
-        match = re.match(r"mtp_attention\.step_(\d+)\.(.*)", name)
-        if match:
-            draft_step, name = int(match[1]), match[2]
-            # Translate legacy attention labels into the shared operator IO
-            # convention; ordering itself is independent of the operator type.
-            labels = {"query": "input_0", "indices": "input_1", "block_table": "input_2",
-                      "query_lengths": "input_3", "kv_lengths": "input_4", "latent": "output_0"}
-            name = "attention." + labels.get(name, name)
+        if match := re.fullmatch(r"mtp_logits_(\d+)", name):
+            draft_step, name = int(match[1]), "logits"
         else:
             draft_step = 2**31
             if name.startswith("mtp_sequence."):
                 name = name.split(".", 1)[1]
             elif name in ("mtp_final_hidden", "mtp_final_positions"):
                 name = name.removeprefix("mtp_")
+    if match := re.fullmatch(r"mtp_attention\.step_(\d+)\.(.*)", name):
+        draft_step, boundary = int(match[1]), match[2]
+        labels = {"query": "input_0", "indices": "input_1", "block_table": "input_2",
+                  "query_lengths": "input_3", "kv_lengths": "input_4", "latent": "output_0"}
+        name = "attention." + labels.get(boundary, boundary)
     return (step, phase, draft_step, *_model_boundary_order(name))
 
 

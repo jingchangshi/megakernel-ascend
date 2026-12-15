@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Standalone GLM5.2 benchmark: task comparison (120/0/0) and three 50/50/8 runs.
+"""Standalone GLM5.2 benchmark: task comparison (120/7/8) and three 50/50/8 runs.
 
 The AscendC and TD configurations use their selected RMSNorm providers.
-Golden provides the pipeline reference.
-The five workloads are resumable by source/runtime identity. Copy this Python file
+AscendC provides the operator reference requests. Golden provides the pipeline reference.
+The five stages are resumable by source/runtime identity. Copy this Python file
 anywhere and select the checkout with --repo-root.
 """
 from __future__ import annotations
 
 import argparse
 import copy
-from collections import defaultdict
+from collections import Counter, defaultdict
 import csv
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -26,6 +26,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import traceback
 import urllib.error
@@ -41,6 +42,27 @@ PIPELINE = ROOT / "python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2
 VARIANTS = ("ascendc", "td")
 ISSUE_WORKLOADS = ("profile-ascendc", "profile-td", "pipeline-golden",
                    "pipeline-ascendc", "pipeline-td")
+PROFILE_WORKLOAD = (120, 7, 8)
+PIPELINE_WORKLOAD = (50, 50, 8)
+PROFILE_PHASES = {
+    "prefill": "Prefill",
+    "decode": "Target decode",
+    "mtp_fused_extend": "MTP fused extend",
+}
+
+
+def profile_captures(phase, workload):
+    _, decodes, steps = workload
+    if phase == "prefill":
+        return [(0, "prefill.json")]
+    if phase == "decode":
+        return [(step, f"decode_{step}.json") for step in range(1, decodes + 1)]
+    return [(step, f"mtp_fused_extend_{step}.json") for step in range(decodes + 1)] if steps else []
+
+
+def profile_analysis_path(root, phase):
+    base = root / "analysis"
+    return base if phase == "prefill" else base / phase
 
 # Public names used by the GLM5.2 runtime adapter.  Keep the native trace name
 # in ``operator_raw_names`` so the report remains auditable after normalization.
@@ -118,7 +140,7 @@ def operator_table_notes():
             "- **Tasks A/TD** 依次列出 AscendC、TD 配置在所有 rank、所有调用实例中实际执行的逻辑 task 总数。"
             "同一 rank/replay 的 (op_id, tile_id) 算一个逻辑 task；MIX 的 cube/vector 多条记录合并为"
             "最早开始到最晚结束，并计为一个 task。", "",
-            "本表测量开启 AICore 插装的 120/0/0 prefill，两边均在 TD 框架内运行。"
+            "本表测量开启 AICore 插装的算子耗时，两边均在 TD 框架内运行。"
             "这里的 op 指 adapter 调用实例，task/tile 指 native op 的"
             "逻辑调度单元，worker 指实际执行 lane。不同 tiling 的 task 数可以不同。"
             "op span 描述单次调用的首尾窗口，调用窗口之间可能重叠。"
@@ -136,23 +158,27 @@ def tile_table_notes():
             "布局差异可查逐调用的 tile 明细，调用数差异可查 `count_match`，精度结果见精度表。", ""]
 
 
-def pipeline_table_notes(*, accuracy_column=False):
+def pipeline_table_notes(*, fused_mtp, accuracy_column=False):
     notes = ["", "**端到端表逐列说明与计时边界**", "",
              "- **Provider** 标明执行配置。Golden 走参考 BlockRT 模型，ascendc 走 TD 框架的 AscendC 算子配置"
              "td 走 TD 框架的 TD 算子配置。",
              "- **Prefill ms** 测量预热后的一次 50-token target prefill，单位毫秒。冷启动 TTFT 的统计口径还会涉及准备与启动开销。",
-             "- **Cached TPOT ms** 统计共同命中图缓存的 target decode 调用，单位毫秒/次。",
-             "- **MTP decode phase ms** 统计共同命中图缓存的 hidden-only `forward_mtp_phase` decode 调用，"
-             "单位毫秒/次。",
-             "- **MTP sequence ms** 统计共同命中图缓存的 `forward_mtp_sequence` 调用。"
-             "每次包含完整的 8 步 draft，单位毫秒/次。"]
+             "- **Cached TPOT ms** 统计共同命中图缓存的 target decode 调用，单位毫秒/次。"]
+    if fused_mtp:
+        notes += ["- **MTP fused extend ms** 统计共同命中图缓存的 `forward_mtp_fused_extend()` 调用，"
+                  "每次包含 8 步 draft，单位毫秒/次。MTP 输入在计时前准备。"]
+    else:
+        notes += ["- **MTP decode phase ms** 统计共同命中图缓存的 hidden-only `forward_mtp_phase` decode 调用，"
+                  "单位毫秒/次。",
+                  "- **MTP sequence ms** 统计共同命中图缓存的 `forward_mtp_sequence` 调用。"
+                  "每次包含完整的 8 步 draft，单位毫秒/次。"]
     if accuracy_column:
         notes += ["- **Accuracy** 显示本行对 Golden 的输出比较结果。Golden 行标记为 `reference`。"]
     notes += ["- **Exit** 记录 workload 阶段状态码，0 表示执行阶段成功。缺失完整计时记录会被校验为阶段失败。"
               "数值精度由精度表记录。", "",
               "每次调用先取最慢 rank 的耗时。表中各实现使用相同的 step、phase、输入行数、K 和计时来源。"
               "除准备后的 Prefill 外，所有样本均要求参与比较的实现已经运行过对应图。"
-              "计时包含 replay 输入更新和模型 API 调用。50/50/8 每 rank 仍记录 153 次调用。"
+              "Target 计时包含 replay 输入更新和模型 API 调用。"
               "全量 Decode 均值可在 `pipeline-performance.json` 的 `decode_all` 中查看。",
               "括号内是相对 Golden 的倍数。`n/a` 表示没有可比样本。", ""]
     return notes
@@ -160,7 +186,7 @@ def pipeline_table_notes(*, accuracy_column=False):
 
 def accuracy_table_notes(accuracy, *, max_error=False):
     notes = ["", "**精度表逐列说明**", "",
-             "- **Comparison / Accuracy comparison** 按 `候选-vs-参考` 命名。profile 比较 120/0/0 的两套 TD 配置，"
+             "- **Comparison / Accuracy comparison** 按 `候选-vs-参考` 命名。profile 对比两套配置在 AscendC 请求下的输出，"
              "pipeline 比较 50/50/8 的配置配对。",
              "- **Result** 在所有 rank 的必检输出均通过时标记 PASS。数值不符、文件缺失或比较失败都可标记 FAIL。",
              "- **Failed / checked tensors** 显示跨 rank 的失败数和已检查记录数。一个张量可包含多个 token。"
@@ -223,7 +249,10 @@ def pipeline():
     factory = getattr(module, "get_pipeline_api", None)
     if factory is None:
         raise RuntimeError("pipeline lacks public API v1; update the selected --repo-root checkout")
-    return factory(1)
+    api = factory(1)
+    if not hasattr(api, "fused_mtp_outputs"):
+        raise RuntimeError("the selected pipeline API v1 lacks fused MTP profiling support")
+    return api
 
 
 def options(argv):
@@ -257,11 +286,11 @@ def options(argv):
     parser.add_argument("--suite-worker", choices=("provider", "golden"), help=argparse.SUPPRESS)
     parser.add_argument("--workload", choices=("profile", "pipeline"), help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--operator-only", action="store_true", help="run only the two 120/0/0 workloads")
+    mode.add_argument("--operator-only", action="store_true", help="run only the 120/7/8 operator-profile workloads")
     mode.add_argument("--pipeline-only", action="store_true", help="run only the three 50/50/8 workloads")
     if "--help" in argv or "-h" in argv:
         parser.print_help()
-        print("\nInput/device options (suite workloads fixed to 120/0/0 and 50/50/8):")
+        print("\nInput/device options (suite workloads fixed to 120/7/8 and 50/50/8):")
     opt, forwarded = parser.parse_known_args(argv)
     if not math.isfinite(opt.analysis_timeout) or opt.analysis_timeout <= 0:
         parser.error("--analysis-timeout must be finite and positive")
@@ -270,24 +299,32 @@ def options(argv):
     return opt, forwarded
 
 
-def launch_summary(document):
-    if (document.get("schema_version") != 1 or document.get("phase") != "prefill"
-            or (document.get("tokens"), document.get("decode_steps"), document.get("mtp_steps")) != (120, 0, 0)):
-        raise ValueError("capture is not a 120/0/0 prefill")
+def launch_summary(document, *, phase="prefill", step=0, workload=(120, 0, 0)):
+    tokens, decodes, mtp_steps = workload
+    rows = {"prefill": tokens, "decode": 1, "mtp_fused_extend": mtp_steps + 1}[phase]
+    schema = document.get("schema_version")
+    legacy = schema == 1 and (workload, phase, step) == ((120, 0, 0), "prefill", 0)
+    if (document.get("phase") != phase
+            or (document.get("tokens"), document.get("decode_steps"), document.get("mtp_steps")) != workload
+            or not (legacy or (schema == 2 and document.get("step") == step
+                               and document.get("rows_in_call") == rows))):
+        raise ValueError(f"capture does not match workload {tokens}/{decodes}/{mtp_steps} for {phase} step {step}")
     tick = document["ticks_per_us"]
     if not math.isfinite(tick) or tick <= 0:
         raise ValueError("invalid tick frequency")
     labels = {int(key): value for key, value in document["labels"].items()}
-    if any(label["provider"] != document["variant"]
+    if any(label.get("requested_provider", label["provider"]) != document["variant"]
            for label in labels.values()):
-        raise ValueError("mixed providers in an all-provider capture")
+        raise ValueError("operator provider policy differs from the capture variant")
     rows = document["rows"]
     if not rows:
         raise ValueError("empty capture")
     by_invocation = {}
+    providers = {}
     for label in labels.values():
         key = (label["operator"], label["invocation"])
         by_invocation.setdefault(key, [])
+        providers[key] = label["provider"]
     for row in rows:
         label = labels[row[1]]
         if row[4] < row[3]:
@@ -314,6 +351,7 @@ def launch_summary(document):
                 tile_id=tile_id, duration_us=duration, worker_records=len(records),
                 begin_tick=begin, end_tick=end))
         instances.append(dict(operator=name, invocation=invocation, span_us=span,
+                              provider=providers[name, invocation],
                               task_count=len(by_task), task_duration_sum_us=sum(task_durations),
                               worker_records=len(tasks), skipped=not tasks))
     return dict(network_span_us=envelope, instances=instances, tasks=logical_tasks)
@@ -326,21 +364,39 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def analyze(root, *, accuracy=None):
+def analyze_profile(root, *, accuracy=None):
+    run = json.loads((root / "run.json").read_text(encoding="utf-8"))
+    workload = tuple(run[key] for key in ("tokens", "decode_steps", "mtp_steps"))
+    errors = []
+    for phase in PROFILE_PHASES:
+        if not profile_captures(phase, workload):
+            continue
+        # A failed reanalysis must not leave the previous summary in report.md.
+        (profile_analysis_path(root, phase) / "summary.json").unlink(missing_ok=True)
+        try:
+            analyze(root, phase=phase, workload=workload, accuracy=accuracy)
+        except (OSError, ValueError) as error:
+            errors.append(f"{phase}: {error}")
+    if errors:
+        raise ValueError(" | ".join(errors))
+
+
+def analyze(root, *, phase="prefill", workload=(120, 0, 0), accuracy=None):
     root = Path(root).resolve()
     run = json.loads((root / "run.json").read_text(encoding="utf-8"))
     summaries, groups = {}, {variant: defaultdict(list) for variant in VARIANTS}
     for variant in VARIANTS:
         summaries[variant] = []
         for rank in range(run["tp_size"]):
-            path = root / variant / "metrics" / f"rank_{rank}" / "prefill.json"
-            document = json.loads(path.read_text(encoding="utf-8"))
-            if document["rank"] != rank or document["variant"] != variant:
-                raise ValueError(f"wrong capture identity in {path}")
-            summary = launch_summary(document)
-            summaries[variant].append(dict(rank=rank, **summary))
-            for item in summary["instances"]:
-                groups[variant][item["operator"]].append(dict(rank=rank, **item))
+            for step, filename in profile_captures(phase, workload):
+                path = root / variant / "metrics" / f"rank_{rank}" / filename
+                document = json.loads(path.read_text(encoding="utf-8"))
+                if document["rank"] != rank or document["variant"] != variant:
+                    raise ValueError(f"wrong capture identity in {path}")
+                summary = launch_summary(document, phase=phase, step=step, workload=workload)
+                summaries[variant].append(dict(rank=rank, step=step, **summary))
+                for item in summary["instances"]:
+                    groups[variant][item["operator"]].append(dict(rank=rank, step=step, **item))
     rows = []
     for name in sorted(set(groups["ascendc"]) | set(groups["td"])):
         row = {"operator": name}
@@ -355,6 +411,7 @@ def analyze(root, *, accuracy=None):
             row[f"{variant}_task_count"] = task_count
             row[f"{variant}_task_duration_sum_us"] = task_duration
             row[f"{variant}_instances"] = len(instances)
+            row[f"{variant}_providers"] = "/".join(sorted({item["provider"] for item in instances}))
             row[f"{variant}_op_span_per_call_us"] = total / len(instances) if instances else None
             row[f"{variant}_task_work_per_call_us"] = task_duration / len(instances) if instances else None
             row[f"{variant}_span_sum_us"] = total
@@ -367,16 +424,17 @@ def analyze(root, *, accuracy=None):
             row[f"{variant}_op_total_max_ms"] = max(rank_totals) / 1000 if instances else None
             row[f"{variant}_task_total_ms"] = task_duration / run["tp_size"] / 1000 if instances else None
             row[f"{variant}_skipped_instances"] = sum(item["skipped"] for item in instances)
-        row["count_match"] = all(
-            sum(item["rank"] == rank for item in groups["ascendc"].get(name, [])) ==
-            sum(item["rank"] == rank for item in groups["td"].get(name, []))
-            for rank in range(run["tp_size"]))
+        invocations = [Counter((item["rank"], item["step"]) for item in groups[variant].get(name, ()))
+                       for variant in VARIANTS]
+        row["count_match"] = invocations[0] == invocations[1]
         rows.append(row)
     if not rows:
         raise ValueError("no operators to compare")
     for row in rows:
         row["operator_raw_names"] = row["operator"]
         row["operator"] = display_operator_name(row["operator"])
+        if row["td_providers"] == "ascendc":
+            row["operator"] += " (AscendC fallback)"
         for variant in VARIANTS:
             row[f"{variant}_span_total_us"] = row.get(f"{variant}_span_sum_us")
             row[f"{variant}_span_total_ms"] = (row[f"{variant}_span_total_us"] / 1000
@@ -406,16 +464,16 @@ def analyze(root, *, accuracy=None):
                               ("task_work_per_call_us", "task_work_ratio")):
             baseline, actual = row[f"ascendc_{metric}"], row[f"td_{metric}"]
             row[ratio] = actual / baseline if row["comparison_valid"] and baseline and actual is not None else None
-    destination = root / "analysis"
-    destination.mkdir(exist_ok=True)
+    destination = profile_analysis_path(root, phase)
+    destination.mkdir(parents=True, exist_ok=True)
     write_csv(destination / "operators.csv", rows)
     for variant in VARIANTS:
-        write_csv(destination / f"{variant}_instances.csv", [dict(rank=item["rank"], **instance)
+        write_csv(destination / f"{variant}_instances.csv", [dict(rank=item["rank"], step=item["step"], **instance)
             for item in summaries[variant] for instance in item["instances"]])
-        write_csv(destination / f"{variant}_tasks.csv", [dict(rank=item["rank"], **task)
+        write_csv(destination / f"{variant}_tasks.csv", [dict(rank=item["rank"], step=item["step"], **task)
             for item in summaries[variant] for task in item["tasks"]])
     tile_mismatches = [row for row in rows if not row["tile_count_match"]]
-    report = dict(schema_version=2, provenance=provenance, ranks=summaries, operators=rows,
+    report = dict(schema_version=2, phase=phase, provenance=provenance, ranks=summaries, operators=rows,
                   tile_count_mismatches=tile_mismatches,
                   measurement=dict(op_span_per_call_us="sum of invocation spans / operator invocation count (us/call)",
                                    task_work_per_call_us="sum of logical task durations / operator invocation count (us/call)",
@@ -427,7 +485,8 @@ def analyze(root, *, accuracy=None):
                   accuracy_passed=accuracy_passed)
     write_json(destination / "summary.json", report)
     lines = ["# TD pipeline: AscendC vs all TD", "", *report_versions(provenance),
-             "120-token prefill, 0 decode, 0 MTP; one prepared replay per rank/provider.",
+             f"{PROFILE_PHASES[phase]} in {'/'.join(map(str, workload))}, "
+             f"{len(profile_captures(phase, workload))} captured calls per rank/provider.",
              "Both configurations use the selected RMSNorm provider. Same TD dispatch instrumentation; spans include waits and profiling overhead.",
              "Op span per call = sum of invocation spans / operator invocation count (us/call). Ratio = TD / AscendC op span.",
              "Invocation counts include callback-skipped calls, which contribute zero executed task time.",
@@ -469,7 +528,7 @@ def analyze(root, *, accuracy=None):
         lines += ["", f"Output accuracy: {'PASS' if accuracy_passed else 'FAIL'}, "
                   f"{accuracy['failed_tensors']}/{accuracy['checked_tensors']} tensors failed, "
                   f"{accuracy['mismatched_elements']} elements outside tolerance. "
-                  "See [accuracy.json](../../accuracy.json) for per-rank details."]
+                  f"See [accuracy.json]({'../' if phase != 'prefill' else ''}../../accuracy.json) for per-rank details."]
     (destination / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[OP_PERF_REPORT] {destination / 'report.md'}", flush=True)
     if not report["complete"]:
@@ -481,24 +540,27 @@ def workload_worker(api, args, opt):
     """Delegate all model preparation, execution, timing and cleanup to pipeline."""
     rank = int(os.environ.get("RANK", 0))
     golden = opt.suite_worker == "golden"
-    profile = not golden and opt.workload == "profile"
+    profile = opt.workload == "profile"
+    instrumented = profile and not golden
     directory = args.result_dir / f"rank_{rank}"
     directory.mkdir(parents=True, exist_ok=True)
-    result = dict(exit_code=0, errors=[], instrumentation=profile)
+    result = dict(exit_code=0, errors=[], instrumentation=instrumented)
     try:
         observer = None
         if not golden:
             routes = api.operator_backends(opt.variant)
             args.op_backends = json.dumps(routes)
             write_json(directory / "providers.json", routes)
-            if args.reference_case is None:
-                args.reference_case = Path(os.environ["GLM52_SUITE_ROOT"]) / "pipeline-golden"
-            if profile:
+            if instrumented:
                 observer = api.profile_observer(
-                    args.result_dir / "metrics" / f"rank_{rank}", opt.variant, rank, opt.ticks_per_us)
+                    args.result_dir / "metrics" / f"rank_{rank}", opt.variant, rank, opt.ticks_per_us,
+                    workload=PROFILE_WORKLOAD)
         api.run_worker(args, observer=observer, audit_outputs=True, reuse_exports=not golden)
-        if golden:
-            write_json(directory / "complete.json", dict(decode_steps=50, mtp_steps=8))
+        if golden and not profile:
+            conditions = json.loads((args.case_dir / "state.json").read_text(encoding="utf-8"))["conditions"]
+            write_json(directory / "complete.json", dict(
+                decode_steps=conditions["decode_steps"], mtp_steps=conditions["mtp_steps"],
+                mtp_fused_extend=conditions.get("mtp_fused_extend", False)))
     except Exception as error:
         result.update(exit_code=1, errors=[f"{type(error).__name__}: {error}"])
         details = traceback.format_exc()
@@ -513,6 +575,7 @@ def validate_golden_cache(path, request, tp_size):
     path = Path(path).resolve()
     state = json.loads((request / "state.json").read_text(encoding="utf-8"))
     expected_key = state["key"]
+    conditions = state["conditions"]
     required = {"manifest.json", "lifecycle.json", "semantic", "performance.json", "complete.json"}
     for rank in range(tp_size):
         directory = path / f"rank_{rank}"
@@ -522,8 +585,9 @@ def validate_golden_cache(path, request, tp_size):
         if manifest.get("key") != expected_key or manifest.get("rank") != rank:
             raise ValueError(f"Golden cache request/rank identity differs for rank {rank}")
         value = json.loads((directory / "complete.json").read_text(encoding="utf-8"))
-        if value.get("decode_steps") != 50 or value.get("mtp_steps") != 8:
-            raise ValueError(f"Golden cache rank {rank} was not produced for 50/50/8")
+        if any(value.get(field, False) != conditions.get(field, False)
+               for field in ("decode_steps", "mtp_steps", "mtp_fused_extend")):
+            raise ValueError(f"Golden cache workload or MTP mode differs for rank {rank}")
     return path
 
 
@@ -621,6 +685,16 @@ def compare_accuracy(root, manifest, module, *, atol, rtol, mode="summary", prog
         "profile": (("td", "ascendc"),),
         "pipeline": (("ascendc", "golden"), ("td", "golden"), ("td", "ascendc")),
     }
+    legacy_profile_golden = "profile-golden" in manifest["stages"]
+    if legacy_profile_golden:
+        pairs_by_kind["profile"] += (("ascendc", "golden"), ("td", "golden"))
+    identity = manifest.get("identity", {})
+    workloads = identity.get("workloads", {})
+    operator_workload = workloads.get(
+        "operator", PROFILE_WORKLOAD if legacy_profile_golden else (120, 0, 0))
+    pipeline_workload = workloads.get("pipeline", PIPELINE_WORKLOAD)
+    fused_workloads = {"profile": operator_workload[1] if operator_workload[2] else None,
+                       "pipeline": pipeline_workload[1] if identity.get("pipeline_mtp_fused_extend") else None}
     for kind, pairs in pairs_by_kind.items():
         if not any(name.startswith(kind + "-") for name in manifest["stages"]):
             continue
@@ -639,8 +713,12 @@ def compare_accuracy(root, manifest, module, *, atol, rtol, mode="summary", prog
                         raise ValueError("output manifests have different request or rank identities")
                     left_names, right_names = set(left["outputs"]), set(right["outputs"])
                     expected = {"logits", "final_hidden"}
-                    if kind == "pipeline":
-                        expected = {prefix + name for step in range(51)
+                    if fused_workloads[kind] is not None:
+                        expected = {module.mtp_names(step)[0] + name
+                                    for step in range(fused_workloads[kind] + 1)
+                                    for name in ("logits", "final_hidden", *module.fused_mtp_outputs)}
+                    elif kind == "pipeline":
+                        expected = {prefix + name for step in range(pipeline_workload[1] + 1)
                                     for prefix, phase, _ in (module.mtp_names(step),)
                                     for name in ("logits", "final_hidden", phase + "_hidden",
                                                  "mtp_tokens", "mtp_final_hidden", "mtp_final_positions")}
@@ -717,8 +795,8 @@ def _analyze_suite(root, module, opt, *, atol, rtol):
     if any(name.startswith("profile-") for name in suite["stages"]):
         progress("operator-statistics", force=True)
         try:
-            analyze(root / "operator-profile",
-                    accuracy=accuracy["comparisons"].get("profile-td-vs-ascendc"))
+            analyze_profile(root / "operator-profile",
+                            accuracy=accuracy["comparisons"].get("profile-td-vs-ascendc"))
         except (OSError, ValueError) as error:
             print(f"[OP_PERF_FAILED] {error}", file=sys.stderr, flush=True)
             suite["operator_analysis_error"] = str(error)
@@ -812,32 +890,45 @@ def _run_analysis_with_watchdog(root, suite, opt, *, atol, rtol):
     return 0 if suite["complete"] else 1
 
 
-PIPELINE_PHASES = {
-    "prefill_ms": "prefill",
-    "cached_tpot_ms": "decode",
-    "mtp_phase_ms": "mtp_decode",
-    "mtp_sequence_ms": "mtp_sequence",
-}
-PIPELINE_METRICS = tuple(PIPELINE_PHASES)
+def pipeline_metrics(fused_mtp):
+    metrics = {
+        "prefill_ms": ("prefill", "Prefill ms"),
+        "cached_tpot_ms": ("decode", "Cached TPOT ms"),
+    }
+    if fused_mtp:
+        metrics["mtp_fused_extend_ms"] = ("mtp_fused_extend", "MTP fused extend ms")
+    else:
+        metrics["mtp_phase_ms"] = ("mtp_decode", "MTP decode phase ms")
+        metrics["mtp_sequence_ms"] = ("mtp_sequence", "MTP sequence ms")
+    return metrics
 
 
-def pipeline_metric_values(report):
-    """Read paired metrics for both CSV and Markdown."""
-    metrics = report.get("matched_metrics", {})
-    return {name: metrics.get(name) for name in PIPELINE_METRICS}
+def pipeline_table_header(metrics, *, accuracy_column=False):
+    labels = ["Provider", *(label for _, label in metrics.values())]
+    alignment = ["---", *["---:"] * len(metrics)]
+    if accuracy_column:
+        labels.append("Accuracy")
+        alignment.append("---")
+    return ["| " + " | ".join([*labels, "Exit"]) + " |",
+            "|" + "|".join([*alignment, "---:"]) + "|"]
 
 
 def suite_report(root, module, accuracy):
     manifest = json.loads((root / "suite.json").read_text(encoding="utf-8"))
+    identity = manifest.get("identity", {})
+    _, decodes, steps = identity.get("workloads", {}).get("pipeline", PIPELINE_WORKLOAD)
+    fused_mtp = identity.get("pipeline_mtp_fused_extend", False)
+    expected = _expected_pipeline_calls(module, dict(
+        decode_steps=decodes, mtp_steps=steps, mtp_fused_extend=fused_mtp))
+    metrics = pipeline_metrics(fused_mtp)
     reports = {}
     rows = []
     for variant in ("golden", *VARIANTS):
         directory = root / f"pipeline-{variant}"
         value = module.aggregate_performance(directory, manifest["tp_size"])
-        expected = {(step, phase) for step in range(51) for phase in
-                    (("prefill" if not step else "decode"), module.mtp_names(step)[1], "mtp_sequence")}
         actual = {(call["step"], call["phase"]) for call in value.get("calls", [])}
         value["complete"] = value["available"] and actual == expected and len(value["calls"]) == len(expected)
+        value["calls_expected"] = len(expected)
         value["host_peak_rss_scope"] = "workload_process_lifetime"
         value["setup_excludes_target_weight_loading"] = False
         value["stage_status"] = manifest["stages"].get(f"pipeline-{variant}", {})
@@ -861,18 +952,18 @@ def suite_report(root, module, accuracy):
         report = reports[provider]
         report["matched_metrics"] = {
             name: matched.get(phase, {}).get(provider, {}).get("mean_ms")
-            for name, phase in PIPELINE_PHASES.items()
+            for name, (phase, _) in metrics.items()
         }
         if provider in eligible:
             report["matched_steps"] = {phase: stats["steps"] for phase, stats in matched.items()}
-        row.update(pipeline_metric_values(report))
+        row.update(report["matched_metrics"])
         row["decode_mean_ms"] = report.get("decode_all", {}).get("mean_ms")
         row["decode_mean_ms_vs_golden"] = None
     golden = rows[0]
     for row in rows:
         ratios = {key: row[key] / golden[key]
                   if row["comparison_valid"] and golden["comparison_valid"] and row[key] is not None
-                  and golden[key] is not None and golden[key] > 0 else None for key in PIPELINE_METRICS}
+                  and golden[key] is not None and golden[key] > 0 else None for key in metrics}
         row.update({f"{key}_vs_golden": ratio for key, ratio in ratios.items()})
         reports[row["provider"]]["ratios_vs_golden"] = ratios
     write_json(root / "pipeline-performance.json", reports)
@@ -881,20 +972,18 @@ def suite_report(root, module, accuracy):
              "50/50/8, instrumentation OFF. All three use the Golden request trace. "
              "AscendC and TD configurations use their selected RMSNorm providers.", ""]
     if "profile-td" in manifest["stages"]:
-        lines.extend(("[120/0/0 task performance](operator-profile/analysis/report.md)", ""))
-    lines += [
-        "| Provider | Prefill ms | Cached TPOT ms | MTP decode phase ms | MTP sequence ms | Accuracy | Exit |",
-        "|---|---:|---:|---:|---:|---|---:|"]
+        lines.extend(("[120/7/8 task performance](operator-profile/analysis/report.md)", ""))
+    lines += pipeline_table_header(metrics, accuracy_column=True)
     for row in rows:
         values = []
-        for key in PIPELINE_METRICS:
+        for key in metrics:
             ratio = row[f"{key}_vs_golden"]
             value = "n/a" if row[key] is None else f"{row[key]:.3f}"
             values.append(f"{value} ({ratio:.2f}×)" if ratio is not None else
                           f"{value} (diagnostic)" if row[key] is not None else value)
         label = "Golden" if row["provider"] == "golden" else row["provider"]
         lines.append(f"| {label} | " + " | ".join(values) + f" | {row['accuracy']} | {row['exit_code']} |")
-    lines += pipeline_table_notes(accuracy_column=True)
+    lines += pipeline_table_notes(fused_mtp=fused_mtp, accuracy_column=True)
     lines += ["", "[Detailed accuracy metrics](accuracy.json)", "",
               "| Accuracy comparison | Result | Failed / checked tensors | Mismatched elements | Max abs error |",
               "|---|---|---:|---:|---:|"]
@@ -914,20 +1003,27 @@ def write_combined_report(root, outperf=None):
     destination = (Path(outperf).resolve() if outperf is not None else root)
     destination.mkdir(parents=True, exist_ok=True)
     suite = json.loads((root / "suite.json").read_text(encoding="utf-8"))
-    operator = None
-    summary = root / "operator-profile" / "analysis" / "summary.json"
-    if summary.is_file():
-        operator = json.loads(summary.read_text(encoding="utf-8"))
     pipeline_path = root / "pipeline-performance.json"
     pipeline = json.loads(pipeline_path.read_text(encoding="utf-8")) if pipeline_path.is_file() else None
     lines = ["# GLM5.2 benchmark report", "", *report_timing(suite), *report_versions(suite)]
-    if operator is not None:
+    profile_root = root / "operator-profile"
+    summaries = {phase: profile_analysis_path(profile_root, phase) / "summary.json"
+                 for phase in PROFILE_PHASES}
+    if any(path.is_file() for path in summaries.values()):
+        lines += ["## 结果 1：每次算子调用的累计 task 耗时对比", "",
+                  "TD 与 AscendC 使用同一份请求。表中标注使用 AscendC 回退的算子。", ""]
+    for phase, summary in summaries.items():
+        if not summary.is_file():
+            continue
+        operator = json.loads(summary.read_text(encoding="utf-8"))
         provenance = operator.get("provenance", {})
-        lines += ["## Operator comparison", "",
-                  "120-token prefill, 0 decode, 0 MTP. Each configuration uses its selected RMSNorm provider.",
+        workload = tuple(provenance.get(key, 0) for key in ("tokens", "decode_steps", "mtp_steps"))
+        lines += [f"### {PROFILE_PHASES[phase]}", "",
+                  f"{'/'.join(map(str, workload))}, "
+                  f"{len(profile_captures(phase, workload))} captured calls per rank/provider.",
                   f"NPU model: {provenance.get('npu_model', provenance.get('hardware', 'unknown'))}; "
                   f"physical ranks/cards: {provenance.get('tp_size', 'unknown')}.",
-                  "The primary metric is invocation span per op call; task work is the summed logical-task duration per op call.",
+                  "The primary metric is invocation span per op call. Task work sums logical-task durations per op call.",
                   f"Op calls are aggregated across {provenance.get('tp_size', 'unknown')} physical ranks/cards. "
                   "AscendC and TD op calls are identical, so the table does not repeat a TD op calls column.", "",
                   "| Operator | AscendC span (us/op) | AscendC op calls | AscendC span total (ms) | AscendC span share | TD span (us/op) | TD span total (ms) | TD span share | TD/AscendC | AscendC task work (us/op) | TD task work (us/op) | Tasks A/TD |",
@@ -949,24 +1045,18 @@ def write_combined_report(root, outperf=None):
                          f"{number('td_task_work_per_call_us')} | "
                          f"{row.get('ascendc_task_count', 'n/a')}/{row.get('td_task_count', 'n/a')} |")
         lines += operator_table_notes()
-        mismatches = operator.get("tile_count_mismatches", [])
-        if mismatches:
-            lines += ["", "### Operators with different tile/task counts", "",
-                      "| Operator | AscendC tasks | TD tasks | TD - AscendC | Raw operator name |",
-                      "| :--- | ---: | ---: | ---: | :--- |"]
-            for row in sorted(mismatches, key=lambda item: -abs(item.get('tile_count_delta', 0))):
-                lines.append(f"| {row['operator']} | {row['ascendc_task_count']} | {row['td_task_count']} | "
-                             f"{row.get('tile_count_delta', 0):+d} | {row.get('operator_raw_names', row['operator'])} |")
-            lines += tile_table_notes()
     if pipeline is not None:
-        lines += ["## End-to-end pipeline", "", "50-token prefill, 50 decode, 8 MTP steps; instrumentation OFF.", "",
-                  "| Provider | Prefill ms | Cached TPOT ms | MTP decode phase ms | MTP sequence ms | Exit |",
-                  "|---|---:|---:|---:|---:|---:|"]
+        fused_mtp = suite.get("identity", {}).get("pipeline_mtp_fused_extend", False)
+        metrics = pipeline_metrics(fused_mtp)
+        lines += ["## End-to-end pipeline", "", "50-token prefill, 50 decode, 8 MTP steps. Instrumentation OFF.", "",
+                  *pipeline_table_header(metrics)]
         for provider in ("golden", "ascendc", "td"):
             row = pipeline.get(provider, {})
             ratios = row.get("ratios_vs_golden", {})
+            matched = row.get("matched_metrics", {})
             values = []
-            for key, value in pipeline_metric_values(row).items():
+            for key in metrics:
+                value = matched.get(key)
                 if value is None:
                     values.append("n/a")
                     continue
@@ -976,12 +1066,15 @@ def write_combined_report(root, outperf=None):
             label = "Golden" if provider == "golden" else provider
             exit_code = row.get("exit_code", row.get("stage_status", {}).get("exit_code", "n/a"))
             lines.append(f"| {label} | " + " | ".join(values) + f" | {exit_code} |")
-        lines += pipeline_table_notes()
+        lines += pipeline_table_notes(fused_mtp=fused_mtp)
         incomplete = [provider for provider in ("golden", "ascendc", "td")
                       if provider in pipeline and not pipeline[provider].get("complete", False)]
         if incomplete:
+            _, decodes, steps = suite.get("identity", {}).get("workloads", {}).get("pipeline", PIPELINE_WORKLOAD)
+            expected = (decodes + 1) * (1 + (1 if fused_mtp else 2) * bool(steps))
             details = ", ".join(
-                f"{provider}={len(pipeline[provider].get('calls', ()))}/153"
+                f"{provider}={len(pipeline[provider].get('calls', ()))}/"
+                f"{pipeline[provider].get('calls_expected', expected)}"
                 for provider in incomplete)
             lines += ["", "PERFORMANCE INVALID: complete call records were not published ("
                       + details + "). The workload must be rerun; these values are diagnostic.", ""]
@@ -1017,7 +1110,7 @@ def create_gitcode_issue(root, report, repository, token):
     root = Path(root).resolve()
     suite = json.loads((root / "suite.json").read_text(encoding="utf-8"))
     if not issue_ready(suite):
-        print("[GITCODE_ISSUE_SKIPPED] requires all five successful workloads, "
+        print("[GITCODE_ISSUE_SKIPPED] requires all five successful stages, "
               "complete benchmark analysis, and complete pipeline call records", flush=True)
         return None
     marker = root / "gitcode-issue.json"
@@ -1122,9 +1215,16 @@ def _stage_reusable(root, suite, job, expected_hash):
                 return False
         except (OSError, ValueError):
             return False
-        required = ((output / "metrics" / f"rank_{rank}" / "prefill.json",)
-                    if kind == "profile" else
-                    (rank_dir / "performance.json", rank_dir / "manifest.json"))
+        required = [rank_dir / "performance.json", rank_dir / "manifest.json"]
+        if kind == "profile":
+            required.extend(output / "metrics" / f"rank_{rank}" / filename
+                            for phase in PROFILE_PHASES
+                            for _, filename in profile_captures(phase, PROFILE_WORKLOAD))
+            if variant == "ascendc":
+                required.append(rank_dir / "mtp_request.pt")
+                for step in range(1, PROFILE_WORKLOAD[1] + 1):
+                    required.extend((rank_dir / f"decode_{step}_request.pt",
+                                     rank_dir / f"decode_{step}_mtp_request.pt"))
         if any(not path.is_file() for path in required):
             return False
     return True
@@ -1137,13 +1237,13 @@ def _record_stage_hash(root, suite, job, identity):
 
 
 def _expected_pipeline_calls(module, conditions):
-    expected = {(step, "prefill" if step == 0 else "decode")
-                for step in range(int(conditions["decode_steps"]) + 1)}
-    if conditions["mtp_steps"]:
-        expected |= {(step, module.mtp_names(step)[1])
-                     for step in range(int(conditions["decode_steps"]) + 1)}
-        expected |= {(step, "mtp_sequence")
-                     for step in range(int(conditions["decode_steps"]) + 1)}
+    rounds = range(int(conditions["decode_steps"]) + 1)
+    expected = {(step, "prefill" if step == 0 else "decode") for step in rounds}
+    if conditions.get("mtp_fused_extend"):
+        expected.update((step, "mtp_fused_extend") for step in rounds)
+    elif conditions["mtp_steps"]:
+        expected.update((step, module.mtp_names(step)[1]) for step in rounds)
+        expected.update((step, "mtp_sequence") for step in rounds)
     return expected
 
 
@@ -1197,12 +1297,13 @@ def main(argv=None):
             if opt.create_issue:
                 create_gitcode_issue(path, report, opt.gitcode_repo, os.environ.get("GITCODE_TOKEN"))
             return code
-        analyze(path)
+        analyze_profile(path)
         return 0
     configure_root(opt.repo_root)
     module = pipeline()
     parser = module.create_parser()
-    parser.set_defaults(full_model=True, tokens=120, decode_steps=0, mtp_steps=0,
+    parser.set_defaults(full_model=True, tokens=PROFILE_WORKLOAD[0],
+                        decode_steps=PROFILE_WORKLOAD[1], mtp_steps=PROFILE_WORKLOAD[2],
                         memory_sample_seconds=0, launch_timeout=1200)
     args = parser.parse_args(forwarded)
     if args.worker:
@@ -1213,8 +1314,10 @@ def main(argv=None):
         return workload_worker(module, args, opt)
     if not args.model_path:
         parser.error("--model-path is required")
-    if (args.tokens, args.decode_steps, args.mtp_steps) != (120, 0, 0):
-        parser.error("workloads are fixed: 120/0/0 operator profile and 50/50/8 pipelines")
+    if (args.tokens, args.decode_steps, args.mtp_steps) != PROFILE_WORKLOAD:
+        parser.error("workloads are fixed to 120/7/8 operator profile and 50/50/8 pipelines")
+    if args.mtp_fused_extend is False:
+        parser.error("benchmark workloads require fused MTP extend")
     if (args.op_backends or args.td or args.generate_only or not args.performance or args.scope != "final"
             or args.actual_dir or args.force_golden or args.input_ids or args.rope_tables
             or not args.precompile_dispatch):
@@ -1225,17 +1328,16 @@ def main(argv=None):
         args.full_model = False
     args.model_path = args.model_path.resolve()
     checkpoint = json.loads((args.model_path / "config.json").read_text(encoding="utf-8"))
+    args.mtp_fused_extend = True
     layers, _, _ = module.validate(args, checkpoint)
     latency_args = copy.copy(args)
-    latency_args.tokens, latency_args.decode_steps, latency_args.mtp_steps = 50, 50, 8
+    latency_args.tokens, latency_args.decode_steps, latency_args.mtp_steps = PIPELINE_WORKLOAD
     args.runtime_home = (args.runtime_home or Path(
         os.environ.get("MEGA_RUNTIME_HOME", str(ROOT.parent / "megakernel")))).resolve()
+    latency_args.runtime_home = args.runtime_home
     if not opt.operator_only:
         module.validate(latency_args, checkpoint)
-        latency_args.runtime_home = args.runtime_home
-        golden_runtime = module.runtime_state(args.runtime_home)
-    else:
-        golden_runtime = None
+    golden_runtime = None if opt.operator_only else module.runtime_state(args.runtime_home)
     root = (opt.profile_root or ROOT / ".cache" / f"glm52-suite-{time.time_ns()}").resolve()
     cache = opt.compile_cache_dir.resolve() if opt.compile_cache_dir else None
     if not os.environ.get("MEGA_KERNEL_HOME"):
@@ -1244,10 +1346,8 @@ def main(argv=None):
     if golden_runtime is not None:
         module.check_artifact_location(root, args.runtime_home)
     if cache is not None:
-        protected = [args.model_path, Path(os.environ["MEGA_KERNEL_HOME"])]
-        if golden_runtime is not None:
-            protected.append(args.runtime_home)
-        module.check_artifact_location(cache, *protected)
+        protected = (args.runtime_home,) if golden_runtime is not None else ()
+        module.check_artifact_location(cache, args.model_path, Path(os.environ["MEGA_KERNEL_HOME"]), *protected)
         if cache.is_relative_to(root) or root.is_relative_to(cache):
             raise ValueError("persistent compile cache and result directory must be separate")
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True).stdout.strip()
@@ -1255,8 +1355,9 @@ def main(argv=None):
         raise RuntimeError(f"cannot resolve current TD commit under {ROOT}")
     td_override = opt.td_commit or os.environ.get("TD_COMMIT")
     td_revision = _git_revision(ROOT, "TD", td_override)
-    ascendc_revision = _git_revision(args.runtime_home, "AscendC",
-                                     opt.ascendc_commit or os.environ.get("ASCENDC_COMMIT"))
+    ascendc_revision = opt.ascendc_commit or os.environ.get("ASCENDC_COMMIT")
+    if golden_runtime is not None:
+        ascendc_revision = _git_revision(args.runtime_home, "AscendC", ascendc_revision)
     script_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     identity = dict(current_commit=revision, td_commit=td_revision,
                     ascendc_commit=ascendc_revision, script_sha256=script_sha,
@@ -1264,7 +1365,8 @@ def main(argv=None):
                     checkpoint_sha256=module.file_hash(args.model_path / "config.json"),
                     capacity=args.capacity, token_id=args.token_id, hardware=args.hardware,
                     device_id=args.device_id, ticks_per_us=opt.ticks_per_us,
-                    workloads=dict(operator=(120, 0, 0), pipeline=(50, 50, 8)))
+                    workloads=dict(operator=PROFILE_WORKLOAD, pipeline=PIPELINE_WORKLOAD),
+                    pipeline_mtp_fused_extend=latency_args.mtp_fused_extend)
     benchmark_hash = _canonical_hash(identity)
     root_exists = root.exists()
     if root_exists:
@@ -1309,7 +1411,8 @@ def main(argv=None):
         state = dict(format="glm52-benchmark-suite-v2", layers=layers,
             checkpoint_layers=int(checkpoint["num_hidden_layers"]), tp_size=args.tp_size,
             tokens=[args.token_id] * settings.tokens, capacity=args.capacity,
-            decode_steps=settings.decode_steps, mtp_steps=settings.mtp_steps, scope="final", hardware=args.hardware)
+            decode_steps=settings.decode_steps, mtp_steps=settings.mtp_steps, scope="final", hardware=args.hardware,
+            **({"mtp_fused_extend": True} if settings.mtp_fused_extend else {}))
         request = root / name / "request"
         if not ((request / "state.json").is_file() and (request / "request.pt").is_file()):
             module.prepare_request(settings, checkpoint, state, request)
@@ -1318,19 +1421,17 @@ def main(argv=None):
             if saved.get("conditions") != state:
                 raise ValueError(f"saved request identity differs for {request}; remove it to restart")
         prepared[name] = request
-    if not opt.operator_only:
-        latency_args.mtp_model_path = root / "mtp-checkpoint"
-        if not (latency_args.mtp_model_path / "config.json").is_file():
-            module.prepare_mtp_checkpoint(args.model_path, checkpoint, latency_args.mtp_model_path)
     profile_root = root / "operator-profile"
     if not opt.pipeline_only:
         write_json(profile_root / "run.json", dict(revision=revision or None, identity=identity, tp_size=args.tp_size,
-            layers=layers, tokens=120, decode_steps=0, mtp_steps=0, hardware=args.hardware,
-            npu_model="A5/950", golden_workers=0,
+            layers=layers, tokens=args.tokens, decode_steps=args.decode_steps, mtp_steps=args.mtp_steps,
+            hardware=args.hardware, npu_model="A5/950", golden_workers=0, reference_provider="ascendc",
             request_sha256=module.file_hash(prepared["operator-profile"] / "request.pt")))
     with ExitStack() as resources:
-        if not opt.operator_only:
-            resources.callback(shutil.rmtree, latency_args.mtp_model_path, ignore_errors=True)
+        # Workers in this invocation share a complete, invocation-owned fixture.
+        temporary = resources.enter_context(TemporaryDirectory(prefix=f".{root.name}-mtp-", dir=root.parent))
+        args.mtp_model_path = latency_args.mtp_model_path = Path(temporary) / "mtp-checkpoint"
+        module.prepare_mtp_checkpoint(args.model_path, checkpoint, args.mtp_model_path)
         golden_cache = None
         if not opt.operator_only and opt.golden_cache_dir is not None:
             golden_cache = validate_golden_cache(opt.golden_cache_dir,
@@ -1383,29 +1484,41 @@ def run_suite(module, root, suite, prepared, args, latency_args, opt, cache, ide
             continue
         # A stage without the current identity is never mixed with a new run.
         _clear_stage(root, job)
+        if job == "profile-ascendc":
+            # A new reference trace invalidates the TD profile captured from the old one.
+            _clear_stage(root, "profile-td")
+            suite["stages"].pop("profile-td", None)
+            suite["workers"].pop("profile-td", None)
         destination = root / f"worker-{job}"
         destination.mkdir(parents=True, exist_ok=True)
         case = prepared["operator-profile" if kind == "profile" else "pipeline"]
         golden = variant == "golden"
         settings = args if kind == "profile" else latency_args
         folder = root / "operator-profile" / variant if kind == "profile" else root / f"pipeline-{variant}"
-        worker_args = ["--repo-root", str(ROOT), "--suite-worker", "golden" if golden else "provider"]
+        worker_args = ["--repo-root", str(ROOT), "--suite-worker", "golden" if golden else "provider",
+                       "--workload", kind]
         if not golden:
-            worker_args += ["--variant", variant, "--workload", kind, "--ticks-per-us", str(opt.ticks_per_us)]
+            worker_args += ["--variant", variant, "--ticks-per-us", str(opt.ticks_per_us)]
+        reference = None
+        if kind == "profile" and variant == "td":
+            reference = profile_root / "ascendc"
+        elif kind == "pipeline" and not golden:
+            reference = root / "pipeline-golden"
         command = module.worker_command(
             settings, "blockrt" if golden else "td", case, folder,
-            reference=None if golden else root / "pipeline-golden",
+            reference=reference,
             entrypoint=__file__, extra_args=worker_args)
         base_env = module.worker_environment(settings, "blockrt" if golden else "td", folder)
+        instrumented = kind == "profile" and not golden
         env = dict(base_env, ENABLE_PROFILE="OFF",
-            ENABLE_PROFILE_AICORE="ON" if kind == "profile" else "OFF",
-            PROFILE_FILTER_LEVEL="0", GLM52_OP_PROFILE_ROOT=str(profile_root), GLM52_SUITE_ROOT=str(root),
+            ENABLE_PROFILE_AICORE="ON" if instrumented else "OFF",
+            PROFILE_FILTER_LEVEL="0",
             GLM52_TRACE_REPLAY="0", TD_PROFILE_METADATA_DIR=str(destination / "profile-metadata"))
         if not golden:
             if cache is not None:
                 env["TRITON_CACHE_DIR"] = str(cache)
             env["PYTHONPATH"] = str(ROOT / "python") + os.pathsep + env.get("PYTHONPATH", "")
-        stage = dict(status="running", instrumentation=kind == "profile")
+        stage = dict(status="running", instrumentation=instrumented)
         suite["stages"][job] = stage
         worker = dict(command=command, status="running")
         suite["workers"][job] = worker
@@ -1453,8 +1566,9 @@ def run_suite(module, root, suite, prepared, args, latency_args, opt, cache, ide
     report = Path(opt.outperf or suite.get("outperf") or root) / "report.md"
     if opt.create_issue:
         create_gitcode_issue(root, report, opt.gitcode_repo, os.environ.get("GITCODE_TOKEN"))
-    print(f"[SUITE_DONE] complete={suite['complete']} output={root}", flush=True)
-    return code
+    print(f"[SUITE_DONE] complete={suite['complete']} accuracy_passed={suite['accuracy_passed']} "
+          f"output={root}", flush=True)
+    return code or int(suite["accuracy_passed"] is not True)
 
 
 if __name__ == "__main__":

@@ -44,13 +44,13 @@ python tools/glm52_benchmark/glm52_benchmark.py \
 
 | 结果 | tokens/decode/MTP | 算子选择 | AICore 插装 |
 |---|---|---|---|
-| 算子基线 | 120/0/0 | AscendC | ON |
-| 算子对照 | 120/0/0 | TD | ON |
+| 算子基线 | 120/7/8 | AscendC | ON |
+| 算子对照 | 120/7/8 | TD | ON |
 | pipeline Golden | 50/50/8 | Golden 原生算子 | OFF |
 | pipeline 基线 | 50/50/8 | AscendC | OFF |
 | pipeline 对照 | 50/50/8 | TD | OFF |
 
-五项 workload 是最小断点单元：`profile-ascendc`、`profile-td`、
+五项 workload 是最小断点单元，包括 `profile-ascendc`、`profile-td`、
 `pipeline-golden`、`pipeline-ascendc`、`pipeline-td`。每项成功后会在
 `stage-hashes/<stage>.json` 写入哈希。哈希由当前 benchmark/TD 提交、AscendC
 runtime 提交、脚本内容和固定 workload 配置组成；下一次启动时，哈希一致且阶段
@@ -68,7 +68,7 @@ benchmark 已合入主仓，默认 `TD commit` 记录被测 TD checkout 的当�
 
 `--outperf DIR` 生成一个独立的 `DIR/report.md`，同时包含算子看板和端到端三行
 pipeline 表。端到端表用同一组调用计算各实现的均值和相对 Golden 的倍数。
-算子表保留当前 span、task work、调用数和 task 数栏目。省略 `--outperf`
+Prefill、target decode 和 MTP fused extend 各有一张算子表，均列出 span、task work、调用数和 task 数。省略 `--outperf`
 时报告写入结果目录的 `report.md`。
 
 最终报告包含启动时间和结束时间，统一显示 UTC+08:00。断点续跑保留首次启动时间，
@@ -83,10 +83,10 @@ hash；内部断点哈希仍保留在 JSON 中。离线分析沿用采集版本�
 
 每张表后附带完整的中文列说明，包含单位、公式、跨 rank 汇总方式和异常值语义。
 报告分别解释 op 调用实例、逻辑 task/tile、worker、累计 span、task work 和整网时间，
-以及 120/0/0 插装 ON 与 50/50/8 插装 OFF 的区别；精度表单独说明比较方向与容差。
+以及 120/7/8 插装 ON 与 50/50/8 插装 OFF 的区别；精度表单独说明比较方向与容差。
 
-50/50/8 的性能记录要求每个 rank 完整写出 153 次调用：1 次 prefill、50 次
-decode、51 次 MTP phase 和 51 次 MTP sequence。worker 进程即使退出码为 0，若
+50/50/8 的性能记录要求每个 rank 完整写出 102 次调用，包括 1 次 prefill、50 次
+decode 和 51 次 `forward_mtp_fused_extend()`。每次 fused extend 执行 8 步 draft。worker 进程即使退出码为 0，若
 `performance.json` 缺少调用，benchmark 也会将该阶段标记为性能采集失败并停止，
 不会用部分 rank 数据伪造端到端指标；精度仍单独记录。
 
@@ -118,7 +118,7 @@ GitCode 发布请求直接跳过 TLS 证书校验，以兼容自签名证书链�
 这样驱动、Session、SHMEM 和插装设备状态不会跨项残留。
 八卡实测中，复用进程从插装切换到普通运行会报 507015；独立 pipeline 可通过。
 因此不以复用设备状态换取少加载权重：TD target 每 rank 加载四次，Golden 一次。
-MTP 权重副本只准备一份，由三遍 pipeline 共用；编译缓存和公共模型文件缓存可复用。
+各阶段共用一份 MTP 权重副本；编译缓存和公共模型文件缓存可复用。
 权重加载、编译和资源回收均在模型调用计时之外。
 
 TD 默认沿用当前环境的 Triton 编译缓存。可用 `--compile-cache-dir /path/to/local-cache`
@@ -137,7 +137,7 @@ MTP 各张图重复执行相同专门化的 Python/IR 导出流程。该复用�
 也不会跳过精度检查。不同源码/布局首次出现仍需编译，不能保证固定的提速倍数。
 
 只需要逐算子看板时用 `--operator-only`，只需要三方 pipeline 表时用
-`--pipeline-only`。它们分别启动两组和三组 worker。完整首次运行仍会启动五组。
+`--pipeline-only`。算子模式运行 AscendC 和 TD 两个阶段。端到端模式使用 Golden、AscendC 和 TD，Golden 支持复用已有结果。
 
 Golden pipeline 可以显式复用上一轮已完成的结果：
 
@@ -148,7 +148,7 @@ python tools/glm52_benchmark/glm52_benchmark.py \
   --pipeline-only --output /path/to/new-result
 ```
 
-脚本会校验每个 rank 的 manifest、请求 key、输出目录和 50/50/8 标记；
+脚本会校验每个 rank 的 manifest、请求 key、输出目录和 50/50/8 fused extend 标记；
 通过后直接复用 Golden trace、输出和性能文件，跳过 Golden 权重加载、MTP 权重处理、
 图构建和执行。`--pipeline-only` 必须提供有效 Golden cache；完整运行也可提供该参数，
 此时只启动两种 TD pipeline。缓存只读，源目录不会被修改。
@@ -172,16 +172,17 @@ CPU 子进程中执行。父进程每 30 秒输出 `[SUITE_ANALYSIS_HEARTBEAT]`�
 
 `add_rms_norm`、`rms_norm_dynamic_mxfp8`、`rms_norm_rope_scatter` 是不同的融合算子，
 按表中的 provider 选择，脚本不会把它们一并改为另一种实现。
-所有选择都是显式选择，
-不使用 `auto`，也不在不支持时偷偷回退到另一种实现。
+两套配置都显式请求 provider。MoE gate/up + SwiGLU UB 和 down + finalize UB
+目前由 AscendC 实现，TD 配置通过 runtime adapter 使用相同实现。这两行仍参与算子统计，
+报告标注 `AscendC fallback`，CSV 保留实际 provider。
 
-两遍算子测试只测 TD 框架，Golden 仅参与 50/50/8 的性能表。
+120/7/8 由 AscendC 配置在采集算子时间的同时生成参考请求和输出，TD 配置重放这些请求。MoE UB 融合沿用模型开关，两条 UB 路由在 TD 配置中由 runtime adapter 回退到 AscendC。
 Golden 使用其原生 RMSNorm，算子基线使用 AscendC RMSNorm，算子对照使用 TD RMSNorm。
 需要完整 target 权重和至少一层 NextN/MTP 权重，capacity 默认 4096。
-`--runtime-home` 指定 Golden 源码及构建产物，默认 `MEGA_RUNTIME_HOME` 或 checkout 旁的
+端到端运行的 `--runtime-home` 指定 Golden 源码及构建产物，默认 `MEGA_RUNTIME_HOME` 或 checkout 旁的
 `megakernel`。必须已构建并匹配当前 ABI；脚本记录参考 runtime 的文件哈希。
-所有运行检查输出有限且非全零。120/0/0 逐 rank 比较两套配置的 logits 和 hidden；
-50/50/8 逐 rank 对三套配置两两比较 target、MTP phase 和 sequence 已保存的输出。
+所有运行检查输出有限且 logits、final hidden 非全零。120/7/8 逐 rank 比较 target logits、hidden，以及 fused MTP 的 draft tokens、首步 hidden 和 top-k、末步 hidden 和位置。
+50/50/8 逐 rank 对三套配置两两比较 target 和 fused MTP 的同一组输出。
 默认 `--atol 0 --rtol 0`，可按实际验收口径显式设置浮点容差，整数仍要求完全相等。
 
 精度默认 `--accuracy-mode summary`：仍检查全部配对、全部 rank、全部输出和全部元素，
@@ -198,9 +199,9 @@ shape、dtype、NaN/Inf 和缺失文件检查均保留，整数要求 dtype 相�
 
 ## 结果 1：每次算子调用的累计 task 耗时对比
 
-两遍共享持久化的同一份 120-token 请求、RoPE 表和 checkpoint。
-使用公开 TD runtime 和原 pipeline 的请求/计时辅助函数；预编译、建图与首次预热不计入统计，
-每个 rank/provider 只采集一次 prepared prefill replay。
+两套插装配置共享 120-token prefill、RoPE 表和 checkpoint。AscendC 运行生成 7 次 target decode 的 token 和位置，以及每轮 MTP 输入，TD 使用同一份请求。
+每个 rank 采集 1 次 prefill、7 次 decode 和 8 次 `forward_mtp_fused_extend()`。每个 fused Session 接收 9 个 target 行，运行首步 extend 与后续 7 个单 token draft。
+AscendC 用同布局的占位输入预建 Session，正式输入写回固定缓冲。预编译、建图、MTP 的 KV 前缀填充和首次预热都在采集区间之外。
 
 复用 `ea6e276f` 提供的 TD dispatch `profile_begin/profile_end` 插装、
 `run_profiled_session()` 和原有 metadata writer。
@@ -208,13 +209,13 @@ Session 完成后，在诊断进程内从 `runtime_report()['aic_context']` 读�
 不新增 C++、不编译 observer、不添加 `LD_PRELOAD`，也不依赖 `msnpureport`。
 没有修改 Session 的原始执行或同步方法。
 
-`operator-profile/analysis/operators.csv` 和 `report.md` 提供：
+Prefill 产物写在 `operator-profile/analysis/`，decode 和 MTP 产物写在其 `decode/` 和 `mtp_fused_extend/` 子目录。
 
 报告开头注明 NPU 型号和参与的物理 rank/card 数。算子主表按
 `AscendC span/op × AscendC op 调用数` 的累计 span 从大到小排序，并显示累计毫秒数
 和占所有 AscendC 算子累计 span 之和的比例；TD 同样显示累计毫秒数及占所有 TD 算子累计
-span 之和的比例（两侧各自合计 100%，不是 trace wall time 占比）。另有独立的 tile/task 数不一致表；不同 tiling 不会
-被误报为精度或执行失败。显示名称按 GLM5.2 runtime adapter 归一化，CSV 同时保留
+span 之和的比例（每阶段、每个 provider 各自合计 100%）。汇总报告的「结果 1」包含 Prefill、Decode、MTP 三张算子表。
+各阶段的详细报告还列出 tile/task 数差异。显示名称按 GLM5.2 runtime adapter 归一化，CSV 同时保留
 `operator_raw_names` 以便回溯 native trace 名称。
 
 | 列 | 定义 |
@@ -265,16 +266,15 @@ Golden 先按原 pipeline 的 greedy 规则保存 decode token、position 和 MT
 不启动 120-token 的 Golden 算子插装测试。
 trace 读取、写盘和性能报告均不在单次前向的计时范围内。
 
-启动期复用 Golden 请求调用原 pipeline preparer。固定 50/50/8 中所有请求均在
-同一个 128-token KV 块内，准备 prefill 和第一次 decode 的 target/MTP 布局即可覆盖
-余下 49 轮。原 preparer 仍对两轮间相同的布局去重，准备阶段不执行模型或写 KV。
-首次 target prefill 保留与 pipeline 一样的额外预热，其耗时不记入 Prefill。
+TD 启动期复用 Golden 请求准备 target prefill、单 token decode、MTP 前缀和 fused extend 的
+Session。50/50/8 的 target 和 draft 位置均落在第一个 128-token KV 页，fused extend 使用固定宽度
+的 block table。首轮在计时之外预热 target prefill、填充 MTP 前缀 KV 并预热 fused Session。
 
-每个配置计数应为：1 次 measured prefill、50 次 decode、51 次 MTP phase、
-51 次 8-step MTP sequence，共 153 次 timed 调用。另有一次未计时的 prefill 预热。
+每个配置有 1 次计时的 prefill、50 次 decode 和 51 次 8-step fused extend，
+共 102 次计时调用。
 pipeline 报告给出：
 
-- 主表展示 Prefill、缓存命中 TPOT、MTP decode phase 和完整 8 步 MTP sequence 的均值。
+- 主表展示 Prefill、缓存命中 TPOT 和完整 8 步 MTP fused extend 的均值。
 - JSON 保存入选 step、每次调用耗时、缓存命中情况、内存峰值和各阶段耗时。
 - 全量 Decode 均值保留在 JSON 的 `decode_all` 和 CSV 的 `decode_mean_ms` 中供诊断。
 
@@ -316,16 +316,18 @@ result/
   operator-profile/
     request/
     {ascendc,td}/rank_N/stage-status.json
-    {ascendc,td}/metrics/rank_N/prefill.json
+    ascendc/rank_N/              # AscendC 采集时保存的请求与参考输出
+    {ascendc,td}/metrics/rank_N/{prefill,decode_*,mtp_fused_extend_*}.json
     {ascendc,td}/profile-metadata/
     analysis/{operators.csv,report.md,summary.json}
     analysis/{ascendc,td}_{tasks,instances}.csv
+    analysis/{decode,mtp_fused_extend}/
   <outperf>/report.md             # --outperf 指定时的独立汇总 Markdown
 ```
 
 输出目录可以是新目录，也可以是此前被中断的同一结果目录；不会把不同提交身份的
 结果混合使用。仓库内使用 `.cache/`。
-临时 NextN 权重副本由三次 pipeline 共用，结束后清理；原 checkpoint、请求 trace、
+各阶段共用临时 NextN 权重副本，结束后清理；原 checkpoint、请求 trace、
 编译缓存、日志和输出保留。脚本实现只使用标准库；实际运行时，主进程的输入准备和
 模型子进程都需要仓库运行依赖。离线算子分析不需要 Torch、CANN 或 NPU。
 
@@ -364,7 +366,7 @@ benchmark 只加载 pipeline 的 `get_pipeline_api(1)`，不探测私有函数�
 预构建和首轮执行使用同一套 replay 缓冲，不再由 benchmark 复制执行逻辑或猜测接口版本。
 双方性能计时继续沿用被测 pipeline 的统计边界；setup 现在包含各自的权重加载。
 
-逐算子采集通过 API 创建的 profile observer 实现。pipeline 在正式 target 调用完成并同步后、
+逐算子采集通过 API 创建的 profile observer 实现。pipeline 在正式 target 或 fused MTP 调用完成并同步后、
 计时区间外通知观察器，预热不触发通知。观察器只读取这次调用的 Metrics，不额外运行模型。
 语义标签、native Metrics ABI、不可变 DeviceFunction 导出复用的适配代码由仓库内的
 `glm5_2_pipeline_observers.py` 管理，不再嵌在可复制的 benchmark 脚本里。
@@ -383,4 +385,4 @@ python glm52_benchmark.py --repo-root /path/to/repo --model-path /path/to/checkp
   --layers 4 --tp-size 1 --device-id 0 --capacity 256 --output /path/to/new-smoke
 ```
 
-仍会执行完整的 120/0/0、50/50/8 三类工作负载；4 层结果不能替代整网/TP8 验收。
+仍会执行完整的 120/7/8、50/50/8 三类工作负载；4 层结果不能替代整网/TP8 验收。

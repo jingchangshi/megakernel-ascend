@@ -28,20 +28,23 @@ def install_routes(variant, changes):
     provider = runtime_adapters.RuntimeProviderBuilder
     operators = tuple(runtime_adapters.ASCENDC_DEBUG_BACKENDS)
 
-    def decorate(name, method, provider_names=None):
+    def decorate(name, method):
         @wraps(method)
         def call(self, *args, **kwargs):
             outer = getattr(self, "_perf_call", None)
             if outer is not None:
                 return method(self, *args, **kwargs)
-            expected_provider = variant
-            for provider_name in provider_names or (name,):
-                actual = self.provider(provider_name)
-                if actual != expected_provider or self.provider_policy[provider_name] != expected_provider:
-                    raise RuntimeError(f"{provider_name}: expected {expected_provider}, got {actual}; no auto fallback allowed")
+            expected_provider = "ascendc" if name in getattr(runtime_adapters, "ASCENDC_MOE_UB", {}) else variant
+            requested = self.provider_policy[name]
+            actual = self.provider(name)
+            if requested != variant or actual != expected_provider:
+                raise RuntimeError(
+                    f"{name}: expected policy {variant} and provider {expected_provider}, "
+                    f"got policy {requested} and provider {actual}")
             invocation = getattr(self, "_perf_invocations", 0)
             self._perf_invocations = invocation + 1
-            self._perf_call = dict(operator=name, invocation=invocation, provider=actual)
+            self._perf_call = dict(operator=name, invocation=invocation, provider=actual,
+                                   requested_provider=requested)
             try:
                 return method(self, *args, **kwargs)
             finally:
@@ -51,16 +54,6 @@ def install_routes(variant, changes):
     for name in operators:
         method = getattr(provider, "make_" + name)
         replacement = decorate(name, method)
-        changes.enter_context(patch.object(provider, "make_" + name, replacement))
-
-    # The native UB helpers bypass the routed unfused methods. Give each fused
-    # call one label, while checking every provider that selects that fusion.
-    for name, dependencies in (
-        ("grouped_matmul_gateup_swiglu_ub", ("grouped_matmul_gateup_swiglu_quant",)),
-        ("grouped_matmul_finalize_ub", ("grouped_matmul_w4a8", "moe_finalize_routing_v2")),
-    ):
-        method = getattr(provider, "make_" + name)
-        replacement = decorate(name, method, dependencies)
         changes.enter_context(patch.object(provider, "make_" + name, replacement))
 
     original_register = runtime.RuntimeModelBuilder._register_op
@@ -85,11 +78,16 @@ def install_routes(variant, changes):
 class ProfileObserver:
     """Read the completed TD Metrics before another replay overwrites them."""
 
-    def __init__(self, directory, variant, rank, ticks):
+    def __init__(self, directory, variant, rank, ticks, workload):
         self.directory, self.variant, self.rank, self.ticks = directory, variant, rank, ticks
         directory.mkdir(parents=True, exist_ok=False)
         self.builder = None
-        self.launches = 0
+        self.tokens, self.decode_steps, self.mtp_steps = workload
+        self.captured = set()
+        self.expected = {("prefill", 0)}
+        self.expected.update(("decode", step) for step in range(1, self.decode_steps + 1))
+        if self.mtp_steps:
+            self.expected.update(("mtp_fused_extend", step) for step in range(self.decode_steps + 1))
         self.acl = ctypes.CDLL("libascendcl.so")
         self.acl.aclrtMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
                                         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -102,7 +100,7 @@ class ProfileObserver:
             raise RuntimeError(f"Metrics D2H failed: status={status} size={size}")
         return buffer.raw
 
-    def save(self, metadata, runtime, *, token_count):
+    def save(self, metadata, runtime, *, phase, step, token_count):
         address = runtime["aic_context"]
         if not address or self.builder is None:
             raise RuntimeError("missing native context or model builder")
@@ -142,17 +140,21 @@ class ProfileObserver:
                 rows.append([worker, op, tile, begin, end])
         if not rows:
             raise RuntimeError("no task timestamps")
-        self.launches += 1
-        if self.launches != 1:
-            raise RuntimeError("expected one measured prefill replay per rank")
-        write_json(self.directory / "prefill.json", dict(
-            schema_version=1, variant=self.variant, rank=self.rank, tokens=token_count,
-            decode_steps=0, mtp_steps=0, phase="prefill", ticks_per_us=self.ticks,
+        call = (phase, step)
+        if call not in self.expected or call in self.captured:
+            raise RuntimeError(f"unexpected or repeated operator capture {call}")
+        filename = "prefill.json" if phase == "prefill" else f"{phase}_{step}.json"
+        write_json(self.directory / filename, dict(
+            schema_version=2, variant=self.variant, rank=self.rank, tokens=self.tokens,
+            decode_steps=self.decode_steps, mtp_steps=self.mtp_steps, rows_in_call=token_count,
+            phase=phase, step=step, ticks_per_us=self.ticks,
             source="TD Session.runtime_report().aic_context / native Metrics",
             profile_flags=flags, profile_level=level, metadata=metadata,
             labels=labels, worker_counts=counts,
             row_format=["worker", "op", "tile", "begin_tick", "end_tick"], rows=rows))
-        print(f"[PREFILL_OP_CAPTURE] variant={self.variant} rank={self.rank} tasks={len(rows)}", flush=True)
+        self.captured.add(call)
+        print(f"[OP_CAPTURE] phase={phase} step={step} variant={self.variant} "
+              f"rank={self.rank} tasks={len(rows)}", flush=True)
 
     def __enter__(self):
         from triton_dist.mega_kernel_ascend.models_blade import profile_metadata
@@ -176,22 +178,27 @@ class ProfileObserver:
     def target_complete(self, *, step, rows, builder):
         # The pipeline calls this after its completion wait and outside its
         # timer. Warm-up calls do not notify observers. Nothing is relaunched.
-        if step != 0:
-            return
+        if step <= self.decode_steps:
+            self._complete("decode" if step else "prefill", step, rows, builder)
+
+    def mtp_fused_extend_complete(self, *, step, rows, builder):
+        self._complete("mtp_fused_extend", step, rows, builder)
+
+    def _complete(self, phase, step, rows, builder):
         if builder.runtime_plan.static_fusion or builder.runtime_plan.fusion_groups:
             raise RuntimeError("static fusion is unsupported by the operator label map")
         if self.metadata is None:
             raise RuntimeError("profiled replay did not publish native metadata")
         self.builder = builder
         try:
-            self.save(self.metadata, builder.runtime_report(), token_count=rows)
+            self.save(self.metadata, builder.runtime_report(), phase=phase, step=step, token_count=rows)
         finally:
             self.builder = None
 
     def __exit__(self, exc_type, exc, tb):
         self.changes.__exit__(exc_type, exc, tb)
-        if exc_type is None and self.launches != 1:
-            raise RuntimeError("worker did not capture exactly one measured prefill")
+        if exc_type is None and self.captured != self.expected:
+            raise RuntimeError(f"missing operator captures: {sorted(self.expected - self.captured)}")
 
 
 def reuse_device_exports(changes):

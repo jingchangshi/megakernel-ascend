@@ -102,6 +102,18 @@ python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/
   --tp-size 1 --scope boundaries
 ```
 
+## BS1 MTP fused extend
+
+当 `--mtp-steps` 大于 1 时，pipeline 默认调用两侧的 `forward_mtp_fused_extend()`。
+例如 `--tokens 120 --decode-steps 7 --mtp-steps 8`。Golden 运行时需提供此接口。
+pipeline 从 target 输出构造
+最近 9 个 token 的窗口，把前缀写入独立的 NextN KV 池，再测量包含 8 步 draft 的 replay。
+TD 在启动阶段准备 Session，首轮及后续调用验证复用。精度检查覆盖 draft tokens、
+首步 hidden 和 top-k、末步 hidden 和位置。
+
+KV 页长为 128。target 的 127 个 token 仍在第一页，MTP 后缀会在预留的连续 slot 中跨到第二页。
+固定宽度的 block table 在 replay 时原地更新。
+
 ## 推荐测试顺序
 
 先做单卡逐层边界验收：
@@ -142,7 +154,8 @@ pipeline 不替换 `DAGCapture.build()` 或 `WeightLoader`，不改写 dense 前
 callback、inactive-tile 调度和 static fusion 均由模型入口决定；pipeline 不覆盖它们。
 如果模型的截断前缀路径出错，应修复模型或正式加载器。
 
-MTP 先通过 `forward_mtp_phase("mtp_prefill", ...)` 填充独立的 NextN cache，
+`--mtp-steps 1` 或显式设置 `--no-mtp-fused-extend` 时，MTP 先通过
+`forward_mtp_phase("mtp_prefill", ...)` 填充独立的 NextN cache，
 再通过 `forward_mtp_sequence("mtp_decode", ...)` 执行每个请求一行的递归输入。
 Golden 保存同一份 token、position 和 target hidden fixture，TD 复用该输入，
 避免将主模型的误差混入 MTP 比较。`--mtp-steps 1` 对齐 Golden 的 hidden-only
@@ -158,7 +171,8 @@ greedy draft，并额外比较生成的 token。
 
 ## 超时与结果判断
 
-`--timeout` 是单个 worker 的最长等待时间，默认 7200 秒；`--heartbeat-seconds` 只输出存活心跳；`--launch-timeout` 是 TD 从 `regs.size()` 到 `launch OK` 的 watchdog，默认 20 秒。
+`--timeout` 是单个 worker 的最长等待时间，默认 7200 秒。`--heartbeat-seconds` 控制存活心跳间隔。
+`--launch-timeout` 监控 TD 从 `TD_REPLAY_BEGIN` 到 `TD_REPLAY_END` 的用时，默认 1200 秒，设为 `0` 可关闭此监控。
 
 命令只有在顶层 `comparison.json` 的 `passed` 为 `true` 且进程退出码为 0 时才算通过。以下信息都不能单独作为通过依据：
 
@@ -203,9 +217,9 @@ Prefill 在双方各准备一次后计时。四项延迟都包含 replay 输入�
 对应图的样本。每个样本取最慢 rank，再计算均值。MTP phase 仅统计 decode，
 MTP sequence 统计完整 K 步。配对 step 可在 `performance.json` 中查看。
 
-默认在延迟和精度测量后，自动额外启动 Golden、TD 两组 worker，以相同工作负载
-采集整个 worker 生命周期内的 NPU 进程显存峰值。目标采样间隔为 100 ms，
-可用 `--memory-sample-seconds` 调整；设为 `0` 跳过这两组额外 worker。
+`--memory-sample-seconds` 默认为 `0`，跳过独立显存采样。设为正数后，pipeline 在
+延迟和精度测量后额外启动 Golden、TD 两组 worker，以相同工作负载采集进程显存峰值。
+例如 `--memory-sample-seconds 0.1` 将目标采样间隔设为 100 ms。
 `--no-performance` 和 `--generate-only` 也不启动额外内存轮。
 额外轮会再次加载权重和准备模型，增加测试总时长；其延迟不进入主表。
 数值精度比较失败仍执行内存轮；worker 执行失败则结束测试，并保留已有测量。
