@@ -1367,7 +1367,6 @@ def kv_quant_sparse_streaming_attention_compute(
     PV_WORKSPACE_INDEX: tl.constexpr = 9,
     OUTPUT_INDEX: tl.constexpr = 10,
     ARG_INDICES: tl.constexpr = (3, 6, 11),
-    COMPACT_128: tl.constexpr = False,
 ):
     """Stream QK -> online softmax -> PV without QK or P GM traffic.
 
@@ -1387,21 +1386,17 @@ def kv_quant_sparse_streaming_attention_compute(
     tl.static_assert(BLOCK_M == 2 * PV_BLOCK_M)
     tl.static_assert(BLOCK_N == PV_BLOCK_K)
     tl.static_assert(BLOCK_N == 16 or BLOCK_N == 32 or BLOCK_N == 64 or BLOCK_N == 128)
-    COMPACT_PV: tl.constexpr = BLOCK_N < 128 or COMPACT_128
+    COMPACT_PV: tl.constexpr = BLOCK_N < 128
     tl.static_assert(PV_BLOCK_N == 128 or COMPACT_PV)
     tl.static_assert(LATENT_DIM % PV_BLOCK_N == 0)
-    COMPACT_H8: tl.constexpr = COMPACT_128 and BLOCK_N == 128 and BLOCK_M == 8
-    tl.static_assert(PV_BLOCK_M % 16 == 0 or COMPACT_H8)
+    tl.static_assert(PV_BLOCK_M % 16 == 0)
 
     score_ub = bl.alloc(
         tl.float32, [PV_BLOCK_M, BLOCK_N], al.ascend_address_space.UB
     )
     if COMPACT_PV:
-        # The Cube consumes only eight heads in the H8 path, with a physical
-        # 16-row zN fractal for each 16-key block of the probability operand.
-        P_L1_ROWS: tl.constexpr = 16 if COMPACT_H8 else BLOCK_M
         probability_l1 = bl.alloc(
-            QUERY_DTYPE, [P_L1_ROWS, PV_BLOCK_K], al.ascend_address_space.L1
+            QUERY_DTYPE, [BLOCK_M, PV_BLOCK_K], al.ascend_address_space.L1
         )
         pv_ub = bl.alloc(
             tl.float32, [PV_BLOCK_M, PV_BLOCK_N], al.ascend_address_space.UB
@@ -1489,24 +1484,7 @@ def kv_quant_sparse_streaming_attention_compute(
                 al.sync_block_wait(
                     "cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3
                 )
-                if COMPACT_H8:
-                    # Workers write heads 0–3 and 4–7 of each 16-row fractal.
-                    # Each key fractal spans two rows of the ND carrier.
-                    # The workers fill disjoint halves of each even row.
-                    packed_weights = (
-                        pv_weights.reshape(PV_BLOCK_M, PV_BLOCK_K // 16, 16)
-                        .trans(1, 0, 2)
-                        .reshape(PV_BLOCK_K // 16, PV_BLOCK_M * 16)
-                    )
-                    probability_half = bl.subview(
-                        probability_l1, [0, al.sub_vec_id() * PV_BLOCK_M * 16],
-                        [PV_BLOCK_K // 16, PV_BLOCK_M * 16], [2, 1],
-                    )
-                    al.copy(
-                        bl.to_buffer(packed_weights, al.ascend_address_space.UB),
-                        probability_half,
-                    )
-                elif BLOCK_N == 16:
+                if BLOCK_N == 16:
                     # One key fractal is already laid out in head-row order.
                     probability_half = bl.subview(
                         probability_l1, [al.sub_vec_id() * PV_BLOCK_M, 0],
@@ -1526,33 +1504,16 @@ def kv_quant_sparse_streaming_attention_compute(
                     # In zN, both workers' head rows are adjacent within
                     # each 16-key fractal.
                     FRACTAL_ROWS: tl.constexpr = PV_BLOCK_M * 16 // PV_BLOCK_K
-                    if COMPACT_128:
-                        tl.static_assert(PV_BLOCK_K == 128 and FRACTAL_ROWS == 2)
-                        # Copy one physical row position across all eight key
-                        # fractals, then copy the other row position.
-                        worker_row = al.sub_vec_id() * FRACTAL_ROWS
-                        for row in tl.static_range(FRACTAL_ROWS):
-                            source_row = tl.full((), row, tl.int32)
-                            source = bl.subview(
-                                weights_ub, [source_row, 0],
-                                [PV_BLOCK_K // 16, PV_BLOCK_K], [FRACTAL_ROWS, 1],
-                            )
-                            destination = bl.subview(
-                                probability_l1, [worker_row + row, 0],
-                                [PV_BLOCK_K // 16, PV_BLOCK_K], [2 * FRACTAL_ROWS, 1],
-                            )
-                            al.copy(source, destination)
-                    else:
-                        for fractal in tl.static_range(PV_BLOCK_K // 16):
-                            source = bl.subview(
-                                weights_ub, [fractal * FRACTAL_ROWS, 0],
-                                [FRACTAL_ROWS, PV_BLOCK_K], [1, 1],
-                            )
-                            destination = bl.subview(
-                                probability_l1, [(2 * fractal + al.sub_vec_id()) * FRACTAL_ROWS, 0],
-                                [FRACTAL_ROWS, PV_BLOCK_K], [1, 1],
-                            )
-                            al.copy(source, destination)
+                    for fractal in tl.static_range(PV_BLOCK_K // 16):
+                        source = bl.subview(
+                            weights_ub, [fractal * FRACTAL_ROWS, 0],
+                            [FRACTAL_ROWS, PV_BLOCK_K], [1, 1],
+                        )
+                        destination = bl.subview(
+                            probability_l1, [(2 * fractal + al.sub_vec_id()) * FRACTAL_ROWS, 0],
+                            [FRACTAL_ROWS, PV_BLOCK_K], [1, 1],
+                        )
+                        al.copy(source, destination)
                 al.sync_block_set(
                     "vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1
                 )
@@ -1743,14 +1704,8 @@ def kv_quant_sparse_streaming_attention_compute(
                             latent_l1, [0, output_block * PV_BLOCK_N],
                             [BLOCK_N, PV_BLOCK_N], [1, 1],
                         )
-                    if COMPACT_H8:
-                        p_panel = bl.subview(
-                            probability_l1, [0, 0], [BLOCK_M, PV_BLOCK_K], [1, 1],
-                        )
-                    else:
-                        p_panel = probability_l1
                     accumulator = tl.dot(
-                        bl.to_tensor(p_panel, writable=False),
+                        bl.to_tensor(probability_l1, writable=False),
                         bl.to_tensor(v_panel, writable=False),
                     )
                     if output_block == output_blocks - 1:
@@ -1869,35 +1824,14 @@ def _live_sparse_prefix_count(row_ptr, limit):
 
 
 @triton.jit
-def _load_four_paged_keys(key_address, first_record):
-    """Read four consecutive packed FP8 records and arrange their 16-wide L1 slabs."""
-    records = first_record + tl.arange(0, 4)
-    quant_ptr = key_address.to(tl.pointer_type(tl.float8e4nv))
-    scale_ptr = (key_address + SCALE_BYTE_OFFSET).to(tl.pointer_type(tl.float32))
-    rope_ptr = (key_address + ROPE_BYTE_OFFSET).to(tl.pointer_type(tl.bfloat16))
-    # Use a separate strided load for each field. Strides are in elements.
-    quant = tl.load(quant_ptr + records[:, None] * PACKED_K_DIM + tl.arange(0, LATENT_DIM)[None, :])
-    scales = tl.load(
-        scale_ptr + records[:, None] * (PACKED_K_DIM // 4) + tl.arange(0, LATENT_DIM // SCALE_GROUP)[None, :]
-    )
-    rope = tl.load(rope_ptr + records[:, None] * (PACKED_K_DIM // 2) + tl.arange(0, ROPE_DIM)[None, :])
-    groups = quant.to(tl.float32).reshape(4, LATENT_DIM // SCALE_GROUP, SCALE_GROUP)
-    latent = (groups * scales[:, :, None]).to(tl.bfloat16)
-    latent = latent.reshape(4, LATENT_DIM // 16, 16).trans(1, 0, 2).reshape(LATENT_DIM // 16, 64)
-    rope = rope.reshape(4, ROPE_DIM // 16, 16).trans(1, 0, 2).reshape(ROPE_DIM // 16, 64)
-    return latent, rope
-
-
-@triton.jit
 def _prepare_sparse_kv_l1(
     ios, arg_ptr, tileid, effective_count, latent_l1, rope_l1,
     BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_ROPE: tl.constexpr,
     QUERY_DTYPE: tl.constexpr, KV_DTYPE: tl.constexpr,
     KV_IS_HIFLOAT8: tl.constexpr, KV_IS_PA: tl.constexpr,
-    BALANCE_LIVE_KEYS: tl.constexpr = False,
 ):
     # Cube views these allocations in zN order. Vector writes the same
-    # physical addresses as strided ND buffer views.
+    # physical addresses as strided ND buffer views, one sparse half each.
     HALF_ROWS: tl.constexpr = BLOCK_N // 2
     LATENT_ROWS_PER_LINE: tl.constexpr = BLOCK_D // 16
     ROPE_ROWS_PER_LINE: tl.constexpr = BLOCK_ROPE // 16
@@ -1908,55 +1842,48 @@ def _prepare_sparse_kv_l1(
 
     worker = al.sub_vec_id()
     row_start = worker * HALF_ROWS
-    clear_half = True
-    if BALANCE_LIVE_KEYS:
-        tl.static_assert(BLOCK_N == 128)
-        # Compact 128-key tiles have 65–128 live keys. The first 64 slots
-        # will all be overwritten. Only worker 1 owns the padded suffix.
-        clear_half = (worker != 0) & (effective_count < BLOCK_N)
-    if clear_half:
-        if BLOCK_N == 16:
-            latent_zero = tl.full((BLOCK_D // 32, HALF_ROWS * 16), 0, tl.int16).to(
-                QUERY_DTYPE, bitcast=True
-            )
-            latent_zero_ub = bl.to_buffer(latent_zero, al.ascend_address_space.UB)
-            for slab in tl.static_range(2):
-                latent_half = bl.subview(
-                    latent_l1, [0, row_start * 16 + slab * BLOCK_N * 16],
-                    [BLOCK_D // 32, HALF_ROWS * 16], [1, 1],
-                )
-                al.copy(latent_zero_ub, latent_half)
-        elif BLOCK_N == 32:
-            # Both workers share one latent line and own disjoint key columns.
-            latent_zero = tl.full((BLOCK_D // 16, HALF_ROWS * 16), 0, tl.int16).to(
-                QUERY_DTYPE, bitcast=True
-            )
-            latent_half = bl.subview(
-                latent_l1, [0, row_start * 16],
-                [BLOCK_D // 16, HALF_ROWS * 16], [1, 1],
-            )
-            al.copy(bl.to_buffer(latent_zero, al.ascend_address_space.UB), latent_half)
-        else:
-            latent_zero = tl.full((BLOCK_D // 16, BLOCK_D), 0, tl.int16).to(
-                QUERY_DTYPE, bitcast=True
-            )
-            latent_zero_ub = bl.to_buffer(latent_zero, al.ascend_address_space.UB)
-            for line in tl.static_range(LATENT_HALF_LINES):
-                latent_half = bl.subview(
-                    latent_l1, [worker * LATENT_HALF_LINES + line, 0],
-                    [BLOCK_D // 16, BLOCK_D], [LATENT_LINE_STRIDE, 1],
-                )
-                al.copy(latent_zero_ub, latent_half)
-        rope_zero = tl.full((ROPE_HALF_LINES, BLOCK_ROPE), 0, tl.int16).to(
+    if BLOCK_N == 16:
+        latent_zero = tl.full((BLOCK_D // 32, HALF_ROWS * 16), 0, tl.int16).to(
             QUERY_DTYPE, bitcast=True
         )
-        rope_zero_ub = bl.to_buffer(rope_zero, al.ascend_address_space.UB)
-        for feature in tl.range(0, BLOCK_ROPE // 16):
-            rope_half = bl.subview(
-                rope_l1, [feature * ROPE_LINE_STRIDE + worker * ROPE_HALF_LINES, 0],
-                [ROPE_HALF_LINES, BLOCK_ROPE], [1, 1],
+        latent_zero_ub = bl.to_buffer(latent_zero, al.ascend_address_space.UB)
+        for slab in tl.static_range(2):
+            latent_half = bl.subview(
+                latent_l1, [0, row_start * 16 + slab * BLOCK_N * 16],
+                [BLOCK_D // 32, HALF_ROWS * 16], [1, 1],
             )
-            al.copy(rope_zero_ub, rope_half)
+            al.copy(latent_zero_ub, latent_half)
+    elif BLOCK_N == 32:
+        # Both workers share one latent line and own disjoint key columns.
+        latent_zero = tl.full((BLOCK_D // 16, HALF_ROWS * 16), 0, tl.int16).to(
+            QUERY_DTYPE, bitcast=True
+        )
+        latent_half = bl.subview(
+            latent_l1, [0, row_start * 16],
+            [BLOCK_D // 16, HALF_ROWS * 16], [1, 1],
+        )
+        al.copy(bl.to_buffer(latent_zero, al.ascend_address_space.UB), latent_half)
+    else:
+        latent_zero = tl.full((BLOCK_D // 16, BLOCK_D), 0, tl.int16).to(
+            QUERY_DTYPE, bitcast=True
+        )
+        latent_zero_ub = bl.to_buffer(latent_zero, al.ascend_address_space.UB)
+        for line in tl.static_range(LATENT_HALF_LINES):
+            latent_half = bl.subview(
+                latent_l1, [worker * LATENT_HALF_LINES + line, 0],
+                [BLOCK_D // 16, BLOCK_D], [LATENT_LINE_STRIDE, 1],
+            )
+            al.copy(latent_zero_ub, latent_half)
+    rope_zero = tl.full((ROPE_HALF_LINES, BLOCK_ROPE), 0, tl.int16).to(
+        QUERY_DTYPE, bitcast=True
+    )
+    rope_zero_ub = bl.to_buffer(rope_zero, al.ascend_address_space.UB)
+    for feature in tl.range(0, BLOCK_ROPE // 16):
+        rope_half = bl.subview(
+            rope_l1, [feature * ROPE_LINE_STRIDE + worker * ROPE_HALF_LINES, 0],
+            [ROPE_HALF_LINES, BLOCK_ROPE], [1, 1],
+        )
+        al.copy(rope_zero_ub, rope_half)
 
     q_seq = tl.load(arg_ptr + 1)
     kv_capacity = tl.load(arg_ptr + 2)
@@ -1970,48 +1897,7 @@ def _prepare_sparse_kv_l1(
         max_blocks = tl.load(arg_ptr + 14)
         table = tl.load(pointers + 4).to(tl.pointer_type(tl.int32))
 
-    if BALANCE_LIVE_KEYS:
-        split = tl.cdiv(effective_count, 2)
-        row_start = tl.where(worker == 0, 0, split)
-        row_end = tl.where(worker == 0, split, effective_count)
-    else:
-        row_end = tl.minimum(effective_count, row_start + HALF_ROWS)
-
-    # The GLM indexer emits 0..live-1 below TopK during fresh prefill.
-    # Shuffled rows and rows spanning pages still need per-key translation.
-    if (BLOCK_N == 32 or BLOCK_N == 64 or BALANCE_LIVE_KEYS) and KV_IS_PA and (
-        QUERY_DTYPE == tl.bfloat16 and KV_DTYPE == tl.float8e4nv and not KV_IS_HIFLOAT8
-    ):
-        if (tl.load(arg_ptr + 6) == 8) & (effective_count <= block_size):
-            lanes = tl.arange(0, BLOCK_N)
-            ids = tl.load(sparse_ptr + tileid * sparse_count + lanes, lanes < effective_count, other=-1)
-            mismatch = tl.where((lanes < effective_count) & (ids != lanes), 1, 0)
-            if tl.sum(mismatch, 0) == 0:
-                page = tl.load(table + batch_idx * max_blocks)
-                first_record = page.to(tl.int64) * block_size
-                if BALANCE_LIVE_KEYS:
-                    # Only worker 1 clears padding. Rounding the split up to
-                    # four keeps worker 0 within its first 64 live slots.
-                    split = tl.cdiv(effective_count, 8) * 4
-                    row_start = tl.where(worker == 0, 0, split)
-                    row_end = tl.where(worker == 0, split, effective_count)
-                # Shorter tiles keep each worker within the half it cleared.
-                # Leave up to three keys to the common single-row loop.
-                stop = tl.maximum(row_start, row_end // 4 * 4)
-                for start in tl.range(row_start, stop, 4):
-                    latent_group, rope_group = _load_four_paged_keys(key_address, first_record + start)
-                    latent_dst = bl.subview(
-                        latent_l1, [start // LATENT_ROWS_PER_LINE, (start % LATENT_ROWS_PER_LINE) * 16],
-                        [BLOCK_D // 16, 64], [LATENT_LINE_STRIDE, 1],
-                    )
-                    rope_dst = bl.subview(
-                        rope_l1, [start // ROPE_ROWS_PER_LINE, 0],
-                        [BLOCK_ROPE // 16, 64], [ROPE_LINE_STRIDE, 1],
-                    )
-                    al.copy(bl.to_buffer(latent_group, al.ascend_address_space.UB), latent_dst)
-                    al.copy(bl.to_buffer(rope_group, al.ascend_address_space.UB), rope_dst)
-                row_start = stop
-
+    row_end = tl.minimum(effective_count, row_start + HALF_ROWS)
     for row in tl.range(row_start, row_end):
         token = tl.load(sparse_ptr + tileid * sparse_count + row)
         if KV_IS_PA:
@@ -2116,17 +2002,11 @@ def kv_quant_sparse_flash_attention_streaming_compute(
     use_short_tile = False
     use_32_key_tile = False
     use_64_key_tile = False
-    use_128_key_tile = False
-    use_h8_128_key_tile = False
     if SHORT_CUBE_KV:
         tl.static_assert(DIRECT_L1_KV)
         use_short_tile = effective_count <= 16
         use_32_key_tile = effective_count <= 32
         use_64_key_tile = effective_count <= 64
-        heads = tl.load(arg_ptr + 6)
-        use_128_key_tile = (heads <= 16) & (effective_count <= 128)
-        if KV_IS_PA and QUERY_DTYPE == tl.bfloat16 and KV_DTYPE == tl.float8e4nv:
-            use_h8_128_key_tile = use_128_key_tile & (heads == 8)
     if use_short_tile:
         _run_streaming_sparse_attention(
             ios, args, arg_ptr, tileid, tilecnt, effective_count,
@@ -2147,23 +2027,6 @@ def kv_quant_sparse_flash_attention_streaming_compute(
             BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 64, 64,
             BLOCK_K, SOFTMAX_SCALE, 32, 256, 64,
             KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-        )
-    elif use_h8_128_key_tile:
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 8, 128,
-            BLOCK_K, SOFTMAX_SCALE, 4, 128, 128,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-            COMPACT_128=True,
-        )
-    elif use_128_key_tile:
-        # A single live key block can normalize the PV panels directly in UB.
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 32, 128,
-            BLOCK_K, SOFTMAX_SCALE, 16, 128, 128,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-            COMPACT_128=True,
         )
     else:
         _run_streaming_sparse_attention(
@@ -2223,7 +2086,6 @@ def _run_streaming_sparse_attention(
     KV_IS_PA: tl.constexpr,
     LIVE_KV_ONLY: tl.constexpr,
     DIRECT_L1_KV: tl.constexpr,
-    COMPACT_128: tl.constexpr = False,
 ):
     latent_l1 = None
     rope_l1 = None
@@ -2232,7 +2094,7 @@ def _run_streaming_sparse_attention(
         tl.static_assert(LIVE_KV_ONLY)
         tl.static_assert(BLOCK_D == LATENT_DIM and BLOCK_ROPE == ROPE_DIM)
         tl.static_assert(BLOCK_K % 16 == 0 and ROPE_DIM % BLOCK_K == 0)
-        if BLOCK_N < 128 or COMPACT_128:
+        if BLOCK_N < 128:
             use_l1 = True
         else:
             use_l1 = effective_count <= BLOCK_N
@@ -2248,7 +2110,6 @@ def _run_streaming_sparse_attention(
             _prepare_sparse_kv_l1(
                 ios, arg_ptr, tileid, effective_count, latent_l1, rope_l1,
                 BLOCK_N, BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, KV_IS_HIFLOAT8, KV_IS_PA,
-                BALANCE_LIVE_KEYS=COMPACT_128,
             )
             al.sync_block_set("vector", "cube", 8, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1)
         else:
@@ -2287,9 +2148,8 @@ def _run_streaming_sparse_attention(
         QUERY_INDEX=2, SELECTED_K_INDEX=5, SELECTED_V_INDEX=6,
         PV_WORKSPACE_INDEX=PV_WORKSPACE_INDEX, OUTPUT_INDEX=OUTPUT_INDEX,
         ARG_INDICES=(3, 6, 11),
-        COMPACT_128=COMPACT_128,
     )
-    if BLOCK_N == 128 and not COMPACT_128:
+    if BLOCK_N == 128:
         with al.scope(core_mode="cube"):
             al.sync_block_set("cube", "vector", 3)
         with al.scope(core_mode="vector"):
