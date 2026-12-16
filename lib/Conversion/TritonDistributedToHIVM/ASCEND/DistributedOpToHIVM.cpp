@@ -24,6 +24,7 @@
 #include "ascend/include/Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -83,7 +84,7 @@ public:
                  << "'; expected one of: cube, vector, cube_and_vector, "
                     "cube_or_vector";
         }
-        if (coreType) {
+        if (coreType && *coreType != hivm::TCoreType::CUBE_OR_VECTOR) {
           op->setAttr(hivm::TCoreTypeAttr::name,
                       hivm::TCoreTypeAttr::get(op->getContext(), *coreType));
           return success();
@@ -93,6 +94,16 @@ public:
             "distributed op requires a distributed.core_type attribute;"
             " expected one of: cube, vector, cube_and_vector, cube_or_vector");
       }
+    }
+    auto module = op->template getParentOfType<ModuleOp>();
+    auto mode = module->template getAttrOfType<StringAttr>("hacc.mode");
+    if (mode && mode.getValue() == "tla") {
+      if (auto scope = op->template getParentOfType<scope::ScopeOp>())
+        if (auto core = scope->template getAttrOfType<hivm::TCoreTypeAttr>(
+                hivm::TCoreTypeAttr::name)) {
+          op->setAttr(hivm::TCoreTypeAttr::name, core);
+          return success();
+        }
     }
     auto coreType = hivm::TCoreType::CUBE_OR_VECTOR;
     op->setAttr(hivm::TCoreTypeAttr::name,
