@@ -1,5 +1,6 @@
 """MTP capture/cache/launch using TD storage and compilation, not DAGCapture."""
 from dataclasses import dataclass
+import inspect
 
 import torch
 
@@ -26,12 +27,14 @@ class Glm52MTPGraphCacheKey:
     first_batch_info_hash: int
     next_batch_infos_hash: int
     return_step_logits: bool
+    dump_enabled: bool = False
 
     def hash(self):
         value = 0
         for item in (self.batch_size, self.first_num_tokens, self.num_spec_steps,
                      self.num_mtp_layers, self.first_batch_info_hash,
-                     self.next_batch_infos_hash, int(self.return_step_logits)):
+                     self.next_batch_infos_hash, int(self.return_step_logits),
+                     int(self.dump_enabled)):
             value ^= int(item) + 0x9E3779B97F4A7C15 + (value << 6) + (value >> 2)
             value &= 0xFFFFFFFFFFFFFFFF
         return value
@@ -84,9 +87,9 @@ class Glm52MTPGraphRunner:
                 later = (context.tensor((token_indices_to_sample.numel(),), torch.int64)
                          if num_spec_steps > 1 else None)
             else:
-                # Preserve the execution path's caller-visible draft buffer,
-                # including its unwritten placeholder in hidden-only mode.
-                draft = torch.empty((num_spec_steps, token_indices_to_sample.numel()),
+                # Zero-initialize the draft buffer so stale allocator content
+                # cannot become an out-of-range embedding-gather index at capture/replay.
+                draft = torch.zeros((num_spec_steps, token_indices_to_sample.numel()),
                                     dtype=torch.int32, device=input_ids.device)
                 later = (torch.arange(token_indices_to_sample.numel(), dtype=torch.int64,
                                       device=input_ids.device)
@@ -106,34 +109,93 @@ class Glm52MTPGraphRunner:
                 position_zero=position_zero)
         return mtp_model, proposer, result, draft, later
 
+    def _validate_launch_inputs(self, infos, input_ids, positions):
+        """Reject out-of-range token ids, block tables, or KV lengths before capture/replay."""
+        vocab = int(getattr(self.runtime.mtp_args, "vocab_size", 0) or 0)
+        if vocab > 0 and input_ids.numel() > 0:
+            ids_cpu = input_ids.detach().to("cpu", dtype=torch.int64)
+            lo, hi = int(ids_cpu.min().item()), int(ids_cpu.max().item())
+            if lo < 0 or hi >= vocab:
+                raise ValueError(
+                    f"MTP input_ids range [{lo}, {hi}] is outside [0, {vocab})"
+                )
+        validate_kv = getattr(self.runtime, "_validate_kv_batch_bounds", None)
+        for step, info in enumerate(infos):
+            step_pos = (positions if step == 0
+                        else (info.index_rope_positions
+                              if info.index_rope_positions is not None else positions))
+            k_cache = getattr(info, "k_cache", None)
+            if k_cache is not None:
+                k_caches = (k_cache,) if isinstance(k_cache, torch.Tensor) else k_cache
+                ref_kv = next((t for t in k_caches if t is not None), None)
+                if ref_kv is not None and ref_kv.ndim >= 2 and callable(validate_kv):
+                    validate_kv(step_pos, info)
+                    continue
+            num_blocks = int(getattr(info, "num_blocks", 0) or 0)
+            if num_blocks <= 0:
+                continue
+            max_slots = num_blocks * 128
+            bt = getattr(info, "block_tables", None)
+            if bt is not None and bt.numel() > 0:
+                bt_cpu = bt.detach().to("cpu", dtype=torch.int64).reshape(-1)
+                lo_b, hi_b = int(bt_cpu.min().item()), int(bt_cpu.max().item())
+                if lo_b < 0 or hi_b >= num_blocks:
+                    raise ValueError(
+                        f"block_tables index out of range [0, {num_blocks}): [{lo_b}, {hi_b}]"
+                    )
+                bt_blocks = int(bt.shape[1]) if bt.ndim >= 2 else int(bt.numel())
+                max_slots = min(max_slots, bt_blocks * 128)
+            kv = getattr(info, "kv_seq_len", None)
+            if kv is not None and kv.numel() > 0:
+                kv_cpu = kv.detach().to("cpu", dtype=torch.int64).reshape(-1)
+                lo_kv, hi_kv = int(kv_cpu.min().item()), int(kv_cpu.max().item())
+                if lo_kv <= 0 or hi_kv > max_slots:
+                    raise ValueError(
+                        f"kv_seq_len out of valid range (1..{max_slots}): [{lo_kv}, {hi_kv}]"
+                    )
+            sm = getattr(info, "slot_mapping", None)
+            if sm is not None and sm.numel() > 0:
+                sm_cpu = sm.detach().to("cpu", dtype=torch.int64).reshape(-1)
+                lo_s, hi_s = int(sm_cpu.min().item()), int(sm_cpu.max().item())
+                if lo_s < 0 or hi_s >= num_blocks * 128:
+                    raise ValueError(
+                        f"slot_mapping out of range [0, {num_blocks * 128}): [{lo_s}, {hi_s}]"
+                    )
+
     def prepare(self, first_batch_info, input_ids, positions,
                 target_hidden_states, token_indices_to_sample, num_spec_steps,
                 *, next_batch_infos=None, return_step_logits=False, position_zero=None,
-                dump_dir=None):
+                dump_dir=None, dump=None):
         """Prepare the same executable graph used by forward, without launching."""
         return self.forward(
             first_batch_info, input_ids, positions, target_hidden_states,
             token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
             return_step_logits=return_step_logits, position_zero=position_zero,
-            dump_dir=dump_dir, _prepare_only=True)
+            dump_dir=dump_dir, dump=dump, _prepare_only=True)
 
     def forward(self, first_batch_info, input_ids, positions,
                  target_hidden_states, token_indices_to_sample,
                  num_spec_steps, *, next_batch_infos=None,
                  return_step_logits=False, dump_dir=None, callback_path=None,
-                 position_zero=None, _prepare_only=False):
+                 position_zero=None, dump=None, _prepare_only=False):
         """Replay fixed inputs. TP ranks must capture and invalidate together."""
         from ..runtime import GraphEntry
 
         infos = self._step_infos(first_batch_info, next_batch_infos, num_spec_steps)
+        if not _prepare_only and not getattr(input_ids, "is_meta", False):
+            self._validate_launch_inputs(infos, input_ids, positions)
+        dump_enabled = bool(dump_dir if dump is None else dump)
         # Address and layout checks are separate from graph identity: a change
         # to caller-owned buffers must not silently create a new graph key.
+        # Separate dump vs non-dump precompiles so dump builds never mask
+        # non-dump replays or miss artifacts.
         key = Glm52MTPGraphCacheKey(
             token_indices_to_sample.numel(), input_ids.numel(), num_spec_steps,
             int(self.runtime.mtp_args.num_nextn_predict_layers),
             0,
             len(next_batch_infos or ()),
-            bool(return_step_logits))
+            bool(return_step_logits),
+            dump_enabled)
         entry = self.graph_cache.get(key)
         if self.fused_extend:
             bindings = self._fused_bindings(
@@ -158,7 +220,7 @@ class Glm52MTPGraphRunner:
                     builder, infos, input_ids, positions, target_hidden_states,
                     token_indices_to_sample, num_spec_steps,
                     return_step_logits=return_step_logits, position_zero=position_zero,
-                    dump=bool(dump_dir))
+                    dump=dump_enabled)
                 retained = [result.final_hidden_states, result.final_positions]
                 # Hidden-only MTP never writes the placeholder draft storage.
                 # Only a generated draft is a retained graph output.
@@ -198,6 +260,8 @@ class Glm52MTPGraphRunner:
             except Exception:
                 builder.close()
                 raise
+        elif dump_dir:
+            entry.builder.write_dump_artifacts(dump_dir)
         if _prepare_only:
             return entry.builder.compilation_report()
         try:

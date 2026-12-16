@@ -31,9 +31,13 @@ class MoeEPGraphTest(unittest.TestCase):
         for op in EP_OPS:
             self.assertNotIn(op, types)
         grouped = next(task for task in builder._op_table.values()
-                       if task.op_type == "ascendc_grouped_matmul_gateup_swiglu")
+                       if task.op_type in ("ascendc_grouped_matmul_w4a8_swiglu_ub",
+                                           "ascendc_grouped_matmul_gateup_swiglu"))
         self.assertEqual(grouped.io_tensors[0][1].shape[0], 256)
-        self.assertEqual(len(builder._inactive_expert_groups), 1)
+        self.assertEqual(
+            len(builder._inactive_expert_groups),
+            0 if grouped.op_type == "ascendc_grouped_matmul_w4a8_swiglu_ub" else 1,
+        )
 
     def test_ep_builds_local_expert_shard(self):
         builder = self._build(ep_size=2)

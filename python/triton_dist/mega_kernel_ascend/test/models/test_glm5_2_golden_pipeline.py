@@ -1872,6 +1872,7 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
     fused_mtp = conditions.get("mtp_fused_extend", False)
     if reference is None and not fused_mtp:
         raise ValueError("preparing split MTP and target requires a reference trace")
+    retain_storage = conditions["scope"] == "boundaries"
     rank_root = reference / f"rank_{rank}" if reference is not None else None
     schedule = serving_schedule(conditions)
     for step in range(conditions["decode_steps"] + 1):
@@ -1940,7 +1941,7 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
             infos = tuple(_step_info(mtp_info, rope, mtp_positions + index, device)
                           for index in range(steps))
             signature = ("mtp", steps, str(mtp_ids.dtype), str(mtp_positions.dtype),
-                         tuple(_batch_key(i.index_rope_positions, i) for i in infos))
+                         tuple(_batch_key(i.index_rope_positions, i) for i in infos), retain_storage)
 
             def build():
                 fixed_ids, fixed_positions, fixed_hidden, fixed_infos = mtp_replay.prepare_mtp(
@@ -2286,7 +2287,6 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 else:
                     logits = model.forward(fixed_ids, fixed_positions, info=fixed_info, dump_dir=graph_dump)
                 return logits, fixed_ids, fixed_positions, fixed_info
-
             if step == 0 and args.performance:
                 # Golden needs one unmeasured launch to finish graph/session
                 # capture before the first measured replay. Besides keeping
@@ -2326,6 +2326,20 @@ def _worker(args, *, observer=None, audit_outputs=False):
                                 for name, value in _normalization_boundaries(kind, graph).items()})
                 outputs.update({prefix + name: value.detach().cpu().clone()
                                 for name, value in _indexer_boundaries(kind, graph).items()})
+            if conditions["decode_steps"] > 0:
+                kv_len = int(info.kv_seq_len[0].item())
+                for layer_idx, k_cache in enumerate(info.k_cache):
+                    if k_cache is None:
+                        continue
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.kv_cache_valid_bytes"] = (
+                        k_cache.view(torch.uint8).reshape(-1, k_cache.shape[-1])[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_valid_bytes"] = (
+                        info.index_k_buffer[layer_idx].view(torch.uint8)[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_scale_valid"] = (
+                        info.index_k_scale_buffer[layer_idx][:kv_len].detach().cpu().clone()
+                    )
             if conditions["mtp_steps"]:
                 _, _, request_name = _mtp_names(step)
                 if use_reference:

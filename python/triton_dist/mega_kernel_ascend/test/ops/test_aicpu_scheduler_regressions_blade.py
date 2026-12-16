@@ -251,7 +251,8 @@ def run_ring_backlog_replay(device_id: int) -> dict:
 
 def run_moe_skip_inactive_subgraph(device_id: int) -> dict:
     """Real GLM5.2 MoE provider subgraph with libskip_inactive_callback.so."""
-    E, H, M_E, T, K = 256, 256, 128, 8, 8
+    # Native TD moe_init_routing_v3 requires K=8 and H divisible by 1024.
+    E, H, M_E, T, K = 256, 1024, 128, 8, 8
     total_rows = T * K
     aligned = (total_rows + 7) // 8 * 8
     torch.manual_seed(7)

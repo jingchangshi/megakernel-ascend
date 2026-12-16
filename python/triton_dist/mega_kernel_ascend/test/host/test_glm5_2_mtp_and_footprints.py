@@ -223,6 +223,7 @@ class MtpCorrectnessAndReplayTests(unittest.TestCase):
             result = SimpleNamespace(
                 final_hidden_states=hidden.clone(),
                 final_positions=positions.clone(),
+                first_hidden_states=None,
                 first_topk_indices=None,
                 step_logits=None,
             )

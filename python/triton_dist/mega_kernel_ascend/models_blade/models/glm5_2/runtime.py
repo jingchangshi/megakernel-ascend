@@ -1,7 +1,9 @@
 """GLM5.2 capture and replay using TD's native planned memory."""
 from collections import OrderedDict
 from contextlib import contextmanager
+import copy
 from dataclasses import asdict, dataclass, fields, replace
+import inspect
 import json
 import logging
 import os
@@ -262,6 +264,17 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def _compile_exported(self):
         return compile_exported(self, options=self.export_options, directory=self.export_root)
 
+    def write_dump_artifacts(self, dump_dir):
+        if not dump_dir:
+            return
+        root = Path(dump_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        self.save_opgraph(str(root / "opgraph.bin"))
+        self.save_tilegraph(str(root / "tilegraph.bin"))
+        from .visualize import tiling_report_json
+        (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
+        (root / "memory.json").write_text(json.dumps(self.memory_report(), indent=2), encoding="utf-8")
+
     def compile_pipeline(self, dump_dir=None, *, outputs=(), fused_extend=False):
         if self._compiled:
             return
@@ -283,14 +296,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             # submission. Replay itself stays asynchronous on the caller stream.
             torch.npu.synchronize(self.context.device)
             self._compiled = True
-            if dump_dir:
-                root = Path(dump_dir)
-                root.mkdir(parents=True, exist_ok=True)
-                self.save_opgraph(str(root / "opgraph.bin"))
-                self.save_tilegraph(str(root / "tilegraph.bin"))
-                from .visualize import tiling_report_json
-                (root / "tiling.json").write_text(json.dumps(tiling_report_json(self), indent=2), encoding="utf-8")
-                (root / "memory.json").write_text(json.dumps(self.memory_report(), indent=2), encoding="utf-8")
+            self.write_dump_artifacts(dump_dir)
         except Exception:
             self.close()
             raise
@@ -350,6 +356,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             self._session_quarantined = True
             raise
         self._compiled = False
+        self._prepared_launch = None
 
 
 def _tensor_signature(value):
@@ -502,7 +509,8 @@ class _ReplayPlan:
                 if field.name in _CACHE_BINDING_FIELDS:
                     pool = getattr(value, field.name)
                     self._pools.append((path + (("field", field.name),),
-                                        _tensor_signature(pool)))
+                                        _tensor_signature(pool),
+                                        _tensor_layout_signature(pool)))
                     continue
                 self._compile(getattr(value, field.name),
                               path + (("field", field.name),))
@@ -527,9 +535,11 @@ class _ReplayPlan:
             value = _path_value(source, path)
             if type(value) is not expected_type or value != expected:
                 raise ValueError("replay input constant or optional input changed; recapture the graph")
-        for path, signature in self._pools:
+        for path, signature, layout in self._pools:
             if _tensor_signature(_path_value(self.template, path)) != signature:
                 raise ValueError("captured persistent cache storage or layout changed; recapture the graph")
+            if _tensor_layout_signature(_path_value(source, path)) != layout:
+                raise ValueError("persistent cache layout changed for the same graph cache key")
         copies = []
         for path, target, shape, dtype, device, stride, address in self._tensors:
             source_tensor = _path_value(source, path)
@@ -927,11 +937,141 @@ class Glm52Runtime:
                     tuple(value.shape) != (input_ids.numel(), self.args.hidden_size)):
                 raise ValueError(f"{name} must be device-local BF16 [tokens,hidden_size]")
 
+    def _validate_kv_batch_bounds(self, positions, info):
+        """Reject out-of-range KV lengths, block tables, slots, or positions before launch."""
+        if info is None or not getattr(info, "k_cache", None):
+            return
+        k_caches = (info.k_cache,) if isinstance(info.k_cache, torch.Tensor) else info.k_cache
+        ref_kv = next((t for t in k_caches if t is not None), None)
+        if ref_kv is None:
+            return
+        if ref_kv.ndim < 2 or ref_kv.shape[0] <= 0 or ref_kv.shape[1] <= 0:
+            raise ValueError(f"invalid KV cache shape {tuple(ref_kv.shape)}")
+        num_blocks_alloc = int(ref_kv.shape[0])
+        block_size = int(ref_kv.shape[1])
+        total_slots = num_blocks_alloc * block_size
+
+        for label, seq in (
+            ("k_cache", k_caches),
+            ("v_cache", (info.v_cache,) if isinstance(info.v_cache, torch.Tensor) else (info.v_cache or ())),
+        ):
+            for idx, tensor in enumerate(seq):
+                if tensor is None:
+                    continue
+                if int(tensor.shape[0]) * int(tensor.shape[1]) < total_slots:
+                    raise ValueError(
+                        f"{label}[{idx}] capacity {int(tensor.shape[0]) * int(tensor.shape[1])} "
+                        f"is smaller than expected total_slots={total_slots}"
+                    )
+
+        for label, seq in (
+            ("index_k_buffer", info.index_k_buffer),
+            ("index_k_scale_buffer", info.index_k_scale_buffer),
+        ):
+            if seq is None:
+                continue
+            tensors = (seq,) if isinstance(seq, torch.Tensor) else seq
+            for idx, tensor in enumerate(tensors):
+                if tensor is not None and int(tensor.shape[0]) < total_slots:
+                    raise ValueError(
+                        f"{label}[{idx}] capacity {int(tensor.shape[0])} < total_slots={total_slots}"
+                    )
+
+        max_table_slots = total_slots
+        kv_lens = None
+        if getattr(info, "kv_seq_len", None) is not None:
+            kv_cpu = info.kv_seq_len.detach().to("cpu", dtype=torch.int64).reshape(-1)
+            if kv_cpu.numel() > 0:
+                min_kv, max_kv = int(kv_cpu.min().item()), int(kv_cpu.max().item())
+                if min_kv <= 0 or max_kv > total_slots:
+                    raise ValueError(
+                        f"kv_seq_len out of valid range (1..{total_slots}): "
+                        f"[{min_kv}, {max_kv}]"
+                    )
+                kv_lens = kv_cpu.tolist()
+
+        if getattr(info, "block_tables", None) is not None:
+            bt_tensor = info.block_tables
+            num_blocks = int(getattr(info, "num_blocks", 0) or 0)
+            if num_blocks > 0:
+                if num_blocks > num_blocks_alloc:
+                    raise ValueError(
+                        f"info.num_blocks={num_blocks} exceeds allocated KV blocks {num_blocks_alloc}; "
+                        "create a new session with larger max_seq capacity"
+                    )
+                if bt_tensor.ndim >= 2 and int(bt_tensor.shape[1]) < num_blocks:
+                    raise ValueError(
+                        f"block_tables width {int(bt_tensor.shape[1])} < info.num_blocks={num_blocks}"
+                    )
+            max_table_slots = (
+                int(bt_tensor.shape[1]) if bt_tensor.ndim >= 2 else int(bt_tensor.numel())
+            ) * block_size
+            if kv_lens is not None and max(kv_lens) > max_table_slots:
+                raise ValueError(
+                    f"kv_seq_len out of valid range (1..{min(total_slots, max_table_slots)}): "
+                    f"[{min(kv_lens)}, {max(kv_lens)}]"
+                )
+            bt_rows = (
+                bt_tensor.detach().to("cpu", dtype=torch.int64).reshape(1, -1)
+                if bt_tensor.ndim < 2
+                else bt_tensor.detach().to("cpu", dtype=torch.int64)
+            )
+            if bt_rows.numel() > 0:
+                row_kv = kv_lens if (kv_lens is not None and len(kv_lens) == bt_rows.shape[0]) else None
+                for r_idx, row_vals in enumerate(bt_rows.tolist()):
+                    active_blocks = (
+                        min(len(row_vals), (int(row_kv[r_idx]) + block_size - 1) // block_size)
+                        if row_kv is not None
+                        else len(row_vals)
+                    )
+                    for blk in row_vals[:active_blocks]:
+                        if blk < 0 or blk >= num_blocks_alloc:
+                            raise ValueError(
+                                f"block_tables index out of range [0, {num_blocks_alloc}): {blk}"
+                            )
+                    for blk in row_vals[active_blocks:]:
+                        if blk != -1 and (blk < 0 or blk >= num_blocks_alloc):
+                            raise ValueError(
+                                f"block_tables index out of range [0, {num_blocks_alloc}): {blk}"
+                            )
+
+        if getattr(info, "slot_mapping", None) is not None:
+            sm_cpu = info.slot_mapping.detach().to("cpu", dtype=torch.int64).reshape(-1)
+            if sm_cpu.numel() > 0:
+                min_s, max_s = int(sm_cpu.min().item()), int(sm_cpu.max().item())
+                if min_s < 0 or max_s >= total_slots:
+                    raise ValueError(
+                        f"slot_mapping out of range [0, {total_slots}): [{min_s}, {max_s}]"
+                    )
+
+        pos_cpu = positions.detach().to("cpu", dtype=torch.int64).reshape(-1)
+        if pos_cpu.numel() > 0:
+            min_p, max_p = int(pos_cpu.min().item()), int(pos_cpu.max().item())
+            if min_p < 0 or max_p >= total_slots:
+                raise ValueError(
+                    f"positions out of range [0, {total_slots}): [{min_p}, {max_p}]"
+                )
+
+        if getattr(info, "index_rope_positions", None) is not None:
+            rope_limit = total_slots
+            if getattr(info, "index_cos_sin_cache", None) is not None:
+                rope_limit = int(info.index_cos_sin_cache.shape[0])
+            elif getattr(getattr(self, "state", None), "index_rope", None) is not None:
+                rope_limit = int(self.state.index_rope.shape[0])
+            irp_cpu = info.index_rope_positions.detach().to("cpu", dtype=torch.int64).reshape(-1)
+            if irp_cpu.numel() > 0:
+                min_r, max_r = int(irp_cpu.min().item()), int(irp_cpu.max().item())
+                if min_r < 0 or max_r >= rope_limit:
+                    raise ValueError(
+                        f"index_rope_positions out of range [0, {rope_limit}): [{min_r}, {max_r}]"
+                    )
+
     def _graph_cache_key(self, ids, info):
         return graph_cache_key(ids, info)
 
     def prepare_forward_graph(self, input_ids, positions, *, info,
-                              intermediate_tensors=None, inputs_embeds=None, dump_dir=None):
+                              intermediate_tensors=None, inputs_embeds=None,
+                              dump_dir=None, dump=None):
         """Cache the graph, storage and Session without executing or updating KV.
 
         Replay must use these caller-owned buffers, updated in place.
@@ -940,26 +1080,32 @@ class Glm52Runtime:
         if info is None:
             raise ValueError("graph preparation requires explicit batch metadata")
         return self.forward(
-            input_ids, positions, info=info, dump_dir=dump_dir,
+            input_ids, positions, info=info, dump_dir=dump_dir, dump=dump,
             intermediate_tensors=intermediate_tensors, inputs_embeds=inputs_embeds,
             _prepare_only=True)
 
     def forward(self, input_ids, positions, *, info=None, dump_dir=None, callback_path=None,
-                intermediate_tensors=None, inputs_embeds=None, _prepare_only=False):
+                intermediate_tensors=None, inputs_embeds=None, dump=None, _prepare_only=False):
         """Replay explicit batches from fixed caller buffers.
 
         Update their contents in place. TP ranks must request the same layouts
         in the same order and clear their caches together before replacing
         storage or changing capture metadata outside the key.
         """
+        if getattr(self, "_closed", False):
+            raise RuntimeError("TD runtime is closed")
         automatic = info is None
         self._validate_forward_inputs(input_ids, positions, intermediate_tensors, inputs_embeds)
         if automatic:
             info = self.state.batch(positions)
+        if not getattr(input_ids, "is_meta", False):
+            self._validate_kv_batch_bounds(positions, info)
+        dump_enabled = bool(dump_dir if dump is None else dump)
         key = self._graph_cache_key(input_ids, info)
         if automatic:
             key = ("automatic", key)
-        ep = self.ep_size > 1
+        key = (key, dump_enabled)
+        ep = getattr(self, "ep_size", 1) > 1
         if ep:
             binding = _cache_binding_signature(info)
             # Every EP rank agrees on layout; its rank and KV addresses are local.
@@ -970,7 +1116,7 @@ class Glm52Runtime:
             try:
                 model, logits = self._capture_forward(
                     builder, input_ids, info, intermediate_tensors=intermediate_tensors,
-                    inputs_embeds=inputs_embeds, dump=bool(dump_dir))
+                    inputs_embeds=inputs_embeds, dump=dump_enabled)
                 builder.compile_pipeline(dump_dir, outputs=(logits,))
                 outputs = {name: builder.resolve(value) for name, value in self.context.outputs.items()}
                 entry = GraphEntry(
@@ -983,19 +1129,22 @@ class Glm52Runtime:
             except Exception:
                 builder.close()
                 raise
-        elif ep:
-            _, _, fixed_info, _, _ = entry.replay.apply(
-                (input_ids, positions, info, intermediate_tensors, inputs_embeds))
-            if entry.replay_binding != binding:
-                entry.builder.update_external_addrs(_cache_binding_pairs(fixed_info, info), allow_unused=True)
-                entry.replay_binding = binding
-        elif automatic:
-            # PagedKVState updates its own fixed metadata before lookup.
-            fixed_ids, fixed_positions, _, fixed_intermediate, fixed_embeds = entry.owners
-            _replay_input(fixed_ids, input_ids)
-            _replay_input(fixed_positions, positions)
-            _replay_input(fixed_intermediate, intermediate_tensors)
-            _replay_input(fixed_embeds, inputs_embeds)
+        else:
+            if dump_dir:
+                entry.builder.write_dump_artifacts(dump_dir)
+            if ep:
+                _, _, fixed_info, _, _ = entry.replay.apply(
+                    (input_ids, positions, info, intermediate_tensors, inputs_embeds))
+                if entry.replay_binding != binding:
+                    entry.builder.update_external_addrs(_cache_binding_pairs(fixed_info, info), allow_unused=True)
+                    entry.replay_binding = binding
+            elif automatic:
+                # PagedKVState updates its own fixed metadata before lookup.
+                fixed_ids, fixed_positions, _, fixed_intermediate, fixed_embeds = entry.owners
+                _replay_input(fixed_ids, input_ids)
+                _replay_input(fixed_positions, positions)
+                _replay_input(fixed_intermediate, intermediate_tensors)
+                _replay_input(fixed_embeds, inputs_embeds)
         if _prepare_only:
             return entry.builder.compilation_report()
         try:
@@ -1008,7 +1157,7 @@ class Glm52Runtime:
             self.last_outputs, self.last_builder = {}, None
             self.model = None
             raise
-        if automatic:
+        if automatic and not _prepare_only:
             self.state.length += input_ids.numel()
         self.last_outputs, self.last_builder = entry.outputs, entry.builder
         self.model = entry.model
@@ -1118,7 +1267,7 @@ class Glm52Runtime:
             raise RuntimeError(
                 "MTP weights are already bound; call clear_graph_cache() and "
                 "recreate the runtime before loading a different MTP shard")
-        mtp_args = model_args or self.args
+        mtp_args = copy.deepcopy(self.args) if model_args is None else model_args
         if mtp_args.num_hidden_layers < self.args.num_hidden_layers:
             raise ValueError("MTP layers overlap the target layer prefix")
         mapped = prepare_mtp_weights(weight_dict, mtp_args)
@@ -1167,11 +1316,14 @@ class Glm52Runtime:
     def prepare_mtp_sequence(self, first_batch_info, input_ids, positions,
                              target_hidden_states, token_indices_to_sample,
                              num_spec_steps, *, next_batch_infos=None,
-                             return_step_logits=False, position_zero=None, dump_dir=None):
+                             return_step_logits=False, position_zero=None,
+                             dump_dir=None, dump=None):
         """Cache executable MTP storage and Session without running the graph.
 
         Use the same fixed inputs and sampling indices for subsequent replay.
         """
+        if getattr(self, "_closed", False):
+            raise RuntimeError("TD runtime is closed")
         if self.mtp_args is None:
             raise RuntimeError("call mtp_load_weights() before preparing MTP")
         self._validate_mtp_inputs(input_ids, positions, target_hidden_states)
@@ -1187,7 +1339,7 @@ class Glm52Runtime:
             first_batch_info, input_ids, positions, target_hidden_states,
             token_indices_to_sample, num_spec_steps, next_batch_infos=next_batch_infos,
             return_step_logits=return_step_logits, position_zero=position_zero,
-            dump_dir=dump_dir)
+            dump_dir=dump_dir, dump=dump)
 
     def forward_mtp_fused_extend(
         self, *, first_batch_info, input_ids, positions, target_hidden_states,
