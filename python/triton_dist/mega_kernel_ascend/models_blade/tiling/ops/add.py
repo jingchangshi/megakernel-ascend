@@ -12,12 +12,14 @@ from ..types import (
     TileFootprint,
     TilingContract,
     TilingProblem,
+    TilingRequest,
     TilingSelection,
     WorkEstimate,
     cdiv,
 )
 from ._base import FixedInnerBlockSpec, RowTilingSpec
 from ._contracts import row_contract
+from ._selection import fixed_selection
 
 
 ELEMENTWISE_1D_V1 = TilingContract(
@@ -151,6 +153,30 @@ class ElementwiseRowsSpec(RowTilingSpec):
                 problem.hardware.aiv_count if problem.hardware else None),
         )
 
+@dataclass(frozen=True)
+class AddRowsSpec(ElementwiseRowsSpec):
+    """Use wide contiguous blocks for BF16 add's long rows."""
+
+    policy_version = "v2-contiguous-wide"
+
+    def baseline(self, problem, request):
+        request = TilingRequest.from_triton_config(request, self.contract)
+        _, cols = self._shape(problem)
+        if problem.op_type != "add" or cols < 1024:
+            return super().baseline(problem, request)
+        # Accept existing explicit pins for the two-dimensional implementation.
+        if request.inner_block and all(
+            self.fixed_inner_block.get(name) == value
+            for name, value in request.inner_block.items()
+        ):
+            return super().baseline(problem, request)
+        inner = {"BLOCK_M": 1, "BLOCK_N": min(8192, 1 << (cols - 1).bit_length())}
+        return fixed_selection(request, self.contract, inner, self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem, request):
+        return (self.baseline(problem, request).inner_block,)
+
+
 ADD_1D = Elementwise1DSpec()
-ADD_ROWS = ElementwiseRowsSpec()
+ADD_ROWS = AddRowsSpec()
 TILING_SPECS = (ADD_1D, ADD_ROWS)
