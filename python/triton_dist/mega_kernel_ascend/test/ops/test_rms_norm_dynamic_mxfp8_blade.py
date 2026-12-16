@@ -13,6 +13,7 @@ import torch
 
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+from triton_dist.mega_kernel_ascend.models_blade.tiling import TileFootprint, get_tiling_spec
 
 
 M, N = 5, 300
@@ -28,11 +29,16 @@ class Case:
     tile_rows: int
     epsilon: float = EPSILON
     pattern: str = "random_zero"
+    block_m: int = BLOCK_M
+    block_n: int = BLOCK_N
+    cache_n: int = 0
 
 
 CASES = (
-    Case("ascendc_reference", 1, 2048, 1, pattern="random"),
-    Case("multi_tile", 69, 2048, 8),
+    Case("resident_single_row", 1, 2048, 1, pattern="random",
+         block_m=1, block_n=2048, cache_n=2048),
+    Case("resident_multi_row", 69, 2048, 8, block_m=1, block_n=2048, cache_n=2048),
+    Case("streamed_aligned", 5, 1024, 3),
     Case("n31", 3, 31, 2),
     Case("n32", 3, 32, 2),
     Case("n33", 3, 33, 2),
@@ -128,14 +134,14 @@ def check_codegen(builder: ModelBuilder, src: str, cases=CASES, *, op_src=None) 
     for op_id, case in enumerate(cases):
         assert (
             "rms_norm_dynamic_mxfp8_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_M={BLOCK_M}, BLOCK_N={BLOCK_N}, "
-            f"EPSILON={case.epsilon!r}, CACHE_N=0)"
+            f"BLOCK_M={case.block_m}, BLOCK_N={case.block_n}, "
+            f"EPSILON={case.epsilon!r}, CACHE_N={case.cache_n})"
         ) in op_src
 
         resolved = builder.tiling_table()[op_id]
         assert resolved.inner_block == {
-            "BLOCK_M": BLOCK_M,
-            "BLOCK_N": BLOCK_N,
+            "BLOCK_M": case.block_m,
+            "BLOCK_N": case.block_n,
         }
         assert resolved.tile_geometry == {"TILE_ROWS": case.tile_rows}
         expected_tiles = (case.m + case.tile_rows - 1) // case.tile_rows
@@ -145,6 +151,25 @@ def check_codegen(builder: ModelBuilder, src: str, cases=CASES, *, op_src=None) 
             case.n,
             case.tile_rows,
         )
+
+
+def check_tile_footprints(builder, runtime_cases) -> None:
+    spec = get_tiling_spec("rms_norm_dynamic_mxfp8.rows")
+    tiling = builder.tiling_table()
+    for op_id, (case, _, _, x, _, y, scale) in enumerate(runtime_cases):
+        if case.name not in ("streamed_aligned", "n32"):
+            continue
+        for tensor, role, index in ((x, "input", 0), (y, "output", 0), (scale, "output", 1)):
+            width = tensor.shape[-1]
+            if case.name == "n32":
+                # FP8 rows are aligned here, but E8M0 rows share a DMA block.
+                first = TileFootprint.whole(tensor)
+                second = TileFootprint((0, 0), (0, 0))
+            else:
+                first = TileFootprint((0, 0), (3, width))
+                second = TileFootprint((3, 0), (2, width))
+            assert spec.tile_footprint(tiling[op_id], 0, tensor, role=role, index=index) == first
+            assert spec.tile_footprint(tiling[op_id], 1, tensor, role=role, index=index) == second
 
 
 def check_outputs(
@@ -253,9 +278,8 @@ def check_builder_validation(x, gamma, y, y_scale) -> None:
         builder.finalize()
 
 
-def main() -> None:
+def main(device_id=0) -> None:
     os.environ["TRITON_MEGAKERNEL"] = "1"
-    device_id = 0
     torch.npu.set_device(device_id)
 
     builder = ModelBuilder()
@@ -288,8 +312,8 @@ def main() -> None:
                 y_scale,
                 epsilon=case.epsilon,
                 TILE_ROWS=case.tile_rows,
-                BLOCK_M=BLOCK_M,
-                BLOCK_N=BLOCK_N,
+                BLOCK_M=case.block_m,
+                BLOCK_N=case.block_n,
             )
             runtime_cases.append(
                 (case, x_cpu, gamma_cpu, x, gamma, y, y_scale)
@@ -297,6 +321,7 @@ def main() -> None:
 
         first = runtime_cases[0]
         check_builder_validation(first[3], first[4], first[5], first[6])
+        check_tile_footprints(builder, runtime_cases)
         src, op_src = compile_exported(builder)
         check_codegen(builder, src, CASES, op_src=op_src)
         builder.run(device_id=device_id)

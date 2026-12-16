@@ -19,7 +19,7 @@ class RmsNormDynamicMxfp8Spec(RowTilingSpec):
     """Whole-row reduction scheduling with streamed column blocks."""
 
     key = "rms_norm_dynamic_mxfp8.rows"
-    policy_version = "v5"
+    policy_version = "v6"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
@@ -122,16 +122,24 @@ class RmsNormDynamicMxfp8Spec(RowTilingSpec):
         )
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
-        """Return the clamped row window; Gamma is shared by every tile."""
+        """Describe the row window each device task actually touches."""
         del role, index
         args = resolved.runtime.args
         total_rows = int(args["M"])
+        cols = int(args["N"])
         tile_rows = int(args["TILE_ROWS"])
+        shape = tuple(int(extent) for extent in tensor.shape)
+        # The TLA fallback assigns byte-unaligned output rows to tile 0
+        # to avoid concurrent stores to a shared 32-byte DMA block.
+        if cols % 32 or cdiv(cols, MX_BLOCK_SIZE) % 32:
+            if tile_id == 0:
+                return TileFootprint.whole(tensor)
+            return TileFootprint((0,) * len(shape), (0,) * len(shape))
+
         row_start = int(tile_id) * tile_rows
         if row_start >= total_rows:
             return None
 
-        shape = tuple(int(extent) for extent in tensor.shape)
         if len(shape) < 2:
             return TileFootprint.whole(tensor)
         if shape[0] != total_rows:

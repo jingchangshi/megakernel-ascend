@@ -105,9 +105,8 @@ def check_config_overrides(device="npu") -> None:
             builder.finalize()
 
 
-def main() -> None:
+def main(device_id=0) -> None:
     os.environ["TRITON_MEGAKERNEL"] = "1"
-    device_id = 0
     torch.npu.set_device(device_id)
     check_config_overrides()
 
