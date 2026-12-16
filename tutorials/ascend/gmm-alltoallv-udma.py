@@ -1129,7 +1129,7 @@ def launch_gmm_alltoallv_udma(
     metadata: OneshotMetadata,
     tail_guard: OutputTailGuard,
     launchers: RoundLaunchers,
-    merged_store: bool = False,
+    merged_store: bool = True,
 ) -> None:
     """Compute every local expert and scatter its results in one launch.
 
