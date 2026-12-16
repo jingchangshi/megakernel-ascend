@@ -34,6 +34,12 @@ ALLREDUCE_1D_V1 = TilingContract(
 ALLREDUCE_BLOCK_N = 8192
 # UB budget and per-rank slot width used by the reduce kernel.
 ALLREDUCE_UB_BYTES = 248 * 1024
+# int32 words per flag/epoch slot (mirrors kernels/allreduce.py).
+SYNC_FLAG_STRIDE = 16
+
+
+def allreduce_sync_words(world_size: int, tilecnt: int) -> int:
+    return (int(world_size) + int(tilecnt) * (int(world_size) + 1)) * SYNC_FLAG_STRIDE
 
 
 def _budget(problem: TilingProblem) -> int:
