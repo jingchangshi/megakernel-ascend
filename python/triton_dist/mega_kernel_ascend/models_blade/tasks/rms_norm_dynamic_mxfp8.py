@@ -32,4 +32,5 @@ registry.register_op(
         external=True,
         weight_input_indices=frozenset({1}),
     ),
+    compiler_options={"disable_hivm_auto_inject_sync": True},
 )
