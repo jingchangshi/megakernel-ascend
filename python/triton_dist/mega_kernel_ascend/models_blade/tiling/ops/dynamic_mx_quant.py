@@ -102,8 +102,11 @@ class DynamicMxQuantSpec(_MxVectorTiles, RowTilingSpec):
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
     default_configs = ()
-    _row_tiles = (8, 16, 24, 32)
-    _include_default_candidate = True
+
+    def _geometry_candidates(self, problem, inner_block):
+        # Match AscendC's row windows independently of the launch width.
+        # The shared geometry merger still applies explicit TILE_ROWS pins.
+        return (self._default_geometry(problem),)
 
     def estimate_resources(self, problem, inner_block):
         return ResourceEstimate(

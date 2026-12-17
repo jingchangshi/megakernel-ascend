@@ -52,140 +52,164 @@ def dynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, BLOCK_M: tl.conste
         inverse = tla.alloc((slots,), tl.uint16)
         scale_bytes = tla.alloc((slots,), tl.uint8)
         packed = tla.alloc((width // 4,), tl.uint32)
-        if WINDOW_ROWS > 0:
-            span: tl.constexpr = WINDOW_ROWS * COLS
-            tl.static_assert(COLS > 0 and COLS % MX_PAIR_ELEMS == 0)
-            tl.static_assert(span % 256 == 0 and span <= width)
-            live_groups: tl.constexpr = span // MX_BLOCK_SIZE
-            live_slots: tl.constexpr = ((live_groups + 127) // 128) * 128
-            tl.static_assert(live_groups <= capacity and live_slots <= slots)
-            # Each chunk covers eight scale groups. Pair independent chunks
-            # for the reduction and FP8 conversions when the count is even.
-            chunks: tl.constexpr = span // 256
-            lanes: tl.constexpr = 2 if chunks % 2 == 0 else 1
-            if tile_rows == WINDOW_ROWS and m == tilecnt.to(tl.int64) * WINDOW_ROWS and y_address % 4 == 0:
-                x_offset = tileid.to(tl.int64) * span
-                scale_offset = tileid.to(tl.int64) * live_groups
-                tla.load_gm_to_ub(tla.view(x_base + x_offset, (span,)), tla.subview(source, (0,), (span,)))
-                if live_groups % 128 != 0:
-                    with tla.scope.simd():
-                        tla.simd.vsts(maxima[live_groups // 128 * 64], tla.simd.vdup(0, tl.uint32), dist="NORM_B32")
-
-                with tla.scope.simd():
-                    exp_mask = tla.simd.vdup(0x7F80, tl.uint16)
-                    first_four = tla.simd.pset(32, tla.simd.PAT.VL4)
-                    for pair in range(chunks // lanes):
-                        base = pair * lanes
-                        start = base * 256
-                        a0 = tla.simd.vlds(source[start])
-                        b0 = tla.simd.vlds(source[start + 128])
-                        if lanes == 2:
-                            a1 = tla.simd.vlds(source[start + 256])
-                            b1 = tla.simd.vlds(source[start + 384])
-                        e0, o0 = tla.simd.vdintlv(a0, b0)
-                        if lanes == 2:
-                            e1, o1 = tla.simd.vdintlv(a1, b1)
-                        fields0 = tla.simd.vmax(tla.simd.vand(e0, exp_mask), tla.simd.vand(o0, exp_mask))
-                        if lanes == 2:
-                            fields1 = tla.simd.vmax(tla.simd.vand(e1, exp_mask), tla.simd.vand(o1, exp_mask))
-                        # Four packed u32 maxima per chunk, independent scatter destinations.
-                        for lane in tl.static_range(lanes):
-                            fields = fields0 if lane == 0 else fields1
-                            dst = tla.simd.vbitcast(tla.simd.vci((base + lane) * 4), "uint32")
-                            group_max = tla.simd.vcgmax(fields)
-                            tla.simd.vscatter(tla.simd.vbitcast(group_max, "uint32"), maxima, dst, mask=first_four)
-                    tla.simd.membar("VST_VLD")
-
-                with tla.scope.simd():
-                    zero = tla.simd.vdup(0, tl.uint16)
-                    limit = tla.simd.vdup(MX_EMAX << BF16_MANT_BITS, tl.uint16)
-                    bias = tla.simd.vdup(BF16_ONE_BITS, tl.uint16)
-                    for tile in tl.static_range(live_slots // 128):
-                        field = tla.simd.vbitcast(tla.simd.vlds(maxima[tile * 64]), "uint16")
-                        shared = tla.simd.vsub(tla.simd.vmax(field, limit), limit)
-                        invalid = tla.simd.vcmps(field, BF16_EXP_ALL_ONES << BF16_MANT_BITS, op=tla.simd.CMP.EQ)
-                        scale = tla.simd.vsel(invalid, tla.simd.vdup(MX_SCALE_BYTE_NAN, tl.uint16),
-                                              tla.simd.vshrs(shared, BF16_MANT_BITS))
-                        recip = tla.simd.vsub(bias, shared)
-                        recip = tla.simd.vsel(tla.simd.vcmp(field, zero, op=tla.simd.CMP.EQ), zero, recip)
-                        recip = tla.simd.vsel(invalid, tla.simd.vdup(BF16_NAN_BITS, tl.uint16), recip)
-                        tla.simd.vsts(scale_bytes[tile * 128], scale, dist="PK_B16")
-                        tla.simd.vsts(inverse[tile * 128], recip, dist="NORM_B16")
-
-                with tla.scope.simd():
-                    high16 = tla.simd.vshls(tla.simd.vdup(65535, tl.uint32), 16)
-                    # In every little-endian word, select bytes 0/2 or 0/1.
-                    # Build the predicates once per window, outside the conversion loop.
-                    even_bits = tla.simd.vbitcast(tla.simd.vdup(255, tl.uint16), "uint8")
-                    low_bits = tla.simd.vbitcast(tla.simd.vdup(65535, tl.uint32), "uint8")
-                    even_bytes = tla.simd.vcmps(even_bits, 0, op=tla.simd.CMP.NE)
-                    low_bytes = tla.simd.vcmps(low_bits, 0, op=tla.simd.CMP.NE)
-                    nan_word = tla.simd.vdup(0x7f7f7f7f, tl.uint32)
-                    for pair in range(chunks // lanes):
-                        base = pair * lanes
-                        start = base * 256
-                        # Start the partner loads before the first dependency chain.
-                        # Each 32-element group broadcasts to 16 even and 16 odd lanes.
-                        inv0 = tla.simd.vbitcast(tla.simd.vlds(inverse[base * 8], dist="E2B_B16"), "bf16")
-                        a0 = tla.simd.vlds(source[start])
-                        b0 = tla.simd.vlds(source[start + 128])
-                        if lanes == 2:
-                            inv1 = tla.simd.vbitcast(tla.simd.vlds(inverse[base * 8 + 8], dist="E2B_B16"), "bf16")
-                            a1 = tla.simd.vlds(source[start + 256])
-                            b1 = tla.simd.vlds(source[start + 384])
-                        e0, o0 = tla.simd.vdintlv(a0, b0)
-                        if lanes == 2:
-                            e1, o1 = tla.simd.vdintlv(a1, b1)
-                        ev0 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(e0, "bf16"), inv0), "uint32")
-                        if lanes == 2:
-                            ev1 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(e1, "bf16"), inv1), "uint32")
-                        od0 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(o0, "bf16"), inv0), "uint32")
-                        if lanes == 2:
-                            od1 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(o1, "bf16"), inv1), "uint32")
-
-                        # Retire one chunk at a time to limit the number of live FP32
-                        # and FP8 vectors. The partner only needs its two BF16 vectors.
-                        for lane in tl.static_range(lanes):
-                            pos = start + lane * 256
-                            ev = ev0 if lane == 0 else ev1
-                            od = od0 if lane == 0 else od1
-                            # The upper pair has an extra shift on its path to the
-                            # final blend. Start its casts first, then overlap its
-                            # packing with the independent lower pair conversions.
-                            f2 = tla.simd.vbitcast(tla.simd.vand(ev, high16), "fp32")
-                            f3 = tla.simd.vbitcast(tla.simd.vand(od, high16), "fp32")
-                            q2 = tla.simd.vcvt(f2, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
-                            q3 = tla.simd.vcvt(f3, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True,
-                                               part=tla.simd.PART.ODD)
-                            f0 = tla.simd.vbitcast(tla.simd.vshls(ev, 16), "fp32")
-                            f1 = tla.simd.vbitcast(tla.simd.vshls(od, 16), "fp32")
-                            q0 = tla.simd.vcvt(f0, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
-                            # Each cast defines only one byte of the low half-word.
-                            pair23 = tla.simd.vsel(even_bytes, tla.simd.vbitcast(q2, "uint8"),
-                                                   tla.simd.vbitcast(q3, "uint8"))
-                            q1 = tla.simd.vcvt(f1, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True,
-                                               part=tla.simd.PART.ODD)
-                            # Four elements share a group multiplier. Compare early so
-                            # f0 can be retired before the final two blends.
-                            nan_mask = tla.simd.vcmp(f0, f0, op=tla.simd.CMP.NE)
-                            upper = tla.simd.vshls(tla.simd.vbitcast(pair23, "uint32"), 16)
-                            pair01 = tla.simd.vsel(even_bytes, tla.simd.vbitcast(q0, "uint8"),
-                                                   tla.simd.vbitcast(q1, "uint8"))
-                            dense = tla.simd.vsel(low_bytes, pair01, tla.simd.vbitcast(upper, "uint8"))
-                            word = tla.simd.vbitcast(dense, "uint32")
-                            word = tla.simd.vsel(nan_mask, nan_word, word)
-                            tla.simd.vsts(packed[pos // 4], word, dist="NORM_B32")
-
-                output = (y_address + x_offset).to(tl.pointer_type(tl.uint32))
-                tla.store_ub_to_gm(tla.subview(packed, (0,), (span // 4,)), tla.view(output, (span // 4,)))
-                tla.store_ub_to_gm(tla.subview(scale_bytes, (0,), (live_groups,)),
-                                   tla.view(scale_base + scale_offset, (live_groups,)))
-                # Skip streaming once the complete row window has been stored.
-                rows = rows - WINDOW_ROWS
-        else:
+        if WINDOW_ROWS == 0:
             tla.annotate_multi_buffer(source, 2)
             tla.annotate_multi_buffer(packed, 2)
             tla.annotate_multi_buffer(scale_bytes, 2)
+
+        if WINDOW_ROWS > 0:
+            # Balance full rows over UB windows exactly as in the streaming loop.
+            tl.static_assert(COLS > 0 and COLS % MX_PAIR_ELEMS == 0)
+            tl.static_assert(COLS <= capacity * MX_BLOCK_SIZE)
+            fit_rows: tl.constexpr = capacity * MX_BLOCK_SIZE // COLS
+            ub_windows: tl.constexpr = (WINDOW_ROWS + fit_rows - 1) // fit_rows
+            ub_rows: tl.constexpr = (WINDOW_ROWS + ub_windows - 1) // ub_windows
+            max_span: tl.constexpr = ub_rows * COLS
+            tl.static_assert(max_span % 256 == 0 and max_span <= width)
+            # The last window can be shorter. A pair must fit in every iteration.
+            lanes: tl.constexpr = 2 if COLS % 512 == 0 or (ub_windows == 1 and max_span % 512 == 0) else 1
+            if ub_windows > 1:
+                source_odd = tla.alloc((max_span,), tl.uint16)
+                packed_odd = tla.alloc((max_span // 4,), tl.uint32)
+                scale_odd = tla.alloc((slots,), tl.uint8)
+            if tile_rows == WINDOW_ROWS and m == tilecnt.to(tl.int64) * WINDOW_ROWS and y_address % 4 == 0:
+                # Two independent UB banks let the next read precede the current writeback.
+                base_offset = tileid.to(tl.int64) * (WINDOW_ROWS * COLS)
+                tla.load_gm_to_ub(tla.view(x_base + base_offset, (max_span,)),
+                                  tla.subview(source, (0,), (max_span,)))
+                for window_id in tl.static_range(ub_windows):
+                    span = min(ub_rows, WINDOW_ROWS - window_id * ub_rows) * COLS
+                    live_groups = span // MX_BLOCK_SIZE
+                    chunks = span // 256
+                    x_offset = base_offset + window_id * max_span
+                    scale_offset = (tileid.to(tl.int64) * (WINDOW_ROWS * COLS // MX_BLOCK_SIZE)
+                                    + window_id * (max_span // MX_BLOCK_SIZE))
+                    src = source if window_id % 2 == 0 else source_odd
+                    dst_words = packed if window_id % 2 == 0 else packed_odd
+                    dst_scale = scale_bytes if window_id % 2 == 0 else scale_odd
+                    if window_id + 1 < ub_windows:
+                        next_span = min(ub_rows, WINDOW_ROWS - (window_id + 1) * ub_rows) * COLS
+                        nxt = source_odd if window_id % 2 == 0 else source
+                        tla.load_gm_to_ub(tla.view(x_base + x_offset + span, (next_span,)),
+                                          tla.subview(nxt, (0,), (next_span,)))
+                    if live_groups % 128 != 0:
+                        with tla.scope.simd():
+                            tla.simd.vsts(maxima[live_groups // 128 * 64], tla.simd.vdup(0, tl.uint32), dist="NORM_B32")
+
+                    with tla.scope.simd():
+                        exp_mask = tla.simd.vdup(0x7F80, tl.uint16)
+                        first_four = tla.simd.pset(32, tla.simd.PAT.VL4)
+                        for pair in range(chunks // lanes):
+                            base = pair * lanes
+                            start = base * 256
+                            a0 = tla.simd.vlds(src[start])
+                            b0 = tla.simd.vlds(src[start + 128])
+                            if lanes == 2:
+                                a1 = tla.simd.vlds(src[start + 256])
+                                b1 = tla.simd.vlds(src[start + 384])
+                            e0, o0 = tla.simd.vdintlv(a0, b0)
+                            if lanes == 2:
+                                e1, o1 = tla.simd.vdintlv(a1, b1)
+                            fields0 = tla.simd.vmax(tla.simd.vand(e0, exp_mask), tla.simd.vand(o0, exp_mask))
+                            if lanes == 2:
+                                fields1 = tla.simd.vmax(tla.simd.vand(e1, exp_mask), tla.simd.vand(o1, exp_mask))
+                            # Four packed u32 maxima per chunk, independent scatter destinations.
+                            for lane in tl.static_range(lanes):
+                                fields = fields0 if lane == 0 else fields1
+                                dst = tla.simd.vbitcast(tla.simd.vci((base + lane) * 4), "uint32")
+                                group_max = tla.simd.vcgmax(fields)
+                                tla.simd.vscatter(tla.simd.vbitcast(group_max, "uint32"), maxima, dst, mask=first_four)
+                        tla.simd.membar("VST_VLD")
+
+                    with tla.scope.simd():
+                        zero = tla.simd.vdup(0, tl.uint16)
+                        limit = tla.simd.vdup(MX_EMAX << BF16_MANT_BITS, tl.uint16)
+                        bias = tla.simd.vdup(BF16_ONE_BITS, tl.uint16)
+                        # Unroll the scale vectors over the live rows, including the short last window.
+                        for tile in tl.static_range(
+                            ((ub_rows if window_id + 1 < ub_windows else WINDOW_ROWS - window_id * ub_rows)
+                             * COLS // MX_BLOCK_SIZE + 127) // 128
+                        ):
+                            field = tla.simd.vbitcast(tla.simd.vlds(maxima[tile * 64]), "uint16")
+                            shared = tla.simd.vsub(tla.simd.vmax(field, limit), limit)
+                            invalid = tla.simd.vcmps(field, BF16_EXP_ALL_ONES << BF16_MANT_BITS, op=tla.simd.CMP.EQ)
+                            scale = tla.simd.vsel(invalid, tla.simd.vdup(MX_SCALE_BYTE_NAN, tl.uint16),
+                                                  tla.simd.vshrs(shared, BF16_MANT_BITS))
+                            recip = tla.simd.vsub(bias, shared)
+                            recip = tla.simd.vsel(tla.simd.vcmp(field, zero, op=tla.simd.CMP.EQ), zero, recip)
+                            recip = tla.simd.vsel(invalid, tla.simd.vdup(BF16_NAN_BITS, tl.uint16), recip)
+                            tla.simd.vsts(dst_scale[tile * 128], scale, dist="PK_B16")
+                            tla.simd.vsts(inverse[tile * 128], recip, dist="NORM_B16")
+
+                    with tla.scope.simd():
+                        high16 = tla.simd.vshls(tla.simd.vdup(65535, tl.uint32), 16)
+                        # In every little-endian word, select bytes 0/2 or 0/1.
+                        # Build the predicates once per window, outside the conversion loop.
+                        even_bits = tla.simd.vbitcast(tla.simd.vdup(255, tl.uint16), "uint8")
+                        low_bits = tla.simd.vbitcast(tla.simd.vdup(65535, tl.uint32), "uint8")
+                        even_bytes = tla.simd.vcmps(even_bits, 0, op=tla.simd.CMP.NE)
+                        low_bytes = tla.simd.vcmps(low_bits, 0, op=tla.simd.CMP.NE)
+                        nan_word = tla.simd.vdup(0x7f7f7f7f, tl.uint32)
+                        for pair in range(chunks // lanes):
+                            base = pair * lanes
+                            start = base * 256
+                            # Start the partner loads before the first dependency chain.
+                            # Each 32-element group broadcasts to 16 even and 16 odd lanes.
+                            inv0 = tla.simd.vbitcast(tla.simd.vlds(inverse[base * 8], dist="E2B_B16"), "bf16")
+                            a0 = tla.simd.vlds(src[start])
+                            b0 = tla.simd.vlds(src[start + 128])
+                            if lanes == 2:
+                                inv1 = tla.simd.vbitcast(tla.simd.vlds(inverse[base * 8 + 8], dist="E2B_B16"), "bf16")
+                                a1 = tla.simd.vlds(src[start + 256])
+                                b1 = tla.simd.vlds(src[start + 384])
+                            e0, o0 = tla.simd.vdintlv(a0, b0)
+                            if lanes == 2:
+                                e1, o1 = tla.simd.vdintlv(a1, b1)
+                            ev0 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(e0, "bf16"), inv0), "uint32")
+                            if lanes == 2:
+                                ev1 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(e1, "bf16"), inv1), "uint32")
+                            od0 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(o0, "bf16"), inv0), "uint32")
+                            if lanes == 2:
+                                od1 = tla.simd.vbitcast(tla.simd.vmul(tla.simd.vbitcast(o1, "bf16"), inv1), "uint32")
+
+                            # Retire one chunk at a time to limit the number of live FP32
+                            # and FP8 vectors. The partner only needs its two BF16 vectors.
+                            for lane in tl.static_range(lanes):
+                                pos = start + lane * 256
+                                ev = ev0 if lane == 0 else ev1
+                                od = od0 if lane == 0 else od1
+                                # The upper pair has an extra shift on its path to the
+                                # final blend. Start its casts first, then overlap its
+                                # packing with the independent lower pair conversions.
+                                f2 = tla.simd.vbitcast(tla.simd.vand(ev, high16), "fp32")
+                                f3 = tla.simd.vbitcast(tla.simd.vand(od, high16), "fp32")
+                                q2 = tla.simd.vcvt(f2, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
+                                q3 = tla.simd.vcvt(f3, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True,
+                                                   part=tla.simd.PART.ODD)
+                                f0 = tla.simd.vbitcast(tla.simd.vshls(ev, 16), "fp32")
+                                f1 = tla.simd.vbitcast(tla.simd.vshls(od, 16), "fp32")
+                                q0 = tla.simd.vcvt(f0, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True)
+                                # Each cast defines only one byte of the low half-word.
+                                pair23 = tla.simd.vsel(even_bytes, tla.simd.vbitcast(q2, "uint8"),
+                                                       tla.simd.vbitcast(q3, "uint8"))
+                                q1 = tla.simd.vcvt(f1, tl.float8e4nv, round=tla.simd.ROUND.R, sat=True,
+                                                   part=tla.simd.PART.ODD)
+                                # Four elements share a group multiplier. Compare early so
+                                # f0 can be retired before the final two blends.
+                                nan_mask = tla.simd.vcmp(f0, f0, op=tla.simd.CMP.NE)
+                                upper = tla.simd.vshls(tla.simd.vbitcast(pair23, "uint32"), 16)
+                                pair01 = tla.simd.vsel(even_bytes, tla.simd.vbitcast(q0, "uint8"),
+                                                       tla.simd.vbitcast(q1, "uint8"))
+                                dense = tla.simd.vsel(low_bytes, pair01, tla.simd.vbitcast(upper, "uint8"))
+                                word = tla.simd.vbitcast(dense, "uint32")
+                                word = tla.simd.vsel(nan_mask, nan_word, word)
+                                tla.simd.vsts(dst_words[pos // 4], word, dist="NORM_B32")
+
+                    output = (y_address + x_offset).to(tl.pointer_type(tl.uint32))
+                    tla.store_ub_to_gm(tla.subview(dst_words, (0,), (span // 4,)), tla.view(output, (span // 4,)))
+                    tla.store_ub_to_gm(tla.subview(dst_scale, (0,), (live_groups,)),
+                                       tla.view(scale_base + scale_offset, (live_groups,)))
+                rows = rows - WINDOW_ROWS
 
         if rows > 0 and n > 0:
             packed_rows = n % MX_PAIR_ELEMS == 0 and stride <= capacity

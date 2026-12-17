@@ -155,13 +155,12 @@ class MatmulTransposeBatchedSpec(FixedInnerBlockSpec):
         l0b = bk * bn * dtype_size
         # A ping-pong stage contains four L0 K fragments. Consecutive
         # jobs alternate between two L0C accumulators.
-        prefetch = problem.semantic_attrs.get("workers", 0)
         return ResourceEstimate(
             engine=self.engine,
             l1_bytes=(l0a + l0b) * 4 * self.buffer_depths["l1"],
             l0a_bytes=l0a * self.buffer_depths["l0a"],
             l0b_bytes=l0b * self.buffer_depths["l0b"],
-            l0c_bytes=bm * bn * 4 * (self.buffer_depths["l0c"] if prefetch else 1),
+            l0c_bytes=bm * bn * 4 * self.buffer_depths["l0c"],
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
         )

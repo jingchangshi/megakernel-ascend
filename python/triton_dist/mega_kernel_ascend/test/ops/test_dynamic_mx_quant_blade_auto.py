@@ -41,6 +41,7 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import (
     resolve_selection,
 )
 from triton_dist.mega_kernel_ascend.test.ops.test_dynamic_mx_quant_blade import (
+    CASES,
     golden_dynamic_mx_quant,
 )
 
@@ -51,7 +52,15 @@ INTENDED_BLOCK_DIM = 28
 HOST_2D = (130, 768)      # M not row-tile aligned; N % 256 == 0
 HOST_3D = (4, 16, 6144)   # coarse expert tiling
 
-DEVICE_CASES = ("n2048", "e3d")  # from the fixed test's CASES
+# Shape and expected codegen window (zero for partial or expert windows).
+DEVICE_CASES = {
+    "n2048": (CASES["n2048"], 0),
+    "prefill": ((120, 6144), 5),
+    "partial_window": ((120, 12288), 5),
+    "row_windows": ((120, 16384), 5),
+    "column_windows": ((24, 32768), 0),
+    "e3d": (CASES["e3d"], 0),
+}
 
 
 class _Tensor:
@@ -73,7 +82,7 @@ class _Tensor:
         return self._element_size
 
 
-def _problem(spec_key, x_shape):
+def _problem(spec_key, x_shape, intended_block_dim=INTENDED_BLOCK_DIM):
     """Build a TilingProblem matching the make_<op> signatures."""
     hardware = HardwareProfile.pinned(HARDWARE)
     k = x_shape[-1]
@@ -97,7 +106,7 @@ def _problem(spec_key, x_shape):
         inputs=inputs,
         outputs=outputs,
         hardware=hardware,
-        intended_block_dim=INTENDED_BLOCK_DIM,
+        intended_block_dim=intended_block_dim,
     )
 
 
@@ -146,7 +155,7 @@ def check_spec_analytical(spec_key, x_shape):
     else:
         raise AssertionError(f"{spec_key} accepted BLOCK_M=4")
 
-    # Unpinned candidate space: nonempty, >1 distinct geometry, deduplicated.
+    # Row windows follow AscendC. Expert windows still explore multiple sizes.
     candidates = tuple(generate_candidates(spec, TilingRequest(), 32, problem))
     assert candidates, f"{spec_key}: no candidates"
     geometries = tuple(
@@ -154,7 +163,10 @@ def check_spec_analytical(spec_key, x_shape):
     assert len(geometries) == len(set(
         tuple(sorted(g.items())) for g in geometries)), (
         f"{spec_key}: duplicate candidates {geometries}")
-    assert len(geometries) > 1, f"{spec_key}: search space collapsed"
+    if spec_key == "dynamic_mx_quant.rows":
+        assert geometries == (dict(baseline.tile_geometry),)
+    else:
+        assert len(geometries) > 1, f"{spec_key}: search space collapsed"
 
     valid, rejected = [], []
     for selection in candidates:
@@ -237,13 +249,30 @@ def check_spec_analytical(spec_key, x_shape):
     assert any(tile == base_tile for tile, _ in valid)
 
 
+def check_row_windows():
+    spec = tiling_specs()["dynamic_mx_quant.rows"]
+    for width in (24, 28, 32):
+        for rows, tile_rows, tasks in (
+            (8, 1, 8), (23, 1, 23), (24, 1, 24), (25, 2, 13),
+            (119, 5, 24), (120, 5, 24), (121, 6, 21),
+        ):
+            problem = _problem(spec.key, (rows, 6144), width)
+            selection, = generate_candidates(spec, TilingRequest(), 8, problem)
+            resolved = resolve_selection(spec, problem, selection)
+            assert resolved.runtime.args["TILE_ROWS"] == tile_rows
+            assert resolved.tilecnt == tasks
+
+    problem = _problem(spec.key, (120, 6144), 32)
+    pin = TilingRequest(tile_geometry={"TILE_ROWS": 4})
+    selection, = generate_candidates(spec, pin, 8, problem)
+    resolved = resolve_selection(spec, problem, selection)
+    assert resolved.runtime.args["TILE_ROWS"] == 4
+    assert resolved.tilecnt == 30
+
+
 def check_device_auto(case, device_id=0):
     """Builder with prune=True, unpinned tiling, auto decision asserted."""
-    from triton_dist.mega_kernel_ascend.test.ops.test_dynamic_mx_quant_blade import (
-        CASES,
-    )
-
-    shape = CASES[case]
+    shape, window_rows = DEVICE_CASES[case]
     k = shape[-1]
     rows = 1
     for ext in shape[:-1]:
@@ -257,6 +286,12 @@ def check_device_auto(case, device_id=0):
     device = f"npu:{device_id}"
 
     x_cpu = torch.randn(*shape).to(torch.bfloat16)
+    if case in ("partial_window", "row_windows"):
+        # Exercise every UB window, including the last short one.
+        x_cpu[:, :32] = 0
+        x_cpu[:, 32] = torch.nan
+        x_cpu[:, 64] = torch.inf
+        x_cpu[:, -32:] = torch.finfo(torch.bfloat16).max
     x = x_cpu.to(device)
     y = torch.empty(*shape, dtype=torch.float8_e4m3fn, device=device)
     y.view(torch.uint8).fill_(0xFF)
@@ -281,7 +316,10 @@ def check_device_auto(case, device_id=0):
 
         # Auto decision invariants (no pinned winner).
         assert decision.origin == "provisional", decision.origin
-        assert decision.candidate_count > 1, decision.candidate_count
+        if is_3d:
+            assert decision.candidate_count > 1, decision.candidate_count
+        else:
+            assert decision.candidate_count == 1, decision.candidate_count
         assert decision.rationale
         assert decision.hardware_source == "pinned", decision.hardware_source
 
@@ -291,7 +329,7 @@ def check_device_auto(case, device_id=0):
         src, op_src = compile_exported(builder)
         expected_call = (
             "dynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, "
-            f"BLOCK_M={bm}, BLOCK_N={bn})")
+            f"BLOCK_M={bm}, BLOCK_N={bn}, COLS={k}, WINDOW_ROWS={window_rows})")
         assert expected_call in op_src, op_src
         assert "if dispatch_type == 0:" in src
 
@@ -303,6 +341,8 @@ def check_device_auto(case, device_id=0):
             tile_key = "TILE_ROWS"
             span = rows
         tile_val = int(resolved.tile_geometry[tile_key])
+        if window_rows:
+            assert tile_val == window_rows
         assert resolved.tilecnt == cdiv(span, tile_val)
         assert (resolved.tilecnt - 1) * tile_val < span
         print(f"[AUTO] {case}: {decision.candidate_count} candidates -> "
@@ -315,8 +355,10 @@ def check_device_auto(case, device_id=0):
         y_got = y.cpu().view(rows, k)
         scale_got = scale.cpu().view(rows, s_dim * 2)
         y_ref, scale_ref = golden_dynamic_mx_quant(x_cpu.view(rows, k))
-        assert torch.equal(y_got.view(torch.uint8),
-                           y_ref.view(torch.uint8)), f"{case}: y mismatch"
+        # Invalid groups use the kernel's canonical positive E4M3FN NaN.
+        expected = y_ref.view(torch.uint8)
+        expected[(expected & 0x7f) == 0x7f] = 0x7f
+        assert torch.equal(y_got.view(torch.uint8), expected), f"{case}: y mismatch"
         assert torch.equal(scale_got, scale_ref), f"{case}: scale mismatch"
         print(f"[PASS] {case}: auto tiling bit-exact")
     finally:
@@ -349,6 +391,7 @@ def main():
 
     check_spec_analytical("dynamic_mx_quant.rows", HOST_2D)
     check_spec_analytical("dynamic_mx_quant_3d.experts", HOST_3D)
+    check_row_windows()
     check_chunk_boundaries()
     if not options.host_only:
         for case in DEVICE_CASES:

@@ -21,7 +21,12 @@ def codegen_dynamic_mx_quant(task: OpTask) -> str:
         workers = min(rows, DYNAMIC_MX_QUANT.default_cores)
         if workers and rows % workers == 0:
             span = (rows // workers) * cols
-            if span % 256 == 0 and span <= min(MAX_UB_GROUPS * 32, capacity):
+            # A complete tile or multiple full-row windows can share the
+            # aligned path. A row wider than UB still needs column streaming.
+            limit = min(MAX_UB_GROUPS * 32, capacity)
+            # Bound static expansion on very long row tiles.
+            fits = cols <= limit and cols % 256 == 0 and rows // workers <= 8 * (limit // cols)
+            if (span <= limit and span % 256 == 0) or fits:
                 window_rows = rows // workers
     return (
         "\ndynamic_mx_quant_rows_compute(ios, args, tileid, tilecnt, "
