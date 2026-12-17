@@ -234,12 +234,22 @@ other components' compilation.
 
 Host tests verify contracts, graph ownership and provider selection. Device
 precision and memory peaks require NPU acceptance. The runtime defaults to
-automatic callback selection and `static_fusion=False`: graphs without MoE use
-`libdefault_callback.so` with the ordinary callback context; graphs with MoE use
-`libskip_inactive_callback.so` with the complete `SkipInactiveCtx`. Selection
-uses the captured expert groups, not the configured expert count or target
-layer count, and applies independently to target and MTP captures. Compatible
-MoE chains register their init-routing, up and down op IDs. The framework derives the expert
+automatic callback selection and `static_fusion=False`. With EP=1, GLM uses a
+fused down projection and routing reduction by default. Selecting a separate
+down or routing operator in TD keeps that path split unless a fused provider
+is explicitly selected. Set `op_backends={"grouped_matmul_finalize_ub": "td"}`
+to select the TD fusion. The default AscendC provider uses the same graph
+entry point. Both write the intermediate projection only when tensor dumping
+is enabled. Set `MK_GLM52_FUSED_DOWN_FINALIZE=0` to disable fusion.
+
+The TD fused operator is compiled once per target. At launch it reads the packed
+tiling arguments, derives the token count from `m / topk`, and selects the 128-,
+256- or 512-column kernel variant. Its token/column workers can consume results
+from all expert lanes, so these graphs use `libdefault_callback.so`.
+
+Target and MTP captures select callbacks independently. Compatible expert
+chains register their init-routing, up and down op IDs and can select
+`libskip_inactive_callback.so`. The framework derives the expert
 count, actual lane count and up-to-down offset (1 for fused compute, 2 for
 separate SwiGLU), builds matching-lane dependencies, and uses that same graph
 for storage planning. Skip graphs retain capture-order dispatch IDs because the
@@ -251,8 +261,8 @@ completion counts for replay.
 
 The callback is resolved under `MEGA_KERNEL_HOME`; use
 `RuntimePlan(callback="libdefault_callback.so")` to explicitly select ordinary
-full-tile dispatch. An explicit skip callback always uses the complete skip
-context, including for graphs with zero experts.
+full-tile dispatch. Capturing a fused down/finalize switches an explicit skip
+callback to ordinary dispatch as well.
 Skip dispatch supports native AscendC expert-lane chains and the TD fused
 `grouped_matmul_w4a8_swiglu_quant`, with either AscendC or TD grouped W4A8 down.
 Native AscendC and TD fused/down projections use
@@ -262,7 +272,7 @@ The skip callback requires one lane count across its registered expert chains.
 Fused extend with automatic callback selection uses skip dispatch only for
 compatible dynamic graphs. Mixed lane counts, no registered expert chains (as
 with the default UB path), or static fusion use the ordinary callback. An
-explicit callback choice stays in effect and is validated against the graph.
+explicit callback choice for expert-lane chains is validated against the graph.
 Other TD chains still require the ordinary callback. Static launch-plan fusion
 cannot absorb routing or expert ops required by the skip callback.
 Driver source and callback

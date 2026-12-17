@@ -11,8 +11,8 @@ from .graph_builder import ReferenceModelBuilder, tensor
 from ...model_builder import ModelBuilder
 from ...tiling.ops.allreduce import ALLREDUCE_BLOCK_N
 
-# The fused UB entry points currently have only AscendC implementations.
-ASCENDC_MOE_UB = {
+# An explicit fused provider takes precedence over the component choices.
+MOE_UB_COMPONENTS = {
     "grouped_matmul_gateup_swiglu_ub": ("grouped_matmul_gateup_swiglu_quant",),
     "grouped_matmul_finalize_ub": ("grouped_matmul_w4a8", "moe_finalize_routing_v2"),
 }
@@ -29,7 +29,7 @@ ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "moe_finalize_routing_v2", "quant_lightning_indexer", "kv_quant_sparse_flash_attention",
     "add", "abs", "equal_scalar_1d", "select_v2", "concat_d", "arg_max_v2",
     "index_rows", "index_3d", "zeros_like", "swiglu", "scatter_update_scalar", "allreduce", "all_gather",
-    *ASCENDC_MOE_UB,
+    *MOE_UB_COMPONENTS,
 ), "ascendc")
 
 # Operators whose TD kernel ABI does not match the model stay here and raise
@@ -144,6 +144,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             "silu_mul_up",
             "matmul_w4a8",
             "grouped_matmul_w4a8",
+            "grouped_matmul_finalize_ub",
             "quant_lightning_indexer",
             "dynamic_mx_quant",
             "dynamic_quant_v2",
@@ -180,7 +181,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
         self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS)
         self.provider_policy.update(op_backends or {})
-        self._explicit_moe_ub = ASCENDC_MOE_UB.keys() & (op_backends or {})
+        self._explicit_moe_ub = MOE_UB_COMPONENTS.keys() & (op_backends or {})
         unknown = set(self.provider_policy) - set(ASCENDC_DEBUG_BACKENDS)
         if unknown:
             raise ValueError(f"unknown model operators: {sorted(unknown)}")
@@ -214,7 +215,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         # An explicit UB route selects the fused entry and its provider fallback.
         # Otherwise preserve the existing controls on the unfused providers.
         return op in self._explicit_moe_ub or all(
-            self.provider(name) == "ascendc" for name in ASCENDC_MOE_UB[op]
+            self.provider(name) == "ascendc" for name in MOE_UB_COMPONENTS[op]
         )
 
     def _backend(self, op, td_op=None, ascendc_op=None, *, td_compatible=True):
@@ -469,6 +470,22 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             self, x, weight, group_list, xs, ws,
             active_experts, expert_depend, y, ready)
         return y, ready
+
+    @routed("grouped_matmul_finalize_ub")
+    def make_grouped_matmul_finalize_ub(self, x, weight, group_list, xs, ws,
+                                       active_experts, expert_depend, row_map,
+                                       expert_ids, routing_weights, *, skip=None, routed_scale=1.0,
+                                       dump_intermediates=True):
+        n = weight.shape[2] * 16
+        down = tensor((x.shape[0], n), torch.bfloat16)
+        y = tensor((routing_weights.shape[0], n), torch.bfloat16)
+        if skip is None:
+            skip = tensor((0, n), torch.bfloat16)
+        self.make_grouped_matmul_finalize_ub_w4a8(
+            x, weight, group_list, xs, ws, active_experts, expert_depend, row_map,
+            expert_ids, routing_weights, skip, down, y, routed_scale=routed_scale,
+            dump_intermediates=dump_intermediates)
+        return down, y
 
     @routed("matmul_w4a8")
     def make_matmul_w4a8(self, x, weight, xs, ws):
@@ -730,6 +747,8 @@ def _unavailable(op):
             raise NotImplementedError(f"{op}: TD integration deferred; {TD_CONTRACT_DEFERRED[op]}")
         raise NotImplementedError(f"{op}: no TD adapter compatible with the reference contract")
     return call
+
+ASCENDC_MOE_UB = MOE_UB_COMPONENTS.keys() - RuntimeProviderBuilder.TD_ADAPTERS
 
 for _op in set(ASCENDC_DEBUG_BACKENDS) - RuntimeProviderBuilder.TD_ADAPTERS:
     setattr(RuntimeProviderBuilder, "make_" + _op, _unavailable(_op))
