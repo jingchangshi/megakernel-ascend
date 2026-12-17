@@ -5915,26 +5915,22 @@ class ModelBuilder:
         n = input.numel()
         if n <= 0:
             raise ValueError("allreduce requires a nonempty input")
-        block_size = int(block_size)
-        if block_size <= 0 or block_size % ALLREDUCE_BLOCK_N:
-            raise ValueError(
-                f"allreduce block_size must be a positive multiple of {ALLREDUCE_BLOCK_N}")
+        del block_size
         budget = max(1, int(self._intended_block_dim))
-        tilecnt = (n + block_size - 1) // block_size
-        if tilecnt > budget:
-            block_size = ((n + budget - 1) // budget + ALLREDUCE_BLOCK_N - 1) // ALLREDUCE_BLOCK_N * ALLREDUCE_BLOCK_N
-            tilecnt = (n + block_size - 1) // block_size
+        tilecnt = self._world_size
         if tilecnt > budget:
             raise ValueError(
-                f"allreduce needs {tilecnt} co-resident tiles but the block "
-                f"budget is {budget}; increase block_size to at most {budget} tiles")
+                f"allreduce needs {tilecnt} co-resident rank tiles but the block "
+                f"budget is {budget}")
         stage_shmem = self._comm_tensor(stage_shmem, "allreduce_stage", MemoryPool.ShmemRecyclable,
                                        shape=(n,), dtype=input.dtype, device=input.device)
-        sync_words = max(256, tilecnt * (self._world_size + 1) * 16)
+        sync_words = (self._world_size + tilecnt) * 16
         sync_shmem = self._comm_tensor(sync_shmem, "allreduce_sync", MemoryPool.ShmemPersistent,
                                       shape=(sync_words,), dtype=torch.int32, device=input.device)
         assert stage_shmem.dtype == torch.bfloat16, f"stage_shmem must be bf16, got {stage_shmem.dtype}"
-        assert stage_shmem.numel() >= n, f"stage_shmem needs >= {n} elements, got {stage_shmem.numel()}"
+        assert stage_shmem.numel() >= n, (
+            f"stage_shmem needs >= numel = {n} elements, "
+            f"got {stage_shmem.numel()}")
         assert sync_shmem.dtype == torch.int32, f"sync_shmem must be int32, got {sync_shmem.dtype}"
         assert sync_shmem.numel() >= sync_words, (
             f"sync_shmem needs >= {sync_words} words, got {sync_shmem.numel()}")
@@ -5946,7 +5942,6 @@ class ModelBuilder:
         self._claim_comm_workspace(sync_shmem, "allreduce sync_shmem")
         return self._register_op(
             "allreduce", [[input, stage_shmem, sync_shmem], [output]],
-            tiling_fields={"TILE_N": block_size},
             extra_params={"world_size": self._world_size},
         )
 
@@ -5966,14 +5961,12 @@ class ModelBuilder:
         instead of oversubscribing the block pool.
 
         ``input`` is any regular local bf16 tensor. ``stage_shmem`` is a
-        symmetric bf16 tensor of at least ``world_size * numel(input)``
-        elements: every card ends up holding every rank's copy (the price of
-        a remote-free reduce). ``sync_shmem`` is a symmetric int32 area of at
-        least ``(world_size + 1) * tilecnt * 16`` words in window-major
-        layout: slot ``(window j, source rank r)`` is a monotonic ADD counter
-        (after round k it holds k) and the tail holds one generation epoch
-        per window. Zero it before the first launch and serialize rounds
-        with the caller's host barrier, as the vendor harness does.
+        symmetric bf16 tensor of at least ``numel(input)`` elements:
+        each card holds its own local copy. ``sync_shmem`` is a symmetric int32 area of at
+        least ``(world_size + tilecnt) * 16`` words: one ready flag per source
+        rank followed by one generation epoch per window, matching the vendor
+        sync layout. Zero it before the first launch and serialize rounds with
+        the caller's host barrier, as the vendor harness does.
         """
         del layer_id
         assert input.shape == output.shape, f"allreduce io shape mismatch: {input.shape} vs {output.shape}"
@@ -5983,33 +5976,25 @@ class ModelBuilder:
             f"output={output.dtype}")
         assert self._world_size >= 1
         n = input.numel()
-        block_size = int(block_size)
-        if n <= 0 or block_size <= 0 or block_size % ALLREDUCE_BLOCK_N:
-            raise ValueError(
-                "allreduce needs nonempty input and block_size a positive "
-                f"multiple of {ALLREDUCE_BLOCK_N}")
+        del block_size
+        if n <= 0:
+            raise ValueError("allreduce needs nonempty input")
         budget = max(1, int(self._intended_block_dim))
-        tilecnt = (n + block_size - 1) // block_size
-        if tilecnt > budget:
-            # Keep every tile co-resident: widen the window instead of
-            # oversubscribing the block pool (pipelined waits would deadlock).
-            block_size = ((n + budget - 1) // budget + ALLREDUCE_BLOCK_N - 1) // ALLREDUCE_BLOCK_N * ALLREDUCE_BLOCK_N
-            tilecnt = (n + block_size - 1) // block_size
+        tilecnt = self._world_size
         if tilecnt > budget:
             raise ValueError(
-                f"allreduce needs {tilecnt} co-resident tiles but the block "
-                f"budget is {budget}; increase block_size to at most "
-                f"{budget} tiles")
+                f"allreduce needs {tilecnt} co-resident rank tiles but the block "
+                f"budget is {budget}")
         assert stage_shmem.dtype == torch.bfloat16, (
             f"stage_shmem must be bf16, got {stage_shmem.dtype}")
-        assert stage_shmem.numel() >= self._world_size * n, (
-            f"stage_shmem needs >= world_size * numel = "
-            f"{self._world_size * n} elements, got {stage_shmem.numel()}")
+        assert stage_shmem.numel() >= n, (
+            f"stage_shmem needs >= numel = {n} elements, "
+            f"got {stage_shmem.numel()}")
         assert sync_shmem.dtype == torch.int32, (
             f"sync_shmem must be int32, got {sync_shmem.dtype}")
-        sync_words = (self._world_size + 1) * tilecnt * 16
+        sync_words = (self._world_size + tilecnt) * 16
         assert sync_shmem.numel() >= sync_words, (
-            f"sync_shmem needs >= (world_size + 1) * tilecnt * 16 = "
+            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
             f"{sync_words} words, got {sync_shmem.numel()}")
         assert input.is_contiguous() and output.is_contiguous() and \
             stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), \
@@ -6021,7 +6006,6 @@ class ModelBuilder:
         return self._register_op(
             "allreduce",
             [[input, stage_shmem, sync_shmem], [output]],
-            tiling_fields={"TILE_N": block_size},
             extra_params={"world_size": self._world_size},
         )
 

@@ -1838,52 +1838,6 @@ index 40b046afd..842c13cf9 100644
      debug: bool = False
      sanitize_overflow: bool = True
      # Env variable must be read earlier than cache decision.
-diff --git a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
-index 72c49e2c8..439fab45e 100644
---- a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
-+++ b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
-@@ -35,6 +35,7 @@
- #include "mlir/IR/BuiltinOps.h"
- #include "mlir/Pass/Pass.h"
- #include "mlir/Transforms/DialectConversion.h"
-+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
- #include "triton/Dialect/Triton/IR/Dialect.h"
- #include "triton/Dialect/Triton/IR/Types.h"
-
-@@ -332,6 +334,7 @@ public:
-     TLATypeConverter typeConverter;
-     RewritePatternSet patterns(&getContext());
-     patterns.add<TLAKernelEntryConversion>(typeConverter, &getContext());
-+    patterns.add<TTOpConverters::IntToPtrConverter>(typeConverter, &getContext());
-     patterns.add<TLABufferBridgeConversion, TLABitcastConversion,
-                  TLAProgramIdConversion, TLANumProgramsConversion,
-                  TLAReturnConversion, TLAOverflowAssertConversion>(
-@@ -348,7 +351,7 @@ public:
-     // dialect. Other pointer-free operations may be handled by later stages;
-     // this does not introduce SIMT scope support or a generic Tile pipeline.
-     target.addIllegalOp<triton::FuncOp, triton::ReturnOp, triton::AddPtrOp,
--                        triton::PtrToIntOp, triton::GetProgramIdOp,
-+                        triton::PtrToIntOp, triton::IntToPtrOp, triton::GetProgramIdOp,
-                         triton::GetNumProgramsOp, triton::AssertOp,
-                         triton::LoadOp, triton::MakeTensorPtrOp,
-                         triton::BitcastOp, triton::ClampFOp>();
-@@ -366,6 +369,16 @@ public:
-       signalPassFailure();
-       return;
-     }
-+    module.walk([&](hivm::PointerCastOp pointer) {
-+      if (!pointer->hasAttr("ScalarPointerCarrier") ||
-+          !pointer->getParentOfType<func::FuncOp>()->hasAttr("export_device"))
-+        return;
-+      OpBuilder builder(pointer);
-+      builder.setInsertionPointAfter(pointer);
-+      auto mark = builder.create<annotation::MarkOp>(pointer.getLoc(), pointer.getResult());
-+      mark->setAttr(hivm::AddressSpaceAttr::getMnemonic(),
-+                    hivm::AddressSpaceAttr::get(&getContext(), hivm::AddressSpace::GM));
-+    });
-   }
- };
-
 diff --git a/third_party/ascend/language/tla/cpp/tla_builder.cc b/third_party/ascend/language/tla/cpp/tla_builder.cc
 index 839e3f627..a81ce7ede 100644
 --- a/third_party/ascend/language/tla/cpp/tla_builder.cc
@@ -1956,7 +1910,10 @@ diff --git a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp b/third_p
 index 439fab45e..5a98c6516 100644
 --- a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
 +++ b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
-@@ -369,6 +369,25 @@ public:
+@@ -466,8 +466,27 @@ public:
+     if (source.getFunctionType().getNumResults() != 0 ||
+         !source.getBody().hasOneBlock()) {
+       source.emitError("TLA adapter requires a single-block void kernel");
        signalPassFailure();
        return;
      }
@@ -1979,9 +1936,8 @@ index 439fab45e..5a98c6516 100644
 +      }
 +      op.setPingPongSignal(l0Bank);
 +    });
-     module.walk([&](hivm::PointerCastOp pointer) {
-       if (!pointer->hasAttr("ScalarPointerCarrier") ||
-           !pointer->getParentOfType<func::FuncOp>()->hasAttr("export_device"))
+ 
+     IRRewriter rewriter(&getContext());
 diff --git a/third_party/ascend/unittest/tla_ut/cube/mmad_mx_frontend_contract.py b/third_party/ascend/unittest/tla_ut/cube/mmad_mx_frontend_contract.py
 index 2056357f4..d0397daa1 100644
 --- a/third_party/ascend/unittest/tla_ut/cube/mmad_mx_frontend_contract.py
@@ -2061,14 +2017,15 @@ diff --git a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp b/third_p
 index 72c49e2c8..4aaaf4cde 100644
 --- a/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
 +++ b/third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp
-@@ -26,6 +26,7 @@
- #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
+@@ -27,7 +27,8 @@
+ #include "ascend/include/TritonToLinalg/MemoryPointer.h"
  #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+ #include "ascend/include/Utils/Utils.h"
+ #include "bishengir/Dialect/Annotation/IR/Annotation.h"
  #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 +#include "bishengir/Dialect/HACC/IR/HACC.h"
-
+ 
  #include "mlir/Dialect/Arith/IR/Arith.h"
- #include "mlir/Dialect/Func/IR/FuncOps.h"
 @@ -74,13 +75,15 @@ public:
      TypeConverter::SignatureConversion signature(source.getNumArguments());
      auto runtimeArg =
@@ -2139,16 +2096,14 @@ index 72c49e2c8..4aaaf4cde 100644
      rewriter.replaceOp(op,
                         entry.getArgument(entry.getNumArguments() - 6 + axis));
      return success();
-@@ -307,7 +320,8 @@ public:
-   }
-
+@@ -449,5 +449,6 @@ public:
    void getDependentDialects(DialectRegistry &registry) const override {
--    registry.insert<arith::ArithDialect, func::FuncDialect, hivm::HIVMDialect,
-+    registry.insert<arith::ArithDialect, func::FuncDialect, hacc::HACCDialect,
-+                    hivm::HIVMDialect,
-                     memref::MemRefDialect, scf::SCFDialect>();
+     registry
+         .insert<annotation::AnnotationDialect, func::FuncDialect,
+-                hivm::HIVMDialect, memref::MemRefDialect, scf::SCFDialect>();
++                hacc::HACCDialect, hivm::HIVMDialect, memref::MemRefDialect,
++                scf::SCFDialect>();
    }
-
 diff --git a/third_party/ascend/unittest/tla_ut/dma/scalar_load.py b/third_party/ascend/unittest/tla_ut/dma/scalar_load.py
 index 154b98203..30ff7507e 100644
 --- a/third_party/ascend/unittest/tla_ut/dma/scalar_load.py

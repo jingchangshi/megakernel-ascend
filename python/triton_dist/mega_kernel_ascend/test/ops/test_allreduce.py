@@ -27,6 +27,7 @@ import shmem as ash
 
 from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.allreduce import ALLREDUCE_UB_BYTES
 from triton_dist.test.ascend.api.conftest import run_dist_test
 
 g_ash_size = 1024 * 1024 * 1024
@@ -34,7 +35,7 @@ g_ash_size = 1024 * 1024 * 1024
 # rejected (see test_allreduce_tiling_host).
 hidden_size = 5120
 intermediate_size = 256
-BLOCK_SIZE = 8192
+BLOCK_SIZE = 1024
 WORLD_SIZE = int(os.environ.get("ALLREDUCE_WORLD_SIZE", "2"))
 NUM_ITERS = int(os.environ.get("ALLREDUCE_ITERS", "3"))
 
@@ -53,7 +54,7 @@ def _init_aclshmem(rank, world_size):
     attributes.n_ranks = world_size
     attributes.local_mem_size = g_ash_size
     attributes.ip_port = _get_ash_ip_port()
-    attributes.option_attr.data_op_engine_type = ash.OpEngineType.MTE
+    attributes.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
     if ash.aclshmem_init(attributes) != 0:
         raise ValueError("[ERROR] aclshmem_init failed")
 
@@ -67,15 +68,14 @@ def _worker(rank, world_size):
     # whose source needs no symmetric placement.
     x = torch.rand(1, hidden_size, dtype=torch.bfloat16, device=f"npu:{rank}")
     out = torch.zeros(1, hidden_size, dtype=torch.bfloat16, device=f"npu:{rank}")
-    # Symmetric workspaces: every card holds every rank's copy (stage)
-    # and the ADD counters + per-tile epochs (sync). One-time zeroing
-    # mirrors the vendor harness's flag-area memset: the counters are
-    # monotonic ADDs and must start from a known 0.
+    # Symmetric workspaces: each card holds its own local stage, and the
+    # rank-ready flags + per-tile epochs live in sync. One-time zeroing
+    # mirrors the vendor harness's flag-area memset.
     stage = ash.aclshmem_create_tensor(
-        [1, world_size * hidden_size], dtype=torch.bfloat16, device_id=rank)
-    tilecnt = (hidden_size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        [1, hidden_size], dtype=torch.bfloat16, device_id=rank)
+    tilecnt = world_size
     sync = ash.aclshmem_create_tensor(
-        [(world_size + 1) * tilecnt * 16], dtype=torch.int32, device_id=rank)
+        [(world_size + world_size) * 16], dtype=torch.int32, device_id=rank)
     sync.zero_()
     torch.npu.synchronize()   # counters must read 0 before the first launch
     gemm_weight = torch.rand(intermediate_size, hidden_size, dtype=torch.bfloat16,
@@ -97,8 +97,9 @@ def _worker(rank, world_size):
     # substring also matches an `elif` line.
     reduce_type = builder._op_table[reduce_id].dispatch_type
     assert f"if dispatch_type == {reduce_type}:" in src
+    block_n = (ALLREDUCE_UB_BYTES // world_size // 32) * 32 // 2
     assert (
-        "allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N=8192, "
+        f"allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N={block_n}, "
         f"WORLD_SIZE={world_size})" in op_src
     )
     assert (

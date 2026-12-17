@@ -2,96 +2,181 @@
 #
 # Fused one-shot AllReduce for the Blade megakernel.
 #
-# One op, one tile per window (tilecnt = ceil(N / TILE_N), capped at the
-# resident block budget so every tile is co-resident):
-#   tile j pushes its own window j to every peer, then waits only for
-#   window j from every peer, then reduces window j. Copy of one window
-#   overlaps the Add of every other window -- no op-level fence.
+# One tile per flat balanced slice (tilecnt = rank count):
+#   tile 0 copies the full local input into the local symmetric stage and
+#   publishes one rank-ready flag. Every tile waits for all peer ranks, then
+#   reduces its own slice from the peer stage with remote loads.
 #
-# sync layout (int32 words, SYNC_FLAG_STRIDE per slot, window-major):
-#   [(j * W + r) * STRIDE]        per (window, source-rank) ADD counter:
-#                                 one landed window bumps it by 1, never
-#                                 reset -- after round k it holds k.
-#   [(tilecnt * W + j) * STRIDE]  per-window generation epoch.
-# A tile reads its epoch k, waits every counter (j, r) >= k, then reduces.
-# Zero the area once before the first launch; rounds are serialized by the
-# caller's host barrier, as in the vendor harness.
+# sync layout (int32 words, SYNC_FLAG_STRIDE per slot), matching AscendC:
+#   [r * STRIDE]                        per-source-rank ready flag.
+#                                       Rank r writes its generation once its
+#                                       full local stage is ready.
+#   [(WORLD_SIZE + tile) * STRIDE]      per-tile generation epoch.
+# A tile reads its epoch k and waits every peer flag == k. Zero the area once
+# before the first launch; rounds are serialized by the caller's host
+# barrier, as in the vendor harness.
 
-import triton
 import triton.language as tl
-import triton.language.extra.cann.extension as al
+import triton.language.extra.tla as tla
 from triton_dist.language.extra import libshmem_device
 
 # int32 words per flag/epoch slot (mirrors the vendor kFlagStride).
 SYNC_FLAG_STRIDE = tl.constexpr(16)
-@triton.jit
+# BF16 SIMD register width. The reduction walks the staged UB block one full
+# register at a time.
+REDUCE_LANES = tl.constexpr(128)
+
+
+@tla.jit
 def allreduce_compute(ios, args, tileid, tilecnt,
                       BLOCK_N: tl.constexpr, WORLD_SIZE: tl.constexpr):
-    """Push window j, wait for window j, reduce window j.
+    """Stage the full input, then reduce one flat balanced slice.
 
-    ios = [x, stage_shmem, sync_shmem, output]; args = int32 [N, TILE_N].
-    tile j copies its own TILE_N slice of x to every card's stage row
-    ``rank``, waits for the same slice from every peer, then reduces over
-    the local stage rows. Copy and Add overlap across windows because each
-    tile only depends on its own window.
+    ios = [x, stage_shmem, sync_shmem, output]; args = int32 [N].
+    Tile j stages its flat balanced slice, waits for the same slice from every
+    peer, then reduces that window.
     """
-    with al.scope(core_mode="vector"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        N = tl.load(arg_ptr + 0)
-        TILE_N = tl.load(arg_ptr + 1)
+    tl.static_assert(BLOCK_N % REDUCE_LANES == 0)
+    arena_elems: tl.constexpr = WORLD_SIZE * BLOCK_N
+    copy_elems: tl.constexpr = arena_elems // 2
+    tl.static_assert(copy_elems % REDUCE_LANES == 0)
+    with tla.scope.vector():
+        arg_ptr = args.to(tl.pointer_type(tl.int32))
+        N = tla.load_scalar(tla.view(arg_ptr, (1,)))
 
-        i64_ptr = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-        x_ptr = tl.load(i64_ptr).to(tl.pointer_type(tl.bfloat16))
-        stage_ptr = tl.load(i64_ptr + 1).to(tl.pointer_type(tl.bfloat16))
-        sync_ptr = tl.load(i64_ptr + 2).to(tl.pointer_type(tl.int32))
-        out_ptr = tl.load(i64_ptr + 3).to(tl.pointer_type(tl.bfloat16))
+        i64_ptr = ios.to(tl.pointer_type(tl.int64))
+        x_ptr = tla.load_scalar(tla.view(i64_ptr, (1,))).to(tl.pointer_type(tl.bfloat16))
+        stage_ptr = tla.load_scalar(tla.view(i64_ptr + 1, (1,))).to(tl.pointer_type(tl.bfloat16))
+        sync_ptr = tla.load_scalar(tla.view(i64_ptr + 2, (1,))).to(tl.pointer_type(tl.int32))
+        out_ptr = tla.load_scalar(tla.view(i64_ptr + 3, (1,))).to(tl.pointer_type(tl.bfloat16))
 
         rank = libshmem_device.my_pe()
-        n_start = tileid * TILE_N
-        tile_len = tl.maximum(tl.minimum(TILE_N, N - n_start), 0)
+        base = N // tilecnt
+        extra = N % tilecnt
+        n_start = tileid * base + tl.minimum(tileid, extra)
+        tile_len = base + tl.where(tileid < extra, 1, 0)
 
         # Per-window generation, persisted so stale counters from earlier
-        # rounds never satisfy the next round's wait.
-        epoch_ptr = sync_ptr + (tilecnt * WORLD_SIZE + tileid) * SYNC_FLAG_STRIDE
-        generation = tl.load(epoch_ptr) + 1
+        # rounds never satisfy the next round's wait. Epochs follow the
+        # WORLD_SIZE rank-ready slots, matching the vendor sync layout.
+        epoch_ptr = sync_ptr + (WORLD_SIZE + tileid) * SYNC_FLAG_STRIDE
+        generation = tla.load_scalar(tla.view(epoch_ptr, (1,))) + 1
 
-        # Pull model: stage my window j into my own symmetric buffer (first N
-        # elements), then signal peers that it is readable. No data is pushed.
-        lanes = tl.arange(0, BLOCK_N)
-        for col in tl.range(0, tile_len, BLOCK_N):
-            offs = n_start + col + lanes
-            mask = offs < N
-            value = tl.load(x_ptr + offs, mask=mask, other=0)
-            tl.store(stage_ptr + offs, value, mask=mask)
-        # Make the local stage visible before the ready signal.
-        libshmem_device.fence()
-        slot = sync_ptr + (tileid * WORLD_SIZE + rank) * SYNC_FLAG_STRIDE
-        for pe in range(WORLD_SIZE):
-            if pe != rank:
-                libshmem_device.signal_op(
-                    slot, 1, libshmem_device.ACLSHMEM_SIGNAL_ADD, pe)
+        # One UB arena serves both phases, matching AscendC: the copy phase
+        # uses its two halves as ping-pong buffers, then the reduce phase
+        # reuses the same storage as per-rank slots.
+        slots = tla.alloc((WORLD_SIZE, BLOCK_N), tl.bfloat16)
+        flat = tla.reshape(slots, (arena_elems,))
 
-        # Wait for every peer's window j to be staged.
-        for r in range(WORLD_SIZE):
-            if r != rank:
-                libshmem_device.signal_wait_until(
-                    sync_ptr + (tileid * WORLD_SIZE + r) * SYNC_FLAG_STRIDE,
-                    libshmem_device.ACLSHMEM_CMP_GE, generation)
+        # One tile publishes the full local stage; the remaining tiles fan the
+        # rank-ready flag out to their own peer, matching AscendC instead of
+        # serializing every remote signal on tile 0.
+        slot = sync_ptr + rank * SYNC_FLAG_STRIDE
+        if tileid == 0:
+            tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.MTE2, 0)
+            tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.MTE2, 1)
+            for off in tl.range(0, N, copy_elems):
+                count = tl.minimum(copy_elems, N - off)
+                ping = (off // copy_elems) % 2
+                buf = tla.subview(flat, (ping * copy_elems,), (count,))
+                tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.MTE2, ping)
+                tla.load_gm_to_ub(
+                    tla.view(x_ptr + off, (count,)), buf)
+                tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.MTE3, ping)
+                tla.sync.wait_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.MTE3, ping)
+                tla.store_ub_to_gm(
+                    buf, tla.view(stage_ptr + off, (count,)))
+                tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.MTE2, ping)
+            tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.MTE2, 0)
+            tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.MTE2, 1)
+            libshmem_device.fence()
+            tla.sync.barrier(tla.sync.PIPE.ALL)
+            libshmem_device.signal_op(
+                slot, generation, libshmem_device.ACLSHMEM_SIGNAL_SET, rank)
+        else:
+            libshmem_device.signal_wait_until(
+                slot, libshmem_device.ACLSHMEM_CMP_EQ, generation)
+        if tileid != rank:
+            libshmem_device.signal_op(
+                slot, generation, libshmem_device.ACLSHMEM_SIGNAL_SET, tileid)
 
-        # Reduce: self from x, peers via a direct remote->UB load.
-        for col in tl.range(0, tile_len, BLOCK_N):
-            offs = n_start + col + lanes
-            mask = offs < N
-            acc = tl.zeros([BLOCK_N], dtype=tl.float32)
-            for r in range(WORLD_SIZE):
-                if r == rank:
-                    window = tl.load(x_ptr + offs, mask=mask, other=0)
-                else:
-                    remote = libshmem_device.remote_ptr(stage_ptr, r)
-                    window = tl.load(remote + offs, mask=mask, other=0)
-                acc = (acc + window.to(tl.float32)).to(tl.bfloat16).to(
-                    tl.float32)
-            tl.store(out_ptr + offs, acc.to(tl.bfloat16), mask=mask)
+        # AscendC one-shot mainloop: rank 0 is the sum buffer. Other ranks
+        # are issued as soon as their ready flag is observed, then reduced in
+        # rank order so BF16 accumulation stays deterministic.
+        chunks = tl.cdiv(tile_len, BLOCK_N)
+        for chunk in tl.range(0, chunks):
+            block_off = chunk * BLOCK_N
+            block_count = tl.minimum(BLOCK_N, tile_len - block_off)
+            block_start = n_start + block_off
+
+            issued = 0
+            if chunk != 0:
+                # The generation is fixed across chunks: after chunk 0 all
+                # rank-ready flags have been observed. Issue every rank load
+                # directly instead of polling signal_test again.
+                for source_rank in tl.range(0, WORLD_SIZE):
+                    if source_rank == rank:
+                        tla.load_gm_to_ub(
+                            tla.view(stage_ptr + block_start, (block_count,)),
+                            tla.subview(flat, (source_rank * BLOCK_N,), (block_count,)))
+                    else:
+                        source = libshmem_device.remote_ptr(stage_ptr, source_rank)
+                        tla.load_gm_to_ub(
+                            tla.view(source + block_start, (block_count,)),
+                            tla.subview(flat, (source_rank * BLOCK_N,), (block_count,)))
+                    tla.sync.set_flag(
+                        tla.sync.PIPE.MTE2, tla.sync.PIPE.V, source_rank)
+                issued = (1 << WORLD_SIZE) - 1
+
+            for reduce_rank in tl.range(0, WORLD_SIZE):
+                reduce_bit = 1 << reduce_rank
+                # Poll all unissued ranks. Any ready peer starts its DMA
+                # immediately; only the add order is fixed to rank order.
+                while (issued & reduce_bit) == 0:
+                    for source_rank in tl.range(0, WORLD_SIZE):
+                        source_bit = 1 << source_rank
+                        if (issued & source_bit) == 0:
+                            source_flag = sync_ptr + source_rank * SYNC_FLAG_STRIDE
+                            if libshmem_device.signal_test(
+                                    source_flag,
+                                    libshmem_device.ACLSHMEM_CMP_EQ,
+                                    generation) != 0:
+                                if source_rank == rank:
+                                    tla.load_gm_to_ub(
+                                        tla.view(stage_ptr + block_start,
+                                                 (block_count,)),
+                                        tla.subview(flat, (source_rank * BLOCK_N,),
+                                                    (block_count,)))
+                                else:
+                                    source = libshmem_device.remote_ptr(
+                                        stage_ptr, source_rank)
+                                    tla.load_gm_to_ub(
+                                        tla.view(source + block_start,
+                                                 (block_count,)),
+                                        tla.subview(flat, (source_rank * BLOCK_N,),
+                                                    (block_count,)))
+                                tla.sync.set_flag(
+                                    tla.sync.PIPE.MTE2, tla.sync.PIPE.V,
+                                    source_rank)
+                                issued = issued | source_bit
+
+                tla.sync.wait_flag(
+                    tla.sync.PIPE.MTE2, tla.sync.PIPE.V, reduce_rank)
+                if reduce_rank != 0:
+                    with tla.scope.simd():
+                        for lane in range(0, block_count, REDUCE_LANES):
+                            acc = tla.simd.vlds(slots[0, lane])
+                            acc = tla.simd.vadd(
+                                acc, tla.simd.vlds(slots[reduce_rank, lane]))
+                            tla.simd.vsts(slots[0, lane], acc)
+
+            tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 0)
+            tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 0)
+            tla.store_ub_to_gm(
+                tla.subview(flat, (0,), (block_count,)),
+                tla.view(out_ptr + block_start, (block_count,)))
+            tla.sync.barrier(tla.sync.PIPE.MTE3)
+            tla.sync.barrier(tla.sync.PIPE.ALL)
 
         # Persist this round's generation for the next invocation.
-        tl.store(epoch_ptr, generation)
+        tla.store_scalar(tla.view(epoch_ptr, (1,)), generation)
