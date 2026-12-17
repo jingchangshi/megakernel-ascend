@@ -139,14 +139,14 @@ def add_rms_norm_compute(
 
                     if REDUCTION_MODE == 1:
                         summed = tla.simd.vdupv(total)
-                        mean = tla.simd.vdiv(summed, tla.simd.vdup(WIDTH, tl.float32), precision="exact")
+                        mean = tla.simd.vdiv(summed, tla.simd.vdup(WIDTH, tl.float32), precision=tla.simd.PRECISION.EXACT)
                     else:
                         mean = tla.simd.vdupv(tla.simd.vcadd(total))
                     root = tla.simd.vsqrt(tla.simd.vadds(mean, EPSILON))
                     one = tla.simd.vdup(1.0, tl.float32)
                     if REDUCTION_MODE == 1:
                         # Model the scalar reciprocal with the FP32 0-ULP FTZ path.
-                        scale = tla.simd.vdiv(one, root, precision="exact")
+                        scale = tla.simd.vdiv(one, root, precision=tla.simd.PRECISION.EXACT)
                     else:
                         # NORMAL uses vector Div after vector Sqrt.
                         scale = tla.simd.vdiv(one, root)

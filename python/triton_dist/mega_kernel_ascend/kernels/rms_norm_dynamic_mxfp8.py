@@ -250,7 +250,7 @@ def rms_norm_dynamic_mxfp8_compute(
                                 var_v = tla.simd.vlds(denom_ub[0], dist="BRC_B32")
                                 denom_raw = tla.simd.vsqrt(var_v)
                                 denom_nr = tla.simd.vmuls(
-                                    tla.simd.vadd(denom_raw, tla.simd.vdiv(var_v, denom_raw, precision="exact")),
+                                    tla.simd.vadd(denom_raw, tla.simd.vdiv(var_v, denom_raw, precision=tla.simd.PRECISION.EXACT)),
                                     0.5,
                                 )
                                 denom_v = tla.simd.vsel(
@@ -283,7 +283,7 @@ def rms_norm_dynamic_mxfp8_compute(
                                         tla.simd.vlds(gamma_bf16_ub[off], dist="UNPK_B16"),
                                         tl.float32,
                                     )
-                                    norm_v = tla.simd.vmul(tla.simd.vdiv(xq, denom_v, precision="exact"), gf)
+                                    norm_v = tla.simd.vmul(tla.simd.vdiv(xq, denom_v, precision=tla.simd.PRECISION.EXACT), gf)
                                     rem = tl.maximum(0, chunk_n - off).to(tl.int32)
                                     vmask = tla.simd.tail_mask(rem, 32)
                                     norm_v = tla.simd.vsel(vmask, norm_v, zero_v)
