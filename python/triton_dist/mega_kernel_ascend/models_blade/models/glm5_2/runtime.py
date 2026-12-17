@@ -39,7 +39,7 @@ class RuntimePlan:
     """Execution policy shared by target and MTP graph captures.
 
     By default each captured graph selects its callback from its registered
-    expert groups; an explicit callback fixes the policy for the facade.
+    expert groups. Independent token/column workers require full-tile dispatch.
     Expert counts, lane counts and producer mappings come from that same graph.
     Static launch-plan fusion remains separate from a fused compute kernel
     inside an expert lane.
@@ -66,8 +66,14 @@ class RuntimePlan:
             tuple(self.fusion_groups),
         )
 
-    def for_graph(self, *, has_moe):
+    def for_graph(self, *, has_moe, independent_moe_tiles=False):
         """Fix the callback ABI before configuring graph dependencies/storage."""
+        if independent_moe_tiles and (self.callback is None or
+                                      Path(self.callback).name == "libskip_inactive_callback.so"):
+            # A token/N worker consumes arbitrary expert lanes, including in
+            # graphs that also contain a conventional expert-striped chain.
+            return replace(self, callback="libdefault_callback.so", num_experts=0,
+                           skip_steps=0, moe_experts_per_tile=1)
         if self.callback is not None:
             return self
         callback = ("libskip_inactive_callback.so" if has_moe
@@ -181,12 +187,17 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def _configure_dispatch(self, *, fused_extend=False):
         plan = self.runtime_plan
         has_groups = bool(self._inactive_expert_groups)
+        independent_moe_tiles = any(
+            op.op_type in ("grouped_matmul_finalize_ub_w4a8", "ascendc_grouped_matmul_w4a8_finalize_ub")
+            for op in self._op_table.values()
+        )
         # The TD driver needs a callback even for a statically fused program.
         # Keep its ordinary scheduler in that case unless explicitly overridden.
         self.runtime_plan = plan.for_graph(
-            has_moe=has_groups and not (fused_extend and plan.static_fusion))
+            has_moe=has_groups and not (fused_extend and plan.static_fusion),
+            independent_moe_tiles=independent_moe_tiles)
         auto_skip = (
-            fused_extend and plan.callback is None and has_groups and not plan.static_fusion
+            fused_extend and plan.callback is None and self.runtime_plan.callback == "libskip_inactive_callback.so"
             and plan.num_experts == 0 and plan.skip_steps == 0 and plan.moe_experts_per_tile == 1
         )
         if auto_skip:

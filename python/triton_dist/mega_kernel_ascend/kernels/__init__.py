@@ -24,6 +24,7 @@ from .matmul_mxfp8 import (
     mxfp8_pipeline as matmul_mxfp8_compute,
     mxfp8_pipeline as matmul_mxfp8_colmajor_compute,
 )
+from .grouped_matmul_finalize_ub_w4a8 import grouped_matmul_finalize_ub_w4a8_compute
 from .grouped_matmul_w4a8 import grouped_matmul_w4a8_compute
 from .matmul_rope import matmul_rope_compute
 from .matmul_f32_bf16 import matmul_f32_bf16_compute
@@ -83,6 +84,7 @@ __all__ = [
     "dynamic_quant_v2_compute",
     "gather_v2_compute",
     "grouped_matmul_w4a8_compute",
+    "grouped_matmul_finalize_ub_w4a8_compute",
     "grouped_matmul_w4a8_swiglu_quant_compute",
     "index_compute",
     "index_3d_compute",

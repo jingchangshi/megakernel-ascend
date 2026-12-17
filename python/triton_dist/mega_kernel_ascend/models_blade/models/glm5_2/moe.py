@@ -10,7 +10,7 @@ from .communicator import AllReduce
 from .elementwise import Abs
 from .graph_builder import ShapeTensor, ReferenceModelBuilder, tensor
 from .linear import Linear, mlp_projection
-from .context import parameter, record
+from .context import current_context, parameter, record
 from .overrides import layer_override, use_override
 
 
@@ -284,7 +284,8 @@ class Glm52MoEExpert:
             down, output = self.builder.make_grouped_matmul_finalize_ub(
                 quantized, self.down_proj_local, group_list, quant_scale,
                 self.down_scale_local, active, ready, row_idx, expert_idx, topk,
-                skip=skip1, routed_scale=self.args.routed_scaling_factor)
+                skip=skip1, routed_scale=self.args.routed_scaling_factor,
+                dump_intermediates=getattr(current_context(), "dump", False))
             record(f"{self.prefix}.down", down)
             return record(f"{self.prefix}.output", output)
         down, _ = self.builder.make_grouped_matmul_w4a8(

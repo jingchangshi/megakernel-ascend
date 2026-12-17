@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Host-only checks for labels on the default AscendC MoE UB fusions."""
+"""Host-only checks for GLM MoE UB profile labels and provider selection."""
 from contextlib import ExitStack
 import importlib.util
 from pathlib import Path
@@ -12,7 +12,8 @@ PATH = Path(__file__).resolve().parents[1] / "models/glm5_2_pipeline_observers.p
 spec = importlib.util.spec_from_file_location("fused_profile_observers", PATH)
 observers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(observers)
-OPERATORS = ("grouped_matmul_gateup_swiglu_quant", "grouped_matmul_w4a8", "moe_finalize_routing_v2")
+OPERATORS = ("grouped_matmul_gateup_swiglu_quant", "grouped_matmul_w4a8", "moe_finalize_routing_v2",
+             "grouped_matmul_gateup_swiglu_ub", "grouped_matmul_finalize_ub")
 
 
 class FusedProfileLabelsTest(unittest.TestCase):
@@ -30,6 +31,8 @@ class FusedProfileLabelsTest(unittest.TestCase):
                 return len(self.tasks) - 1
 
         class Provider(RuntimeBuilder):
+            finalize_task = "ascendc_grouped_matmul_w4a8_finalize_ub"
+
             def make_grouped_matmul_gateup_swiglu_quant(self):
                 return self._register_op("ascendc_grouped_matmul_w4a8_swiglu", [])
 
@@ -43,7 +46,7 @@ class FusedProfileLabelsTest(unittest.TestCase):
                 return self._register_op("ascendc_grouped_matmul_w4a8_swiglu_ub", [])
 
             def make_grouped_matmul_finalize_ub(self):
-                return self._register_op("ascendc_grouped_matmul_w4a8_finalize_ub", [])
+                return self._register_op(self.finalize_task, [])
 
         module = ModuleType("triton_dist.mega_kernel_ascend.models_blade.models.glm5_2")
         module.runtime = SimpleNamespace(RuntimeModelBuilder=RuntimeBuilder)
@@ -74,17 +77,29 @@ class FusedProfileLabelsTest(unittest.TestCase):
         self.assertIs(runtime._register_op, original)
         self.assertIs(provider.make_grouped_matmul_gateup_swiglu_ub, fused_original)
 
-    def test_fused_finalize_checks_both_provider_dependencies(self):
+    def test_explicit_finalize_label_uses_fused_provider(self):
         _, provider, module = self.builder_types()
-        for name in ("grouped_matmul_w4a8", "moe_finalize_routing_v2"):
-            with self.subTest(name=name), patch.dict(sys.modules, {module.__name__: module}), ExitStack() as changes:
-                observers.install_routes("ascendc", changes)
-                policy = dict.fromkeys(OPERATORS, "ascendc")
-                policy[name] = "td"
-                builder = provider(policy)
-                with self.assertRaisesRegex(RuntimeError, "no auto fallback"):
-                    builder.make_grouped_matmul_finalize_ub()
-                self.assertEqual(builder.tasks, [])
+        with patch.dict(sys.modules, {module.__name__: module}), ExitStack() as changes:
+            observers.install_routes("td", changes)
+            policy = dict.fromkeys(OPERATORS, "ascendc")
+            policy["grouped_matmul_finalize_ub"] = "td"
+            builder = provider(policy)
+            builder.finalize_task = "grouped_matmul_finalize_ub_w4a8"
+            builder.make_grouped_matmul_finalize_ub()
+            self.assertEqual(builder._perf_labels[0], dict(
+                operator="grouped_matmul_finalize_ub", invocation=0, provider="td",
+                requested_provider="td", task_type=builder.finalize_task))
+
+    def test_mismatched_finalize_policy_is_rejected(self):
+        _, provider, module = self.builder_types()
+        with patch.dict(sys.modules, {module.__name__: module}), ExitStack() as changes:
+            observers.install_routes("ascendc", changes)
+            policy = dict.fromkeys(OPERATORS, "ascendc")
+            policy["grouped_matmul_finalize_ub"] = "td"
+            builder = provider(policy)
+            with self.assertRaisesRegex(RuntimeError, "expected policy ascendc"):
+                builder.make_grouped_matmul_finalize_ub()
+            self.assertEqual(builder.tasks, [])
 
     def test_td_run_rejects_native_fused_task(self):
         _, provider, module = self.builder_types()
@@ -92,7 +107,7 @@ class FusedProfileLabelsTest(unittest.TestCase):
             observers.install_routes("td", changes)
             builder = provider(dict.fromkeys(OPERATORS, "td"))
             with self.assertRaisesRegex(RuntimeError, "unexpected .* task in td run"):
-                builder.make_grouped_matmul_gateup_swiglu_ub()
+                builder.make_grouped_matmul_finalize_ub()
             self.assertEqual(builder.tasks, [])
             self.assertIsNone(builder._perf_call)
 

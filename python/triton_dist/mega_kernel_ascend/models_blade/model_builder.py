@@ -2194,6 +2194,36 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": TILE_ROWS},
         )
 
+    def make_grouped_matmul_finalize_ub_w4a8(
+        self, x, weight, group_list, scale_a, scale_b, active_experts, expert_depend,
+        row_map, expert_ids, routing_weights, skip, down, y, *, routed_scale=1.0,
+        dump_intermediates=False, pipeline_depth=2, fused_tile_n=None, fused_tile_count=None,
+        tiling=None, tiling_options=None, configs=None,
+    ):
+        """Project expert-sorted X and reduce token-major routes in rank order.
+
+        row_map[rank * tokens + token] indexes the expert-sorted rows.
+        down receives the per-route BF16 projections only when dumping is enabled.
+        Pass None or a BF16 [0,N] tensor to omit the residual.
+        """
+        if skip is None:
+            skip = self._allocate_tensor((0, y.shape[1]), y.dtype, y.device, name="empty_skip")
+        attrs = dict(routed_scale=routed_scale, dump_intermediates=int(dump_intermediates),
+                     pipeline_depth=pipeline_depth)
+        if fused_tile_n is not None:
+            attrs["fused_tile_n"] = fused_tile_n
+        if fused_tile_count is not None:
+            attrs["fused_tile_count"] = fused_tile_count
+        # Each physical byte describes two logical FP4 values in the wire descriptor.
+        overrides = None
+        if weight.ndim == 5 and x.ndim == 2:
+            overrides = {1: (weight.shape[0], x.shape[1] // 32, weight.shape[2], 16, 32)}
+        return self.make_op("grouped_matmul_finalize_ub_w4a8",
+                            [x, weight, group_list, scale_a, scale_b, active_experts, expert_depend,
+                             row_map, expert_ids, routing_weights, skip], [down, y],
+                            attrs=attrs, input_shape_overrides=overrides, tiling=tiling,
+                            tiling_options=tiling_options, configs=configs)
+
     def make_grouped_matmul_w4a8(
         self,
         x: torch.Tensor,

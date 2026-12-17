@@ -267,7 +267,7 @@ class ReferenceModelBuilder(ModelBuilder):
 
     _MOE_NO_REUSE_OP_TYPES = frozenset({
         "ascendc_grouped_matmul_w4a8_swiglu_ub",
-        "ascendc_grouped_matmul_w4a8_finalize_ub",
+        "ascendc_grouped_matmul_w4a8_finalize_ub", "grouped_matmul_finalize_ub_w4a8",
         "moe_gating_topk", "ascendc_moe_gating_topk",
         "moe_sort_expertidx_and_token_count",
         "ascendc_moe_sort_expertidx_and_token_count",
@@ -537,7 +537,8 @@ class ReferenceModelBuilder(ModelBuilder):
 
     def make_grouped_matmul_finalize_ub(self, x, weight, group_list, xs, ws,
                                        active_experts, expert_depend, row_map,
-                                       expert_ids, routing_weights, *, skip=None, routed_scale=1.0):
+                                       expert_ids, routing_weights, *, skip=None, routed_scale=1.0,
+                                       dump_intermediates=True):
         tokens, topk = map(int, routing_weights.shape)
         n = int(weight.shape[2]) * 16
         if (routing_weights.dtype != torch.float32 or row_map.dtype != torch.int32
@@ -556,7 +557,7 @@ class ReferenceModelBuilder(ModelBuilder):
             [[x, weight, group_list, xs, ws, active_experts, expert_depend,
               row_map, expert_ids, routing_weights, skip], [down, y]],
             tiling_fields={"TILE_ROWS": int(x.shape[0])},
-            extra_params={"dump_intermediates": 1, "routed_scale": float(routed_scale)})
+            extra_params={"dump_intermediates": int(dump_intermediates), "routed_scale": float(routed_scale)})
         return down, y
 
     def make_swiglu_group_quant(self, x, group_list=None, expert_depend=None):
