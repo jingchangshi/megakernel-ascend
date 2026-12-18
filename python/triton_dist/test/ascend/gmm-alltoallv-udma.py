@@ -2,8 +2,8 @@
 
 """UDMA GMM-AllToAllV cases from the fixed gmm-alltoallv-cases.csv table.
 
-The correctness path lives in tutorials/ascend/gmm-alltoallv-udma.py;
-this script re-uses its one-shot kernel, route helpers and the same-semantics
+The correctness path lives in tutorials/ascend/gmm-alltoallv-udma.py; this
+script re-uses its destination-split kernel, route helpers and the same-semantics
 torch_npu reference.
 
     ASCEND_RT_VISIBLE_DEVICES=0,1 \
@@ -35,7 +35,6 @@ from utils import init_aclshmem
 
 
 tut = load_tutorial("gmm-alltoallv-udma")
-
 
 def read_test_cases():
     """Read the fixed 300-case table; M is original tokens, E is per rank.
@@ -169,7 +168,9 @@ def main() -> int:
     torch.npu.set_device(local_rank)
     os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "auto")
     tut.require_udma_device(local_rank)
-    dist.init_process_group("hccl")
+    options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+    options.hccl_config = {"hccl_op_expansion_mode": 0}
+    dist.init_process_group("hccl", pg_options=options)
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     dist.barrier(device_ids=[local_rank])
@@ -181,22 +182,26 @@ def main() -> int:
     heap_case = max(cases, key=lambda case: case[0] * case[3] * case[2])
     heap_m, heap_n = heap_case[0] * heap_case[3], heap_case[2]
 
-    def readiness_bytes(m: int, k: int, n: int, experts: int) -> int:
+    def readiness_bytes(case) -> int:
         """Symmetric bytes the readiness slots need for one case shape."""
-        block_m = tut._effective_tiles(m, k, n, experts)[0]
-        return tut.readiness_reservation_bytes(m, block_m, world_size, experts)
+        tokens, k, n, topk, experts_per_rank = case
+        m = tokens * topk
+        block_m = tut._effective_tiles(m, k, n, experts_per_rank, world_size)[0]
+        return tut.readiness_reservation_bytes(m, block_m, world_size, experts_per_rank)
 
     # Reserve the largest slot budget, so one heap works for every case.
-    heap_reserve = max(readiness_bytes(case[0] * case[3], case[1], case[2], case[4]) for case in cases)
+    heap_reserve = max(readiness_bytes(case) for case in cases)
 
-    def generate_weights(case_index: int, owner_rank: int, k: int, n: int) -> torch.Tensor:
+    def generate_weights(case_index: int, owner_rank: int, k: int, n: int,
+                         experts_per_rank: int) -> torch.Tensor:
         torch.manual_seed(weight_seed(case_index, owner_rank))
         return torch.randn((experts_per_rank, k, n), dtype=dtype).npu()
 
-    def build_case(case_index: int, m: int, k: int, n: int) -> dict:
+    def build_case(case_index: int, m: int, k: int, n: int, topk: int,
+                   experts_per_rank: int, gmm_block_m: int, gmm_block_n: int,
+                   gmm_block_k: int) -> dict:
         """Prepare reproducible inputs and expert-local rows outside events."""
-        gmm_block_m, gmm_block_n, gmm_block_k = tut._effective_tiles(m, k, n, experts_per_rank)
-        weights = generate_weights(case_index, rank, k, n)
+        weights = generate_weights(case_index, rank, k, n, experts_per_rank)
         sample = prepare_topk_route(
             tut, m // topk, k, world_size, experts_per_rank, rank, case_index, topk, dtype=dtype
         )
@@ -204,7 +209,7 @@ def main() -> int:
             sample.activations, sample.token_counts, rank, world_size, experts_per_rank
         )
         torch.npu.synchronize()
-        metadata = tut._build_oneshot_metadata(
+        dst_metadata = tut._build_oneshot_metadata(
             sample.token_counts, rank, world_size, experts_per_rank, gmm_block_m
         )
         ws_offsets, dst_offsets = tut._baseline_offsets(
@@ -217,11 +222,13 @@ def main() -> int:
             "activations": sample.activations,
             "weights": weights,
             "recv": recv,
-            "metadata": metadata,
+            "token_counts": sample.token_counts,
+            "valid_rows": dst_metadata.valid_rows,
             "baseline_plan": baseline_plan,
             "gmm_block_m": gmm_block_m,
             "gmm_block_n": gmm_block_n,
             "gmm_block_k": gmm_block_k,
+            "dst_metadata": dst_metadata,
         }
 
     speedups: list[float] = []
@@ -231,11 +238,13 @@ def main() -> int:
             f"[CONFIG] GMM_ALLTOALLV_CASES mode=udma dtype={dtype} cases={len(cases)} "
             f"route={route_mode} reference=indexed "
             f"heap_case=m{heap_case[0]}_k{heap_case[1]}_n{heap_case[2]} "
-            f"impl={'merge store'} timing={'event_timing' if perf_enabled() else 'off'} "
+            f"timing={'event_timing' if perf_enabled() else 'off'} "
             f"reference={'after_init' if perf_enabled() else 'off'}",
             flush=True,
         )
-    local_mem_size = tut.symmetric_memory_size(world_size, heap_m, heap_n, heap_reserve)
+    # The output is per-rank [m, n], so size the symmetric heap from m*n rather
+    # than world_size*m*n. Passing world_size=1 reuses the same page-align/cap logic.
+    local_mem_size = tut.symmetric_memory_size(1, heap_m, heap_n, heap_reserve)
     if rank == 0:
         print(f"GMM_ALLTOALLV_LOCAL_MEM_SIZE_BYTES={local_mem_size}", flush=True)
     init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
@@ -249,32 +258,46 @@ def main() -> int:
         for case_index, (tokens, k, n, topk, experts_per_rank) in enumerate(cases):
             m = tokens * topk
             speedup = None
-            if rank == 0:
-                print(f"[CASE] {case_index + 1}/{len(cases)} M={tokens} K={k} N={n} topk={topk} E_local={experts_per_rank} routed_rows={m}", flush=True)
             output = None
             try:
-                # Reserve the readiness slots before the output buffer: first-fit allocation
-                # would otherwise fragment the heap.
-                tut.reserve_ready_signals(
-                    m, tut._effective_tiles(m, k, n, experts_per_rank)[0], world_size, experts_per_rank
+                gmm_block_m, gmm_block_n, gmm_block_k = tut._effective_tiles(
+                    m, k, n, experts_per_rank, world_size
                 )
-                case = build_case(case_index, m, k, n)
+                # Reserve the readiness slots before the output buffer: first-fit
+                # allocation would otherwise fragment the heap. block_m must match
+                # the kernel's.
+                tut.reserve_ready_signals(m, gmm_block_m, world_size, experts_per_rank)
+                case = build_case(
+                    case_index, m, k, n, topk, experts_per_rank,
+                    gmm_block_m, gmm_block_n, gmm_block_k,
+                )
+                if rank == 0:
+                    print(
+                        f"[CASE] {case_index + 1}/{len(cases)} M={tokens} K={k} N={n} "
+                        f"topk={topk} E_local={experts_per_rank} routed_rows={m} "
+                        f"blockm={gmm_block_m} blockn={gmm_block_n} blockk={gmm_block_k}",
+                        flush=True,
+                    )
                 output = ash.aclshmem_create_tensor(
-                    [world_size * m, n], dtype=dtype, device_id=local_rank
+                    [m, n], dtype=dtype, device_id=local_rank
                 )
-                workspace = torch.empty((world_size * m, n), dtype=dtype, device=case["recv"].device)
-                baseline_buffer = torch.zeros((world_size * m, n), dtype=dtype, device=case["recv"].device)
-                tail_guard = tut.OutputTailGuard.create(world_size * m)
-                tail_guard.prepare(output, case["metadata"].valid_rows)
+                workspace = torch.empty(
+                    (case["recv"].shape[0], n), dtype=dtype, device=case["recv"].device
+                )
+                baseline_buffer = torch.zeros(
+                    (case["valid_rows"], n), dtype=dtype, device=case["recv"].device
+                )
+                tail_guard = tut.OutputTailGuard.create(m)
+                tail_guard.prepare(output, case["valid_rows"])
                 torch.npu.synchronize()
                 launchers = tut.RoundLaunchers(
-                    oneshot=tut.KernelLauncher(tut._gmm_alltoallv_oneshot_kernel),
+                    dst=tut.KernelLauncher(tut._gmm_alltoallv_oneshot_kernel),
                 )
 
                 def invoke(
                     recv=case["recv"],
                     weights=case["weights"],
-                    metadata=case["metadata"],
+                    dst_metadata=case["dst_metadata"],
                     block_m=case["gmm_block_m"],
                     block_n=case["gmm_block_n"],
                     block_k=case["gmm_block_k"],
@@ -293,14 +316,14 @@ def main() -> int:
                         block_m,
                         block_n,
                         block_k,
-                        metadata=metadata,
+                        metadata=dst_metadata,
                         tail_guard=tail_guard,
                         launchers=launchers,
-                        merged_store=True,
                     )
                     return output
 
-                @prof(label="gmm_alltoallv_udma", barrier=udma_barrier)
+                @prof(label="gmm_alltoallv_udma", barrier=udma_barrier,
+                      prepare=lambda: output.zero_())
                 def run_kernel():
                     return invoke()
 
@@ -317,11 +340,15 @@ def main() -> int:
                 actual = run_kernel()
                 ref_activations = case["activations"]
                 ref_weights = case["weights"]
-                ref_counts = case["metadata"].token_counts
-                ref_valid_rows = case["metadata"].valid_rows
+                ref_counts = case["token_counts"]
+                ref_valid_rows = case["valid_rows"]
+                ref_mean = None
+                ker_mean = None
                 if perf_enabled():
                     prof_report(run_reference, run_kernel, context=f"m{m}_k{k}_n{n}")
                     speedup = run_reference.prof.mean / run_kernel.prof.mean
+                    ref_mean = run_reference.prof.mean
+                    ker_mean = run_kernel.prof.mean
                 # Free the reference buffers before the next case allocates.
                 del case, run_reference, baseline_buffer
                 if verify_enabled():
