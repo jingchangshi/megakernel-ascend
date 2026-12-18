@@ -426,6 +426,10 @@ def signal_wait_until(sig_addr, cmp_, cmp_val): ...
 
 
 @_shmem_module.dispatch
+def signal_test(sig_addr, cmp_, cmp_val): ...
+
+
+@_shmem_module.dispatch
 def ulong_put_signal(dest, source, nelems, sig_addr, signal, sig_op, pe): ...
 
 

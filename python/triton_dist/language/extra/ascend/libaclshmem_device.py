@@ -1086,6 +1086,54 @@ def signal_wait_until(sig_addr, cmp_, cmp_val, _semantic=None):
     return _mark_core_type(call, "cube_or_vector", _semantic)
 
 
+TEST_DTYPES = (
+    "fp32",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+)
+
+
+def _test_impl(sig_addr, cmp_, cmp_val, api, _semantic=None):
+    _check_enum_value(cmp_, ACLSHMEMCmpOp, "cmp_", api)
+    dtype = sig_addr.dtype.element_ty
+    if dtype.name not in TEST_DTYPES:
+        raise ValueError(f"{api}: unsupported signal dtype {dtype.name}")
+    call = extern_call(
+        "libshmem_device",
+        "",
+        [
+            sig_addr,
+            tl.cast(cmp_, tl.int32, _semantic=_semantic),
+            tl.cast(cmp_val, dtype, _semantic=_semantic),
+        ],
+        {
+            (
+                core.pointer_type(core.dtype(d)),
+                tl.int32,
+                core.dtype(d),
+            ): (
+                f"aclshmem_{DTYPE_TO_KERNEL_SUFFIX[d]}_test",
+                tl.int32,
+            )
+            for d in TEST_DTYPES
+        },
+        is_pure=False,
+        _semantic=_semantic,
+    )
+    return _mark_core_type(call, "cube_or_vector", _semantic)
+
+
+@core.extern
+def signal_test(sig_addr, cmp_, cmp_val, _semantic=None):
+    return _test_impl(sig_addr, cmp_, cmp_val, "signal_test", _semantic=_semantic)
+
+
 @core.extern
 def quiet(_semantic=None):
     """Complete operations issued through generic runtime routing.
