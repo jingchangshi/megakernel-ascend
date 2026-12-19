@@ -36,7 +36,9 @@ def _moe_layer(op_id, block_h=128):
     widths, so the shapes stay constant across variants.
     """
     specs = (
-        ("moe_init_routing_v3", {"BLOCK_H": block_h},
+        ("moe_init_routing_v3",
+         {"BLOCK_H": block_h, "INDEX_BATCH": 4, "LAST_INDEX_BATCH": 4,
+          "COLUMN_SPAN": 6144, "LAST_COLUMN_SPAN": 6144, "CORE_COUNT": 48},
          [[_ShapeTensor((8, 6144)), _ShapeTensor((8, 8))], []]),
         ("moe_sort_expertidx_and_token_count", {"BLOCK_SORT": 512, "BLOCK_E": 64},
          [[], []]),
