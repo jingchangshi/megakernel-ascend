@@ -226,7 +226,7 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.assertEqual(len(program._op_table), len(builder._op_table) - 1)
         self.assertEqual(callback_metadata(program)["inactive_expert_groups"],
                          ((routing_op - 1, up_op - 1, down_op - 1),))
-        expert_lanes = min(int(expanded.shape[0]), int(weight.shape[0]), 32)
+        expert_lanes = 28
         for op in range(up_op, down_op + 1):
             self.assertEqual(builder.tiling_table()[op].tilecnt, expert_lanes)
         self.assertEqual(builder._callback_metadata, dict(

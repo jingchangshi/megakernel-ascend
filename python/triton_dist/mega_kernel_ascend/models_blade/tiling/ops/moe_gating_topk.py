@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 import torch
 from .ascendc import load_op_tiling_ext, make_ctx
+from .ascendc._contracts import inject_aiv_lane_attr
 from ..types import TileFootprint, PackedLayout, TilingContract
 from ._primitive import BoundedPrimitiveSpec, FLOAT_DTYPES, integer, real, tensors
 
@@ -153,8 +154,10 @@ class MoEGatingTopKSpec(BoundedPrimitiveSpec):
                 and all(t.data_ptr() % 32 == 0 for t in (*problem.inputs, *problem.outputs))):
             raise ValueError("TD gating requires aligned FP32 full-output GLM sigmoid gating with bias, E=256, K=8, and BF16 rounding")
         # The native tiler only reads the shape and dtype of its FP32 workspace.
+        attrs = {"k": 8, "normType": 1, "groupCount": 1, "kGroup": 1, "renorm": 0}
+        inject_aiv_lane_attr(attrs, problem, attr_name="coreNum")
         ctx = make_ctx("moe_gating_topk", [x, problem.inputs[1], x], list(problem.outputs[:3]),
-                       attrs={"k": 8, "normType": 1, "groupCount": 1, "kGroup": 1, "renorm": 0})
+                       attrs=attrs)
         plan, _ = load_op_tiling_ext("moe_gating_topk").moe_gating_topk_tiling(ctx)
         rows, tail = int(plan.perCoreRowCount), int(plan.lastCoreRowCount)
         workers = int(plan.needCoreNum)

@@ -388,6 +388,59 @@ class MatmulTileBudgetTests(unittest.TestCase):
                 elif hw is not None:
                     self.assertLessEqual(int(rt.tilecnt), min(bdim, hw.aic_count))
 
+    def test_router_f32_bf16_uses_28_core_budget_and_gating_injects_aiv_count(self):
+        from triton_dist.mega_kernel_ascend.models_blade.tiling import (
+            HardwareProfile,
+            TilingProblem,
+            TilingSelection,
+            tiling_specs,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.ascendc._contracts import (
+            inject_aiv_lane_attr,
+        )
+
+        hw950 = HardwareProfile.pinned("950")
+        specs = tiling_specs()
+        router_spec = specs["ascendc_matmulA5_f32_bf16.rows"]
+        problem = TilingProblem(
+            op_type="ascendc_matmulA5_f32_bf16",
+            inputs=(
+                torch.empty((32, 6144), dtype=torch.bfloat16),
+                torch.empty((256, 6144), dtype=torch.bfloat16),
+            ),
+            outputs=(torch.empty((32, 256), dtype=torch.float32),),
+            semantic_attrs={},
+            hardware=hw950,
+            intended_block_dim=28,
+        )
+        resolved = router_spec.resolve(problem, TilingSelection({}, {}))
+        self.assertEqual(int(resolved.args["TN"]), 32)
+        self.assertEqual(int(resolved.tilecnt), 16)
+
+        topk_spec = specs["ascendc_moe_gating_topk.rows"]
+        topk_prob = TilingProblem(
+            op_type="ascendc_moe_gating_topk",
+            inputs=(
+                torch.empty((32, 256), dtype=torch.float32),
+                torch.empty((256,), dtype=torch.float32),
+                torch.empty((32, 256), dtype=torch.float32),
+            ),
+            outputs=(
+                torch.empty((32, 8), dtype=torch.float32),
+                torch.empty((32, 8), dtype=torch.int32),
+                torch.empty((32, 256), dtype=torch.float32),
+            ),
+            semantic_attrs={"k": 8},
+            hardware=hw950,
+            intended_block_dim=56,
+        )
+        injected = inject_aiv_lane_attr({}, topk_prob, attr_name="coreNum")
+        self.assertEqual(injected["coreNum"], 56)
+        topk_resolved = topk_spec.resolve(topk_prob, TilingSelection({}, {}))
+        self.assertGreaterEqual(int(topk_resolved.tilecnt), 1)
+        self.assertLessEqual(int(topk_resolved.tilecnt), 32)
+        self.assertGreaterEqual(int(topk_resolved.args["TILE_ROWS"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

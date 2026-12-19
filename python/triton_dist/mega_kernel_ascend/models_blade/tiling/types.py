@@ -204,17 +204,31 @@ class TileFootprint:
 
     start_indices: Tuple[int, ...]
     sizes: Tuple[int, ...]
+    partition_tag: Tuple[str, int, int] | None = None
 
     def __post_init__(self) -> None:
-        """Normalize slice coordinates to immutable tuples."""
+        """Normalize slice coordinates and optional domain partition tag."""
         object.__setattr__(self, "start_indices", tuple(self.start_indices))
         object.__setattr__(self, "sizes", tuple(self.sizes))
+        if self.partition_tag is not None:
+            dom, parts, pid = self.partition_tag
+            object.__setattr__(self, "partition_tag", (str(dom), int(parts), int(pid)))
 
     @classmethod
     def whole(cls, tensor) -> "TileFootprint":
         """Return a footprint covering the complete tensor."""
         shape = tuple(int(s) for s in tensor.shape)
         return cls(start_indices=(0, ) * len(shape), sizes=shape)
+
+    @classmethod
+    def partition(cls, tensor, domain: str, num_partitions: int, partition_id: int) -> "TileFootprint":
+        """Return a whole-extent footprint scoped to a logical execution partition."""
+        shape = tuple(int(s) for s in tensor.shape)
+        n_parts = int(num_partitions)
+        part_id = int(partition_id)
+        if n_parts <= 0 or not (0 <= part_id < n_parts):
+            raise ValueError(f"invalid partition ({domain}, {part_id}/{n_parts})")
+        return cls(start_indices=(0,) * len(shape), sizes=shape, partition_tag=(str(domain), n_parts, part_id))
 
     @classmethod
     def from_flat_interval(cls, shape, start, stop) -> "TileFootprint":

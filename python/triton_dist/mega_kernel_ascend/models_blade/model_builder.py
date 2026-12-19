@@ -2245,6 +2245,7 @@ class ModelBuilder:
         output: torch.Tensor,
         expert: torch.Tensor,
         *,
+        expert_tile_count: Optional[int] = None,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
@@ -2283,6 +2284,11 @@ class ModelBuilder:
             ],
             tiling=tiling,
             tiling_options=tiling_options, configs=configs,
+            extra_params=(
+                {"expert_tile_count": int(expert_tile_count)}
+                if expert_tile_count is not None
+                else None
+            ),
         )
 
     def make_quant_lightning_indexer(
@@ -3162,7 +3168,7 @@ class ModelBuilder:
         assert x.ndim == 2 and y.shape == x.shape
         assert scale.ndim == 3 and scale.shape[0] == x.shape[0]
         tiling_data = self._ascendc_tiling("dynamic_mx_quant", [x],
-                                           [y, scale])
+                                           [y, scale], attrs=self._aiv_lane_attrs())
         assert x.is_contiguous() and y.is_contiguous() and scale.is_contiguous()
         return self._register_op(
             "ascendc_dynamic_mx_quant", [[x], [y, scale]],
@@ -3266,7 +3272,7 @@ class ModelBuilder:
         assert expanded_row_idx.numel() == expert_idx.numel()
         if num_experts is None:
             num_experts = active_experts.numel() - 1
-        extra = {"num_experts": int(num_experts)}
+        extra = self._aiv_lane_attrs({"num_experts": int(num_experts)})
         tiling_data = self._ascendc_tiling(
             "moe_sort_expertidx_and_token_count", [expert_idx],
             [sort_expert_and_token_count, expanded_row_idx,
@@ -3302,7 +3308,7 @@ class ModelBuilder:
         del layer_id
         assert x.ndim == 2 and expert_idx.ndim == 2
         assert expanded_x.shape == (expert_idx.numel(), x.shape[1])
-        extra = {"num_experts": int(num_experts)}
+        extra = self._aiv_lane_attrs({"num_experts": int(num_experts)})
         tiling_data = self._ascendc_tiling(
             "moe_init_routing_v3",
             [x, expert_idx, expanded_row_idx, sort_expert_and_token_count],
@@ -3415,9 +3421,11 @@ class ModelBuilder:
         weak fallback stubs (20 cores) unless real symbols are linked."""
         del layer_id
         assert y.ndim == 2 and expanded_row_idx.ndim == 1
-        extra = {"skip2_is_null": int(skip2_is_null),
-                 "bias_is_null": int(bias_is_null),
-                 "round_routed_before_skip": int(round_routed_before_skip)}
+        extra = self._aiv_lane_attrs({
+            "skip2_is_null": int(skip2_is_null),
+            "bias_is_null": int(bias_is_null),
+            "round_routed_before_skip": int(round_routed_before_skip),
+        })
         tiling_data = self._ascendc_tiling(
             "moe_finalize_routing_v2",
             [expanded_x, expanded_row_idx, skip1, skip2, bias, scales,
@@ -3785,6 +3793,14 @@ class ModelBuilder:
             tiling=reg_kw.pop("tiling", None),
             tiling_fields={"TILE_ROWS": int(td.TM)}, **reg_kw)
 
+    def _aiv_lane_attrs(self, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Include hardware AIV launch width in AscendC routing/quant tiling attrs."""
+        attrs = dict(base or {})
+        aiv_count = getattr(self._hardware, "aiv_count", None) if self._hardware is not None else None
+        if aiv_count is not None and int(aiv_count) > 0:
+            attrs["lane_count"] = int(aiv_count)
+        return attrs
+
     def _matmul_budget_attrs(
         self, wire: str, extra_params: Optional[Mapping[str, Any]] = None
     ) -> Optional[Dict[str, int]]:
@@ -3906,6 +3922,70 @@ class ModelBuilder:
             tiling_fields={"TILE_ROWS": int(td.M)},
             extra_params=attrs, **kw)
 
+    def make_ascendc_grouped_matmul_down_n_tiles(self, x, w, group_list, scale_a,
+                                                 scale_b, active_experts,
+                                                 expert_depend, y, expert,
+                                                 dispatch_workers, block_n=256,
+                                                 num_partitions=1, **kw):
+        """AscendC W4A8 grouped matmul down projection over active experts x N tiles."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [y, expert])
+        for name, tensor in zip(
+            ("x", "w", "group_list", "scale_a", "scale_b", "active_experts",
+             "expert_depend", "y", "expert"),
+            (*ios[0], *ios[1]),
+        ):
+            if not tensor.is_contiguous():
+                raise ValueError(f"grouped_matmul_down_n_tiles {name} must be contiguous")
+        dispatch_workers = int(dispatch_workers)
+        block_n = int(block_n)
+        num_partitions = int(num_partitions)
+        if not 1 <= dispatch_workers <= 65535:
+            raise ValueError(f"dispatch_workers must be in [1, 65535], got {dispatch_workers}")
+        if block_n <= 0 or (block_n % 16) != 0 or block_n > 65535:
+            raise ValueError(f"block_n must be a positive multiple of 16 in [16, 65535], got {block_n}")
+        if num_partitions <= 0 or num_partitions > dispatch_workers or (dispatch_workers % num_partitions) != 0:
+            raise ValueError(f"num_partitions ({num_partitions}) must cleanly divide dispatch_workers ({dispatch_workers})")
+        if x.ndim != 2 or x.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"grouped_matmul_down_n_tiles x must be 2D float8_e4m3fn, got {tuple(x.shape)} {x.dtype}")
+        if w.ndim != 5 or w.dtype != torch.uint8 or tuple(int(d) for d in w.shape[3:]) != (16, 32):
+            raise ValueError(f"grouped_matmul_down_n_tiles w must be 5D uint8 [E, K', N', 16, 32], got {tuple(w.shape)} {w.dtype}")
+        if group_list.ndim != 1 or group_list.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_down_n_tiles group_list must be 1D int64, got {tuple(group_list.shape)} {group_list.dtype}")
+        scale_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
+        if scale_a.dtype not in scale_dtypes or scale_b.dtype not in scale_dtypes:
+            raise ValueError("grouped_matmul_down_n_tiles scale_a and scale_b must be uint8/e8m0")
+        if active_experts.ndim != 1 or active_experts.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_down_n_tiles active_experts must be 1D int32/int64, got {tuple(active_experts.shape)} {active_experts.dtype}")
+        if expert_depend.ndim != 1 or expert_depend.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_down_n_tiles expert_depend must be 1D int32/int64, got {tuple(expert_depend.shape)} {expert_depend.dtype}")
+        if y.ndim != 2 or y.dtype != torch.bfloat16:
+            raise ValueError(f"grouped_matmul_down_n_tiles y must be 2D bfloat16, got {tuple(y.shape)} {y.dtype}")
+        if expert.ndim != 1 or expert.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_down_n_tiles expert must be 1D int64, got {tuple(expert.shape)} {expert.dtype}")
+        k = int(x.shape[1])
+        weight_k = int(w.shape[1]) * int(w.shape[4])
+        n = int(w.shape[2]) * int(w.shape[3])
+        if (k % 32) != 0 or (weight_k != k and weight_k * 2 != k) or int(y.shape[0]) != int(x.shape[0]) or int(y.shape[1]) != n:
+            raise ValueError(
+                f"grouped_matmul_down_n_tiles shape mismatch: x={tuple(x.shape)} w={tuple(w.shape)} y={tuple(y.shape)}"
+            )
+        attrs = {
+            "work_domain": "expert_n_tiles",
+            "dispatch_workers": dispatch_workers,
+            "block_n": block_n,
+            "num_partitions": num_partitions,
+        }
+        td = self._ascendc_tiling("tiled_grouped_matmul_down_w4a8_n_tiles",
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
+        return self._register_op(
+            "ascendc_grouped_matmul_down_n_tiles", [list(ios[0]), list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_down_w4a8_n_tiles",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
     def make_ascendc_grouped_matmul_gateup_swiglu_quant(
         self, x, w, group_list, scale_a, scale_b, active_experts,
         expert_depend, gate_up, y, y_scale, y_origin, expert,
@@ -3925,6 +4005,88 @@ class ModelBuilder:
             "ascendc_grouped_matmul_gateup_swiglu", [list(ios[0]),
                                                      list(ios[1])],
             wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8",
+            tiling=kw.pop("tiling", None),
+            tiling_fields={"TILE_ROWS": int(td.M)},
+            extra_params=attrs, **kw)
+
+    def make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+        self, x, w, group_list, scale_a, scale_b, active_experts,
+        expert_depend, gate_up, y, y_scale, y_origin, expert,
+        dispatch_workers, block_n=256, num_partitions=1, **kw,
+    ):
+        """AscendC fused W4A8 grouped gate/up + SwiGLU + MX quant over active experts x paired N tiles."""
+        ios = ([x, w, group_list, scale_a, scale_b, active_experts,
+                expert_depend], [gate_up, y, y_scale, y_origin, expert])
+        for name, tensor in zip(
+            ("x", "w", "group_list", "scale_a", "scale_b", "active_experts",
+             "expert_depend", "gate_up", "y", "y_scale", "y_origin", "expert"),
+            (*ios[0], *ios[1]),
+        ):
+            if not tensor.is_contiguous():
+                raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles {name} must be contiguous")
+        dispatch_workers = int(dispatch_workers)
+        block_n = int(block_n)
+        num_partitions = int(num_partitions)
+        if not 1 <= dispatch_workers <= 65535:
+            raise ValueError(f"dispatch_workers must be in [1, 65535], got {dispatch_workers}")
+        if not (block_n == 128 or (256 <= block_n <= 8192 and (block_n % 256) == 0)):
+            raise ValueError(f"block_n must be 128 or a positive multiple of 256 in [256, 8192], got {block_n}")
+        if num_partitions <= 0 or num_partitions > dispatch_workers or (dispatch_workers % num_partitions) != 0:
+            raise ValueError(f"num_partitions ({num_partitions}) must cleanly divide dispatch_workers ({dispatch_workers})")
+        if x.ndim != 2 or x.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles x must be 2D float8_e4m3fn, got {tuple(x.shape)} {x.dtype}")
+        if w.ndim != 5 or w.dtype != torch.uint8 or tuple(int(d) for d in w.shape[3:]) != (16, 32):
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles w must be 5D uint8 [E, K', N', 16, 32], got {tuple(w.shape)} {w.dtype}")
+        if group_list.ndim != 1 or group_list.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles group_list must be 1D int64, got {tuple(group_list.shape)} {group_list.dtype}")
+        scale_dtypes = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
+        if scale_a.dtype not in scale_dtypes or scale_b.dtype not in scale_dtypes:
+            raise ValueError("grouped_matmul_gateup_swiglu_n_tiles scale_a and scale_b must be uint8/e8m0")
+        if active_experts.ndim != 1 or active_experts.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles active_experts must be 1D int32/int64, got {tuple(active_experts.shape)} {active_experts.dtype}")
+        if expert_depend.ndim != 1 or expert_depend.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles expert_depend must be 1D int32/int64, got {tuple(expert_depend.shape)} {expert_depend.dtype}")
+        if gate_up.ndim != 2 or gate_up.dtype != torch.bfloat16:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles gate_up must be 2D bfloat16, got {tuple(gate_up.shape)} {gate_up.dtype}")
+        if y.ndim != 2 or y.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles y must be 2D float8_e4m3fn, got {tuple(y.shape)} {y.dtype}")
+        if y_scale.dtype not in scale_dtypes:
+            raise ValueError("grouped_matmul_gateup_swiglu_n_tiles y_scale must be uint8/e8m0")
+        if y_origin.ndim != 2 or y_origin.dtype != torch.bfloat16:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles y_origin must be 2D bfloat16, got {tuple(y_origin.shape)} {y_origin.dtype}")
+        if expert.ndim != 1 or expert.dtype != torch.int64:
+            raise ValueError(f"grouped_matmul_gateup_swiglu_n_tiles expert must be 1D int64, got {tuple(expert.shape)} {expert.dtype}")
+        k = int(x.shape[1])
+        weight_k = int(w.shape[1]) * int(w.shape[4])
+        gateup_n = int(w.shape[2]) * int(w.shape[3])
+        out_n = gateup_n // 2
+        req_align = 128 if block_n == 128 else 256
+        if (
+            (k % 32) != 0
+            or (weight_k != k and weight_k * 2 != k)
+            or (gateup_n % 2) != 0
+            or (out_n % req_align) != 0
+            or tuple(int(d) for d in gate_up.shape) != (int(x.shape[0]), gateup_n)
+            or tuple(int(d) for d in y.shape) != (int(x.shape[0]), out_n)
+            or tuple(int(d) for d in y_origin.shape) != (int(x.shape[0]), out_n)
+        ):
+            raise ValueError(
+                f"grouped_matmul_gateup_swiglu_n_tiles shape mismatch: x={tuple(x.shape)} w={tuple(w.shape)} "
+                f"gate_up={tuple(gate_up.shape)} y={tuple(y.shape)} y_origin={tuple(y_origin.shape)}"
+            )
+        attrs = {
+            "work_domain": "expert_n_tiles",
+            "dispatch_workers": dispatch_workers,
+            "block_n": block_n,
+            "num_partitions": num_partitions,
+        }
+        td = self._ascendc_tiling("tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
+                                  ios[0], ios[1], attrs=attrs,
+                                  input_shape_overrides=kw.get("input_shape_overrides"))
+        return self._register_op(
+            "ascendc_grouped_matmul_gateup_swiglu_n_tiles", [list(ios[0]),
+                                                             list(ios[1])],
+            wire_op_name="tiled_grouped_matmul_gateup_swiglu_w4a8_n_tiles",
             tiling=kw.pop("tiling", None),
             tiling_fields={"TILE_ROWS": int(td.M)},
             extra_params=attrs, **kw)
@@ -4582,6 +4744,7 @@ class ModelBuilder:
         expert: torch.Tensor,
         *,
         weight_layout: str = "k32",
+        expert_tile_count: Optional[int] = None,
         tiling: Optional[TilingRequest] = None,
         tiling_options: Optional[TilingOptions] = None,
         configs: Optional[Sequence] = None,
@@ -4645,7 +4808,11 @@ class ModelBuilder:
             tiling=tiling,
             tiling_options=tiling_options,
             configs=configs,
-            extra_params={"weight_layout": weight_layout},
+            extra_params=(
+                {"weight_layout": weight_layout, "expert_tile_count": int(expert_tile_count)}
+                if expert_tile_count is not None
+                else {"weight_layout": weight_layout}
+            ),
         )
 
     def make_swiglu_group_quant(
@@ -6302,11 +6469,21 @@ class ModelBuilder:
             descriptor = self._graph._descriptor_tensor(tensor) if shapes and self._memory_policy == "planned" else None
             tensor = input_view(tensor, index, shapes, descriptor)
         try:
-            return fn(resolved, tile_id, tensor, role=role, index=index)
+            footprint = fn(resolved, tile_id, tensor, role=role, index=index)
         except TypeError:
             # The elementwise/reduce strategies split one axis the same way for
             # every tensor, so they take no role/index.
-            return fn(resolved, tile_id, tensor)
+            footprint = fn(resolved, tile_id, tensor)
+        if (
+            footprint is not None
+            and footprint.partition_tag is not None
+            and footprint.partition_tag[0] == "moe_active_expert_mod"
+        ):
+            from .tiling.ops.ascendc._moe_partition import moe_partition_edges_enabled
+            if not moe_partition_edges_enabled(getattr(self, "_execution_backend", "aicpu")):
+                from .tiling.types import TileFootprint
+                return TileFootprint.whole(tensor)
+        return footprint
 
     def _tile_edges(self, node_id, *, coarse_bindings=None):
         from triton_dist.mega_triton_kernel.core.tile_graph import EdgeOrigin, TileEdge
@@ -6404,6 +6581,70 @@ class ModelBuilder:
                 producer[key] = (op_id, out_idx)
         return edges
 
+    @staticmethod
+    def _ext_tensor_span(t):
+        phys = getattr(t, "_td_physical_tensor", t)
+        if isinstance(phys, TensorRef):
+            return None
+        is_contig = getattr(phys, "is_contiguous", None)
+        if not callable(is_contig) or not is_contig():
+            return None
+        data_ptr_fn = getattr(phys, "data_ptr", None)
+        if not callable(data_ptr_fn):
+            return None
+        ptr = int(data_ptr_fn())
+        nbytes = int(phys.numel()) * int(phys.element_size())
+        return (ptr, ptr + nbytes)
+
+    def _moe_routing_provenance(self, op_id):
+        """Return (group_list_sig, active_experts_sig, group_t, active_t, group_span, active_span)."""
+        node = self._graph._nodes[op_id]
+        inputs = node.io_tensors[0]
+        if len(inputs) < 6:
+            return None
+        planned = self._memory_policy == "planned"
+
+        def _view_sig(t):
+            phys = getattr(t, "_td_physical_tensor", t)
+            stride_fn = getattr(phys, "stride", None)
+            stride = stride_fn() if callable(stride_fn) else getattr(phys, "strides", None)
+            return (
+                storage_key(phys),
+                int(storage_offset(phys)),
+                tuple(int(s) for s in phys.shape),
+                tuple(int(s) for s in stride) if stride is not None else None,
+                str(phys.dtype),
+            )
+
+        sigs = []
+        spans = []
+        for idx in (2, 5):
+            t = inputs[idx]
+            is_contig = getattr(t, "is_contiguous", None)
+            if not callable(is_contig) or not is_contig():
+                return None
+            if planned:
+                if idx in node.input_producers:
+                    prod_node, prod_out = node.input_producers[idx]
+                    src = ("prod", id(prod_node), int(prod_out))
+                else:
+                    src = ("plan_ext", storage_key(t))
+                sigs.append((src, _view_sig(t)))
+                spans.append(None)
+            else:
+                span = self._ext_tensor_span(t)
+                if span is None:
+                    return None
+                if idx in node.input_producers:
+                    prod_node, prod_out = node.input_producers[idx]
+                    src = ("prod", id(prod_node), int(prod_out))
+                else:
+                    src = ("ext", span)
+                sigs.append((src, span, tuple(int(s) for s in t.shape), str(t.dtype)))
+                spans.append(span)
+
+        return (sigs[0], sigs[1], inputs[2], inputs[5], spans[0], spans[1])
+
     def _pair_edges(self, node_id, src_op, out_idx, dst_op, in_idx, tensor,
                     EdgeOrigin, TileEdge, *, source_tensor=None):
         """Intersect compatible view ranges; conservatively order unknown or reshaped accesses."""
@@ -6458,6 +6699,101 @@ class ModelBuilder:
         limit = getattr(self, "TILE_PRECISE_EDGE_LIMIT", 1_000_000) if planned or logical_reshape else None
         if (planned or logical_reshape) and any(x is None for x in writes + reads):
             return connect_full()
+        if (
+            same_view
+            and not reshape
+            and writes
+            and reads
+            and all(getattr(fp, "partition_tag", None) is not None for fp in writes)
+            and all(getattr(fp, "partition_tag", None) is not None for fp in reads)
+        ):
+            w_domains = {(fp.partition_tag[0], fp.partition_tag[1]) for fp in writes}
+            r_domains = {(fp.partition_tag[0], fp.partition_tag[1]) for fp in reads}
+            if len(w_domains) == 1 and w_domains == r_domains:
+                domain_name, _ = next(iter(w_domains))
+                can_narrow = True
+                if domain_name == "moe_active_expert_mod":
+                    src_prov = self._moe_routing_provenance(src_op)
+                    dst_prov = self._moe_routing_provenance(dst_op)
+                    can_narrow = (
+                        src_prov is not None
+                        and dst_prov is not None
+                        and src_prov[:2] == dst_prov[:2]
+                    )
+                    if can_narrow and not planned:
+                        # Shifted external views overlapping between src_op outputs and
+                        # dst_op inputs invalidate partition-scoped narrowing.
+                        src_out_spans = [
+                            self._ext_tensor_span(t)
+                            for t in self._graph._nodes[src_op].io_tensors[1]
+                        ]
+                        dst_in_spans = [
+                            self._ext_tensor_span(t)
+                            for t in self._graph._nodes[dst_op].io_tensors[0]
+                        ]
+                        for ss in src_out_spans:
+                            if ss is None:
+                                continue
+                            for ds in dst_in_spans:
+                                if ds is None:
+                                    continue
+                                if ss != ds and ss[0] < ds[1] and ds[0] < ss[1]:
+                                    can_narrow = False
+                                    break
+                            if not can_narrow:
+                                break
+                    if can_narrow:
+                        for mid in range(int(src_op) + 1, int(dst_op)):
+                            mid_node = self._graph._nodes[mid]
+                            mid_inputs, mid_outputs = mid_node.io_tensors
+                            policy = getattr(mid_node, "io_policy", None)
+                            if policy is None:
+                                mid_task = getattr(self, "_op_table", {}).get(mid)
+                                mid_op_type = (
+                                    mid_task.op_type
+                                    if mid_task is not None
+                                    else mid_node.op_type
+                                )
+                                try:
+                                    policy = get_op_spec(mid_op_type).io_policy
+                                except KeyError:
+                                    policy = None
+                            written = list(mid_outputs) + [
+                                mid_inputs[i]
+                                for i in getattr(policy, "workspace_input_indices", ())
+                                if 0 <= i < len(mid_inputs)
+                            ]
+                            if planned:
+                                for wt in written:
+                                    if (
+                                        self._graph._overlaps(wt, src_prov[2])
+                                        or self._graph._overlaps(wt, src_prov[3])
+                                    ):
+                                        can_narrow = False
+                                        break
+                            else:
+                                prot_spans = (src_prov[4], src_prov[5])
+                                for wt in written:
+                                    w_span = self._ext_tensor_span(wt)
+                                    if w_span is None or any(
+                                        w_span[0] < pe and ps < w_span[1]
+                                        for ps, pe in prot_spans
+                                    ):
+                                        can_narrow = False
+                                        break
+                            if not can_narrow:
+                                break
+                if can_narrow:
+                    return [
+                        TileEdge(
+                            src=node_id[(src_op, src)],
+                            dst=node_id[(dst_op, dst)],
+                            origin=EdgeOrigin.Exact,
+                        )
+                        for src, wfp in enumerate(writes)
+                        for dst, rfp in enumerate(reads)
+                        if wfp.partition_tag[2] == rfp.partition_tag[2]
+                    ]
         if reshape:
             from .tile_optimizer import row_major_runs, runs_overlap
             producer_runs = [row_major_runs(tuple(source_tensor.shape), fp) for fp in writes]

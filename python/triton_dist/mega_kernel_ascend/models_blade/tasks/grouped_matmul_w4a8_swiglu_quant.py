@@ -10,9 +10,14 @@ from ...kernels.grouped_matmul_w4a8_swiglu_quant import (
 
 def codegen_grouped_matmul_w4a8_swiglu_quant(task: OpTask) -> str:
     """Bind the TLA entry directly with validated layout and tile constants."""
-    allowed = {"weight_layout", "opgraph_op_name", "opgraph_omit_attrs", "opgraph_omit_deps", "opgraph_input_shapes", "dispatch_type"}
-    if set(task.extra_params) - allowed:
-        raise ValueError("Unsupported TLA W4A8 SwiGLU attributes")
+    allowed = {
+        "weight_layout", "expert_tile_count", "opgraph_op_name",
+        "opgraph_omit_attrs", "opgraph_omit_deps", "opgraph_input_shapes",
+        "dispatch_type",
+    }
+    unsupported = set(task.extra_params) - allowed
+    if unsupported:
+        raise ValueError(f"Unsupported TLA W4A8 SwiGLU attributes: {sorted(unsupported)}")
     inputs, outputs = task.io_tensors
     n, k = outputs[0].shape[-1], inputs[0].shape[-1]
     layout = task.extra_params.get("weight_layout", "k32")

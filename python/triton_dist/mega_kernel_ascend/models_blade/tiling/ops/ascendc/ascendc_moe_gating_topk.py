@@ -19,7 +19,11 @@ from ...types import (
     cdiv,
 )
 from .._base import RowTilingSpec
-from ._contracts import ascendc_moe_gating_topk_contract, _f32_bits
+from ._contracts import (
+    _f32_bits,
+    ascendc_moe_gating_topk_contract,
+    inject_aiv_lane_attr,
+)
 from ._ext_loader import load_op_tiling_ext, make_ctx
 
 ASCENDC_MOE_GATING_TOPK_V1 = ascendc_moe_gating_topk_contract()
@@ -53,8 +57,9 @@ class AscendCMoeGatingTopkRowsSpec(RowTilingSpec):
         del selection
         attrs = {}
         for key, default in _INT_ATTR_DEFAULTS.items():
-            if key in problem.semantic_attrs:
+            if problem.semantic_attrs and key in problem.semantic_attrs:
                 attrs[key] = int(problem.semantic_attrs[key])
+        inject_aiv_lane_attr(attrs, problem, attr_name="coreNum")
         ctx = make_ctx("moe_gating_topk", list(problem.inputs), list(problem.outputs), attrs=attrs)
         ext = load_op_tiling_ext("moe_gating_topk")
         td, _ = ext.moe_gating_topk_tiling(ctx)

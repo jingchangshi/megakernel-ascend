@@ -58,7 +58,11 @@ class GroupedMatmulW4A8Spec(FixedInnerBlockSpec):
                 "expert_depend and outputs Y, expert"
             )
         if problem.semantic_attrs:
-            raise ValueError("grouped_matmul_w4a8 has no semantic attributes")
+            if set(problem.semantic_attrs) != {"expert_tile_count"}:
+                raise ValueError("grouped_matmul_w4a8 only supports the expert_tile_count attribute")
+            lanes = problem.semantic_attrs["expert_tile_count"]
+            if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes <= 0:
+                raise ValueError("grouped_matmul_w4a8 expert_tile_count must be a positive integer")
         x, w, groups, sa, sb, active, depend = problem.inputs
         y, expert = problem.outputs
         if x.ndim not in (2, 3) or w.ndim != 5 or groups.ndim != 1 or y.ndim != 2:
@@ -177,15 +181,17 @@ class GroupedMatmulW4A8Spec(FixedInnerBlockSpec):
 
     def resolve(self, problem, selection):
         m, n, k, g = self._shape(problem)
+        explicit = problem.semantic_attrs.get("expert_tile_count")
+        lanes = min(m, g, 32) if explicit is None else int(explicit)
         return RuntimeTiling(
             args={
                 "M": m,
                 "N": n,
                 "K": k,
                 "numGroups": g,
-                "expertTileCount": min(m, g, 32),
+                "expertTileCount": lanes,
             },
-            tilecnt=min(m, g, 32),
+            tilecnt=lanes,
         )
 
     def estimate_resources(self, problem, inner_block):

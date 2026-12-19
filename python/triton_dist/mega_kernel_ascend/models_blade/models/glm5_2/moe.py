@@ -237,10 +237,14 @@ class Glm52MoEExpert:
                                ep_size=self.ep_size, ep_rank=self.ep_rank)
             if self.ep_size > 1 else None)
         use_moe_ub = getattr(builder, "use_moe_ub", lambda op: True)
+        gateup_domain = getattr(builder, "_moe_gateup_work_domain", "whole_expert")
+        down_domain = getattr(builder, "_moe_down_work_domain", "whole_expert")
         self.fuse_gateup_ub = (self.fuse_gateup_swiglu
+            and gateup_domain == "whole_expert"
             and use_moe_ub("grouped_matmul_gateup_swiglu_ub")
             and os.getenv("MK_GLM52_FUSED_GATEUP_UB", "1") == "1")
         self.fuse_down_finalize = (self.ep_size == 1
+            and down_domain == "whole_expert"
             and use_moe_ub("grouped_matmul_finalize_ub")
             and os.getenv("MK_GLM52_FUSED_DOWN_FINALIZE", "1") == "1")
 
@@ -269,7 +273,8 @@ class Glm52MoEExpert:
             gate_up, quantized, quant_scale, origin, ready = (
                 self.builder.make_grouped_matmul_gateup_swiglu_quant(
                     expanded, self.up_proj_local, group_list, scale,
-                    self.up_scale_local, active, depend))
+                    self.up_scale_local, active, depend,
+                    token_count=int(x.shape[0])))
             up_op = len(self.builder._graph._nodes) - 1
         else:
             gate_up, ready = self.builder.make_grouped_matmul_w4a8(
@@ -291,7 +296,9 @@ class Glm52MoEExpert:
         down, _ = self.builder.make_grouped_matmul_w4a8(
             quantized, self.down_proj_local, group_list, quant_scale,
             self.down_scale_local, active_experts=active,
-            expert_depend=ready)
+            expert_depend=ready,
+            is_routed_moe_down=(self.ep_comm is None),
+            token_count=int(x.shape[0]))
         if self.ep_comm is not None:
             returned = self.ep_comm.combine(down, matrix)
             record(f"{self.prefix}.combine", returned)
