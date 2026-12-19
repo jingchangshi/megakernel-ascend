@@ -21,6 +21,7 @@ from .._base import RowTilingSpec
 from ._contracts import ascendc_matmul_lmheadA5_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
 from ._footprints import catlass_matmul_footprint
+from ._matmul_budget import matmul_tile_budget_attrs
 
 V1 = ascendc_matmul_lmheadA5_contract()
 
@@ -47,15 +48,18 @@ class MatmulLmheadA5Spec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
-        attrs = {name: problem.semantic_attrs[name] for name in ("tile_count",)
-                 if name in problem.semantic_attrs}
+        attrs = dict(matmul_tile_budget_attrs(problem) or {})
+        if "tile_count" in problem.semantic_attrs:
+            attrs["tile_count"] = problem.semantic_attrs["tile_count"]
         ctx = make_ctx("matmul_lmheadA5", list(problem.inputs),
-                           list(problem.outputs), attrs=attrs)
+                       list(problem.outputs), attrs=attrs or None)
         ext = load_op_tiling_ext("matmul_lmheadA5")
         td, tiles = ext.matmul_lmheadA5_tiling(ctx)
-        # derive the count from the returned geometry instead.
-        tilecnt = (((int(td.M) + int(td.TM) - 1) // int(td.TM))
-                   * ((int(td.N) + int(td.TN) - 1) // int(td.TN)))
+        if tiles and "repeat" in tiles[0]:
+            tilecnt = int(tiles[0]["repeat"])
+        else:
+            tilecnt = (((int(td.M) + int(td.TM) - 1) // int(td.TM))
+                       * ((int(td.N) + int(td.TN) - 1) // int(td.TN)))
         return RuntimeTiling(
             args={
 "M": int(td.M), "N": int(td.N), "K": int(td.K), "TM": int(td.TM),

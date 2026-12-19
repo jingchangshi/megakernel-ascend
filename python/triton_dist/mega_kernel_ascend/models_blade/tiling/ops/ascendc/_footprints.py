@@ -74,6 +74,10 @@ def catlass_matmul_footprint(resolved, tile_id, tensor, *, role, index,
         # Each exact-TN branch uses Shape<16, TN, TK>; TM may be a tail.
         bm, bn = 16, int(a["TN"])
         direction = 0 if m > n else 1
+    elif variant == "fp8_nz":
+        # tiled_matmulA5_fp8_impl uses L1TileShape<16, 64, 2048> with GemmIdentityBlockSwizzle.
+        bm, bn = 16, 64
+        direction = 0 if m > n else 1
     elif variant in ("rowmajor", "columnmajor", "f32_bf16"):
         # The current matmulA5 entry points all use M=16 and
         # RowMajorBlockScheduler. Use the vendor-returned TN so the host
@@ -105,11 +109,15 @@ def catlass_matmul_footprint(resolved, tile_id, tensor, *, role, index,
         if role == "input" and index == 0 and shape == (m, k):
             return TileFootprint((row, 0), (nr, k))
         if role == "input" and index == 1:
+            if variant == "fp8_nz" and len(shape) == 4 and shape[0] * shape[3] == n:
+                first, last = col // shape[3], cdiv(col + nc, shape[3])
+                return TileFootprint((first, 0, 0, 0),
+                                     (last - first,) + shape[1:])
             if variant == "rowmajor" and shape == (k, n):
                 return TileFootprint((0, col), (k, nc))
-            if variant != "rowmajor" and shape == (n, k):
+            if variant not in ("rowmajor", "fp8_nz") and shape == (n, k):
                 return TileFootprint((col, 0), (nc, k))
-        if role == "input" and variant == "fp8_transB" and index in (2, 3):
+        if role == "input" and variant in ("fp8_transB", "fp8_nz") and index in (2, 3):
             # MakeMxScaleLayout packs pairs of K/32 scales within each row.
             rows, start, count = (m, row, nr) if index == 2 else (n, col, nc)
             width = cdiv(cdiv(k, 32), 2) * 2

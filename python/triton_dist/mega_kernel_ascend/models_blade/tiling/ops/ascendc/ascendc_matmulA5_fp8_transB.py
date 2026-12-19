@@ -21,6 +21,7 @@ from .._base import RowTilingSpec
 from ._contracts import ascendc_matmulA5_fp8_transB_contract
 from ._ext_loader import load_op_tiling_ext, make_ctx
 from ._footprints import catlass_matmul_footprint
+from ._matmul_budget import matmul_tile_budget_attrs
 
 V1 = ascendc_matmulA5_fp8_transB_contract()
 
@@ -47,9 +48,11 @@ class MatmulA5Fp8TransBSpec(RowTilingSpec):
         """Forward the ext's tiling fields verbatim; geometry is
         vendor-owned (see the add_rms_norm spec for the pattern)."""
         del selection
+        attrs = dict(matmul_tile_budget_attrs(problem) or {})
+        if "tile_count" in problem.semantic_attrs:
+            attrs["tile_count"] = problem.semantic_attrs["tile_count"]
         ctx = make_ctx("matmulA5_fp8_transB", list(problem.inputs),
-                           list(problem.outputs), attrs={key: problem.semantic_attrs[key]
-                               for key in ("tile_count",) if key in problem.semantic_attrs})
+                       list(problem.outputs), attrs=attrs or None)
         ext = load_op_tiling_ext("matmulA5_fp8_transB")
         td, tiles = ext.matmulA5_fp8_transB_tiling(ctx)
         return RuntimeTiling(

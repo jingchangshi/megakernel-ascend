@@ -34,6 +34,8 @@ void td_register_matmul_lmheadA5(pybind11::module_& m);
 
 void td_register_matmul_mxfp8(pybind11::module_& m);
 
+void td_register_matmulA5_fp8(pybind11::module_& m);
+
 void td_register_matmul_rope(pybind11::module_& m);
 
 void td_register_matmul_transpose(pybind11::module_& m);
@@ -105,6 +107,7 @@ PYBIND11_MODULE(megakernel_ascendc_tiling, m) {
     td_register_moe_combine(m);
     td_register_moe_metadata_exchange(m);
     td_register_matmul_mxfp8(m);
+    td_register_matmulA5_fp8(m);
     td_register_matmulA5(m);
     td_register_matmul_lmheadA5(m);
     td_register_matmulA5_f32_bf16(m);
