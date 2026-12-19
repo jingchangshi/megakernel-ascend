@@ -2,23 +2,28 @@
 """Host/CPU unit tests for the GLM 5.2 (TP=2, 32L, 120T) matmul_rope suite."""
 from __future__ import annotations
 
+from pathlib import Path
 import struct
 import unittest
 
 import torch
 from triton import cdiv
 
+from _file_import import load_module_from_path
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import (
     ModelArgsGLM5,
 )
-from triton_dist.mega_kernel_ascend.test.ops.test_matmul_rope_glm52_suite import (
-    Glm52MatmulRopeScenario,
-    allocate_layer_tensors,
-    build_backend_graph,
-    evaluate_precision,
-    parse_args,
-    reference_matmul_rope,
+
+_suite = load_module_from_path(
+    "matmul_rope_glm52_suite",
+    Path(__file__).resolve().parents[1] / "ops/test_matmul_rope_glm52_suite.py",
 )
+Glm52MatmulRopeScenario = _suite.Glm52MatmulRopeScenario
+allocate_layer_tensors = _suite.allocate_layer_tensors
+build_backend_graph = _suite.build_backend_graph
+evaluate_precision = _suite.evaluate_precision
+parse_args = _suite.parse_args
+reference_matmul_rope = _suite.reference_matmul_rope
 
 
 def _naive_per_head_reference(x, weight, sin, cos, kc, kr):

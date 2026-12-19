@@ -2,23 +2,28 @@
 """Host/CPU unit tests for the GLM 5.2 kv_quant_sparse_flash_attention suite."""
 from __future__ import annotations
 
+from pathlib import Path
 import unittest
 
 import torch
 
+from _file_import import load_module_from_path
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import (
     ModelArgsGLM5,
 )
-from triton_dist.mega_kernel_ascend.test.ops.test_kv_quant_sparse_flash_attention_glm52_suite import (
-    GLM52_SCENARIOS,
-    Glm52SparseAttentionScenario,
-    allocate_layer_tensors,
-    build_backend_graph,
-    build_cpu_case,
-    evaluate_sparse_attention_precision,
-    golden_kv_quant_sparse_flash_attention,
-    parse_args,
+
+_suite = load_module_from_path(
+    "kv_quant_sparse_flash_attention_glm52_suite",
+    Path(__file__).resolve().parents[1] / "ops/test_kv_quant_sparse_flash_attention_glm52_suite.py",
 )
+GLM52_SCENARIOS = _suite.GLM52_SCENARIOS
+Glm52SparseAttentionScenario = _suite.Glm52SparseAttentionScenario
+allocate_layer_tensors = _suite.allocate_layer_tensors
+build_backend_graph = _suite.build_backend_graph
+build_cpu_case = _suite.build_cpu_case
+evaluate_sparse_attention_precision = _suite.evaluate_sparse_attention_precision
+golden_kv_quant_sparse_flash_attention = _suite.golden_kv_quant_sparse_flash_attention
+parse_args = _suite.parse_args
 
 
 class Glm52SparseAttentionSuiteHostTest(unittest.TestCase):

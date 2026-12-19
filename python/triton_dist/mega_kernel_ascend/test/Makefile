@@ -6,7 +6,7 @@ SHELL := /bin/bash
 ifneq ($(filter ci,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
-ci: test_glm_td test_glm_mtp_td test_glm_logical_tp8_td
+ci: test_host test_glm_td test_glm_mtp_td test_glm_logical_tp8_td
 
 TP_SIZE ?= 1
 LAYERS ?= 16
