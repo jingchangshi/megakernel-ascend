@@ -95,7 +95,7 @@ class AscendCMoeGatingTopkRowsSpec(RowTilingSpec):
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Per-core row window (perCoreRowCount rows per tile)."""
+        """Per-core row window (perCoreRowCount, lastCoreRowCount on final tile)."""
         # Bias is broadcast over experts, even when expertCount==rowCount.
         # Shape equality alone cannot identify a token-axis tensor.
         if role == "input" and index == 1:
@@ -104,9 +104,12 @@ class AscendCMoeGatingTopkRowsSpec(RowTilingSpec):
         shape = tuple(int(x) for x in tensor.shape)
         if not shape or shape[0] != int(args["rowCount"]):
             return None
-        rows = int(args["TILE_ROWS"])
+        tid = int(tile_id)
+        per_core = int(args["TILE_ROWS"])
+        need_cores = int(args["needCoreNum"])
+        rows = int(args["lastCoreRowCount"]) if tid == need_cores - 1 else per_core
         return TileFootprint(
-            (int(tile_id) * rows,) + (0,) * (len(shape) - 1),
+            (tid * per_core,) + (0,) * (len(shape) - 1),
             (rows,) + shape[1:],
         )
 

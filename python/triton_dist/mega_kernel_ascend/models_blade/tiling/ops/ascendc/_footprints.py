@@ -71,19 +71,16 @@ def catlass_matmul_footprint(resolved, tile_id, tensor, *, role, index,
         bn, batches = 256, int(a["numBatchs"])
         direction = 0 if m > n else 1
     elif variant == "fp8_transB":
-        # Each exact-TN branch uses Shape<16, TN, TK>; TM may be a tail.
-        bm, bn = 16, int(a["TN"])
+        # M<=16 (or N<96) uses L1_TILE_M=16; M>16 with N>=96 uses TM=min(M,32) -> L1_TILE_M=32.
+        bm, bn = (32 if int(a["TM"]) > 16 else 16), int(a["TN"])
         direction = 0 if m > n else 1
     elif variant in ("rowmajor", "columnmajor", "f32_bf16"):
-        # The current matmulA5 entry points all use M=16 and
-        # RowMajorBlockScheduler. Use the vendor-returned TN so the host
-        # grid and this footprint share exactly the same decomposition. For
-        # M<=16 the kernel still uses one masked M block, so bm=16 remains
-        # equivalent to the returned TM for the accessed range.
+        # The current matmulA5 entry points use M=16 and RowMajorBlockScheduler.
+        # columnmajor dispatches TN<16 through L1ConfigN128; other variants fall
+        # back to 128 only when TN<=0.
         bm = 16
-        bn = int(a["TN"])
-        if bn <= 0:
-            bn = 128  # N<16 tail dispatched through L1ConfigN128.
+        tn = int(a["TN"])
+        bn = (128 if tn < 16 else tn) if variant == "columnmajor" else (128 if tn <= 0 else tn)
     window = catlass_window(m, n, bm, bn, int(resolved.tilecnt),
                             int(tile_id), direction, batches,
                             row_major=variant in ("rowmajor", "columnmajor", "f32_bf16"))
