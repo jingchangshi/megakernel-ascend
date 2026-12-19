@@ -411,13 +411,18 @@ class KvQuantSparseFlashAttentionSpec:
     @staticmethod
     def _inner_block_for(problem):
         n1 = int(problem.inputs[2].shape[2])
-        bm = 32 if n1 <= 32 else 64
+        if n1 <= 16:
+            bm = 16
+        elif n1 <= 32:
+            bm = 32
+        else:
+            bm = 64
         return {
             "BM": bm,
             "BN": 128,
-            "GR": 16 if (n1 % bm) == 0 else 8,
+            "GR": 16,
             "DOUBLE_BUF_SP": 1,
-            "Q_PARTIAL": 1 if (n1 % bm) != 0 else 0,
+            "Q_PARTIAL": 0,
         }
 
     def baseline(self, problem, request):

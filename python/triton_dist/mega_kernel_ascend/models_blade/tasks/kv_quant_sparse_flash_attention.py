@@ -183,6 +183,7 @@ registry.register_op(
         "enable_auto_bind_sub_block": False,
         "enable_preload": False,
         "sanitize_overflow": False,
+        "disable_hivm_auto_inject_sync": True,
     },
 )
 
@@ -199,5 +200,6 @@ registry.register_op(
         "enable_auto_bind_sub_block": False,
         "enable_preload": False,
         "sanitize_overflow": False,
+        "disable_hivm_auto_inject_sync": True,
     },
 )

@@ -756,7 +756,7 @@ def test_fused_host_contracts():
     )
     long_tiling = long_model.tiling_table()[0]
     assert long_tiling.tile_geometry == {"TILE_SPARSE": 128}
-    assert long_tiling.runtime.args["BM"] == 32
+    assert long_tiling.runtime.args["BM"] == 16
     assert long_tiling.runtime.args["HEAD_GROUPS"] == 1
 
     # Exact Ascend C case-7 PA address contract, without doing the expensive
@@ -854,6 +854,7 @@ def test_fused_host_contracts():
         "enable_auto_bind_sub_block": False,
         "enable_preload": False,
         "sanitize_overflow": False,
+        "disable_hivm_auto_inject_sync": True,
     }
 
     def probe(source, *, target, options):
