@@ -78,7 +78,7 @@ def install_routes(variant, changes):
 class ProfileObserver:
     """Read the completed TD Metrics before another replay overwrites them."""
 
-    def __init__(self, directory, variant, rank, ticks, workload):
+    def __init__(self, directory, variant, rank, ticks, workload, *, captures=None):
         self.directory, self.variant, self.rank, self.ticks = directory, variant, rank, ticks
         directory.mkdir(parents=True, exist_ok=False)
         self.builder = None
@@ -88,6 +88,11 @@ class ProfileObserver:
         self.expected.update(("decode", step) for step in range(1, self.decode_steps + 1))
         if self.mtp_steps:
             self.expected.update(("mtp_fused_extend", step) for step in range(self.decode_steps + 1))
+        if captures is not None:
+            selected = {(phase, step) for phase, steps in captures.items() for step in steps}
+            if not selected <= self.expected or ("prefill", 0) not in selected:
+                raise ValueError("operator capture selection is outside the workload or lacks prefill")
+            self.expected = selected
         self.acl = ctypes.CDLL("libascendcl.so")
         self.acl.aclrtMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
                                         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -185,6 +190,8 @@ class ProfileObserver:
         self._complete("mtp_fused_extend", step, rows, builder)
 
     def _complete(self, phase, step, rows, builder):
+        if (phase, step) not in self.expected:
+            return  # Skip Metrics D2H and JSON serialization for unselected rounds.
         if builder.runtime_plan.static_fusion or builder.runtime_plan.fusion_groups:
             raise RuntimeError("static fusion is unsupported by the operator label map")
         if self.metadata is None:

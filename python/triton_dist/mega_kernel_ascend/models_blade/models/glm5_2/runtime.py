@@ -137,13 +137,15 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
 
     def __init__(self, *, context, communication, hardware="950", prune=True,
                  op_backends=None, world_size=1, rank=0, runtime_plan=None,
-                 plan_cache=None, export_root=None, export_options=None):
+                 plan_cache=None, export_root=None, export_options=None,
+                 disable_communication=False):
         self.runtime_plan = runtime_plan or RuntimePlan()
         device_hardware = HardwareProfile.detect(context.device.index or 0) or HardwareProfile.pinned(hardware)
         super().__init__(memory_policy="planned", auto_declare=True, hardware=device_hardware,
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
-                         enable_static_fusion=self.runtime_plan.static_fusion)
+                         enable_static_fusion=self.runtime_plan.static_fusion,
+                         disable_communication=disable_communication)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
@@ -154,6 +156,14 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def _register_op(self, op_type, io_tensors, **kwargs):
         self._retain_reinterpreted_outputs(io_tensors)
         op_id = super()._register_op(op_type, io_tensors, **kwargs)
+        if self.context.dump:
+            # Boundary diagnostics inspect internal node outputs after replay.
+            # Retain them now, before a consumer can release their storage.
+            node = self._graph._nodes[-1]
+            workspaces = getattr(node.io_policy, "workspace_output_indices", ())
+            for index, tensor in enumerate(io_tensors[1]):
+                if index not in workspaces:
+                    self._retain_captured_output(tensor)
         for group in io_tensors:
             for tensor in group:
                 if storage_key(tensor) in self.context._capture_no_reuse:
@@ -717,12 +727,16 @@ class Glm52Runtime:
                  capacity=4096, cache_entries=16,
                  workspace_bytes=None, tp_group=None, rope_tables=None, op_backends=None,
                  weights_rank_local=False, _mtp_only=False, runtime_plan=None,
-                 export_root=None, export_options=None, shmem_bytes=None):
+                 export_root=None, export_options=None, shmem_bytes=None,
+                 disable_communication=False):
+        self._disable_communication = bool(disable_communication)
         self.ep_size = int(getattr(args, "ep_size", 1))
         self.ep_rank = int(getattr(args, "ep_rank", 0))
         if self.ep_size > 1 and args.tp_size > 1:
             raise NotImplementedError("EP expert parallelism currently requires TP1")
-        if args.tp_size > 1:
+        if self.ep_size > 1 and self._disable_communication:
+            raise ValueError("disable_communication is only supported for TP simulation")
+        if args.tp_size > 1 and not self._disable_communication:
             import torch.distributed as dist
             if not dist.is_initialized() or (dist.get_world_size(tp_group), dist.get_rank(tp_group)) != (args.tp_size, args.tp_rank):
                 raise ValueError("TP process group must match model configuration")
@@ -731,8 +745,15 @@ class Glm52Runtime:
             if (not dist.is_initialized() or dist.get_world_size() != self.ep_size
                     or dist.get_rank() != self.ep_rank):
                 raise ValueError("EP process group must match model configuration")
-        comm_world = self.ep_size if self.ep_size > 1 else args.tp_size
-        comm_rank = self.ep_rank if self.ep_size > 1 else args.tp_rank
+        # Logical TP simulation keeps ``args.tp_size`` for model shapes and
+        # weight sharding, but has one physical process.  The communication
+        # domain must therefore also be physical; leaving world_size=8 here
+        # makes planned memory and native sessions wait for seven ranks that
+        # do not exist.  Real TP/EP keeps the configured collective domain.
+        comm_world = (1 if self._disable_communication else
+                      self.ep_size if self.ep_size > 1 else args.tp_size)
+        comm_rank = 0 if self._disable_communication else (
+            self.ep_rank if self.ep_size > 1 else args.tp_rank)
         self.weights_rank_local = bool(weights_rank_local)
         self._mtp_only = bool(_mtp_only)
         if self._mtp_only:
@@ -756,7 +777,7 @@ class Glm52Runtime:
             comm_rank, comm_world, device, group=tp_group,
             heap_bytes=heap_bytes if shmem_bytes is None else shmem_bytes)
         try:
-            if comm_world > 1:
+            if comm_world > 1 and not self._disable_communication:
                 self.communication.initialize()
             local_weights = dict(weights) if self.weights_rank_local else shard_weights(weights, args)
             self.context = RuntimeContext(local_weights,
@@ -820,7 +841,8 @@ class Glm52Runtime:
                                       runtime_plan=self.runtime_plan,
                                       plan_cache=self.plan_cache,
                                       export_root=self.export_root,
-                                      export_options=self.export_options)
+                                      export_options=self.export_options,
+                                      disable_communication=self._disable_communication)
         builder._require_cached_dispatch = getattr(self, "_dispatch_frozen", False)
         return builder
 
@@ -1097,6 +1119,8 @@ class Glm52Runtime:
                 "MTP weights are already bound; call clear_graph_cache() and "
                 "recreate the runtime before loading a different MTP shard")
         mtp_args = model_args or self.args
+        if mtp_args.num_hidden_layers < self.args.num_hidden_layers:
+            raise ValueError("MTP layers overlap the target layer prefix")
         mapped = prepare_mtp_weights(weight_dict, mtp_args)
         infer_mlp_quantization(
             mapped, mtp_args, rank_local=True,

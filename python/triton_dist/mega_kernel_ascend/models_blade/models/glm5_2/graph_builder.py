@@ -339,7 +339,7 @@ class ReferenceModelBuilder(ModelBuilder):
         scale = tensor((source.shape[0],), torch.float32)
         offset = tensor(scale.shape, torch.float32)
         super().make_ascendc_dynamic_quant_v2(source, y, scale, offset,
-                                            is_symmetrical=1, **kwargs)
+                                            **kwargs)
         return y.reshape(shape), scale.reshape(shape[:-1])
 
     def make_rms_norm_dynamic_mxfp8(self, x, weight, eps, **kwargs):

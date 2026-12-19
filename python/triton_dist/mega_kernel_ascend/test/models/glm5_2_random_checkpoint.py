@@ -12,7 +12,75 @@ from pathlib import Path
 import tempfile
 
 
-FORMAT = "glm52-random-checkpoint-v1"
+FORMAT = "glm52-random-checkpoint-v2"
+
+
+def _source_name(name, templates):
+    if name.startswith("model.layers."):
+        _, _, layer, suffix = name.split(".", 3)
+        return f"model.layers.{templates.get(layer, layer)}.{suffix}"
+    return name
+
+
+def load_weights(loader, checkpoint, *args, **kwargs):
+    """Adapt Golden's reader before its ordinary TP/layout transformations.
+
+    TD understands the same index metadata directly. The reference adaptation
+    is scoped to one load; neither implementation shares layer tensor storage.
+    """
+    import importlib
+    from unittest.mock import patch
+
+    index_path = Path(checkpoint) / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text()) if index_path.exists() else {}
+    templates = index.get("metadata", {}).get("random_layer_templates", {})
+    if not templates:
+        return loader(str(checkpoint), *args, **kwargs)
+    # The logical-TP fixture may already wrap the public loader. Patch the
+    # underlying reference reader rather than the wrapper's Python module.
+    module = importlib.import_module("blockrt.models.glm_5_2.weight_loader")
+    original = module.safe_open
+    by_shard = {}
+    for name, shard in index["weight_map"].items():
+        by_shard.setdefault(shard, []).append(name)
+
+    class Slice:
+        def __init__(self, view):
+            self.view = view
+
+        def get_shape(self):
+            return self.view.get_shape()
+
+        def __getitem__(self, item):
+            return self.view[item].clone()
+
+    class Reader:
+        def __init__(self, filename, *reader_args, **reader_kwargs):
+            self.reader = original(filename, *reader_args, **reader_kwargs)
+            self.names = by_shard[Path(filename).name]
+
+        def __enter__(self):
+            self.reader.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.reader.__exit__(*exc)
+
+        def keys(self):
+            return self.names
+
+        def get_tensor(self, name):
+            source = _source_name(name, templates)
+            value = self.reader.get_tensor(source)
+            return value.clone() if source != name else value
+
+        def get_slice(self, name):
+            source = _source_name(name, templates)
+            value = self.reader.get_slice(source)
+            return Slice(value) if source != name else value
+
+    with patch.object(module, "safe_open", Reader):
+        return loader(str(checkpoint), *args, **kwargs)
 
 
 def configuration(path, layers, full_model):
@@ -119,7 +187,7 @@ def _hash(path):
     return digest.hexdigest()
 
 
-def generate(root, config, seed):
+def generate(root, config, seed, *, share_layers=False):
     """Publish a complete checkpoint atomically; reuse only verified fixtures."""
     import torch
     from safetensors.torch import save_file
@@ -133,7 +201,7 @@ def generate(root, config, seed):
     for name in ("hidden_size", "intermediate_size", "moe_intermediate_size", "q_lora_rank", "kv_lora_rank"):
         if config[name] <= 0 or config[name] % 64:
             raise ValueError(f"random checkpoint {name} must be a positive multiple of 64")
-    identity = {"format": FORMAT, "seed": seed, "config": config,
+    identity = {"format": FORMAT, "seed": seed, "config": config, "share_layers": share_layers,
                 "torch": torch.__version__, "generator_sha256": _hash(Path(__file__))}
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     root = Path(root)
@@ -145,6 +213,8 @@ def generate(root, config, seed):
         for name, digest in manifest["files"].items():
             if _hash(destination / name) != digest:
                 raise ValueError(f"random checkpoint changed: {destination / name}")
+        print(f"[RANDOM_WEIGHTS] reused=1 share_layers={share_layers} "
+              f"logical_bytes={manifest['logical_bytes']} stored_bytes={manifest['stored_bytes']}", flush=True)
         return destination
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".pending_", dir=root) as temporary:
@@ -152,6 +222,17 @@ def generate(root, config, seed):
         stage.mkdir()
         (stage / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
         tensors, mapping, nbytes, shard_id = {}, {}, 0, 0
+        # Dense and MoE layers have separate representatives. MTP layers and
+        # individual experts remain independent. Only checkpoint bytes repeat;
+        # each logical layer still owns its ordinary loaded tensor storage.
+        templates = {}
+        if share_layers:
+            dense = config["first_k_dense_replace"]
+            for layer in range(config["num_hidden_layers"]):
+                source = 0 if layer < dense else dense
+                if source != layer:
+                    templates[str(layer)] = str(source)
+        logical_bytes, stored_bytes = 0, 0
 
         def flush():
             nonlocal tensors, nbytes, shard_id
@@ -166,15 +247,27 @@ def generate(root, config, seed):
         for name, shape, kind in _specifications(config):
             element_size = 4 if kind in ("norm32", "zero32") else 2 if kind in ("bf16", "norm") else 1
             size = math.prod(shape) * element_size
+            logical_bytes += size
+            if _source_name(name, templates) != name:
+                continue
             if nbytes + size > 128 * 1024 * 1024:
                 flush()
             value = _tensor(name, shape, kind, config, seed)
             tensors[name] = value
             nbytes += size
+            stored_bytes += size
             del value
         flush()
-        (stage / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}), encoding="utf-8")
+        weight_map = {name: mapping[_source_name(name, templates)]
+                      for name, _, _ in _specifications(config)}
+        (stage / "model.safetensors.index.json").write_text(json.dumps({
+            "metadata": {"random_layer_templates": templates, "total_size": stored_bytes},
+            "weight_map": weight_map,
+        }), encoding="utf-8")
         manifest = {"identity": identity, "files": {p.name: _hash(p) for p in stage.iterdir()}}
+        manifest["logical_bytes"], manifest["stored_bytes"] = logical_bytes, stored_bytes
         (stage / "random.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         stage.rename(destination)
+    print(f"[RANDOM_WEIGHTS] reused=0 share_layers={share_layers} "
+          f"logical_bytes={logical_bytes} stored_bytes={stored_bytes}", flush=True)
     return destination

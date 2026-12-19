@@ -2205,6 +2205,96 @@ def _normalize_streaming_pv(
 
 
 @triton.jit
+def _streaming_online_paged_attention(
+    ios, args, tileid, tilecnt, effective_count,
+    SOFTMAX_SCALE: tl.constexpr, QUERY_DTYPE: tl.constexpr,
+):
+    """Match native 128-key online updates, including BF16 P before PV.
+
+    Scaling each rounded P block to a final maximum before Cube PV changes
+    rounding. Native instead rescales the previous FP32 PV and denominator
+    when the running maximum changes, then adds the current block.
+    """
+    BM: tl.constexpr = 32
+    HM: tl.constexpr = 16
+    BN: tl.constexpr = 128
+    score_ub = bl.alloc(tl.float32, [HM, BN], al.ascend_address_space.UB)
+    pv_ub = bl.alloc(tl.float32, [HM, BN], al.ascend_address_space.UB)
+    probability_l1 = bl.alloc(QUERY_DTYPE, [BM, BN], al.ascend_address_space.L1)
+    ap = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
+    heads = tl.load(ap + 6)
+    sparse_count = tl.load(ap + 3)
+    pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
+    query_ptr = tl.load(pointers + 2).to(tl.pointer_type(QUERY_DTYPE))
+    key_ptr = tl.load(pointers + 5).to(tl.pointer_type(QUERY_DTYPE))
+    value_ptr = tl.load(pointers + 6).to(tl.pointer_type(QUERY_DTYPE))
+    output_ptr = tl.load(pointers + 10).to(tl.pointer_type(QUERY_DTYPE))
+    with al.scope(core_mode="vector"):
+        al.sync_block_set("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
+        for head_block in tl.range(0, tl.cdiv(heads, BM)):
+            head = head_block * BM + al.sub_vec_id() * HM + tl.arange(0, HM)
+            for panel in tl.range(0, 4):
+                running_max = tl.full((HM, 1), -float("inf"), tl.float32)
+                running_sum = tl.full((HM, 1), 0.0, tl.float32)
+                accumulated = tl.full((HM, BN), 0.0, tl.float32)
+                for start in tl.range(0, tl.maximum(effective_count, 1), BN):
+                    al.sync_block_wait("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
+                    valid = (head[:, None] < heads) & (start + tl.arange(0, BN)[None, :] < effective_count)
+                    scores = bl.to_tensor(score_ub, writable=False) * SOFTMAX_SCALE
+                    scores = tl.where(valid, scores, -float("inf"))
+                    maximum = tl.maximum(running_max, tl.max(scores, 1, keep_dims=True))
+                    maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
+                    weights = tl.exp(scores - maximum)
+                    even, odd = tl.split(weights.reshape(HM, 64, 2))
+                    chunk_sum = tl.sum(even + odd, 1, keep_dims=True)
+                    correction = tl.exp(running_max - maximum)
+                    running_sum = running_sum * correction + chunk_sum
+                    running_max = maximum
+                    rounded = _cast_pv_dtype(weights, QUERY_DTYPE)
+                    packed = rounded.reshape(1, 16, 8, 16).trans(2, 0, 1, 3).reshape(HM, BN)
+                    al.sync_block_wait("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
+                    packed_ub = bl.to_buffer(packed, al.ascend_address_space.UB)
+                    for row in tl.static_range(2):
+                        source = bl.subview(packed_ub, [tl.full((), row, tl.int32), 0], [8, BN], [2, 1])
+                        target = bl.subview(probability_l1, [al.sub_vec_id() * 2 + row, 0], [8, BN], [4, 1])
+                        al.copy(source, target)
+                    al.sync_block_set("vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1)
+                    al.sync_block_set("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
+                    al.sync_block_wait("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
+                    accumulated = accumulated * correction + bl.to_tensor(pv_ub, writable=False)
+                    al.sync_block_set("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
+                safe_sum = tl.where(running_sum > 0.0, running_sum, 1.0)
+                cols = panel * BN + tl.arange(0, BN)
+                tl.store(output_ptr + (tileid * heads + head[:, None]) * LATENT_DIM + cols[None, :],
+                         _cast_pv_dtype(accumulated / safe_sum, QUERY_DTYPE),
+                         mask=(tileid < tilecnt) & (head[:, None] < heads))
+        al.sync_block_wait("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
+    with al.scope(core_mode="cube"):
+        al.sync_block_set("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
+        for head_block in tl.range(0, tl.cdiv(heads, BM)):
+            head = head_block * BM + tl.arange(0, BM)
+            for panel in tl.range(0, 4):
+                for start in tl.range(0, tl.maximum(effective_count, 1), BN):
+                    lanes = start + tl.arange(0, BN)
+                    mask = lanes < effective_count
+                    al.sync_block_wait("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
+                    _streaming_qk_tile(query_ptr, key_ptr, tileid, heads, head, head < heads,
+                                       sparse_count, lanes, mask, probability_l1, probability_l1,
+                                       score_ub, BM, BN, 64, False)
+                    al.sync_block_set("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
+                    al.sync_block_wait("vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1)
+                    cols = panel * BN + tl.arange(0, BN)
+                    values = tl.load(value_ptr + (tileid * sparse_count + lanes[:, None]) * LATENT_DIM + cols[None, :],
+                                     mask=mask[:, None], other=0.0)
+                    product = tl.dot(bl.to_tensor(probability_l1, writable=False), values)
+                    al.sync_block_set("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
+                    al.sync_block_wait("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
+                    al.fixpipe(product, pv_ub, dual_dst_mode=al.FixpipeDualDstMode.ROW_SPLIT)
+                    al.sync_block_set("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
+        al.sync_block_wait("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
+
+
+@triton.jit
 def _run_streaming_sparse_attention(
     ios,
     args,
@@ -2281,19 +2371,23 @@ def _run_streaming_sparse_attention(
             al.sync_block_wait("vector", "cube", 0)
     PV_WORKSPACE_INDEX: tl.constexpr = 9
     OUTPUT_INDEX: tl.constexpr = 10
-    kv_quant_sparse_streaming_attention_compute(
-        ios, args, tileid, tilecnt, effective_count, latent_l1, rope_l1, use_l1,
-        SOFTMAX_SCALE=SOFTMAX_SCALE,
-        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-        PV_BLOCK_M=PV_BLOCK_M, PV_BLOCK_N=PV_BLOCK_N,
-        PV_BLOCK_K=PV_BLOCK_K,
-        QUERY_DTYPE=QUERY_DTYPE,
-        QUERY_INDEX=2, SELECTED_K_INDEX=5, SELECTED_V_INDEX=6,
-        PV_WORKSPACE_INDEX=PV_WORKSPACE_INDEX, OUTPUT_INDEX=OUTPUT_INDEX,
-        ARG_INDICES=(3, 6, 11),
-        COMPACT_128=COMPACT_128,
-    )
-    if BLOCK_N == 128 and not COMPACT_128:
+    if not use_l1 and LIVE_KV_ONLY:
+        _streaming_online_paged_attention(ios, args, tileid, tilecnt, effective_count,
+                                          SOFTMAX_SCALE, QUERY_DTYPE)
+    else:
+        kv_quant_sparse_streaming_attention_compute(
+            ios, args, tileid, tilecnt, effective_count, latent_l1, rope_l1, use_l1,
+            SOFTMAX_SCALE=SOFTMAX_SCALE,
+            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            PV_BLOCK_M=PV_BLOCK_M, PV_BLOCK_N=PV_BLOCK_N,
+            PV_BLOCK_K=PV_BLOCK_K,
+            QUERY_DTYPE=QUERY_DTYPE,
+            QUERY_INDEX=2, SELECTED_K_INDEX=5, SELECTED_V_INDEX=6,
+            PV_WORKSPACE_INDEX=PV_WORKSPACE_INDEX, OUTPUT_INDEX=OUTPUT_INDEX,
+            ARG_INDICES=(3, 6, 11),
+            COMPACT_128=COMPACT_128,
+        )
+    if (BLOCK_N == 128 and not COMPACT_128) and (use_l1 or not LIVE_KV_ONLY):
         with al.scope(core_mode="cube"):
             al.sync_block_set("cube", "vector", 3)
         with al.scope(core_mode="vector"):

@@ -185,6 +185,35 @@ class TestCompactPrefill(unittest.TestCase):
         # Even the 0..64 prefix must use per-key page translation here.
         self._check(8, page_tokens=64)
 
+    def test_online_max_update(self):
+        """A new maximum in page two rescales FP32 PV, not BF16 P."""
+        import torch
+        from triton_dist.mega_kernel_ascend.test.ops.test_kv_quant_sparse_flash_attention_blade import golden_cast_round
+
+        if not hasattr(torch, "npu") or not torch.npu.is_available():
+            self.skipTest("Requires an Ascend A5 NPU")
+        device = int(os.getenv("DEVICE_ID", "0"))
+        torch.npu.set_device(device)
+        packed = torch.zeros(256, 656, dtype=torch.uint8)
+        packed[:, :256] = torch.eye(256).to(torch.float8_e4m3fn).view(torch.uint8)
+        packed[:, 640:] = torch.ones(256, 4).view(torch.uint8)
+        packed[128, 512:514] = torch.ones(1, dtype=torch.bfloat16).view(torch.uint8)
+        packed = packed.view(2, 128, 1, 656).flip(0).view(torch.int8)
+        query = torch.zeros(1, 8, 576, dtype=torch.bfloat16)
+        query[..., 512] = 1 / SCALE
+        indices = torch.full((1, 1, TOPK), -1, dtype=torch.int32)
+        indices[..., :129] = torch.arange(129, dtype=torch.int32)
+        inputs = (query, packed, indices, torch.tensor([[1, 0]], dtype=torch.int32),
+                  torch.tensor([1], dtype=torch.int32), torch.tensor([129], dtype=torch.int32))
+        expected = torch.zeros(1, 8, 512)
+        correction = torch.exp(torch.tensor(-1.0))
+        denominator = 128 * correction + 1
+        expected[..., :128] = correction / denominator
+        expected[..., 128] = 1 / denominator
+        expected = golden_cast_round(expected, torch.bfloat16)
+        actual, _ = _run_backend(device, "td", tuple(t.to(f"npu:{device}") for t in inputs))
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
 
 def main():
     args = parse_args()

@@ -10,6 +10,17 @@ from triton.language.core import builtin
 
 
 @triton.jit
+def _qli_round_score(score):
+    # Native ReduceSumFinalize uses CAST_ROUND: finite BF16 midpoints
+    # round away from zero. A one-bin change here changes TopK membership.
+    bits = score.to(tl.uint32, bitcast=True)
+    midpoint = (bits & 0xffff) == 0x8000
+    finite = (bits & 0x7fffffff) < 0x7f800000
+    bits = tl.where(midpoint & finite, bits + 1, bits)
+    return bits.to(tl.float32, bitcast=True).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
 def _qli_score_codes(scores, COMPACT: tl.constexpr):
     bits = scores.to(tl.int32, bitcast=True)
     magnitude = bits & 0x7fffffff
@@ -364,7 +375,7 @@ def _qli_consume_qk(
                 else:
                     score = sum1 * scale
                 if not IS_INT8:
-                    score = score.to(tl.bfloat16).to(tl.float32)
+                    score = _qli_round_score(score)
                     if visible >= SPARSE_COUNT:
                         codes = _qli_score_codes(score, True).to(tl.uint16)
                         if LOCAL_CAP:

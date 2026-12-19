@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+import tempfile
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 PATH = Path(__file__).resolve().parents[1] / "models/glm5_2_pipeline_observers.py"
@@ -119,6 +121,27 @@ class FusedProfileLabelsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unlabelled model task"):
                 builder._register_op("ascendc_unknown_task", [])
             self.assertEqual(builder.tasks, [])
+
+
+class ProfileSelectionTest(unittest.TestCase):
+    def test_unselected_calls_do_not_read_metrics_or_require_a_builder(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(observers.ctypes, "CDLL", return_value=MagicMock()):
+            observer = observers.ProfileObserver(Path(temporary) / "metrics", "td", 0, 1000,
+                (120,250,7), captures={"prefill":[0], "decode":[25], "mtp_fused_extend":[25]})
+            self.assertEqual(observer.expected, {("prefill",0),("decode",25),("mtp_fused_extend",25)})
+            observer.metadata = None
+            observer.target_complete(step=1, rows=8, builder=None)
+            observer.mtp_fused_extend_complete(step=0, rows=8, builder=None)
+            self.assertEqual(observer.captured, set())
+            with self.assertRaisesRegex(RuntimeError, "did not publish"):
+                observer.target_complete(step=25, rows=8,
+                    builder=SimpleNamespace(runtime_plan=SimpleNamespace(static_fusion=False, fusion_groups=())))
+
+    def test_selection_rejects_out_of_workload_steps(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(ValueError):
+                observers.ProfileObserver(Path(temporary)/"metrics", "td", 0, 1000,
+                    (120,2,7), captures={"prefill":[0], "decode":[3]})
 
 
 if __name__ == "__main__":

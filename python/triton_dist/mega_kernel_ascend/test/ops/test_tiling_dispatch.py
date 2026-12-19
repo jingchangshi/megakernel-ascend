@@ -747,6 +747,7 @@ def test_target_forward_reuses_fixed_buffers_and_recaptures_after_invalidation()
 
     model = runtime.Glm52Runtime.__new__(runtime.Glm52Runtime)
     model._mtp_only = False
+    model._disable_communication = False
     model.args = SimpleNamespace(tp_size=2, hidden_size=2)
     model.ep_size = 1
     model.context = SimpleNamespace(device=torch.device("cpu"), outputs={})
@@ -823,7 +824,7 @@ def test_mtp_forward_reuses_fixed_buffers_and_recaptures_after_invalidation():
     )
 
     model = SimpleNamespace(context=SimpleNamespace(device=torch.device("cpu"), outputs={}),
-                            args=SimpleNamespace(tp_size=8),
+                            args=SimpleNamespace(tp_size=8), _disable_communication=False,
                             communication=Mock(),
                             mtp_args=SimpleNamespace(num_nextn_predict_layers=1, hidden_size=2))
     model._validate_mtp_inputs = runtime.Glm52Runtime._validate_mtp_inputs.__get__(model)
