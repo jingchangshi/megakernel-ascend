@@ -17,6 +17,7 @@ allreduce_compute(ios, args, tileid, tilecnt, BLOCK_N={task.inner_block["BLOCK_N
 registry.register_op(op_type="allreduce", compute=allreduce_compute,
                      codegen_func=codegen_allreduce,
                      device_core="aiv",
+                     compiler_options={'disable_hivm_auto_inject_sync': True},
                      tiling_spec_key="allreduce.1d",
                      io_policy=OpIOPolicy(external=True, workspace_input_indices={1, 2},
                                           borrowed_workspace_inputs={1, 2}))

@@ -58,11 +58,13 @@ def test_tile_dependencies_preserve_distinct_predecessors():
 
 
 def test_allreduce_fused_tiles_stay_resident():
-    # Fused one-shot: tilecnt follows block_size up to the resident budget,
-    # and the workspace inputs create no internal producer edges.
+    # Fused one-shot: one rank chunk per tile, and workspace inputs create no
+    # internal producer edges.
     for prune in (False, True):
         builder = ModelBuilder(world_size=2, prune=prune,
-                               hardware=HardwareProfile.pinned("950"),
+                               hardware=HardwareProfile(
+                                   name="950", ub_bytes=2 * 1024 * 1024,
+                                   aiv_count=56),
                                intended_block_dim=8)
         budget = builder._intended_block_dim
         n = budget * 8192 - 1
@@ -74,24 +76,27 @@ def test_allreduce_fused_tiles_stay_resident():
             op_id = builder.make_allreduce(x, output, stage, sync, block_size=8192)
         entries = list(builder.tiling_table().values())
         assert len(entries) == 1
-        assert entries[0].tilecnt == budget
+        assert entries[0].tilecnt == 2
         graph = builder._tilegraph()
         assert {node.id for node in graph.nodes if node.op_id == op_id}
         assert not graph.edges  # stage/sync workspaces have no producer
         assert builder.tile_dependency_gap() is None
         builder.finalize()
 
-    # An over-budget request widens TILE_N instead of oversubscribing.
-    builder = ModelBuilder(world_size=2, intended_block_dim=4)
+    # Rank tiles must fit the resident launch width.
+    builder = ModelBuilder(world_size=8, intended_block_dim=4)
     n = 4 * 8192 * 8
     x = torch.empty(n, dtype=torch.bfloat16)
     output = torch.empty_like(x)
-    stage = torch.empty(2 * n, dtype=torch.bfloat16)
-    sync = torch.empty((2 + 1) * 32 * 16, dtype=torch.int32)
+    stage = torch.empty(8 * n, dtype=torch.bfloat16)
+    sync = torch.empty((8 + 1) * 8 * 16, dtype=torch.int32)
     with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
-        builder.make_allreduce(x, output, stage, sync, block_size=8192)
-    entry = next(iter(builder.tiling_table().values()))
-    assert entry.tilecnt <= 4
+        try:
+            builder.make_allreduce(x, output, stage, sync, block_size=8192)
+        except ValueError as error:
+            assert "budget" in str(error)
+        else:
+            raise AssertionError("over-budget rank tiles were accepted")
     builder.finalize()
 
 

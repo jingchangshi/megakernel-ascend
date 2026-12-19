@@ -90,7 +90,7 @@ def _worker(rank, world_size, args):
         f"tcp://{os.environ.get('ASH_MASTER_ADDR', '127.0.0.1')}:"
         f"{os.environ.get('ASH_MASTER_PORT', '8672')}"
     )
-    attr.option_attr.data_op_engine_type = ash.OpEngineType.MTE
+    attr.option_attr.data_op_engine_type = ash.OpEngineType.UDMA
     if ash.aclshmem_init(attr) != 0:
         raise RuntimeError("aclshmem_init failed")
     _log(rank, f"shmem init ok n_ranks={world_size} "
@@ -125,10 +125,11 @@ def _worker(rank, world_size, args):
         )
         if backend == "td":
             tilecnt = (n + block - 1) // block
+            sync_tilecnt = max(tilecnt, world_size)
             stage = ash.aclshmem_create_tensor(
-                [world_size * n], dtype=dtype, device_id=rank)
+                [n], dtype=dtype, device_id=rank)
             sync = ash.aclshmem_create_tensor(
-                [(world_size + 1) * tilecnt * 16], dtype=torch.int32, device_id=rank)
+                [(world_size + sync_tilecnt) * 16], dtype=torch.int32, device_id=rank)
             buffers.extend((stage, sync))
             sync.zero_()
             builder.make_allreduce(x, y, stage, sync, block_size=block)

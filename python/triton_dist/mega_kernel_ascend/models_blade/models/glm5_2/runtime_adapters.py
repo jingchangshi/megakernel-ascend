@@ -9,7 +9,6 @@ import os
 import torch
 from .graph_builder import ReferenceModelBuilder, tensor
 from ...model_builder import ModelBuilder
-from ...tiling.ops.allreduce import ALLREDUCE_BLOCK_N
 
 # An explicit fused provider takes precedence over the component choices.
 MOE_UB_COMPONENTS = {
@@ -724,10 +723,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         output = tensor(x.shape, x.dtype)
         if self._memory_policy != "planned":
             raise ValueError("executable GLM5.2 TD collectives require planned memory")
-        target = max(1, min(int(self._world_size), int(self._intended_block_dim)))
-        minimum = (x.numel() + target - 1) // target
-        block_size = max(ALLREDUCE_BLOCK_N, ((minimum + ALLREDUCE_BLOCK_N - 1) // ALLREDUCE_BLOCK_N) * ALLREDUCE_BLOCK_N)
-        ModelBuilder.make_allreduce(self, x, output, block_size=block_size)
+        ModelBuilder.make_allreduce(self, x, output)
         return output
 
     @routed("all_gather")

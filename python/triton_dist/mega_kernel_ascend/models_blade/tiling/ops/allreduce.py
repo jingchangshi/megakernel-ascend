@@ -17,45 +17,36 @@ from ..types import (
     cdiv,
 )
 from ._base import FixedInnerBlockSpec
+from ._selection import fixed_inner_candidates, fixed_selection
 
 
 ALLREDUCE_1D_V1 = TilingContract(
     packed_layout=PackedLayout(
-        # The fields define args[0]=N and args[1]=TILE_N.
-        fields=("N", "TILE_N"),
+        # args[0]=N; tilecnt=rank count and each tile is a flat balanced slice.
+        fields=("N",),
     ),
     # BLOCK_N is compiled into allreduce_compute's column chunks.
     inner_block_fields=frozenset({"BLOCK_N"}),
-    # TILE_N is the runtime width reduced by one dispatched tile.
-    tile_geometry_fields=frozenset({"TILE_N"}),
+    tile_geometry_fields=frozenset(),
 )
 
-# Keep at least one 4 KiB window per tile so small tensors do not turn into
-# tiny DMA transfers just to fill every resident block.
+# Column chunk used by the Triton helper's copy loop.
 ALLREDUCE_BLOCK_N = 8192
-MIN_TILE_N = ALLREDUCE_BLOCK_N
-
-
-def _pow2_ceil(value: int, floor: int = 256) -> int:
-    """Smallest power of two >= ``value`` (and >= ``floor``)."""
-    result = max(int(floor), 1)
-    while result < int(value):
-        result <<= 1
-    return result
+# UB budget and per-rank slot width used by the reduce kernel.
+ALLREDUCE_UB_BYTES = 248 * 1024
 
 
 def _budget(problem: TilingProblem) -> int:
     return max(1, int(problem.intended_block_dim))
 
 
-def _tile_n_for_budget(n: int, budget: int) -> int:
-    """Largest useful window that still keeps tilecnt <= the block budget."""
-    return max(MIN_TILE_N, _pow2_ceil(cdiv(max(n, 1), max(budget, 1)), 256))
+def _world_size(problem: TilingProblem) -> int:
+    return max(1, int((problem.semantic_attrs or {}).get("world_size", 1)))
 
 
 @dataclass(frozen=True)
 class AllReduce1DSpec(FixedInnerBlockSpec):
-    """Fused push/wait/reduce scheduling with a runtime N window."""
+    """One flat balanced slice per rank-sized tile."""
 
     key = "allreduce.1d"
     policy_version = "v1"
@@ -65,94 +56,79 @@ class AllReduce1DSpec(FixedInnerBlockSpec):
     default_configs = ()
     fixed_inner_block = MappingProxyType({"BLOCK_N": ALLREDUCE_BLOCK_N})
 
+    def _inner_block(self, problem: TilingProblem) -> MappingProxyType:
+        world_size = _world_size(problem)
+        block_n = (ALLREDUCE_UB_BYTES // world_size // 32) * 32 // 2
+        return MappingProxyType({"BLOCK_N": block_n})
+
+    def baseline(self, problem: TilingProblem, request) -> TilingSelection:
+        return fixed_selection(
+            request, self.contract, self._inner_block(problem),
+            self._default_geometry(problem))
+
+    def generate_inner_blocks(self, problem: TilingProblem, request):
+        return fixed_inner_candidates(
+            request, self.contract, self._inner_block(problem))
+
     def _numel(self, problem: TilingProblem) -> int:
-        """Return the flattened element count of the reduced tensor."""
         ref = problem.outputs[0] if problem.outputs else problem.inputs[0]
         return int(ref.numel())
 
     def _default_geometry(self, problem):
-        """One tile per window, sized so tilecnt fits the resident budget."""
-        return {"TILE_N": _tile_n_for_budget(self._numel(problem), _budget(problem))}
+        del problem
+        return {}
 
     def _geometry_candidates(self, problem, inner_block):
-        """Offer the budget-sized window and a few larger (fewer-tile) ones."""
-        del inner_block
-        base = _tile_n_for_budget(self._numel(problem), _budget(problem))
-        values = []
-        for value in (base, base * 2, base * 4, base * 8):
-            value = min(value, max(base, 262144))
-            if value not in values:
-                values.append(value)
-        return ({"TILE_N": value} for value in values)
+        del problem, inner_block
+        return ({},)
 
     def resolve(
         self, problem: TilingProblem, selection: TilingSelection
     ) -> RuntimeTiling:
-        """Derive the runtime ABI and reject tile counts above the budget."""
+        del selection
         n = self._numel(problem)
-        tile_n = int(selection.tile_geometry["TILE_N"])
-        block_n = int(selection.inner_block["BLOCK_N"])
-        if tile_n <= 0 or tile_n % block_n:
-            raise ValueError(
-                f"TILE_N must be a positive multiple of BLOCK_N={block_n}, "
-                f"got {tile_n}")
-        tilecnt = cdiv(n, tile_n)
+        if n <= 0:
+            raise ValueError("allreduce requires nonempty input")
+        tilecnt = _world_size(problem)
         budget = _budget(problem)
         if tilecnt > budget:
             raise ValueError(
                 f"allreduce needs {tilecnt} co-resident tiles but the block "
-                f"budget is {budget}; increase block_size (TILE_N) to at most "
-                f"{budget} tiles")
+                f"budget is {budget}")
         return RuntimeTiling(
-            args={"N": n, "TILE_N": tile_n},
+            args={"N": n},
             tilecnt=tilecnt,
         )
 
     def estimate_resources(self, problem, inner_block):
-        """Estimate double-buffered UB storage for one column chunk."""
-        sizes = [int(t.element_size())
-                 for t in (*problem.inputs, *problem.outputs)]
+        world_size = _world_size(problem)
         block_n = int(inner_block["BLOCK_N"])
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=block_n * sum(sizes) * self.buffer_depths["ub"],
+            ub_bytes=world_size * block_n * 2,
             aiv_parallelism_limit=(
                 problem.hardware.aiv_count if problem.hardware else None),
         )
 
     def estimate_work(self, problem, selection, runtime):
-        """Estimate padded element work for the selected tile width."""
+        del selection
         logical = self._numel(problem)
-        tile_n = int(selection.tile_geometry["TILE_N"])
-        padding = int(runtime.tilecnt) * tile_n - logical
-        return WorkEstimate(logical, logical + padding, tile_n, padding)
+        tilecnt = max(int(runtime.tilecnt), 1)
+        return WorkEstimate(logical, logical, cdiv(logical, tilecnt), 0)
 
     def tile_footprint(
         self, resolved, tile_id, tensor, *, role="input", index=0
     ):
-        """Data tensors use the tile window; workspaces stay whole."""
         n = int(resolved.runtime.args["N"])
-        tile_n = int(resolved.runtime.args["TILE_N"])
-        shape = tuple(int(x) for x in tensor.shape)
-        if (not shape or tensor.numel() != n or shape[-1] != n
-                or tile_n <= 0):
-            return TileFootprint.whole(tensor)
-        num_tiles_n = cdiv(n, tile_n)
-        row_id, n_tile_id = divmod(int(tile_id), num_tiles_n)
-        n_start = n_tile_id * tile_n
-        n_size = min(tile_n, n - n_start)
-        if len(shape) == 1:
-            return TileFootprint((n_start,), (n_size,))
-        leading = list(shape[:-1])
-        indices = [0] * len(leading)
-        for axis in range(len(leading) - 1, -1, -1):
-            extent = max(leading[axis], 1)
-            indices[axis] = row_id % extent
-            row_id //= extent
-        return TileFootprint(
-            tuple(indices) + (n_start,),
-            (1,) * len(leading) + (n_size,),
-        )
+        tilecnt = max(int(resolved.tilecnt), 1)
+        # Tile 0 copies the whole input into stage, so every tile must be
+        # ordered after the complete input. Only the output is sliced.
+        if role == "output" and index == 0 and tuple(tensor.shape) and tensor.numel() == n:
+            base, extra = divmod(n, tilecnt)
+            start = int(tile_id) * base + min(int(tile_id), extra)
+            count = base + (1 if int(tile_id) < extra else 0)
+            return TileFootprint.from_flat_interval(tensor.shape, start, start + count)
+        return TileFootprint.whole(tensor)
 
 
 ALLREDUCE_1D = AllReduce1DSpec()
