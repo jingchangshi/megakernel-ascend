@@ -72,7 +72,7 @@ class GroupedMatmulModelTests(unittest.TestCase):
         x = ShapeTensor((8, 2176), torch.bfloat16)
         group_list = ShapeTensor((256,), torch.int64)
         expert_depend = ShapeTensor((256,), torch.int64)
-        for inputs, lanes in (((x, group_list, expert_depend), 8), ((x,), 1)):
+        for inputs, lanes in (((x, group_list, expert_depend), 32), ((x,), 1)):
             with self.subTest(lanes=lanes):
                 builder = RuntimeProviderBuilder(op_backends={"swiglu_group_quant": "td"})
                 self.addCleanup(builder.finalize)

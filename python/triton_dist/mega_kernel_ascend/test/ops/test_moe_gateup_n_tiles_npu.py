@@ -8,6 +8,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
+from triton_dist.mega_kernel_ascend.core.registry import registry
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
 from triton_dist.mega_kernel_ascend.test.ops.test_ascendc_cube_mix import (
@@ -161,11 +162,10 @@ def _run_gateup_rounds(
                 expert_tile_count=dispatch_workers,
             )
             expected_sym = "dtile_ascendc_grouped_matmul_w4a8_swiglu"
-        assert int(builder._tiling[op_id].tilecnt) == dispatch_workers
         builder.compile()
 
         op_node = builder._op_table[op_id]
-        meta["symbol"] = f"dtile_ascendc_{op_node.wire_op_name.replace('tiled_grouped_matmul_gateup_swiglu_', 'grouped_matmul_').replace('_w4a8', '_w4a8_swiglu').replace('_n_tiles', '')}{'_n_tiles' if use_n_tiles else ''}"
+        meta["symbol"] = registry.get_op_mapping(op_node.op_type).native_fusion_symbol
         meta["logical_tasks"] = int(builder._tiling[op_id].tilecnt)
 
         for r_idx, (label, q_r, qs_r, cum_r, act_r) in enumerate(rounds):

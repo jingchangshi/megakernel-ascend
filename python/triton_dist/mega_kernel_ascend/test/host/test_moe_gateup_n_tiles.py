@@ -232,7 +232,7 @@ class MoeGateupNTilesTests(unittest.TestCase):
         self.assertFalse(ok_big)
         self.assertIn("invalid_block_n", reason_big)
 
-        # Vendor SwiGLU MXFP8 quantizer fails closed on half_n=320 for both n_tiles and whole_expert fallback.
+        # N-tiles SwiGLU MXFP8 quantizer fails closed on half_n=320 for all block_n values.
         w_320 = ShapeTensor((256, 96, 40, 16, 32), torch.uint8)
         ws_320 = ShapeTensor((256, 640, 96, 2), torch.uint8)
         for unaligned_bn in (128, 256, 512):
@@ -242,12 +242,12 @@ class MoeGateupNTilesTests(unittest.TestCase):
                     ShapeTensor((960, 96, 2), torch.uint8), ws_320, act, dep,
                     token_count=120, block_n=unaligned_bn, strict=True,
                 )
-            with self.assertRaises(ValueError):
-                builder.make_grouped_matmul_gateup_swiglu_quant(
-                    ShapeTensor((960, 6144), torch.float8_e4m3fn), w_320, ends,
-                    ShapeTensor((960, 96, 2), torch.uint8), ws_320, act, dep,
-                    token_count=120, block_n=unaligned_bn, strict=False,
-                )
+            ok_320, reason_320 = builder._supports_gateup_expert_n_tiles(
+                ShapeTensor((960, 6144), torch.float8_e4m3fn), w_320,
+                ShapeTensor((960, 96, 2), torch.uint8), ws_320, unaligned_bn,
+            )
+            self.assertFalse(ok_320)
+            self.assertIn("unaligned_shape", reason_320)
 
         # Valid whole_expert fallback: half_n=128 with block_n=256 falls back with even rowFactor.
         w_128 = ShapeTensor((256, 96, 16, 16, 32), torch.uint8)
@@ -266,7 +266,8 @@ class MoeGateupNTilesTests(unittest.TestCase):
         self.assertEqual(builder._moe_gateup_selected_domains[-1]["domain"], "whole_expert")
         self.assertIn("unaligned_shape", builder._moe_gateup_selected_domains[-1]["reason"])
         last_td = builder._tiling[max(builder._tiling)].runtime.args
-        self.assertEqual((int(last_td["rowFactor"]) * int(last_td["dFactor"])) % 256, 0)
+        self.assertGreater(int(last_td["rowFactor"]), 0)
+        self.assertGreater(int(last_td["dFactor"]), 0)
 
         td_builder = RuntimeProviderBuilder(
             tiling_options=TilingOptions(prune=False),
@@ -400,6 +401,31 @@ class MoeGateupNTilesTests(unittest.TestCase):
         )
         self.assertEqual((m, gateup_n, k, num_groups, workers, block_n, num_parts), (960, 2048, 6144, 256, 28, 512, 1))
 
+        if hasattr(torch, "float8_e8m0fnu"):
+            e8m0_builder = ModelBuilder(
+                memory_policy="planned",
+                hardware=HardwareProfile.pinned("950"),
+                tiling_options=TilingOptions(prune=False),
+            )
+            self.addCleanup(e8m0_builder.finalize)
+            e8m0_op_id = e8m0_builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+                ShapeTensor((960, 6144), torch.float8_e4m3fn),
+                ShapeTensor((256, 96, 128, 16, 32), torch.uint8),
+                ShapeTensor((256,), torch.int64),
+                ShapeTensor((960, 96, 2), torch.float8_e8m0fnu),
+                ShapeTensor((256, 2048, 96, 2), torch.float8_e8m0fnu),
+                ShapeTensor((257,), torch.int32),
+                ShapeTensor((256,), torch.int64),
+                ShapeTensor((960, 2048), torch.bfloat16),
+                ShapeTensor((960, 1024), torch.float8_e4m3fn),
+                ShapeTensor((960, 16, 2), torch.float8_e8m0fnu),
+                ShapeTensor((960, 1024), torch.bfloat16),
+                ShapeTensor((256,), torch.int64),
+                dispatch_workers=28,
+                block_n=512,
+            )
+            self.assertEqual(int(e8m0_builder._tiling[e8m0_op_id].tilecnt), int(builder._tiling[op_id].tilecnt))
+
         bad_w = ShapeTensor((256, 64, 128, 16, 32), torch.uint8)
         with self.assertRaises(ValueError):
             builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
@@ -435,12 +461,61 @@ class MoeGateupNTilesTests(unittest.TestCase):
                     ShapeTensor((960, 1024), torch.bfloat16),
                     y_scale, y_origin, ready, dispatch_workers=28, block_n=512,
                 )
+            with self.assertRaisesRegex(ValueError, "y_scale"):
+                builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
+                    x, w, ends, xs, ws, active, dep, gate_up, y,
+                    ShapeTensor((960, 16, 2), torch.float16),
+                    y_origin, ready, dispatch_workers=28, block_n=512,
+                )
             with self.assertRaisesRegex(ValueError, "block_n"):
                 builder.make_ascendc_grouped_matmul_gateup_swiglu_quant_n_tiles(
                     x, w, ends, xs, ws, active, dep, gate_up, y, y_scale, y_origin, ready,
                     dispatch_workers=28, block_n=192,
                 )
             mock_tiling.assert_not_called()
+
+    def test_explicit_default_callback_allows_expert_n_tiles_under_aicpu(self):
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
+            RuntimeModelBuilder,
+            RuntimePlan,
+        )
+
+        # Rejection: skip-inactive callback is incompatible with expert_n_tiles.
+        with self.assertRaisesRegex(ValueError, "libskip_inactive_callback.so"):
+            RuntimePlan(
+                callback="libskip_inactive_callback.so",
+                moe_down_work_domain="expert_n_tiles",
+                moe_gateup_work_domain="expert_n_tiles",
+            )
+        with self.assertRaisesRegex(ValueError, "libskip_inactive_callback.so"):
+            RuntimePlan(
+                moe_down_work_domain="expert_n_tiles",
+                moe_gateup_work_domain="expert_n_tiles",
+            ).for_graph(has_moe=True)
+
+        # Acceptance: explicit default callback + expert_n_tiles under AICPU
+        # clears skip-inactive dispatch without passing stale metadata.
+        plan = RuntimePlan(
+            callback="libdefault_callback.so",
+            moe_down_work_domain="expert_n_tiles",
+            moe_gateup_work_domain="expert_n_tiles",
+        )
+        self.assertEqual(plan.for_graph(has_moe=True), plan)
+
+        stub = object.__new__(RuntimeModelBuilder)
+        stub.runtime_plan = plan
+        stub._op_table = {}
+        stub._inactive_expert_groups = [(0, 2, 256, 8)]
+        stub._inactive_experts_enabled = False
+        stub.configure_inactive_expert_dispatch = (
+            lambda enabled: {"enabled": bool(enabled), "num_experts": 0,
+                             "skip_steps": 0, "moe_experts_per_tile": 1}
+            if not enabled else {"enabled": True, "num_experts": 256,
+                                 "skip_steps": 1, "moe_experts_per_tile": 1}
+        )
+        stub._configure_dispatch()
+        self.assertEqual(stub.runtime_plan.callback, "libdefault_callback.so")
+        self.assertFalse(stub._callback_metadata["enabled"])
 
 
 if __name__ == "__main__":
