@@ -97,10 +97,13 @@ def _source(definition):
 
 def _compile_op(definition, directory, *, target, core, flags):
     import triton
+    from .compiler import cross_process_compile_lock
 
     options = dict(flags, emit="obj", output_file=str(directory), export_symbol=definition.symbol)
-    with _source(definition) as source:
-        library = triton.compile(source, target=target, options=options)
+    lock_key = f"export:{definition.symbol}:{target}:{sorted(flags.items(), key=lambda kv: str(kv[0]))!r}"
+    with cross_process_compile_lock(lock_key):
+        with _source(definition) as source:
+            library = triton.compile(source, target=target, options=options)
 
     return DeviceFunction(library, core, target.arch)
 

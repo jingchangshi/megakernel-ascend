@@ -14,8 +14,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import fcntl
 import hashlib
+import os
 import shlex
+import tempfile
 import threading
 from .runtime_artifacts import device_bitcode_identity
 from pathlib import Path
@@ -66,15 +69,58 @@ class DispatchNotPreparedError(RuntimeError):
     """Inference requested a dispatch binary that startup did not prepare."""
 
 
+def _canonical_triton_cache_dir() -> Path:
+    """Resolve the canonical Triton cache root for cross-process compile locks."""
+    try:
+        from triton import knobs
+
+        raw = getattr(getattr(knobs, "cache", None), "dir", None)
+    except Exception:
+        raw = None
+    if not raw:
+        raw = os.environ.get("TRITON_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".triton", "cache")
+    return Path(os.path.realpath(os.path.expanduser(str(raw))))
+
+
+@contextmanager
+def cross_process_compile_lock(artifact_key: str):
+    """Serialize identical cold compilations across processes sharing one cache root.
+
+    Using an OS-managed ``flock`` scoped to ``(canonical_cache_dir, artifact_key)``
+    avoids multi-rank cold compilation storms without introducing cross-rank barrier
+    deadlocks or store timeouts; the kernel releases the lock automatically on
+    process exit or crash.
+    """
+    digest = hashlib.sha256(artifact_key.encode("utf-8")).hexdigest()
+    lock_dir = _canonical_triton_cache_dir() / ".td_compile_locks"
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        lock_dir = Path(tempfile.gettempdir()) / "td_compile_locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = lock_dir / f"{digest}.lock"
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def compile_dispatch(source: str, target, options, compile_fn, *, libraries=(), require_cached=False):
     """Compile once per dispatch identity and report whether it was reused.
 
-    ``compile_fn`` is called while holding the process-local lock.  This keeps
-    concurrent graph captures from racing into two identical bishengir
-    compilations.  The returned object is immutable for the purposes of
-    ``ModelBuilder`` and is retained until process exit. With ``require_cached``
-    a miss raises before calling ``compile_fn``, even if Triton's disk cache
-    might have contained the artifact.
+    ``compile_fn`` is called while holding the process-local lock and a
+    cache-root-scoped cross-process file lock.  This keeps concurrent graph
+    captures and multi-rank cold starts from racing into duplicate bishengir
+    compilations while remaining deadlock-free if ranks diverge or fail.
+    The returned object is immutable for the purposes of ``ModelBuilder`` and
+    is retained until process exit. With ``require_cached`` a miss raises before
+    calling ``compile_fn``, even if Triton's disk cache might have contained
+    the artifact.
     """
     key = dispatch_artifact_key(source, target, options, libraries)
     with _DISPATCH_ARTIFACT_LOCK:
@@ -86,7 +132,8 @@ def compile_dispatch(source: str, target, options, compile_fn, *, libraries=(), 
                 f"dispatch binary was not prepared (key={key}); inference compilation is disabled. "
                 "Prepare this layout/configuration before freeze_dispatch(), or route the request "
                 "to a prepared layout.")
-        compiled = compile_fn()
+        with cross_process_compile_lock(f"dispatch:{key}"):
+            compiled = compile_fn()
         _DISPATCH_ARTIFACT_CACHE[key] = compiled
         return compiled, False
 
@@ -164,6 +211,18 @@ def get_tritondist(arch: str) -> str:
     return str(Path(get_libdevice(arch)).parent)
 
 
+def ensure_mega_backend_registered() -> None:
+    """Register ``MEGA_BACKEND`` with Triton's backend table (idempotent).
+
+    Shared by both the AICPU-scheduled and decentralized Ascend megakernel
+    builders so both compile through ``MegaKernelBackend``.
+    """
+    from triton.backends import Backend, backends
+    from .driver import MegaKernelDriver
+
+    backends.setdefault(MEGA_BACKEND, Backend(MegaKernelBackend, MegaKernelDriver))
+
+
 def mega_target() -> GPUTarget:
     """The current Ascend target, renamed to select :class:`MegaKernelBackend`.
 
@@ -172,6 +231,7 @@ def mega_target() -> GPUTarget:
     only the backend string differs.
     """
     from triton.runtime.driver import driver
+    ensure_mega_backend_registered()
     npu = driver.active.get_current_target()
     return GPUTarget(MEGA_BACKEND, npu.arch, npu.warp_size)
 
