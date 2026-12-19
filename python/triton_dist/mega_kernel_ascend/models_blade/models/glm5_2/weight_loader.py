@@ -62,8 +62,9 @@ class WeightLoader:
             raise RuntimeError("safetensors is required to load GLM5.2 weights") from exc
         limit = self.model_args.num_hidden_layers + (self.model_args.num_nextn_predict_layers if self.include_mtp else 0)
         index_path = self.model_dir / self.INDEX_FILE
-        if tp_size > 1 and index_path.exists():
+        if index_path.exists():
             index = json.loads(index_path.read_text(encoding="utf-8"))
+            templates = index.get("metadata", {}).get("random_layer_templates", {})
             result: dict[str, Any] = {}
             selected = [key for key in index.get("weight_map", {})
                         if not key.startswith("model.layers.")
@@ -74,10 +75,15 @@ class WeightLoader:
             for shard_name, keys in sorted(by_shard.items()):
                 with safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu") as shard:
                     for key in keys:
-                        if not (".mlp.experts." in key or ".mlp.shared_experts." in key):
-                            result[key] = shard.get_tensor(key)
+                        source = key
+                        if key.startswith("model.layers."):
+                            _, _, layer, suffix = key.split(".", 3)
+                            source = f"model.layers.{templates.get(layer, layer)}.{suffix}"
+                        if tp_size == 1 or not (".mlp.experts." in key or ".mlp.shared_experts." in key):
+                            value = shard.get_tensor(source)
+                            result[key] = value.clone() if source != key else value
                             continue
-                        view = shard.get_slice(key)
+                        view = shard.get_slice(source)
                         shape = view.get_shape()
                         if ".gate_proj." in key or ".up_proj." in key:
                             gate_scale = key.replace(".up_proj.", ".gate_proj.")
@@ -97,6 +103,8 @@ class WeightLoader:
                             part = shape[1] // tp_size
                             start = tp_rank * part
                             result[key] = view[:, start:start + part]
+                        if source != key:
+                            result[key] = result[key].clone()
             return result
         result: dict[str, Any] = {}
         for path in self._shard_names():

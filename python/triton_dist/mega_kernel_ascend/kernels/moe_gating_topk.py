@@ -60,7 +60,10 @@ def _gating_simd_rows(X, BIAS, W, IDS, SC, PX, PB, TID, CNT, ROWS, TAIL,
                         tla.simd.vcvt(v, tl.bfloat16, round=tla.simd.ROUND.R, sat=False), tl.float32
                     )
                     vb = tla.simd.vlds(biasbuf[j * 64], dist="NORM")
-                    y = tla.simd.vdiv(one, tla.simd.vadd(one, tla.simd.vexp(tla.simd.vneg(rounded))))
+                    # AscendC SigmoidWithBias uses precisionMode=true here;
+                    # its subsequent TopK normalization uses ordinary Div.
+                    y = tla.simd.vdiv(one, tla.simd.vadd(one, tla.simd.vexp(tla.simd.vneg(rounded))),
+                                      precision=tla.simd.PRECISION.EXACT)
                     key = tla.simd.vadd(y, vb)
                     valid = tla.simd.vcmp(key, key, op=tla.simd.CMP.EQ)
                     lane = tla.simd.vci(64 * j)

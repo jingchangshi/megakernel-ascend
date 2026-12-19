@@ -28,18 +28,29 @@ MODULE = "triton_dist.mega_kernel_ascend.test.ops.test_moe_gating_topk_blade"
 # case: (dtype, tiling mode); avoid a full shape/dtype/mode Cartesian product.
 CASES = {
     "gating_glm_top8": ("float32", "baseline"),
+    "gating_sigmoid_rounding": ("float32", "baseline"),
     "gating_glm_full_outputs": ("float32", "prune"),
     "gating_prefill": ("float32", "prune"),
 }
 
 
 def make_case(case, dtype, step=0):
-    tokens = {"gating_glm_top8": 8, "gating_glm_full_outputs": 16, "gating_prefill": 120}[case]
+    tokens = {"gating_glm_top8": 8, "gating_sigmoid_rounding": 8,
+              "gating_glm_full_outputs": 16, "gating_prefill": 120}[case]
     rng = torch.Generator().manual_seed(30191 + step)
     x = torch.randn(tokens, 256, generator=rng, dtype=dtype) * 0.25
     bias = torch.randn(256, generator=rng, dtype=dtype) * 0.25
     x[0].zero_()
     bias[::16] = 2.0  # Tie across SIMD lanes at the eighth winner.
+    if case == "gating_sigmoid_rounding":
+        # Captured GLM verify logits: ordinary sigmoid division rounds the
+        # fourth normalized weight to 0.1259765625 instead of 0.125.
+        bias.zero_()
+        x[3].zero_()
+        x[3, :8] = torch.tensor([
+            5.437687397003174, 4.422603607177734, 3.881467580795288, 3.6290700435638428,
+            3.509225606918335, 3.106710910797119, 3.0039992332458496, 2.810213088989258,
+        ], dtype=dtype)
     scores = x.bfloat16().float().sigmoid()
     ids = torch.argsort(scores + bias, dim=-1, descending=True, stable=True)[:, :8]
     selected = scores.gather(1, ids)

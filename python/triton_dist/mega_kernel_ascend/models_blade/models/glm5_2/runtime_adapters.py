@@ -17,6 +17,7 @@ MOE_UB_COMPONENTS = {
     "grouped_matmul_finalize_ub": ("grouped_matmul_w4a8", "moe_finalize_routing_v2"),
 }
 
+
 ASCENDC_DEBUG_BACKENDS = dict.fromkeys((
     "gather_v2", "add_rms_norm", "matmul", "matmul_colmajor",
     "matmul_lmhead", "matmul_mxfp8", "matmul_mxfp8_colmajor", "matmul_f32_bf16", "matmul_w4a8",
@@ -42,6 +43,11 @@ def routed(op, *, compatible=None):
         native = getattr(ReferenceModelBuilder, "make_" + op, None)
         @wraps(td_method)
         def call(self, *args, **kwargs):
+            if self._disable_communication and op in ("allreduce", "all_gather"):
+                # Bypass provider selection as well as the TD adapter body;
+                # otherwise the auto AscendC route would still register a
+                # communication node before make_* is entered.
+                return args[0]
             use_reference = self.provider(op) == "ascendc"
             if (self.provider_policy[op] == "auto" and compatible is not None
                     and not compatible(*args, **kwargs)):
@@ -177,8 +183,10 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         )
     )
 
-    def __init__(self, *args, op_backends=None, world_size=1, rank=0, **kwargs):
+    def __init__(self, *args, op_backends=None, world_size=1, rank=0,
+                 disable_communication=False, **kwargs):
         super().__init__(*args, world_size=world_size, rank=rank, **kwargs)
+        self._disable_communication = bool(disable_communication)
         self.provider_policy = dict(ASCENDC_DEBUG_BACKENDS)
         self.provider_policy.update(op_backends or {})
         self._explicit_moe_ub = MOE_UB_COMPONENTS.keys() & (op_backends or {})
@@ -247,16 +255,16 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         y = tensor(source.shape, torch.float8_e4m3fn)
         scale = tensor((source.shape[0],), torch.float32)
         offset = tensor(scale.shape, torch.float32)
-        # The model always uses the symmetric Golden contract. PR373 keeps
-        # scale=0 for all-zero rows while using an internal divisor of 1.
-        kwargs.pop("is_symmetrical", None)
+        # Match Golden's dynamic_quant_v2 schema default (asymmetric). With
+        # long KV, quantized Indexer scores decide which TopK rows survive.
+        is_symmetrical = kwargs.pop("is_symmetrical", False)
         ModelBuilder.make_dynamic_quant_v2(
             self,
             source,
             y,
             scale,
             offset,
-            is_symmetrical=True,
+            is_symmetrical=is_symmetrical,
             **kwargs,
         )
         return y.reshape(shape), scale.reshape(shape[:-1])

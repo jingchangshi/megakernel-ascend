@@ -73,7 +73,25 @@ python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/
 因此显存和磁盘占用仍随模型规模增长。可以通过 `--random-config /path/to/config.json`
 指定另一套模型配置；该参数与 `--model-path` 互斥。未启用 MTP 时不生成 NextN 权重。
 
-生成器把同一份原始 ND 权重写入标准 safetensors checkpoint，Golden 和 TD 各自通过
+整网随机测试可加 `--random-layer-sharing`：磁盘只保存一个 Dense 层和一个 MoE 层模板，
+同类 target 层通过索引映射复用数据；各 expert 和 NextN 层仍独立生成。
+78 层、1 层 NextN 的默认配置，tensor payload 从约 386.81 GiB 降至 15.86 GiB。
+生成与复用校验只处理实际保存的模板文件，完整层数、形状及设备权重存储保持不变。
+该选项与 `--model-path` 互斥；已生成的模板目录可直接作为后续运行的 `--model-path`。
+
+```bash
+python {PathTo}/Triton-distributed-ascend/python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py \
+  --full-model --tp-size 8 --tokens 50 --decode-steps 50 --mtp-steps 8 \
+  --seed 0 --random-layer-sharing
+```
+
+模板目录使用扩展的 `random_layer_templates` 索引元数据。TD 加载器直接解析它，
+pipeline 在 Golden 的 CPU 文件读取阶段应用同一映射，随后由两边的正式加载器完成
+原有 TP 切分和格式转换。此目录不能直接交给未适配模板索引的第三方加载器。
+模板模式会改变激活及 MoE 路由分布，只用于合成测试；真实性能基线应使用真实 checkpoint，
+排查层号错配时应使用默认的逐层独立随机模式。
+
+生成器把同一份原始 ND 权重写入 safetensors checkpoint，Golden 和 TD 各自通过
 正式加载器读取同一目录；TP 切分、融合和设备布局转换由各自加载器负责。随机张量
 根据 `--seed` 和参数名确定，不依赖 worker 的随机数状态。Dense/shared MLP 和
 Attention 使用 MXFP8，routed experts 使用 packed FP4；E8M0 scale 写入编码字节。
