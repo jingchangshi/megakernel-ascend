@@ -3,7 +3,7 @@
 # (ascendc_swiglu_forward_2d_compute) + SwiGluForwardTilingData packing (field-parity against the ext's own
 # struct), then NPU numerical checks (tolerant vs fp32 silu*up reference).
 #
-# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_swiglu_forward_2d
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_swiglu
 
 import os
 import struct

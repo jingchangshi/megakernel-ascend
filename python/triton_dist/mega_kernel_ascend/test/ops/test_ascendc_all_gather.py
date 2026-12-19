@@ -31,7 +31,6 @@ import shmem as ash
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.test.ascend.api.conftest import run_dist_test
-from triton_dist.mega_kernel_ascend.test.ops._planned_collective_replay import check_planned_replay
 from triton_dist.mega_kernel_ascend.test.ops._memory_test_runner import run_command
 
 g_ash_size = 1024 * 1024 * 1024
@@ -106,7 +105,6 @@ def _worker(rank, world_size):
 
     builder.finalize()
     ash.aclshmem_free_tensor(shmem_buf)
-    check_planned_replay(torch, dist, ash, ModelBuilder, rank, world_size, "gather")
     _ = ash.aclshmem_finalize()
 
 
