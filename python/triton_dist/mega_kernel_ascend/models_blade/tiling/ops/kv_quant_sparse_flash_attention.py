@@ -14,6 +14,7 @@ from ..types import (
     cdiv,
 )
 from ._base import FixedInnerBlockSpec
+from ._selection import fixed_inner_candidates, fixed_selection, merge_geometry
 
 
 @dataclass(frozen=True)
@@ -390,39 +391,58 @@ KV_QUANT_SPARSE_PV_CUBE = KvSparsePvCubeSpec()
 
 
 @dataclass(frozen=True)
-class KvQuantSparseFlashAttentionSpec(FixedInnerBlockSpec):
-    """One mixed Cube/two-Vector task per query token through C2."""
+class KvQuantSparseFlashAttentionSpec:
+    """Mixed Cube/two-Vector TLA online FlashAttention task per (token, head_group)."""
 
     key = "kv_quant_sparse_flash_attention.query"
-    policy_version = "gm_v0_c1_v1_c2_coarse_qk_pa_v2"
+    policy_version = "tla_online_flash_v1"
     contract = TilingContract(
         packed_layout=PackedLayout(fields=(
-            "B", "S1", "KV_CAPACITY", "SPARSE_COUNT", "TILE_RECORDS", "RECORD_BLOCKS",
-            "N1", "HEAD_BLOCKS", "SPARSE_BLOCKS", "SPARSE_MODE",
-            "PV_HEAD_BLOCKS", "OUTPUT_BLOCKS", "TILE_SPARSE", "BLOCK_SIZE", "MAX_BLOCKS",
+            "B", "S1", "KV_CAPACITY", "SPARSE_COUNT", "N1", "HEAD_GROUPS",
+            "SPARSE_MODE", "BLOCK_SIZE", "MAX_BLOCKS", "BM",
         )),
-        inner_block_fields=frozenset({"BLOCK_D", "BLOCK_ROPE", "BLOCK_M", "BLOCK_N", "BLOCK_K", "BLOCK_S",
-                                      "PV_BLOCK_M", "PV_BLOCK_N", "PV_BLOCK_K"}),
-        tile_geometry_fields=frozenset({"TILE_RECORDS", "TILE_SPARSE"}),
+        inner_block_fields=frozenset({"BM", "BN", "GR", "DOUBLE_BUF_SP", "Q_PARTIAL"}),
+        tile_geometry_fields=frozenset({"TILE_SPARSE"}),
     )
-    # The dispatch unit owns one Cube core and its paired Vector workers.
     engine = "aic"
     buffer_depths = MappingProxyType({"ub": 1, "l1": 2, "l0a": 2, "l0b": 2, "l0c": 1})
     default_configs = ()
-    fixed_inner_block = MappingProxyType({
-        **KV_QUANT_SPARSE_PREPARE.fixed_inner_block,
-        **KV_QUANT_SPARSE_QK_CUBE.fixed_inner_block,
-        **KV_QUANT_SPARSE_SOFTMAX.fixed_inner_block,
-        **{"PV_" + name: value for name, value in KV_QUANT_SPARSE_PV_CUBE.fixed_inner_block.items()},
-    })
 
-    def _default_geometry(self, problem):
-        sparse_count = int(problem.inputs[1].shape[-1])
-        return {**KV_QUANT_SPARSE_PREPARE._default_geometry(problem),
-                "TILE_SPARSE": 64 if sparse_count >= 2048 else 16}
+    @staticmethod
+    def _inner_block_for(problem):
+        n1 = int(problem.inputs[2].shape[2])
+        if n1 <= 16:
+            bm = 16
+        elif n1 <= 32:
+            bm = 32
+        else:
+            bm = 64
+        return {
+            "BM": bm,
+            "BN": 128,
+            "GR": 16,
+            "DOUBLE_BUF_SP": 1,
+            "Q_PARTIAL": 0,
+        }
 
-    def _geometry_candidates(self, problem, inner_block):
-        return (self._default_geometry(problem),)
+    def baseline(self, problem, request):
+        return fixed_selection(
+            request,
+            self.contract,
+            self._inner_block_for(problem),
+            {"TILE_SPARSE": 128},
+        )
+
+    def generate_inner_blocks(self, problem, request):
+        return fixed_inner_candidates(
+            request,
+            self.contract,
+            self._inner_block_for(problem),
+        )
+
+    def generate_tile_geometries(self, problem, inner_block, request):
+        del problem, inner_block
+        return merge_geometry(request, self.contract, ({"TILE_SPARSE": 128},))
 
     def resolve(self, problem, selection):
         key, sparse, query, _, block_table = problem.inputs
@@ -432,56 +452,88 @@ class KvQuantSparseFlashAttentionSpec(FixedInnerBlockSpec):
         block_size = int(problem.semantic_attrs.get("block_size", 0))
         max_blocks = int(block_table.shape[1]) if layout_kv == "PA_BSND" else 1
         kv_capacity = max_blocks * block_size if layout_kv == "PA_BSND" else int(key.shape[1])
-        records = int(selection.tile_geometry["TILE_RECORDS"])
-        if records <= 0:
-            raise ValueError("fused KV sparse attention requires positive TILE_RECORDS")
-        bm, bn = (int(selection.inner_block[n]) for n in ("BLOCK_M", "BLOCK_N"))
-        tile_sparse = int(selection.tile_geometry["TILE_SPARSE"])
-        if tile_sparse < bn or tile_sparse % bn:
-            raise ValueError("fused TILE_SPARSE must be a positive multiple of BLOCK_N")
+        bm = int(selection.inner_block["BM"])
+        head_groups = cdiv(n1, bm)
         return RuntimeTiling(args={
-            "B": b, "S1": s1, "KV_CAPACITY": kv_capacity,
-            "SPARSE_COUNT": sparse_count, "TILE_RECORDS": records,
-            "RECORD_BLOCKS": cdiv(sparse_count, records),
+            "B": b,
+            "S1": s1,
+            "KV_CAPACITY": kv_capacity,
+            "SPARSE_COUNT": sparse_count,
             "N1": n1,
-            "HEAD_BLOCKS": cdiv(n1, bm), "SPARSE_BLOCKS": cdiv(sparse_count, tile_sparse),
+            "HEAD_GROUPS": head_groups,
             "SPARSE_MODE": int(problem.semantic_attrs["sparse_mode"]),
-            "PV_HEAD_BLOCKS": cdiv(n1, int(selection.inner_block["PV_BLOCK_M"])),
-            "OUTPUT_BLOCKS": cdiv(512, int(selection.inner_block["PV_BLOCK_N"])),
-            "TILE_SPARSE": tile_sparse, "BLOCK_SIZE": block_size,
+            "BLOCK_SIZE": block_size,
             "MAX_BLOCKS": max_blocks,
-        }, tilecnt=b * s1)
+            "BM": bm,
+        }, tilecnt=b * s1 * head_groups)
 
     def estimate_resources(self, problem, inner_block):
-        cube = KV_QUANT_SPARSE_QK_CUBE.estimate_resources(problem, inner_block)
-        pv = KV_QUANT_SPARSE_PV_CUBE.estimate_resources(
-            problem, {name: inner_block["PV_" + name] for name in ("BLOCK_M", "BLOCK_N", "BLOCK_K")},
+        del problem
+        bm = int(inner_block["BM"])
+        bn = int(inner_block["BN"])
+        gr = int(inner_block["GR"])
+        db = int(inner_block["DOUBLE_BUF_SP"])
+        q_partial = int(inner_block["Q_PARTIAL"])
+        vm = bm // 2
+        p_slots = 2 if db else 1
+        ub_bytes = (
+            p_slots * vm * bn * 4
+            + vm * 512 * 8
+            + 8 * 512 * 2
+            + 2 * (bn // 16) * (vm + 1) * 16 * 2
+            + 2 * gr * 672 + 1536
+            + 2 * 36 * (gr + 1) * 16 * 2
+            + (8 * 640 * 2 if q_partial else 0)
+            + 4 * bn * 4
+            + 4096
         )
-        prepare = KV_QUANT_SPARSE_PREPARE.estimate_resources(problem, inner_block)
-        softmax = KV_QUANT_SPARSE_SOFTMAX.estimate_resources(problem, inner_block)
+        kv_l1_k_blocks = 3 * 36 * (bn // 16)
+        l1_bytes = (
+            36 * (bm // 16)
+            + kv_l1_k_blocks
+        ) * 256 * 2
+        l0c_bytes = (bn // 16 + 512 // 16) * (bm // 16) * 256 * 4
         return ResourceEstimate(
-            engine=self.engine, ub_bytes=prepare.ub_bytes + softmax.ub_bytes,
-            l1_bytes=max(cube.l1_bytes, pv.l1_bytes), l0a_bytes=max(cube.l0a_bytes, pv.l0a_bytes),
-            l0b_bytes=max(cube.l0b_bytes, pv.l0b_bytes), l0c_bytes=max(cube.l0c_bytes, pv.l0c_bytes),
-            aic_parallelism_limit=cube.aic_parallelism_limit,
-            aiv_parallelism_limit=softmax.aiv_parallelism_limit,
+            engine=self.engine,
+            ub_bytes=ub_bytes,
+            l1_bytes=l1_bytes,
+            l0a_bytes=16384,
+            l0b_bytes=16384,
+            l0c_bytes=l0c_bytes,
+            aic_parallelism_limit=28,
+            aiv_parallelism_limit=56,
         )
 
     def estimate_work(self, problem, selection, runtime):
-        b, s1, heads, count = (int(runtime.args[n]) for n in ("B", "S1", "N1", "SPARSE_COUNT"))
-        bm, bn = (int(selection.inner_block[n]) for n in ("BLOCK_M", "BLOCK_N"))
-        pm, pn, pk = (int(selection.inner_block[n]) for n in ("PV_BLOCK_M", "PV_BLOCK_N", "PV_BLOCK_K"))
+        del problem, selection
+        b, s1, heads, count, bm = (
+            int(runtime.args[n]) for n in ("B", "S1", "N1", "SPARSE_COUNT", "BM")
+        )
         logical = b * s1 * count * (576 + heads * (576 + 3 + 512))
-        tile_sparse = int(selection.tile_geometry["TILE_SPARSE"])
-        executed = b * s1 * (count * (576 + heads * 3) + cdiv(heads, bm) * bm * cdiv(count, tile_sparse) * tile_sparse * 576)
-        executed += b * s1 * cdiv(heads, pm) * pm * cdiv(512, pn) * pn * cdiv(count, pk) * pk
-        return WorkEstimate(logical, executed, executed // max(runtime.tilecnt, 1), executed - logical)
+        executed = b * s1 * count * (576 + cdiv(heads, bm) * bm * (576 + 3 + 512))
+        return WorkEstimate(
+            logical,
+            executed,
+            executed // max(runtime.tilecnt, 1),
+            executed - logical,
+        )
 
     def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
-        batch, query = divmod(int(tile_id), int(resolved.runtime.args["S1"]))
+        head_groups = int(resolved.runtime.args["HEAD_GROUPS"])
+        s1 = int(resolved.runtime.args["S1"])
+        bm = int(resolved.runtime.args["BM"])
+        n1 = int(resolved.runtime.args["N1"])
+        query_linear, head_group = divmod(int(tile_id), head_groups)
+        batch, query = divmod(query_linear, s1)
+        h_start = head_group * bm
+        h_extent = min(bm, max(0, n1 - h_start))
         shape = tuple(int(v) for v in tensor.shape)
-        if role == "output" or (role == "input" and index in (1, 2)):
+        if role == "output":
+            return TileFootprint((batch, query, h_start, 0), (1, 1, h_extent, shape[3]))
+        if role == "input" and index == 1:
             return TileFootprint((batch, query, 0, 0), (1, 1, shape[2], shape[3]))
+        if role == "input" and index == 2:
+            return TileFootprint((batch, query, h_start, 0), (1, 1, h_extent, shape[3]))
         if role == "input" and index == 3:
             return TileFootprint((batch,), (1,))
         if role == "input" and index == 4 and len(shape) == 2:
@@ -491,68 +543,9 @@ class KvQuantSparseFlashAttentionSpec(FixedInnerBlockSpec):
 
 @dataclass(frozen=True)
 class KvQuantSparseFlashAttentionStreamingSpec(KvQuantSparseFlashAttentionSpec):
-    """Use one mixed task per query token with on-chip QK, softmax and PV."""
+    """Alias keeping the legacy streaming tiling spec key registered."""
 
     key = "kv_quant_sparse_flash_attention.streaming_query"
-    policy_version = "streaming_qk_softmax_pv_v1"
-    fixed_inner_block = MappingProxyType({
-        **KvQuantSparseFlashAttentionSpec.fixed_inner_block,
-        # The 32 QK heads split into 16 rows per Vector worker. The 128-key
-        # QK tile also serves as the fused PV reduction dimension.
-        "BLOCK_M": 32,
-        "BLOCK_N": 128,
-        "PV_BLOCK_K": 128,
-    })
-
-    def _default_geometry(self, problem):
-        return {
-            **KV_QUANT_SPARSE_PREPARE._default_geometry(problem),
-            "TILE_SPARSE": 128,
-        }
-
-    def estimate_resources(self, problem, inner_block):
-        cube = KV_QUANT_SPARSE_QK_CUBE.estimate_resources(problem, inner_block)
-        pv = KV_QUANT_SPARSE_PV_CUBE.estimate_resources(
-            problem, {name: inner_block["PV_" + name] for name in ("BLOCK_M", "BLOCK_N", "BLOCK_K")},
-        )
-        pm = int(inner_block["PV_BLOCK_M"])
-        pk = int(inner_block["PV_BLOCK_K"])
-        prepare = KV_QUANT_SPARSE_PREPARE.estimate_resources(problem, inner_block)
-        softmax = KV_QUANT_SPARSE_SOFTMAX.estimate_resources(problem, inner_block)
-        return ResourceEstimate(
-            engine=self.engine,
-            # Includes an FP32 score tile and running-max/running-sum state.
-            ub_bytes=prepare.ub_bytes + softmax.ub_bytes + pm * pk * 4 + 2 * pm * 4,
-            # One extra probability tile per Vector worker.
-            l1_bytes=max(cube.l1_bytes, pv.l1_bytes) + 2 * pm * pk * 2,
-            l0a_bytes=max(cube.l0a_bytes, pv.l0a_bytes),
-            l0b_bytes=max(cube.l0b_bytes, pv.l0b_bytes),
-            # Two PV accumulators remain live while QK streams.
-            l0c_bytes=cube.l0c_bytes + 2 * pv.l0c_bytes,
-            aic_parallelism_limit=cube.aic_parallelism_limit,
-            aiv_parallelism_limit=softmax.aiv_parallelism_limit,
-        )
-
-    def estimate_work(self, problem, selection, runtime):
-        b, s1, heads, count = (int(runtime.args[n]) for n in ("B", "S1", "N1", "SPARSE_COUNT"))
-        bm = int(selection.inner_block["BLOCK_M"])
-        pm, pn, pk = (int(selection.inner_block[n]) for n in ("PV_BLOCK_M", "PV_BLOCK_N", "PV_BLOCK_K"))
-        tile_sparse = int(selection.tile_geometry["TILE_SPARSE"])
-        logical = b * s1 * count * (576 + heads * (576 + 3 + 512))
-        padded_qk = cdiv(heads, bm) * bm * cdiv(count, tile_sparse) * tile_sparse * 576
-        output_blocks = cdiv(512, pn)
-        executed = b * s1 * (
-            count * 576
-            + output_blocks * (heads * count * 6 + 2 * padded_qk)
-            + cdiv(heads, pm) * pm * output_blocks * pn * cdiv(count, pk) * pk
-        )
-        return WorkEstimate(logical, executed, executed // max(runtime.tilecnt, 1), executed - logical)
-
-    def tile_footprint(self, resolved, tile_id, tensor, *, role="input", index=0):
-        # The private PV accumulator and denominator occupy separate planes.
-        if role == "output" and index == 4:
-            return TileFootprint.whole(tensor)
-        return super().tile_footprint(resolved, tile_id, tensor, role=role, index=index)
 
 
 KV_QUANT_SPARSE_FLASH_ATTENTION = KvQuantSparseFlashAttentionSpec()

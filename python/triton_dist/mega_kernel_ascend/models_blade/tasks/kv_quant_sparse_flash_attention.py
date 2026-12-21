@@ -126,32 +126,49 @@ registry.register_op(
 )
 
 
-def _fused_attention_args(task: OpTask) -> str:
-    block = task.inner_block
-    return (
-        "ios, args, tileid, tilecnt, "
-        f"BLOCK_D={block['BLOCK_D']}, BLOCK_ROPE={block['BLOCK_ROPE']}, "
-        f"BLOCK_M={block['BLOCK_M']}, BLOCK_N={block['BLOCK_N']}, "
-        f"BLOCK_K={block['BLOCK_K']}, BLOCK_S={block['BLOCK_S']}, "
-        f"PV_BLOCK_M={block['PV_BLOCK_M']}, PV_BLOCK_N={block['PV_BLOCK_N']}, "
-        f"PV_BLOCK_K={block['PV_BLOCK_K']}, "
-        f"SOFTMAX_SCALE={float(task.extra_params['scale_value'])!r}, "
-        f"QUERY_DTYPE={_query_dtype(task)}, KV_DTYPE={_kv_dtype(task)}, "
-        f"KV_IS_HIFLOAT8={_kv_is_hifloat8(task)}, KV_IS_PA={_kv_is_pa(task)}"
-    )
+def _query_dtype_str(task: OpTask) -> str:
+    dtype = task.extra_params.get("query_dtype", "float16")
+    return {"float16": "fp16", "bfloat16": "bf16"}[dtype]
+
+
+def _kv_dtype_str(task: OpTask) -> str:
+    dtype = task.extra_params.get("key_dtype", "int8")
+    return {
+        "int8": "int8",
+        "float8_e4m3fn": "fp8",
+        "hifloat8": "hifloat8",
+    }[dtype]
 
 
 def codegen_kv_quant_sparse_flash_attention(task: OpTask) -> str:
-    return f"\nkv_quant_sparse_flash_attention_compute({_fused_attention_args(task)})\n"
-
-
-def codegen_kv_quant_sparse_flash_attention_streaming(task: OpTask) -> str:
-    return (
-        f"\nkv_quant_sparse_flash_attention_streaming_compute({_fused_attention_args(task)}, "
-        f"LIVE_KV_ONLY={task.extra_params.get('live_kv_only', False)!r}, "
-        f"DIRECT_L1_KV={task.extra_params.get('direct_l1_kv', False)!r}, "
-        f"SHORT_CUBE_KV={task.extra_params.get('short_cube_kv', False)!r})\n"
+    block = task.inner_block
+    kv_is_pa = task.extra_params.get("layout_kv", "BSND") == "PA_BSND"
+    bs = int(task.extra_params.get("block_size", 0))
+    max_blocks = int(task.extra_params.get("max_blocks", 0))
+    bt_in_ub = kv_is_pa and (0 < max_blocks <= 256)
+    pa_block_shift = (
+        (bs.bit_length() - 1)
+        if (kv_is_pa and bs > 0 and (bs & (bs - 1)) == 0)
+        else -1
     )
+    return (
+        "\nkv_quant_sparse_flash_attention_compute("
+        "ios, args, tileid, tilecnt, "
+        f"BM={block['BM']}, BN={block['BN']}, GR={block['GR']}, "
+        f"SOFTMAX_SCALE={float(task.extra_params['scale_value'])!r}, "
+        f"QUERY_DTYPE_STR={_query_dtype_str(task)!r}, "
+        f"KV_DTYPE_STR={_kv_dtype_str(task)!r}, "
+        f"KV_IS_PA={kv_is_pa!r}, "
+        f"DOUBLE_BUF_SP={bool(block['DOUBLE_BUF_SP'])!r}, "
+        f"Q_PARTIAL={bool(block['Q_PARTIAL'])!r}, "
+        f"PA_BLOCK_SHIFT={pa_block_shift!r}, "
+        f"BT_IN_UB={bt_in_ub!r})\n"
+    )
+
+
+codegen_kv_quant_sparse_flash_attention_streaming = (
+    codegen_kv_quant_sparse_flash_attention
+)
 
 
 registry.register_op(
@@ -161,9 +178,13 @@ registry.register_op(
     wire_op_name="kv_quant_sparse_flash_attention",
     device_core="mix",
     tiling_spec_key="kv_quant_sparse_flash_attention.query",
-    # V0/C1/V1/C2 scratch has no graph consumers; release its eager storage
-    # during capture and let planned memory own it. Port 4 is attention_out.
-    io_policy=OpIOPolicy(external=True, workspace_output_indices={0, 1, 2, 3}),
+    io_policy=OpIOPolicy(external=True),
+    compiler_options={
+        "enable_auto_bind_sub_block": False,
+        "enable_preload": False,
+        "sanitize_overflow": False,
+        "disable_hivm_auto_inject_sync": True,
+    },
 )
 
 
@@ -174,7 +195,11 @@ registry.register_op(
     wire_op_name="kv_quant_sparse_flash_attention",
     device_core="mix",
     tiling_spec_key="kv_quant_sparse_flash_attention.streaming_query",
-    io_policy=OpIOPolicy(external=True, workspace_output_indices={0, 1, 2, 3, 4}),
-    # Preserve the per-tile Vector/Cube handshake for the shared L1 buffer.
-    compiler_options={"disable_auto_inject_block_sync": True},
+    io_policy=OpIOPolicy(external=True),
+    compiler_options={
+        "enable_auto_bind_sub_block": False,
+        "enable_preload": False,
+        "sanitize_overflow": False,
+        "disable_hivm_auto_inject_sync": True,
+    },
 )
