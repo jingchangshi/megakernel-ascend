@@ -261,8 +261,11 @@ completion counts for replay.
 
 The callback is resolved under `MEGA_KERNEL_HOME`; use
 `RuntimePlan(callback="libdefault_callback.so")` to explicitly select ordinary
-full-tile dispatch. Capturing a fused down/finalize switches an explicit skip
-callback to ordinary dispatch as well.
+full-tile dispatch. As in BlockRT, capturing either GateUp/SwiGLU UB or
+Down/Finalize UB selects the default callback for the entire graph, including
+mixed TD and AscendC graphs. This overrides an explicit callback request and
+resets the expert count, skip steps and lane count to 0, 0 and 1 before tile
+dependencies and storage are planned. Static fusion in TD still uses a callback.
 Skip dispatch supports native AscendC expert-lane chains and the TD fused
 `grouped_matmul_w4a8_swiglu_quant`, with either AscendC or TD grouped W4A8 down.
 Native AscendC and TD fused/down projections use

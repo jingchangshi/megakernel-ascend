@@ -176,6 +176,7 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
             "zeros_like",
             "swiglu_group_quant",
             "grouped_matmul_gateup_swiglu_quant",
+            "grouped_matmul_gateup_swiglu_ub",
             "scatter_update_scalar",
             "allreduce",
             "all_gather",
@@ -508,6 +509,22 @@ class RuntimeProviderBuilder(ReferenceModelBuilder):
         ModelBuilder.make_batchmatmul(self, x.reshape(1, m, k), weight,
             xs.reshape(1, m, -1), ws.reshape(1, n, -1), y.reshape(1, m, n))
         return y
+
+    @routed("grouped_matmul_gateup_swiglu_ub")
+    def make_grouped_matmul_gateup_swiglu_ub(
+            self, x, weight, group_list, xs, ws, active_experts, expert_depend):
+        width = int(weight.shape[2]) * 16
+        if x.ndim != 2 or width % 128 or int(x.shape[1]) % 64:
+            raise ValueError("UB gate/up requires 2D activations, K aligned to 64 and N to 128")
+        gate_up = tensor((x.shape[0], width), torch.bfloat16)
+        y = tensor((x.shape[0], width // 2), torch.float8_e4m3fn)
+        scale = tensor((x.shape[0], width // 128, 2), torch.uint8)
+        origin = tensor(y.shape, torch.bfloat16)
+        ready = tensor((int(weight.shape[0]),), torch.int64)
+        ModelBuilder.make_grouped_matmul_gateup_swiglu_ub_w4a8(
+            self, x, weight, group_list, xs, ws, active_experts, expert_depend,
+            gate_up, y, scale, origin, ready, dump_intermediates=True)
+        return gate_up, y, scale, origin, ready
 
     @routed("grouped_matmul_gateup_swiglu_quant")
     def make_grouped_matmul_gateup_swiglu_quant(

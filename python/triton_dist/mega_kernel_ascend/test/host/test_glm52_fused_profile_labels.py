@@ -33,6 +33,7 @@ class FusedProfileLabelsTest(unittest.TestCase):
                 return len(self.tasks) - 1
 
         class Provider(RuntimeBuilder):
+            gateup_task = "ascendc_grouped_matmul_w4a8_swiglu_ub"
             finalize_task = "ascendc_grouped_matmul_w4a8_finalize_ub"
 
             def make_grouped_matmul_gateup_swiglu_quant(self):
@@ -45,7 +46,7 @@ class FusedProfileLabelsTest(unittest.TestCase):
                 return self._register_op("ascendc_moe_finalize_routing_v2", [])
 
             def make_grouped_matmul_gateup_swiglu_ub(self):
-                return self._register_op("ascendc_grouped_matmul_w4a8_swiglu_ub", [])
+                return self._register_op(self.gateup_task, [])
 
             def make_grouped_matmul_finalize_ub(self):
                 return self._register_op(self.finalize_task, [])
@@ -79,39 +80,44 @@ class FusedProfileLabelsTest(unittest.TestCase):
         self.assertIs(runtime._register_op, original)
         self.assertIs(provider.make_grouped_matmul_gateup_swiglu_ub, fused_original)
 
-    def test_explicit_finalize_label_uses_fused_provider(self):
+    def test_explicit_fused_provider_must_match_variant(self):
+        _, provider, module = self.builder_types()
+        for name in ("grouped_matmul_gateup_swiglu_ub", "grouped_matmul_finalize_ub"):
+            with self.subTest(name=name), patch.dict(sys.modules, {module.__name__: module}), ExitStack() as changes:
+                observers.install_routes("ascendc", changes)
+                policy = dict.fromkeys(OPERATORS, "ascendc")
+                policy[name] = "td"
+                builder = provider(policy)
+                with self.assertRaisesRegex(RuntimeError, "expected policy ascendc and provider ascendc"):
+                    getattr(builder, "make_" + name)()
+                self.assertEqual(builder.tasks, [])
+
+    def test_explicit_fused_labels_use_td_provider(self):
         _, provider, module = self.builder_types()
         with patch.dict(sys.modules, {module.__name__: module}), ExitStack() as changes:
             observers.install_routes("td", changes)
             policy = dict.fromkeys(OPERATORS, "ascendc")
+            policy["grouped_matmul_gateup_swiglu_ub"] = "td"
             policy["grouped_matmul_finalize_ub"] = "td"
             builder = provider(policy)
+            builder.gateup_task = "grouped_matmul_gateup_swiglu_ub_w4a8"
             builder.finalize_task = "grouped_matmul_finalize_ub_w4a8"
+            builder.make_grouped_matmul_gateup_swiglu_ub()
             builder.make_grouped_matmul_finalize_ub()
-            self.assertEqual(builder._perf_labels[0], dict(
-                operator="grouped_matmul_finalize_ub", invocation=0, provider="td",
-                requested_provider="td", task_type=builder.finalize_task))
-
-    def test_mismatched_finalize_policy_is_rejected(self):
-        _, provider, module = self.builder_types()
-        with patch.dict(sys.modules, {module.__name__: module}), ExitStack() as changes:
-            observers.install_routes("ascendc", changes)
-            policy = dict.fromkeys(OPERATORS, "ascendc")
-            policy["grouped_matmul_finalize_ub"] = "td"
-            builder = provider(policy)
-            with self.assertRaisesRegex(RuntimeError, "expected policy ascendc"):
-                builder.make_grouped_matmul_finalize_ub()
-            self.assertEqual(builder.tasks, [])
+            for i, name in enumerate(("grouped_matmul_gateup_swiglu_ub", "grouped_matmul_finalize_ub")):
+                self.assertEqual(builder._perf_labels[i], dict(
+                    operator=name, invocation=i, provider="td", requested_provider="td", task_type=name + "_w4a8"))
 
     def test_td_run_rejects_native_fused_task(self):
         _, provider, module = self.builder_types()
         with patch.dict(sys.modules, {module.__name__: module}), ExitStack() as changes:
             observers.install_routes("td", changes)
             builder = provider(dict.fromkeys(OPERATORS, "td"))
-            with self.assertRaisesRegex(RuntimeError, "unexpected .* task in td run"):
-                builder.make_grouped_matmul_finalize_ub()
-            self.assertEqual(builder.tasks, [])
-            self.assertIsNone(builder._perf_call)
+            for call in (builder.make_grouped_matmul_gateup_swiglu_ub, builder.make_grouped_matmul_finalize_ub):
+                with self.assertRaisesRegex(RuntimeError, "unexpected .* task in td run"):
+                    call()
+                self.assertEqual(builder.tasks, [])
+                self.assertIsNone(builder._perf_call)
 
     def test_unlabelled_unknown_task_still_fails(self):
         _, provider, module = self.builder_types()

@@ -4465,6 +4465,33 @@ class ModelBuilder:
             extra_params={"epsilon": float(epsilon)},
         )
 
+    def make_grouped_matmul_gateup_swiglu_ub_w4a8(
+        self, x, weight, group_list, scale_a, scale_b, active_experts, expert_depend,
+        gate_up, y, y_scale, y_origin, ready, *, dump_intermediates=False,
+        pipeline_depth=2, fused_tile_n=None, fused_tile_count=None,
+        tiling=None, tiling_options=None, configs=None,
+    ):
+        """Independent row/N workers with native UB-fused gate/up outputs.
+
+        Y and Y_scale are always written. Gate_up and Y_origin are optional
+        diagnostics and remain untouched when dump_intermediates is false.
+        Ready is an ordering-only port. Packed weight descriptors may be K32
+        or K64 views of the same native Weight4BitnZ byte stream.
+        """
+        attrs = dict(dump_intermediates=dump_intermediates, pipeline_depth=pipeline_depth)
+        if fused_tile_n is not None:
+            attrs["fused_tile_n"] = fused_tile_n
+        if fused_tile_count is not None:
+            attrs["fused_tile_count"] = fused_tile_count
+        overrides = None
+        if x.ndim == 2 and weight.ndim == 5:
+            overrides = {1: (weight.shape[0], x.shape[1] // 32, weight.shape[2], 16, 32)}
+        return self.make_op("grouped_matmul_gateup_swiglu_ub_w4a8",
+            [x, weight, group_list, scale_a, scale_b, active_experts, expert_depend],
+            [gate_up, y, y_scale, y_origin, ready], attrs=attrs,
+            input_shape_overrides=overrides, tiling=tiling,
+            tiling_options=tiling_options, configs=configs)
+
     def make_grouped_matmul_w4a8_swiglu_quant(
         self,
         x: torch.Tensor,

@@ -15,6 +15,7 @@ from ...compile_utils import compile_exported
 from ...profile_metadata import run_profiled_session
 
 from .context import RuntimeContext
+from .inactive_experts import has_independent_moe_tiles, validate_inactive_expert_ops
 from .runtime_adapters import RuntimeProviderBuilder, ASCENDC_DEBUG_BACKENDS
 from .symmetric_memory import SymmetricMemory
 
@@ -68,10 +69,9 @@ class RuntimePlan:
 
     def for_graph(self, *, has_moe, independent_moe_tiles=False):
         """Fix the callback ABI before configuring graph dependencies/storage."""
-        if independent_moe_tiles and (self.callback is None or
-                                      Path(self.callback).name == "libskip_inactive_callback.so"):
-            # A token/N worker consumes arbitrary expert lanes, including in
-            # graphs that also contain a conventional expert-striped chain.
+        if independent_moe_tiles:
+            # Match BlockRT session assembly before TD plans the tile graph.
+            # An independent worker in any layer overrides the graph-wide request.
             return replace(self, callback="libdefault_callback.so", num_experts=0,
                            skip_steps=0, moe_experts_per_tile=1)
         if self.callback is not None:
@@ -197,15 +197,11 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def _configure_dispatch(self, *, fused_extend=False):
         plan = self.runtime_plan
         has_groups = bool(self._inactive_expert_groups)
-        independent_moe_tiles = any(
-            op.op_type in ("grouped_matmul_finalize_ub_w4a8", "ascendc_grouped_matmul_w4a8_finalize_ub")
-            for op in self._op_table.values()
-        )
         # The TD driver needs a callback even for a statically fused program.
         # Keep its ordinary scheduler in that case unless explicitly overridden.
         self.runtime_plan = plan.for_graph(
             has_moe=has_groups and not (fused_extend and plan.static_fusion),
-            independent_moe_tiles=independent_moe_tiles)
+            independent_moe_tiles=has_independent_moe_tiles(self._graph))
         auto_skip = (
             fused_extend and plan.callback is None and self.runtime_plan.callback == "libskip_inactive_callback.so"
             and plan.num_experts == 0 and plan.skip_steps == 0 and plan.moe_experts_per_tile == 1
@@ -232,7 +228,6 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         self._callback_metadata = self.configure_inactive_expert_dispatch(
             Path(self.runtime_plan.callback).name == "libskip_inactive_callback.so")
         if self._inactive_experts_enabled:
-            from .inactive_experts import validate_inactive_expert_ops
             validate_inactive_expert_ops(self, self._callback_metadata)
             for name in ("num_experts", "skip_steps", "moe_experts_per_tile"):
                 configured = getattr(self.runtime_plan, name)
