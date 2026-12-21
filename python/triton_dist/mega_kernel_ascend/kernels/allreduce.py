@@ -7,14 +7,37 @@
 #   publishes one rank-ready flag. Every tile waits for all peer ranks, then
 #   reduces its own slice from the peer stage with remote loads.
 #
-# sync layout (int32 words, SYNC_FLAG_STRIDE per slot), matching AscendC:
-#   [r * STRIDE]                        per-source-rank ready flag.
-#                                       Rank r writes its generation once its
-#                                       full local stage is ready.
-#   [(WORLD_SIZE + tile) * STRIDE]      per-tile generation epoch.
-# A tile reads its epoch k and waits every peer flag == k. Zero the area once
-# before the first launch; rounds are serialized by the caller's host
-# barrier, as in the vendor harness.
+# SYNC (single-writer SIGNAL_SET(generation) only):
+# Strictly use single-writer SIGNAL_SET(generation); never issue concurrent
+# SIGNAL_ADD from multiple cores to the same remote address.
+# Rationale (Ascend 950 + ACLSHMEM):
+# 1. aclshmemx_signal_op operates on int32_t, which takes the async
+#    Scalar -> UB -> MTE3 -> remote GM path on Ascend 950 MTE (only
+#    uint32/int64/uint64 use Scalar AtomicAdd). Because it relies on UB staging
+#    and caller-managed pipeline sync, concurrent/default-buffer usage risks
+#    operand overwrite or corruption.
+# 2. Multi-core concurrent non-idempotent RMW (SIGNAL_ADD) on a shared address
+#    amplifies remote contention, and CANN SHMEM only explicitly guarantees
+#    signal_set atomicity on Ascend 950 (while RDMA/UDMA disallow concurrent
+#    RMA/AMO to the same PE). Any lost, duplicated, or corrupted add permanently
+#    drifts the shared counter, causing deadlock or premature release.
+# 3. Assigning disjoint 64B-aligned slots per (src_rank, stager_id) with
+#    idempotent SIGNAL_SET(generation) eliminates multi-writer contention and
+#    false sharing, ensuring consistent, safe behavior across MTE/UDMA/RDMA.
+#
+# sync layout (int32 words, SYNC_FLAG_STRIDE per slot):
+#   [r * STRIDE]                                   per-source-rank ready SET flag.
+#                                                  Rank r writes its generation once its
+#                                                  full local stage is ready.
+#   [(WORLD_SIZE + tile) * STRIDE]                 per-tile generation epoch.
+#   [(WORLD_SIZE + tilecnt + tile * WORLD_SIZE + r) * STRIDE]
+#                                                  per-(tile, peer) READ_DONE ACK SET flag.
+# A tile reads its epoch k and waits every peer flag == k, reduces its slice,
+# then fences remote loads and exchanges per-(tile, peer) READ_DONE ACKs before
+# persisting epoch k. Without ACK, a fast rank can reuse a shared
+# ShmemRecyclable stage while a slow peer's tile still remote-loads its slice.
+# Zero the area once before the first launch; rounds are serialized by the
+# caller's host barrier, as in the vendor harness.
 
 import triton.language as tl
 import triton.language.extra.tla as tla
@@ -177,6 +200,23 @@ def allreduce_compute(ios, args, tileid, tilecnt,
                 tla.view(out_ptr + block_start, (block_count,)))
             tla.sync.barrier(tla.sync.PIPE.MTE3)
             tla.sync.barrier(tla.sync.PIPE.ALL)
+
+        # Ensure all remote stage loads retire before signalling READ_DONE.
+        libshmem_device.fence()
+
+        # Acknowledge completion of remote stage reads before peers may reuse
+        # the shared stage buffer in a subsequent collective.
+        ack_base = WORLD_SIZE + tilecnt
+        ack_slot = sync_ptr + (ack_base + tileid * WORLD_SIZE + rank) * SYNC_FLAG_STRIDE
+        for pe in tl.range(0, WORLD_SIZE):
+            if pe != rank:
+                libshmem_device.signal_op(
+                    ack_slot, generation, libshmem_device.ACLSHMEM_SIGNAL_SET, pe)
+        for r in tl.range(0, WORLD_SIZE):
+            if r != rank:
+                libshmem_device.signal_wait_until(
+                    sync_ptr + (ack_base + tileid * WORLD_SIZE + r) * SYNC_FLAG_STRIDE,
+                    libshmem_device.ACLSHMEM_CMP_GE, generation)
 
         # Persist this round's generation for the next invocation.
         tla.store_scalar(tla.view(epoch_ptr, (1,)), generation)

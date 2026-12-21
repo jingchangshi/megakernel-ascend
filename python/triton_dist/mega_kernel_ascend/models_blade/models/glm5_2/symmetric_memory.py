@@ -125,14 +125,15 @@ class SymmetricMemory:
             print(f"[TD_SHMEM] rank={self.rank} heap_bytes={self._heap_bytes}", flush=True)
 
     def bind(self, builder):
-        """Bind a shared planned heap or an isolated source-comparison heap."""
+        """Bind a shared heap for stage-reusing graphs or an exact per-graph heap."""
         self.initialize()
-        if builder._ascendc_collective_impl == "source":
-            # Source flags/epochs are graph-local, and source kernels do not
-            # join all remote readers before returning. Keep cached graphs'
-            # stages AND flags separate. Misses in this diagnostic mode must
-            # be collective; hits still submit the existing Session directly.
-            report = builder.memory_report()
+        report = builder.memory_report()
+        reuse_shmem = bool(report.get("shmem_stage_reuse", False))
+        if builder._ascendc_collective_impl == "source" or not reuse_shmem:
+            # Graphs without stage reuse (source mode or un-acked AscendC
+            # collectives) neither join all remote readers before returning nor
+            # admit safe cross-graph Pool 3 flag/stage sharing. Allocate an
+            # exact-sized per-graph heap and retain it until collective shutdown.
             size = report["pools"]["ShmemPersistent"] + report["pools"]["ShmemRecyclable"]
             value = self.ash.aclshmem_create_tensor([size], dtype=torch.uint8,
                                                    device_id=self.device.index or 0)
@@ -143,12 +144,14 @@ class SymmetricMemory:
             except BaseException:
                 self.ash.aclshmem_free_tensor(value)
                 raise
-            # A locally closed source Session does not prove remote readers
-            # have finished. Retain diagnostic heaps until collective shutdown.
+            # A locally closed un-acked Session does not prove remote readers
+            # have finished. Retain per-graph heaps until collective shutdown.
             self._source_heaps.append(heap)
             return
         if self.heap is None:
-            value = self.ash.aclshmem_create_tensor([self.heap_bytes], dtype=torch.uint8,
+            needed = report["pools"]["ShmemPersistent"] + report["pools"]["ShmemRecyclable"]
+            alloc_bytes = max(self.heap_bytes, needed)
+            value = self.ash.aclshmem_create_tensor([alloc_bytes], dtype=torch.uint8,
                                                    device_id=self.device.index or 0)
             try:
                 heap = ShmemHeap(value, rank=self.rank, world_size=self.world_size)

@@ -3,7 +3,8 @@
 # Multi-NPU blade all_gather:
 #   local[M, N] (regular GM) --make_all_gather--> out[M, N * WORLD_SIZE]
 #
-# Same putmem_signal + ADD counters + per-tile epochs as allreduce.
+# Same single-writer SIGNAL_SET flags + per-tile READ_DONE_ACK + epochs as
+# allreduce, using peer-major replicated tiles.
 # stage/sync must be symmetric (aclshmem). world_size=1 stays in
 # test_all_gather_blade.py (local copy, workspaces unused).
 #
@@ -72,7 +73,7 @@ def _worker(rank, world_size):
         [world_size * M * N], dtype=torch.bfloat16, device_id=rank
     )
     sync = ash.aclshmem_create_tensor(
-        [(world_size + world_size * MAX_REPS) * SYNC_STRIDE],
+        [(world_size * world_size + 2 * world_size * MAX_REPS) * SYNC_STRIDE],
         dtype=torch.int32,
         device_id=rank,
     )
@@ -146,10 +147,7 @@ def _worker(rank, world_size):
 
 def main():
     run_dist_test(_worker, world_size=WORLD_SIZE)
-    print(
-        f"[PASS] all_gather (column concat, {WORLD_SIZE} ranks, "
-        f"TILE_ROWS={TILE_ROWS})"
-    )
+    print(f"[PASS] all_gather (column concat, {WORLD_SIZE} ranks)")
 
 
 @pytest.mark.dist

@@ -3,8 +3,10 @@
 
 # Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_all_gather_blade_auto -v
 
+import os
 import struct
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -17,30 +19,30 @@ from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     TilingRequest,
     WorkEstimate,
 )
-from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.all_gather import ALL_GATHER
+from triton_dist.mega_kernel_ascend.models_blade.tiling.ops.all_gather import ALL_GATHER, all_gather_sync_words
 from triton_dist.mega_kernel_ascend.models_blade.tiling.selector import resolve_request
 
 M, N, WORLD_SIZE = 128, 256, 4
 SYNC_STRIDE = 16
 
 
-def make_tensors(m=M, n=N, world_size=WORLD_SIZE, dtype=torch.bfloat16, tile_rows=None):
+def make_tensors(m=M, n=N, world_size=WORLD_SIZE, dtype=torch.bfloat16, tilecnt=None):
     local = torch.empty((m, n), dtype=dtype, device="cpu")
     out = torch.empty((m, n * world_size), dtype=dtype, device="cpu")
     stage = torch.empty((world_size * m * n,), dtype=dtype, device="cpu")
-    # Oversized when TILE_ROWS is unpinned so prune=True can still split.
-    rows = 1 if tile_rows is None else tile_rows
-    tilecnt = (m + rows - 1) // rows
-    sync = torch.zeros((world_size + tilecnt) * SYNC_STRIDE, dtype=torch.int32)
+    # Reserve the largest supported launch when the caller does not pin a budget.
+    sync = torch.zeros(all_gather_sync_words(world_size, tilecnt or 56), dtype=torch.int32)
     return local, out, stage, sync
 
 
+@patch.dict(os.environ, TD_ALLGATHER_MAX_REPS="")
 class AllGatherAutoTilingTests(unittest.TestCase):
-    def make_builder(self, configs=None, rank=0, world_size=WORLD_SIZE):
+    def make_builder(self, rank=0, world_size=WORLD_SIZE, budget=24):
         builder = ModelBuilder(
             rank=rank,
             world_size=world_size,
-            tiling_options=TilingOptions(prune=True, configs=configs),
+            tiling_options=TilingOptions(prune=True),
+            intended_block_dim=budget,
             hardware=HardwareProfile.pinned("950"),
         )
         self.addCleanup(builder.finalize)
@@ -56,32 +58,27 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(decision.origin, "provisional")
         self.assertIsNone(decision.fallback_reason)
         self.assertEqual(resolved.inner_block, {"BLOCK_M": 32, "BLOCK_N": 256})
-        tile_rows = resolved.tile_geometry["TILE_ROWS"]
-        self.assertGreater(tile_rows, 0)
-        self.assertEqual(struct.unpack("<3i", resolved.packed_args), (M, N, tile_rows))
-        self.assertEqual(resolved.tilecnt, (M + tile_rows - 1) // tile_rows)
-
-        local_fp = builder._tile_footprint(op_id, 0, local, role="input", index=0)
-        stage_fp = builder._tile_footprint(op_id, 0, stage, role="input", index=1)
-        sync_fp = builder._tile_footprint(op_id, 0, sync, role="input", index=2)
-        out_fp = builder._tile_footprint(op_id, 0, out, role="output", index=0)
-        self.assertEqual(local_fp, TileFootprint((0, 0), (tile_rows, N)))
-        self.assertEqual(stage_fp, TileFootprint.whole(stage))
-        self.assertEqual(sync_fp, TileFootprint.whole(sync))
-        self.assertEqual(out_fp, TileFootprint((0, 0), (tile_rows, N * WORLD_SIZE)))
+        self.assertEqual(resolved.tile_geometry, {})
+        self.assertEqual(struct.unpack("<2i", resolved.packed_args), (M, N))
+        self.assertEqual(resolved.tilecnt, WORLD_SIZE * 4)
+        for i, tensor in enumerate((local, stage, sync)):
+            self.assertEqual(builder._tile_footprint(op_id, 0, tensor, role="input", index=i),
+                             TileFootprint.whole(tensor))
+        for tile in range(resolved.tilecnt):
+            self.assertEqual(builder._tile_footprint(op_id, tile, out, role="output", index=0),
+                             TileFootprint((0, tile // 4 * N), (M, N)))
 
     def test_explicit_copy_blocks(self):
         for prune in (False, True):
-            for bm, bn in ((32, 256), (16, 512), (8, 1024), (4, 2048), (2, 4096)):
+            for bm, bn, tiles in ((32, 256, 8), (16, 512, 8), (8, 1024, 8), (4, 2048, 16), (2, 4096, 16)):
                 with self.subTest(prune=prune, block=(bm, bn)):
-                    local, out, stage, sync = make_tensors(8, 19360, 8, tile_rows=8)
+                    local, out, stage, sync = make_tensors(8, 19360, 8)
                     builder = self.make_builder(world_size=8)
                     op_id = builder.make_all_gather(
                         local,
                         out,
                         stage,
                         sync,
-                        TILE_ROWS=8,
                         BLOCK_M=bm,
                         BLOCK_N=bn,
                         tiling_options=TilingOptions(prune=prune),
@@ -90,7 +87,7 @@ class AllGatherAutoTilingTests(unittest.TestCase):
                     self.assertEqual(
                         resolved.inner_block, {"BLOCK_M": bm, "BLOCK_N": bn}
                     )
-                    self.assertEqual(resolved.tilecnt, 1)
+                    self.assertEqual(resolved.tilecnt, tiles)
 
     def test_rejects_unsupported_copy_block(self):
         local, out, stage, sync = make_tensors()
@@ -98,81 +95,32 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported all_gather copy block"):
             builder.make_all_gather(local, out, stage, sync, BLOCK_M=8, BLOCK_N=256)
 
-    def test_builtin_default_is_one_tile(self):
-        builder = self.make_builder()
-        local, out, stage, sync = make_tensors()
-        op_id = builder.make_all_gather(
-            local,
-            out,
-            stage,
-            sync,
-            tiling_options=TilingOptions(prune=False),
-        )
-        resolved = builder.tiling_table()[op_id]
-        self.assertEqual(resolved.tile_geometry["TILE_ROWS"], M)
-        self.assertEqual(resolved.tilecnt, 1)
+    def test_one_tile_per_peer_at_minimum_budget(self):
+        builder = self.make_builder(budget=WORLD_SIZE)
+        local, out, stage, sync = make_tensors(tilecnt=WORLD_SIZE)
+        self.assertEqual(sync.numel(), (WORLD_SIZE ** 2 + 2 * WORLD_SIZE) * SYNC_STRIDE)
+        op_id = builder.make_all_gather(local, out, stage, sync, tiling_options=TilingOptions(prune=False))
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, WORLD_SIZE)
         self.assertEqual(builder.tiling_report()[op_id].origin, "builtin")
 
-    def test_unpinned_default_accepts_one_tile_sync(self):
-        """Default path is one tile: (world_size + 1) * 16 words is enough."""
-        local, out, stage, _ = make_tensors()
-        sync = torch.zeros((WORLD_SIZE + 1) * SYNC_STRIDE, dtype=torch.int32)
+    def test_replicated_tiles_need_their_own_epochs_and_acks(self):
         builder = self.make_builder()
-        op_id = builder.make_all_gather(
-            local,
-            out,
-            stage,
-            sync,
-            tiling_options=TilingOptions(prune=False),
-        )
-        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
-        self.assertEqual(sync.numel(), 80)
-
-    def test_multi_rank_can_split_rows(self):
-        builder = self.make_builder()
-        local, out, stage, sync = make_tensors(tile_rows=8)
-        op_id = builder.make_all_gather(
-            local,
-            out,
-            stage,
-            sync,
-            tiling=TilingRequest(tile_geometry={"TILE_ROWS": 8}),
-            tiling_options=TilingOptions(prune=False),
-        )
-        resolved = builder.tiling_table()[op_id]
-        self.assertEqual(resolved.tile_geometry["TILE_ROWS"], 8)
-        self.assertEqual(resolved.tilecnt, 16)
+        local, out, stage, sync = make_tensors(tilecnt=16)
+        options = TilingOptions(prune=False)
+        with self.assertRaisesRegex(ValueError, "sync_shmem needs >="):
+            builder.make_all_gather(local, out, stage, sync[:-1], tiling_options=options)
+        op_id = builder.make_all_gather(local, out, stage, sync, tiling_options=options)
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 16)
 
     def test_multi_rank_rejects_oversubscribed_tiles(self):
-        """tilecnt > resident AIVs deadlocks: each tile waits for all tiles."""
-        builder = self.make_builder()
-        local, out, stage, sync = make_tensors(tile_rows=1)
-        with self.assertRaises(ValueError) as ctx:
-            builder.make_all_gather(
-                local,
-                out,
-                stage,
-                sync,
-                tiling=TilingRequest(tile_geometry={"TILE_ROWS": 1}),
-                tiling_options=TilingOptions(prune=False),
-            )
-        self.assertIn("resident AIV", str(ctx.exception))
+        builder = self.make_builder(budget=WORLD_SIZE - 1)
+        with self.assertRaisesRegex(ValueError, "resident AIV"):
+            builder.make_all_gather(*make_tensors(), tiling_options=TilingOptions(prune=False))
 
-    def test_world_size_one_can_split_rows(self):
+    def test_local_copy_uses_one_tile(self):
         builder = self.make_builder(world_size=1)
-        local, out, stage, sync = make_tensors(world_size=1, tile_rows=8)
-        op_id = builder.make_all_gather(
-            local,
-            out,
-            stage,
-            sync,
-            tiling=TilingRequest(tile_geometry={"TILE_ROWS": 8}),
-            tiling_options=TilingOptions(prune=False),
-        )
-        resolved = builder.tiling_table()[op_id]
-        self.assertEqual(resolved.tile_geometry["TILE_ROWS"], 8)
-        self.assertEqual(resolved.tilecnt, 16)
-        self.assertEqual(builder.tiling_report()[op_id].origin, "builtin")
+        op_id = builder.make_all_gather(*make_tensors(world_size=1, tilecnt=1))
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
 
     def test_requires_contiguous_same_device(self):
         local, out, stage, sync = make_tensors()
@@ -201,7 +149,7 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             builder.make_all_gather(local, out, tiny_stage, sync)
         tiny_sync = torch.zeros((4,), dtype=torch.int32)
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(ValueError, "sync_shmem needs >="):
             builder.make_all_gather(local, out, stage, tiny_sync)
 
     def test_rejects_workspace_reuse(self):
@@ -226,15 +174,14 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(extra["world_size"], 2)
 
     def test_work_estimate_counts_inner_blocks(self):
-        """TILE_ROWS=4 still pays a 32x256 block per tile, times world shards."""
         cases = (
-            (128, 256, 128, 1, WorkEstimate(32768, 32768, 32768, 0)),
-            (128, 256, 128, 4, WorkEstimate(131072, 131072, 131072, 0)),
-            (128, 256, 4, 1, WorkEstimate(32768, 262144, 8192, 229376)),
+            (128, 1, WorkEstimate(32768, 32768, 32768, 0)),
+            (128, 4, WorkEstimate(131072, 131072, 8192, 0)),
+            (33, 4, WorkEstimate(33792, 65536, 8192, 31744)),
         )
-        for m, n, rows, world_size, expected in cases:
-            with self.subTest(m=m, n=n, tile_rows=rows, world_size=world_size):
-                local, out, stage, sync = make_tensors(m, n, world_size, tile_rows=rows)
+        for m, world_size, expected in cases:
+            with self.subTest(m=m, world_size=world_size):
+                local, out, stage, sync = make_tensors(m, N, world_size)
                 problem = TilingProblem(
                     op_type="all_gather",
                     inputs=(local, stage, sync),
@@ -246,7 +193,7 @@ class AllGatherAutoTilingTests(unittest.TestCase):
                 resolved = resolve_request(
                     ALL_GATHER,
                     problem,
-                    TilingRequest(tile_geometry={"TILE_ROWS": rows}),
+                    TilingRequest(inner_block={"BLOCK_M": 32, "BLOCK_N": 256}),
                 )
                 work = ALL_GATHER.estimate_work(
                     problem, resolved.selection, resolved.runtime
@@ -288,6 +235,7 @@ class AllGatherAutoTilingTests(unittest.TestCase):
         self.assertEqual(builder.tiling_report()[op_id].origin, "provisional")
 
 
+@patch.dict(os.environ, TD_ALLGATHER_MAX_REPS="")
 class PlannedAllGatherTilingTests(unittest.TestCase):
     def make_builder(self):
         builder = ModelBuilder(
@@ -298,29 +246,29 @@ class PlannedAllGatherTilingTests(unittest.TestCase):
         self.addCleanup(builder.finalize)
         return builder
 
-    def test_native_workspaces_and_split_rows(self):
+    def test_native_workspaces_and_replicated_tiles(self):
         from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
 
         builder = self.make_builder()
         local, out, _, _ = make_tensors()
         short_flags = builder.intermediate(
-            "short_flags", shape=((WORLD_SIZE + 1) * SYNC_STRIDE,),
+            "short_flags", shape=(all_gather_sync_words(WORLD_SIZE, WORLD_SIZE) - 1,),
             dtype=torch.int32, device="cpu", pool_hint=MemoryPool.ShmemPersistent,
         )
         with self.assertRaisesRegex(ValueError, "sync_shmem needs >="):
-            builder.make_all_gather(local, out, TILE_ROWS=8, sync_shmem=short_flags)
-        op_id = builder.make_all_gather(local, out, TILE_ROWS=8)
+            builder.make_all_gather(local, out, sync_shmem=short_flags)
+        op_id = builder.make_all_gather(local, out)
         self.assertEqual(op_id, 0)
         task = builder._op_table[op_id]
         inputs, outputs = task.io_tensors
         self.assertEqual(task.op_type, "all_gather")
-        self.assertEqual(inputs[0], local)
+        self.assertIs(inputs[0], local)
         self.assertIs(outputs[0], out)
         stage, sync = inputs[1:]
         self.assertEqual(stage.numel(), WORLD_SIZE * local.numel())
         self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
         self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
-        self.assertGreaterEqual(sync.numel(), (WORLD_SIZE + 16) * SYNC_STRIDE)
+        self.assertGreaterEqual(sync.numel(), (WORLD_SIZE * WORLD_SIZE + 2 * 16) * SYNC_STRIDE)
         self.assertEqual(builder.tiling_table()[op_id].tilecnt, 16)
         self.assertEqual(
             builder._tile_footprint(op_id, 0, local, role="input", index=0),
@@ -353,15 +301,15 @@ class AllGatherAdapterTests(unittest.TestCase):
         task = builder._op_table[op_id]
         inputs, outputs = task.io_tensors
         self.assertEqual(task.op_type, "all_gather")
-        self.assertEqual(inputs[0], local)
+        self.assertIs(inputs[0], local)
         self.assertIs(outputs[0], output)
         stage, sync = inputs[1:]
         self.assertEqual(tuple(output.shape), (m, world_size * n))
         self.assertEqual(stage.numel(), world_size * local.numel())
         self.assertEqual(stage.pool_hint, MemoryPool.ShmemRecyclable)
-        self.assertGreaterEqual(sync.numel(), (world_size + 1) * SYNC_STRIDE)
+        self.assertGreaterEqual(sync.numel(), all_gather_sync_words(world_size, world_size))
         self.assertEqual(sync.pool_hint, MemoryPool.ShmemPersistent)
-        self.assertEqual(builder.tiling_table()[op_id].tilecnt, 1)
+        self.assertEqual(builder.tiling_table()[op_id].tilecnt, world_size)
         self.assertEqual(
             builder.tiling_table()[op_id].inner_block,
             {"BLOCK_M": 8, "BLOCK_N": 1024},

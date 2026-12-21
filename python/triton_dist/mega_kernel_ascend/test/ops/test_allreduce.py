@@ -6,8 +6,9 @@
 #   x (regular GM) --make_allreduce--> out --make_linear--> gemm_out
 #
 # The allreduce publishes x through symmetric stage/sync workspaces
-# (putmem_signal + ADD counting flags, vendor-style epoch protocol), so
-# x itself needs no symmetric placement. Its output feeds a GEMM inside
+# (single-writer SIGNAL_SET flags with per-tile READ_DONE_ACK, vendor-style
+# epoch protocol), so x itself needs no symmetric placement. Its output feeds
+# a GEMM inside
 # ONE megakernel launch; ordering comes from the tilegraph edges
 # (allreduce -> linear) driving the AICPU readiness scheduler, so the
 # structural check asserts publish -> reduce -> linear tile edges.
@@ -75,7 +76,7 @@ def _worker(rank, world_size):
         [1, hidden_size], dtype=torch.bfloat16, device_id=rank)
     tilecnt = world_size
     sync = ash.aclshmem_create_tensor(
-        [(world_size + world_size) * 16], dtype=torch.int32, device_id=rank)
+        [(world_size + tilecnt * (world_size + 1)) * 16], dtype=torch.int32, device_id=rank)
     sync.zero_()
     torch.npu.synchronize()   # counters must read 0 before the first launch
     gemm_weight = torch.rand(intermediate_size, hidden_size, dtype=torch.bfloat16,

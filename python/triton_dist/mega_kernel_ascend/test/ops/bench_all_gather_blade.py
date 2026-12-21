@@ -97,7 +97,7 @@ def _worker(rank, world_size, args):
                 [world_size * args.m * args.n], dtype=dtype, device_id=rank
             )
             sync = ash.aclshmem_create_tensor(
-                [(world_size + world_size * args.block_dim) * 16],
+                [(world_size * world_size + 2 * max(world_size, args.block_dim)) * 16],
                 dtype=torch.int32,
                 device_id=rank,
             )
