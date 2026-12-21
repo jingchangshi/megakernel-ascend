@@ -56,23 +56,36 @@ def main():
     print("[OK] ascendc_dynamic_mx_quant codegen+tiling_data registered")
 
     builder.run(device_id=device_id)
-    # MX round-trip: scale [M, N/32/2, 2] pairs cover blocks b -> [b//2, b%2].
-    # OCP scale = 2^(blockMaxExp - 8) puts y near the E4M3 range top, so the
-    # per-element bound is (ulp(q) + saturation) * s, not a fraction of s.
-    # e8m0 scale bytes mean 2^(byte - 127) (vendor ComputeScaleOCP +
-    # hardware MX path); .float() is not implemented for float8_e8m0fnu.
-    s = torch.exp2(scale.view(torch.uint8).float() - 127.0).view(M, -1)
-    assert s.shape[1] == N // 32
-    srep = s.repeat_interleave(32, dim=1)
-    deq = y.float() * srep
-    err = (x.float() - deq).abs()
-    q = (x.float() / srep).abs()
-    ulp = torch.exp2(torch.floor(torch.log2(q.clamp(min=1e-30))) - 3)
-    sat = (q - 448.0).clamp(min=0.0)
-    tol = (ulp + sat) * srep + 1e-6
-    assert bool((err <= tol).all()), (
-        f"max err {err.max().item()} exceeds tol {tol.max().item()}")
-    print(f"[PASS] ascendc_dynamic_mx_quant ({M}x{N}, bf16->mx fp8)")
+
+    # Exact OCP MX reference: scale byte = max(block_exp_field, 8) - 8, the
+    # reciprocal is the exact power of two 2^(127 - scale_byte), and E4M3FN
+    # conversion is round-to-nearest-even with saturation to +/-448.
+    x_cpu = x.cpu()
+    bits = x_cpu.view(torch.int16).to(torch.int32) & 0xFFFF
+    exp_fields = ((bits >> 7) & 0xFF).reshape(M, N // 32, 32).amax(dim=-1)
+    scale_bytes = torch.where(
+        exp_fields == 255,
+        torch.full_like(exp_fields, 255),
+        exp_fields.clamp(min=8) - 8,
+    )
+    actual_scale_bytes = scale.view(torch.uint8).cpu().to(torch.int32)
+    expected_scale_bytes = scale_bytes.reshape(M, -1, 2)
+    assert torch.equal(actual_scale_bytes, expected_scale_bytes), (
+        "ascendc_dynamic_mx_quant scale bytes mismatch"
+    )
+
+    inverse = torch.zeros_like(exp_fields, dtype=torch.float32)
+    normal = (exp_fields != 0) & (exp_fields != 255)
+    inverse[normal] = torch.exp2((127 - scale_bytes[normal]).float())
+    inverse[exp_fields == 255] = float("nan")
+    scaled = x_cpu.float() * inverse.repeat_interleave(32, dim=1)
+    expected_y = scaled.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    actual_y_bytes = y.view(torch.uint8).cpu()
+    expected_y_bytes = expected_y.view(torch.uint8)
+    assert torch.equal(actual_y_bytes, expected_y_bytes), (
+        "ascendc_dynamic_mx_quant FP8 bytes mismatch"
+    )
+    print(f"[PASS] ascendc_dynamic_mx_quant ({M}x{N}, bf16->mx fp8 exact reference)")
 
 
 if __name__ == "__main__":

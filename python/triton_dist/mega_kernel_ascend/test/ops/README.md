@@ -133,6 +133,18 @@ python -m triton_dist.mega_kernel_ascend.test.ops.test_mlp_layer
 
 `test_mlp_layer` 默认 `torch.npu.set_device(1)`，按机器改卡号。
 
+### 批量收集/运行
+
+`test/ops` 下的脚本既包含 pytest 用例，也包含 `python script.py` 形式的用例；
+`conftest.py` 会自动把后者收集为单个子进程测试：
+
+```bash
+make -f python/triton_dist/mega_kernel_ascend/test/Makefile test_ops
+# 或只收集/筛选：
+python3 -m pytest python/triton_dist/mega_kernel_ascend/test/ops --collect-only
+python3 -m pytest python/triton_dist/mega_kernel_ascend/test/ops -k matmul -q
+```
+
 ## 仅验证 OpGraph（无完整 NPU JIT）
 
 完整 `test_two_matmul` 必须在 NPU 上跑。若只想核对导出字节，可用仓库外脚本（开发机 stub）：

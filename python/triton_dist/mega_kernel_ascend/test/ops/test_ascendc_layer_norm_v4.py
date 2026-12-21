@@ -4,7 +4,7 @@
 # packing (field-parity against the ext's own struct), then NPU numerical
 # checks (tolerant vs fp32 torch reference (y/mean/rstd)).
 #
-# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_layer_norm_v4_a5
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_layer_norm_v4
 
 import torch
 

@@ -58,7 +58,8 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert (
         f"rms_norm_rope_scatter_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_N={block_n}, BLOCK_R={block_r}, "
-        f"BLOCK_T={block_t}, EPSILON={RMS_EPS})"
+        f"BLOCK_T={block_t}, EPSILON={RMS_EPS}, "
+        f"KV_SIZE={KV_HEAD}, ROPE_SIZE={ROPE_HEAD})"
     ) in op_src
     assert "if dispatch_type == 0:" in src
 

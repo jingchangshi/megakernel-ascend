@@ -3,7 +3,7 @@
 # (ascendc_equal_compute) + EqualTilingData packing (field-parity against
 # the ext's own struct), then NPU numerical checks (exact vs torch.equal).
 #
-# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_equal
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_equal_scalar_1d
 
 import struct
 

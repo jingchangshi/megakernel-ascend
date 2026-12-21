@@ -63,7 +63,6 @@ def main():
     )
     src, op_src = compile_exported(builder)
     check_codegen(builder, src, op_src=op_src)
-    print(src)
 
     builder.run(device_id=device_id)
     builder.finalize()

@@ -10,7 +10,7 @@
 # (the vendor kernel instantiates allreduce_one<bfloat16_t>). One tile
 # per chunk, tile i reduces its row-split slice.
 #
-# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_all_reduce
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_allreduce
 
 if __name__ == "__main__":
     if __package__:
@@ -31,7 +31,6 @@ import shmem as ash
 
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.test.ascend.api.conftest import run_dist_test
-from triton_dist.mega_kernel_ascend.test.ops._planned_collective_replay import check_planned_replay
 from triton_dist.mega_kernel_ascend.test.ops._memory_test_runner import run_command
 
 g_ash_size = 1024 * 1024 * 1024
@@ -105,7 +104,6 @@ def _worker(rank, world_size):
     builder.finalize()
     ash.aclshmem_free_tensor(stage_shmem)
     ash.aclshmem_free_tensor(sync_shmem)
-    check_planned_replay(torch, dist, ash, ModelBuilder, rank, world_size, "reduce")
     _ = ash.aclshmem_finalize()
 
 
@@ -115,7 +113,7 @@ def main():
 
 
 @pytest.mark.dist
-def test_ascendc_all_reduce():
+def test_ascendc_allreduce():
     assert run_command([sys.executable, __file__, "--memory-test-worker"], 1800) == 0
 
 

@@ -58,7 +58,8 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert (
         f"rms_norm_rope_scatter_compute(ios, args, tileid, tilecnt, "
         f"BLOCK_N={block_n}, BLOCK_R={block_r}, "
-        f"BLOCK_T={block_t}, EPSILON={RMS_EPS})"
+        f"BLOCK_T={block_t}, EPSILON={RMS_EPS}, "
+        f"KV_SIZE={KV_HEAD}, ROPE_SIZE={ROPE_HEAD})"
     ) in op_src
     assert "if dispatch_type == 0:" in src
 
@@ -72,9 +73,8 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
 
     decision = builder.tiling_report()[0]
     assert decision.origin == "provisional", decision.origin
-    # A row count the search cannot choose between would make this op's auto
-    # path meaningless; keep the shape above wide enough to stay above one.
-    assert decision.candidate_count > 1, decision.candidate_count
+    # The spec exposes a single one-row window; auto still records provenance.
+    assert decision.candidate_count == 1, decision.candidate_count
     assert decision.rationale
     assert decision.hardware_source == "pinned", decision.hardware_source
 

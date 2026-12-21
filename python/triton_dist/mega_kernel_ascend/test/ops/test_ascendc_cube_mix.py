@@ -731,7 +731,7 @@ def test_quant_lightning_indexer():
             valid = min(int(seq_k[b]) - int(seq_q[b]) + s + 1, int(seq_k[b]))
             valid = max(valid, 0)
             sel = min(valid, SP)
-            srt_val, srt_idx = torch.sort(score[b, s], descending=True,
+            srt_val, srt_idx = torch.sort(score[b, s, :valid], descending=True,
                                           stable=True)
             ref_rows[(b, s)] = (srt_idx[:sel], srt_val, sel, valid)
     if os.environ.get("CUBE_MIX_DIAG"):

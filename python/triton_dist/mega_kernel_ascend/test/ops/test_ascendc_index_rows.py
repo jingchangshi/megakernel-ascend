@@ -5,7 +5,7 @@
 # INT32 (dual output: y = gathered + 1, yBefore = gathered) and BF16
 # (pure copy, yBefore untouched by the kernel).
 #
-# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_index
+# Run: python -m triton_dist.mega_kernel_ascend.test.ops.test_ascendc_index_rows
 
 import struct
 
