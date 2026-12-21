@@ -9,6 +9,7 @@ scores and probabilities on chip and can gather short KV rows directly to L1.
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+import triton.language.extra.tla as tla
 import triton.extension.buffer.language as bl
 
 
@@ -1086,1313 +1087,2150 @@ def kv_quant_sparse_pv_normalize_compute(
             )
 
 
-@triton.jit
+@tla.jit
 def kv_quant_sparse_flash_attention_compute(
     ios,
     args,
     tileid,
     tilecnt,
-    BLOCK_D: tl.constexpr,
-    BLOCK_ROPE: tl.constexpr,
-    QUERY_DTYPE: tl.constexpr,
-    KV_DTYPE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    GR: tl.constexpr,
     SOFTMAX_SCALE: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-    PV_BLOCK_M: tl.constexpr,
-    PV_BLOCK_N: tl.constexpr,
-    PV_BLOCK_K: tl.constexpr,
-    KV_IS_HIFLOAT8: tl.constexpr,
+    QUERY_DTYPE_STR: tl.constexpr,
+    KV_DTYPE_STR: tl.constexpr,
     KV_IS_PA: tl.constexpr,
+    DOUBLE_BUF_SP: tl.constexpr,
+    Q_PARTIAL: tl.constexpr = False,
+    PA_BLOCK_SHIFT: tl.constexpr = -1,
+    BT_IN_UB: tl.constexpr = False,
 ):
-    """Shallow V0/C1/V1/C2 fusion using existing computes and GM intermediates.
-
-    Each tile owns one query token. Blade inputs precede outputs:
-      ios: [key, sparse_indices, query, actual_seq_lengths_kv, block_table,
-            selected_k, selected_v, scores, probabilities, softmax_stats,
-            exp_workspace, pv_accumulator, attention_out].
-      INT32 args: [B, S1, KV_CAPACITY, SPARSE_COUNT, TILE_RECORDS,
-                   RECORD_BLOCKS, N1, HEAD_BLOCKS, SPARSE_BLOCKS, SPARSE_MODE,
-                   PV_HEAD_BLOCKS, OUTPUT_BLOCKS, TILE_SPARSE, BLOCK_SIZE,
-                   MAX_BLOCKS].
-    Scores remain unscaled FP32 QK.  Vector writes rounded online weights,
-    Cube accumulates weighted V in FP32, and Vector performs final normalization.
-    """
-    with al.scope(core_mode="vector"):
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        record_blocks = tl.load(arg_ptr + 5)
-        prepare_count = tilecnt * record_blocks
-        # Partition record blocks between the two Vector workers.
-        for record_block in tl.range(al.sub_vec_id(), record_blocks, 2):
-            kv_quant_sparse_prepare_compute(
-                ios, args, tileid * record_blocks + record_block, prepare_count,
-                BLOCK_D=BLOCK_D, BLOCK_ROPE=BLOCK_ROPE,
-                QUERY_DTYPE=QUERY_DTYPE, KV_DTYPE=KV_DTYPE,
-                KV_IS_HIFLOAT8=KV_IS_HIFLOAT8, KV_IS_PA=KV_IS_PA,
-                USE_VALID_PREFIX=True,
-                IO_INDICES=(0, 1, 5, 6), BLOCK_TABLE_INDEX=4,
-                PA_ARG_INDICES=(13, 14),
-            )
-        al.sync_block_set("vector", "cube", 0)
-    with al.scope(core_mode="cube"):
-        al.sync_block_wait("vector", "cube", 0)
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        head_blocks = tl.load(arg_ptr + 7)
-        sparse_blocks = tl.load(arg_ptr + 8)
-        score_tiles = head_blocks * sparse_blocks
-        for score_tile in tl.range(0, score_tiles):
-            kv_quant_sparse_qk_cube_compute(
-                ios, args, tileid * score_tiles + score_tile,
-                tilecnt * score_tiles,
-                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-                QUERY_DTYPE=QUERY_DTYPE,
-                SPARSE_INDICES_INDEX=1,
-                IO_INDICES=(2, 5, 7), ARG_INDICES=(0, 1, 6, 3, 7, 8, 12),
-            )
-        al.sync_block_set("cube", "vector", 1)
-    with al.scope(core_mode="vector"):
-        al.sync_block_wait("cube", "vector", 1)
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        heads = tl.load(arg_ptr + 6)
-        for head in tl.range(al.sub_vec_id(), heads, 2):
-            kv_quant_sparse_softmax_online_compute(
-                ios, args, tileid * heads + head, tilecnt * heads,
-                SOFTMAX_SCALE=SOFTMAX_SCALE, BLOCK_S=BLOCK_S,
-                QUERY_DTYPE=QUERY_DTYPE,
-                SPARSE_INDICES_INDEX=1,
-                STATS_INDEX=9, EXP_INDEX=10,
-                IO_INDICES=(7, 3, 8, 9, 10),
-                ARG_INDICES=(0, 1, 6, 3, 9),
-            )
-        al.sync_block_set("vector", "cube", 2)
-    with al.scope(core_mode="cube"):
-        al.sync_block_wait("vector", "cube", 2)
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        head_blocks = tl.load(arg_ptr + 10)
-        output_blocks = tl.load(arg_ptr + 11)
-        output_tiles = head_blocks * output_blocks
-        for output_tile in tl.range(0, output_tiles):
-            kv_quant_sparse_pv_cube_compute(
-                ios, args, tileid * output_tiles + output_tile,
-                tilecnt * output_tiles, BLOCK_M=PV_BLOCK_M,
-                BLOCK_N=PV_BLOCK_N, BLOCK_K=PV_BLOCK_K,
-                QUERY_DTYPE=QUERY_DTYPE, OUTPUT_DTYPE=tl.float32,
-                SPARSE_INDICES_INDEX=1,
-                IO_INDICES=(10, 6, 11),
-                ARG_INDICES=(0, 1, 6, 3, 10, 11),
-            )
-        al.sync_block_set("cube", "vector", 3)
-    with al.scope(core_mode="vector"):
-        al.sync_block_wait("cube", "vector", 3)
-        arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-        heads = tl.load(arg_ptr + 6)
-        for head in tl.range(al.sub_vec_id(), heads, 2):
-            kv_quant_sparse_pv_normalize_compute(
-                ios, args, tileid * heads + head, tilecnt * heads,
-                BLOCK_S=BLOCK_S, QUERY_DTYPE=QUERY_DTYPE,
-                STATS_INDEX=9, ACCUMULATOR_INDEX=11, OUTPUT_INDEX=12,
-                ARG_INDICES=(0, 1, 6, 3),
-            )
-
-
-@triton.jit
-def _accumulate_streaming_l1_qk(
-    query_ptr, query_linear, heads, qk_heads, qk_head_mask, kv_l1,
-    accumulator, FEATURE_OFFSET: tl.constexpr, WIDTH: tl.constexpr,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-):
-    for k_start in tl.range(0, WIDTH, BLOCK_K):
-        k_offsets = FEATURE_OFFSET + k_start + tl.arange(0, BLOCK_K)
-        query = tl.load(
-            query_ptr
-            + (query_linear * heads + qk_heads[:, None]) * QUERY_DIM
-            + k_offsets[None, :],
-            mask=qk_head_mask[:, None],
-            other=0.0,
-        )
-        # This logical feature slice maps to whole zN fractals in L1.
-        panel = bl.subview(kv_l1, [0, k_start], [BLOCK_N, BLOCK_K], [1, 1])
-        selected_k = bl.to_tensor(panel, writable=False)
-        accumulator += tl.dot(query, selected_k.T)
-    return accumulator
-
-
-@triton.jit
-def _streaming_qk_tile(
-    query_ptr, selected_k_ptr, query_linear, heads, qk_heads, qk_head_mask,
-    sparse_count, sparse_offsets, sparse_mask, latent_l1, rope_l1, score_ub,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    KV_ON_L1: tl.constexpr,
-):
-    qk_accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    if KV_ON_L1:
-        qk_accumulator = _accumulate_streaming_l1_qk(
-            query_ptr, query_linear, heads, qk_heads, qk_head_mask, latent_l1,
-            qk_accumulator, 0, LATENT_DIM, BLOCK_N, 128,
-        )
-        qk_accumulator = _accumulate_streaming_l1_qk(
-            query_ptr, query_linear, heads, qk_heads, qk_head_mask, rope_l1,
-            qk_accumulator, LATENT_DIM, ROPE_DIM, BLOCK_N, 64,
-        )
-    else:
-        for k_start in tl.range(0, QUERY_DIM, BLOCK_K):
-            k_offsets = k_start + tl.arange(0, BLOCK_K)
-            k_mask = k_offsets < QUERY_DIM
-            query = tl.load(
-                query_ptr
-                + (query_linear * heads + qk_heads[:, None]) * QUERY_DIM
-                + k_offsets[None, :],
-                mask=qk_head_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            selected_k = tl.load(
-                selected_k_ptr
-                + (query_linear * sparse_count + sparse_offsets[:, None])
-                * QUERY_DIM
-                + k_offsets[None, :],
-                mask=sparse_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            qk_accumulator += tl.dot(query, selected_k.T)
-    tl.extra.cann.extension.compile_hint(
-        qk_accumulator, "matmul_at_least_once"
+    """Mixed Cube+Vector zero-GM-scratch online FlashAttention via TLA (manual sync)."""
+    tl.static_assert(BM == 16 or BM == 32 or BM == 64)
+    tl.static_assert(BN == 128)
+    tl.static_assert(GR == 8 or GR == 16)
+    Q_DTYPE: tl.constexpr = (
+        tl.bfloat16 if QUERY_DTYPE_STR == "bf16" else tl.float16
     )
-    al.fixpipe(
-        qk_accumulator,
-        score_ub,
-        dual_dst_mode=al.FixpipeDualDstMode.ROW_SPLIT,
+    Q_BITCAST_STR: tl.constexpr = (
+        "bf16" if QUERY_DTYPE_STR == "bf16" else "f16"
+    )
+    VM: tl.constexpr = BM // 2
+    HALF_BN: tl.constexpr = BN // 2
+    NUM_CHUNKS: tl.constexpr = HALF_BN // GR
+    NUM_CHUNK_PAIRS: tl.constexpr = NUM_CHUNKS // 2
+    GRP: tl.constexpr = GR + 1
+    P_SLOTS: tl.constexpr = 2 if DOUBLE_BUF_SP else 1
+    PA_BS: tl.constexpr = 1 << PA_BLOCK_SHIFT if PA_BLOCK_SHIFT >= 0 else 1
+    PA_MASK: tl.constexpr = PA_BS - 1
+    P_ROUND_MODE: tl.constexpr = (
+        tla.simd.ROUND.A if QUERY_DTYPE_STR == "bf16" else tla.simd.ROUND.R
+    )
+    L2_KEEP: tl.constexpr = tla.LoadGM2UBParams(
+        l2_cache_ctrl=tla.LoadL2CachePolicy.NORMAL_LV
     )
 
+    FLAG_KV_READY: tl.constexpr = 1
+    FLAG_SCORE_TILE: tl.constexpr = 2
+    FLAG_SCORE_FREE: tl.constexpr = 3
+    FLAG_P_TILE: tl.constexpr = 4
+    FLAG_PV_TILE: tl.constexpr = 5
+    FLAG_PV_FREE: tl.constexpr = 6
 
-@triton.jit
-def _streaming_select_row(values, is_head):
-    # Keep the selected row's FP32 bits and zero the other rows.
-    bits = values.to(tl.int32, bitcast=True) & -is_head.to(tl.int32)
-    return tl.sum(bits.to(tl.float32, bitcast=True), axis=0)
+    if tileid < tilecnt:
+        io_ptr = ios.to(tl.pointer_type(tl.uint64))
+        key_base_u64 = tla.load_scalar(tla.view(io_ptr, (1,)), bypass_dcache=False)
+        sparse_ptr = tla.load_scalar(
+            tla.view(io_ptr + 1, (1,)), bypass_dcache=False
+        ).to(tl.pointer_type(tl.int32))
+        q_ptr = tla.load_scalar(
+            tla.view(io_ptr + 2, (1,)), bypass_dcache=False
+        ).to(tl.pointer_type(Q_DTYPE))
+        actual_kv_ptr = tla.load_scalar(
+            tla.view(io_ptr + 3, (1,)), bypass_dcache=False
+        ).to(tl.pointer_type(tl.int32))
+        if KV_IS_PA:
+            block_table_ptr = tla.load_scalar(
+                tla.view(io_ptr + 4, (1,)), bypass_dcache=False
+            ).to(tl.pointer_type(tl.int32))
+        out_ptr = tla.load_scalar(
+            tla.view(io_ptr + 5, (1,)), bypass_dcache=False
+        ).to(tl.pointer_type(Q_DTYPE))
 
+        ap = args.to(tl.pointer_type(tl.int32))
+        s1 = tla.load_scalar(tla.view(ap + 1, (1,)), bypass_dcache=False)
+        kv_capacity = tla.load_scalar(tla.view(ap + 2, (1,)), bypass_dcache=False)
+        sparse_count = tla.load_scalar(tla.view(ap + 3, (1,)), bypass_dcache=False)
+        n1 = tla.load_scalar(tla.view(ap + 4, (1,)), bypass_dcache=False)
+        head_groups = tla.load_scalar(tla.view(ap + 5, (1,)), bypass_dcache=False)
+        sparse_mode = tla.load_scalar(tla.view(ap + 6, (1,)), bypass_dcache=False)
+        block_size = tla.load_scalar(tla.view(ap + 7, (1,)), bypass_dcache=False)
+        max_blocks = tla.load_scalar(tla.view(ap + 8, (1,)), bypass_dcache=False)
 
-@triton.jit
-def _streaming_chunk_max(scores, head_lanes, PV_BLOCK_M: tl.constexpr):
-    # Keep reductions scalar per head to avoid a missing A5 rank-one fill.
-    state = tl.zeros((PV_BLOCK_M, 1), dtype=tl.float32)
-    for head_lane in tl.static_range(0, PV_BLOCK_M):
-        is_head = head_lanes == head_lane
-        lane_scores = _streaming_select_row(scores, is_head)
-        maximum = tl.max(lane_scores, axis=0)
-        maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
-        state = tl.where(is_head, maximum, state)
-    return state
+        head_group = tileid % head_groups
+        query_linear = tileid // head_groups
+        batch_idx = query_linear // s1
+        q_idx = query_linear % s1
+        h_start = head_group * BM
 
-
-@triton.jit
-def _streaming_accumulate_denominator(
-    exp_scores, correction, previous_sum, sparse_start, head_lanes,
-    PV_BLOCK_M: tl.constexpr,
-):
-    state = tl.zeros((PV_BLOCK_M, 1), dtype=tl.float32)
-    for head_lane in tl.static_range(0, PV_BLOCK_M):
-        is_head = head_lanes == head_lane
-        chunk_sum = tl.sum(_streaming_select_row(exp_scores, is_head), axis=0)
-        chunk_scale = tl.sum(_streaming_select_row(correction, is_head), axis=0)
-        if sparse_start == 0:
-            running_sum = 0.0
+        actual_kv = tla.load_scalar(
+            tla.view(actual_kv_ptr + batch_idx, (1,)), bypass_dcache=False
+        )
+        causal_limit = tla.select(
+            sparse_mode == 3, actual_kv - s1 + q_idx + 1, actual_kv
+        )
+        valid_count = tla.maximum(0, tla.minimum(sparse_count, causal_limit))
+        sparse_row_ptr = sparse_ptr + query_linear.to(tl.int64) * sparse_count
+        if valid_count > 0:
+            last_tok = tla.load_scalar(
+                tla.view(sparse_row_ptr + valid_count - 1, (1,)),
+                bypass_dcache=False,
+            )
+            if last_tok < 0:
+                lo = 0
+                hi = valid_count
+                for _ in tl.static_range(12):
+                    if lo < hi:
+                        mid = lo + ((hi - lo) >> 1)
+                        mid_tok = tla.load_scalar(
+                            tla.view(sparse_row_ptr + mid, (1,)),
+                            bypass_dcache=False,
+                        )
+                        if mid_tok >= 0:
+                            lo = mid + 1
+                        else:
+                            hi = mid
+                valid_count = lo
+        num_tiles = (valid_count + BN - 1) // BN
+        if GR == 16:
+            is_tiny = (valid_count > 0) & (valid_count <= 16)
+            is_med = (valid_count > 16) & (valid_count <= 64)
         else:
-            running_sum = tl.sum(_streaming_select_row(previous_sum, is_head), axis=0)
-        contribution = tl.where(chunk_sum > 0.0, chunk_scale * chunk_sum, 0.0)
-        state = tl.where(is_head, running_sum + contribution, state)
-    return state
+            is_tiny = False
+            is_med = False
 
+        # Unified L1 layout: single Q buffer and 3-slot merged KV buffer whose dead
+        # rope region (+32..35) is reused for P across BM in {16, 32, 64}.
+        q_l1 = tla.alloc((36, BM // 16, 16, 16), Q_DTYPE, space="l1")
+        kv_l1 = tla.alloc((3 * 36, BN // 16, 16, 16), Q_DTYPE, space="l1")
+        kv_l1_flat = tla.reshape(kv_l1, (3 * 36, BN * 16))
+        kv_l1_1d = tla.reshape(kv_l1, (3 * 36 * (BN // 16) * 256,))
 
-@triton.jit
-def _store_streaming_pv_accumulator(
-    accumulator_ptr, accumulator_0, accumulator_1, query_linear, heads,
-    qk_head_block, output_offsets, output_mask, tileid, tilecnt,
-    BLOCK_M: tl.constexpr, PV_BLOCK_M: tl.constexpr,
-):
-    head_offsets_0 = (
-        qk_head_block * BLOCK_M + tl.arange(0, PV_BLOCK_M)
-    )
-    head_offsets_1 = head_offsets_0 + PV_BLOCK_M
-    tl.extra.cann.extension.compile_hint(
-        accumulator_0, "matmul_at_least_once"
-    )
-    tl.extra.cann.extension.compile_hint(
-        accumulator_1, "matmul_at_least_once"
-    )
-    tl.store(
-        accumulator_ptr
-        + (query_linear * heads + head_offsets_0[:, None])
-        * LATENT_DIM
-        + output_offsets[None, :],
-        accumulator_0,
-        mask=(tileid < tilecnt)
-        & (head_offsets_0[:, None] < heads)
-        & output_mask[None, :],
-    )
-    tl.store(
-        accumulator_ptr
-        + (query_linear * heads + head_offsets_1[:, None])
-        * LATENT_DIM
-        + output_offsets[None, :],
-        accumulator_1,
-        mask=(tileid < tilecnt)
-        & (head_offsets_1[:, None] < heads)
-        & output_mask[None, :],
-    )
-
-
-@triton.jit
-def kv_quant_sparse_streaming_attention_compute(
-    ios,
-    args,
-    tileid,
-    tilecnt,
-    effective_count,
-    latent_l1,
-    rope_l1,
-    use_l1,
-    SOFTMAX_SCALE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    PV_BLOCK_M: tl.constexpr,
-    PV_BLOCK_N: tl.constexpr,
-    PV_BLOCK_K: tl.constexpr,
-    QUERY_DTYPE: tl.constexpr,
-    QUERY_INDEX: tl.constexpr = 2,
-    SELECTED_K_INDEX: tl.constexpr = 5,
-    SELECTED_V_INDEX: tl.constexpr = 6,
-    PV_WORKSPACE_INDEX: tl.constexpr = 9,
-    OUTPUT_INDEX: tl.constexpr = 10,
-    ARG_INDICES: tl.constexpr = (3, 6, 11),
-    COMPACT_128: tl.constexpr = False,
-):
-    """Stream QK -> online softmax -> PV without QK or P GM traffic.
-
-    Fixpipe splits the QK rows equally between the two Vector workers.
-    Pass 1 streams QK to derive the final softmax maximum. Pass 2
-    recomputes each QK block, accumulates the FP32 denominator, and publishes
-    the rounded, rescaled weights in L1 for Cube PV. Both QK and P stay on
-    chip. Vector divides the FP32 PV accumulator before casting the output.
-
-    Compact tiles reduce each UB score row directly in a single pass. Cube
-    reuses the packed weights across PV panels and splits each FP32 panel
-    into the Vector workers' UB for normalization and final casting.
-
-    The caller-owned score and probability workspaces remain in the ABI but
-    this path neither reads nor writes them.
-    """
-    tl.static_assert(BLOCK_M == 2 * PV_BLOCK_M)
-    tl.static_assert(BLOCK_N == PV_BLOCK_K)
-    tl.static_assert(BLOCK_N == 16 or BLOCK_N == 32 or BLOCK_N == 64 or BLOCK_N == 128)
-    COMPACT_PV: tl.constexpr = BLOCK_N < 128 or COMPACT_128
-    tl.static_assert(PV_BLOCK_N == 128 or COMPACT_PV)
-    tl.static_assert(LATENT_DIM % PV_BLOCK_N == 0)
-    COMPACT_H8: tl.constexpr = COMPACT_128 and BLOCK_N == 128 and BLOCK_M == 8
-    tl.static_assert(PV_BLOCK_M % 16 == 0 or COMPACT_H8)
-
-    score_ub = bl.alloc(
-        tl.float32, [PV_BLOCK_M, BLOCK_N], al.ascend_address_space.UB
-    )
-    if COMPACT_PV:
-        # The Cube consumes only eight heads in the H8 path, with a physical
-        # 16-row zN fractal for each 16-key block of the probability operand.
-        P_L1_ROWS: tl.constexpr = 16 if COMPACT_H8 else BLOCK_M
-        probability_l1 = bl.alloc(
-            QUERY_DTYPE, [P_L1_ROWS, PV_BLOCK_K], al.ascend_address_space.L1
+        qk_l0c = tla.alloc(
+            (BN // 16, BM // 16, 16, 16), tl.float32, space="l0c"
         )
-        pv_ub = bl.alloc(
-            tl.float32, [PV_BLOCK_M, PV_BLOCK_N], al.ascend_address_space.UB
-        )
-    else:
-        running_max_ub = bl.alloc(
-            tl.float32, [PV_BLOCK_M, 1], al.ascend_address_space.UB
-        )
-        running_sum_ub = bl.alloc(
-            tl.float32, [PV_BLOCK_M, 1], al.ascend_address_space.UB
-        )
-        probability_l1_0 = bl.alloc(
-            QUERY_DTYPE, [PV_BLOCK_M, PV_BLOCK_K], al.ascend_address_space.L1
-        )
-        probability_l1_1 = bl.alloc(
-            QUERY_DTYPE, [PV_BLOCK_M, PV_BLOCK_K], al.ascend_address_space.L1
+        pv_l0c = tla.alloc(
+            (512 // 16, BM // 16, 16, 16), tl.float32, space="l0c"
         )
 
-    arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-    sparse_count = tl.load(arg_ptr + ARG_INDICES[0])
-    heads = tl.load(arg_ptr + ARG_INDICES[1])
-    if COMPACT_PV:
-        output_blocks = LATENT_DIM // PV_BLOCK_N
-    else:
-        output_blocks = tl.load(arg_ptr + ARG_INDICES[2])
+        # All on-chip UB buffers allocated once at top level.
+        score_ub = tla.alloc((P_SLOTS * VM, BN), tl.float32, space="ub")
+        score_ub_1d = tla.reshape(score_ub, (P_SLOTS * VM * BN,))
+        pv_ub = tla.alloc((VM, 512), tl.float32, space="ub")
+        acc_ub = tla.alloc((VM, 512), tl.float32, space="ub")
+        output_ub = tla.alloc((8, 512), Q_DTYPE, space="ub")
+        prob_ub = tla.alloc((BN // 16, (VM + 1) * 16), Q_DTYPE, space="ub")
+        ids_ub = tla.alloc((2 * BN,), tl.int32, space="ub")
+        maximum = tla.alloc((64,), tl.float32, space="ub")
+        denominator = tla.alloc((64,), tl.float32, space="ub")
+        corrections = tla.alloc((128,), tl.float32, space="ub")
+        chunk_sum_ub = tla.alloc((64,), tl.float32, space="ub")
+        new_max_ub = tla.alloc((64,), tl.float32, space="ub")
+        pf_flag_ub = tla.alloc((16,), tl.int32, space="ub")
 
-    pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-    query_ptr = tl.load(pointers + QUERY_INDEX).to(
-        tl.pointer_type(QUERY_DTYPE)
-    )
-    selected_k_ptr = tl.load(pointers + SELECTED_K_INDEX).to(
-        tl.pointer_type(QUERY_DTYPE)
-    )
-    selected_v_ptr = tl.load(pointers + SELECTED_V_INDEX).to(
-        tl.pointer_type(QUERY_DTYPE)
-    )
-    if COMPACT_PV:
-        output_ptr = tl.load(pointers + OUTPUT_INDEX).to(tl.pointer_type(QUERY_DTYPE))
-    else:
-        accumulator_ptr = tl.load(pointers + PV_WORKSPACE_INDEX).to(
-            tl.pointer_type(tl.float32)
-        )
-        # Keep 512-wide Cube rows aligned. Denominators follow the accumulator plane.
-        query_count = tl.load(arg_ptr).to(tl.int64) * tl.load(arg_ptr + 1)
-        denominator_ptr = accumulator_ptr + query_count * heads * LATENT_DIM
+        raw0 = tla.alloc((GR, 672), tl.int8, space="ub")
+        raw1 = tla.alloc((GR, 672), tl.int8, space="ub")
+        raw0_1d = tla.reshape(raw0, (GR * 672,))
+        raw1_1d = tla.reshape(raw1, (GR * 672,))
+        packed0 = tla.alloc((36, GRP * 16), Q_DTYPE, space="ub")
+        packed1 = tla.alloc((36, GRP * 16), Q_DTYPE, space="ub")
 
-    query_linear = tileid
-    # Match the sparse loop bounds on Cube and Vector. Keep one masked
-    # iteration for empty rows so the PV accumulators produce zero output.
-    sparse_limit = tl.maximum(effective_count, 1)
-    single_sparse_block = effective_count <= BLOCK_N
-    score_output_blocks = tl.where(single_sparse_block, 1, output_blocks)
-    qk_head_blocks = tl.cdiv(heads, BLOCK_M)
-
-    # Event 4 releases the per-worker UB to Cube. Event 5 publishes QK,
-    # then each compact PV panel after Vector publishes P. Events 6 and 7
-    # release and publish the L1 probability tile, respectively.
-    with al.scope(core_mode="vector"):
-        al.sync_block_set(
-            "vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX
-        )
-        for qk_head_block in tl.range(0, qk_head_blocks):
-            local_head_base = (
-                qk_head_block * BLOCK_M
-                + al.sub_vec_id() * PV_BLOCK_M
-            )
-            local_heads = local_head_base + tl.arange(0, PV_BLOCK_M)
-            local_head_mask = local_heads < heads
-            if COMPACT_PV:
-                al.sync_block_wait(
-                    "cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V
-                )
-                head_valid = (tileid < tilecnt) & local_head_mask[:, None]
-                key_lanes = tl.arange(0, BLOCK_N)
-                valid = head_valid & (key_lanes[None, :] < effective_count)
-                scores = bl.to_tensor(score_ub, writable=False) * SOFTMAX_SCALE
-                masked_scores = tl.where(valid, scores, -float("inf"))
-                row_max = tl.max(masked_scores, axis=1, keep_dims=True)
-                # Empty rows use a finite shift and produce all-zero weights.
-                row_max = tl.where(head_valid & (effective_count > 0), row_max, 0.0)
-                weights = tl.exp(masked_scores - row_max)
-                if COMPACT_128:
-                    even, odd = tl.split(weights.reshape(PV_BLOCK_M, 64, 2))
-                    row_sum = tl.sum(even + odd, axis=1, keep_dims=True)
-                else:
-                    row_sum = tl.sum(weights, axis=1, keep_dims=True)
-                pv_weights = _cast_pv_dtype(weights, QUERY_DTYPE)
-
-                al.sync_block_wait(
-                    "cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3
-                )
-                if COMPACT_H8:
-                    # Workers write heads 0–3 and 4–7 of each 16-row fractal.
-                    # Each key fractal spans two rows of the ND carrier.
-                    # The workers fill disjoint halves of each even row.
-                    packed_weights = (
-                        pv_weights.reshape(PV_BLOCK_M, PV_BLOCK_K // 16, 16)
-                        .trans(1, 0, 2)
-                        .reshape(PV_BLOCK_K // 16, PV_BLOCK_M * 16)
-                    )
-                    probability_half = bl.subview(
-                        probability_l1, [0, al.sub_vec_id() * PV_BLOCK_M * 16],
-                        [PV_BLOCK_K // 16, PV_BLOCK_M * 16], [2, 1],
-                    )
-                    al.copy(
-                        bl.to_buffer(packed_weights, al.ascend_address_space.UB),
-                        probability_half,
-                    )
-                elif BLOCK_N == 16:
-                    # One key fractal is already laid out in head-row order.
-                    probability_half = bl.subview(
-                        probability_l1, [al.sub_vec_id() * PV_BLOCK_M, 0],
-                        [PV_BLOCK_M, PV_BLOCK_K], [1, 1],
-                    )
-                    al.copy(
-                        bl.to_buffer(pv_weights, al.ascend_address_space.UB),
-                        probability_half,
-                    )
-                else:
-                    packed_weights = (
-                        pv_weights.reshape(PV_BLOCK_M // 16, 16, PV_BLOCK_K // 16, 16)
-                        .trans(2, 0, 1, 3)
-                        .reshape(PV_BLOCK_M, PV_BLOCK_K)
-                    )
-                    weights_ub = bl.to_buffer(packed_weights, al.ascend_address_space.UB)
-                    # In zN, both workers' head rows are adjacent within
-                    # each 16-key fractal.
-                    FRACTAL_ROWS: tl.constexpr = PV_BLOCK_M * 16 // PV_BLOCK_K
-                    if COMPACT_128:
-                        tl.static_assert(PV_BLOCK_K == 128 and FRACTAL_ROWS == 2)
-                        # Copy one physical row position across all eight key
-                        # fractals, then copy the other row position.
-                        worker_row = al.sub_vec_id() * FRACTAL_ROWS
-                        for row in tl.static_range(FRACTAL_ROWS):
-                            source_row = tl.full((), row, tl.int32)
-                            source = bl.subview(
-                                weights_ub, [source_row, 0],
-                                [PV_BLOCK_K // 16, PV_BLOCK_K], [FRACTAL_ROWS, 1],
-                            )
-                            destination = bl.subview(
-                                probability_l1, [worker_row + row, 0],
-                                [PV_BLOCK_K // 16, PV_BLOCK_K], [2 * FRACTAL_ROWS, 1],
-                            )
-                            al.copy(source, destination)
-                    else:
-                        for fractal in tl.static_range(PV_BLOCK_K // 16):
-                            source = bl.subview(
-                                weights_ub, [fractal * FRACTAL_ROWS, 0],
-                                [FRACTAL_ROWS, PV_BLOCK_K], [1, 1],
-                            )
-                            destination = bl.subview(
-                                probability_l1, [(2 * fractal + al.sub_vec_id()) * FRACTAL_ROWS, 0],
-                                [FRACTAL_ROWS, PV_BLOCK_K], [1, 1],
-                            )
-                            al.copy(source, destination)
-                al.sync_block_set(
-                    "vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1
-                )
-                safe_sum = tl.where(row_sum > 0.0, row_sum, 1.0)
-                head_rows = query_linear * heads + local_heads[:, None]
-                for output_block in tl.range(0, output_blocks):
-                    al.sync_block_wait(
-                        "cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V
-                    )
-                    pv = bl.to_tensor(pv_ub, writable=False)
-                    output = _cast_pv_dtype(pv / safe_sum, QUERY_DTYPE)
-                    output_offsets = output_block * PV_BLOCK_N + tl.arange(0, PV_BLOCK_N)
-                    tl.store(
-                        output_ptr + head_rows * LATENT_DIM + output_offsets[None, :],
-                        output, mask=head_valid,
-                    )
-                    # Release UB for the next PV panel or the next group's QK.
-                    al.sync_block_set(
-                        "vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX
-                    )
-            else:
-                head_lanes = tl.arange(0, PV_BLOCK_M)[:, None]
-                for output_block in tl.range(0, score_output_blocks):
-                    for sparse_start in tl.range(0, sparse_limit, BLOCK_N):
-                        al.sync_block_wait(
-                            "cube", "vector", 5,
-                            al.PIPE.PIPE_FIX, al.PIPE.PIPE_V,
-                        )
-                        sparse_offsets = sparse_start + tl.arange(0, BLOCK_N)
-                        valid = (
-                            (tileid < tilecnt)
-                            & local_head_mask[:, None]
-                            & (sparse_offsets[None, :] < effective_count)
-                        )
-                        scores = bl.to_tensor(score_ub).to(tl.float32) * SOFTMAX_SCALE
-                        scores = tl.where(valid, scores, -float("inf"))
-                        chunk_max = _streaming_chunk_max(
-                            scores, head_lanes, PV_BLOCK_M
-                        )
-                        if sparse_start != 0:
-                            chunk_max = tl.maximum(
-                                chunk_max, bl.to_tensor(running_max_ub, writable=False)
-                            )
-                        al.copy(
-                            bl.to_buffer(chunk_max, al.ascend_address_space.UB),
-                            running_max_ub,
-                        )
-                        if not single_sparse_block:
-                            al.sync_block_set(
-                                "vector", "cube", 4,
-                                al.PIPE.PIPE_V, al.PIPE.PIPE_FIX,
-                            )
-
-                    # For one sparse block, UB still holds the scores from pass
-                    # 1. Otherwise Cube recomputes each block before PV.
-                    for sparse_start in tl.range(0, sparse_limit, BLOCK_N):
-                        if not single_sparse_block:
-                            al.sync_block_wait(
-                                "cube", "vector", 5,
-                                al.PIPE.PIPE_FIX, al.PIPE.PIPE_V,
-                            )
-                        sparse_offsets = sparse_start + tl.arange(0, BLOCK_N)
-                        valid = (
-                            (tileid < tilecnt)
-                            & local_head_mask[:, None]
-                            & (sparse_offsets[None, :] < effective_count)
-                        )
-                        scores = bl.to_tensor(score_ub).to(tl.float32) * SOFTMAX_SCALE
-                        scores = tl.where(valid, scores, -float("inf"))
-                        final_max = bl.to_tensor(running_max_ub, writable=False)
-                        chunk_max = final_max
-                        if not single_sparse_block:
-                            chunk_max = _streaming_chunk_max(
-                                scores, head_lanes, PV_BLOCK_M
-                            )
-                        exp_scores = tl.exp(scores - chunk_max)
-                        correction = tl.exp(chunk_max - final_max)
-                        # Round local exponentials before the cross-chunk scale.
-                        rounded_exp = _cast_pv_dtype(exp_scores, QUERY_DTYPE).to(tl.float32)
-                        pv_weights = (rounded_exp * correction).to(QUERY_DTYPE)
-                        if output_block == 0:
-                            denominator = _streaming_accumulate_denominator(
-                                exp_scores, correction,
-                                bl.to_tensor(running_sum_ub, writable=False),
-                                sparse_start, head_lanes, PV_BLOCK_M,
-                            )
-                            if sparse_start + BLOCK_N >= sparse_limit:
-                                head_rows = query_linear * heads + local_heads[:, None]
-                                tl.store(
-                                    denominator_ptr + head_rows, denominator,
-                                    mask=(tileid < tilecnt) & local_head_mask[:, None],
+        if num_tiles == 0:
+            with tla.scope.vector():
+                sub = tla.sub_block_id()
+                sub_h_start = h_start + sub * VM
+                valid_rows = tla.maximum(0, tla.minimum(VM, n1 - sub_h_start))
+                if valid_rows > 0:
+                    tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 3)
+                    for f in tl.static_range(VM // 8):
+                        f_valid = tla.maximum(0, tla.minimum(8, valid_rows - f * 8))
+                        if f_valid > 0:
+                            tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 3)
+                            with tla.scope.simd():
+                                zero_q = tla.simd.vdup(0.0, Q_DTYPE)
+                                for r in tla.range(f_valid):
+                                    for col in tl.static_range(4):
+                                        tla.simd.vsts(
+                                            output_ub[r, col * 128],
+                                            zero_q,
+                                            dist="NORM_B32",
+                                        )
+                            tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 3)
+                            tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 3)
+                            out_row_base = (
+                                query_linear.to(tl.int64) * n1 + sub_h_start + f * 8
+                            ) * 512
+                            if f_valid == 8:
+                                tla.store_ub_to_gm(
+                                    output_ub,
+                                    tla.view(
+                                        out_ptr + out_row_base,
+                                        (8, 512),
+                                        strides=(512, 1),
+                                    ),
                                 )
                             else:
-                                al.copy(
-                                    bl.to_buffer(denominator, al.ascend_address_space.UB),
-                                    running_sum_ub,
-                                )
-                        # Pack the weight tile in the Cube L1 operand's zN order.
-                        pv_weights = (
-                            pv_weights.reshape(
-                                PV_BLOCK_M // 16, 16, PV_BLOCK_K // 16, 16
-                            )
-                            .trans(2, 0, 1, 3)
-                            .reshape(PV_BLOCK_M, PV_BLOCK_K)
-                        )
-                        al.sync_block_set(
-                            "vector", "cube", 4,
-                            al.PIPE.PIPE_V, al.PIPE.PIPE_FIX,
-                        )
-                        al.sync_block_wait(
-                            "cube", "vector", 6,
-                            al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3,
-                        )
-                        if al.sub_vec_id() == 0:
-                            al.copy(
-                                bl.to_buffer(
-                                    pv_weights, al.ascend_address_space.UB
-                                ),
-                                probability_l1_0,
-                            )
-                        else:
-                            al.copy(
-                                bl.to_buffer(
-                                    pv_weights, al.ascend_address_space.UB
-                                ),
-                                probability_l1_1,
-                            )
-                        al.sync_block_set(
-                            "vector", "cube", 7,
-                            al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1,
-                        )
-        # Consume the final probability-buffer release before reusing IDs.
-        al.sync_block_wait(
-            "cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3
-        )
-
-    with al.scope(core_mode="cube"):
-        al.sync_block_set(
-            "cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3
-        )
-        for qk_head_block in tl.range(0, qk_head_blocks):
-            qk_heads = qk_head_block * BLOCK_M + tl.arange(0, BLOCK_M)
-            qk_head_mask = qk_heads < heads
-            for output_block in tl.range(0, output_blocks):
-                output_offsets = (
-                    output_block * PV_BLOCK_N + tl.arange(0, PV_BLOCK_N)
+                                for r in tla.range(f_valid):
+                                    tla.store_ub_to_gm(
+                                        tla.subview(output_ub, offsets=(r, 0), sizes=(1, 512)),
+                                        tla.view(
+                                            out_ptr + out_row_base + r * 512,
+                                            (1, 512),
+                                            strides=(512, 1),
+                                        ),
+                                    )
+                            tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 3)
+                    tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 3)
+                    tla.sync.barrier(tla.sync.PIPE.MTE3)
+        else:
+            # Prologue: Cube loads Q directly via ND2NZ for ANY q_rows <= BM (zero Vector Q overhead!).
+            with tla.scope.cube():
+                tla.sync.set_flag(tla.sync.PIPE.M, tla.sync.PIPE.MTE1, 0)
+                tla.sync.set_flag(tla.sync.PIPE.M, tla.sync.PIPE.MTE1, 1)
+                tla.sync.set_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 0)
+                tla.sync.set_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 1)
+                q_base = (query_linear.to(tl.int64) * n1 + h_start) * 576
+                q_rows = tla.minimum(BM, n1 - h_start)
+                tla.load_gm_to_l1(
+                    tla.view(q_ptr + q_base, (q_rows, 576), strides=(576, 1)),
+                    q_l1,
                 )
-                output_mask = output_offsets < LATENT_DIM
+                tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.MTE1, 0)
+                tla.sync.wait_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.MTE1, 0)
 
-                # Pass 1: stream QK so Vector can derive the final maximum
-                # for every local head.
-                if output_block < score_output_blocks:
-                    for sparse_start in tl.range(0, sparse_limit, BLOCK_N):
-                        al.sync_block_wait(
-                            "vector", "cube", 4,
-                            al.PIPE.PIPE_V, al.PIPE.PIPE_FIX,
-                        )
-                        sparse_offsets = sparse_start + tl.arange(0, BLOCK_N)
-                        sparse_mask = sparse_offsets < effective_count
-                        if use_l1:
-                            _streaming_qk_tile(
-                                query_ptr, selected_k_ptr, query_linear, heads, qk_heads, qk_head_mask,
-                                sparse_count, sparse_offsets, sparse_mask, latent_l1, rope_l1, score_ub,
-                                BLOCK_M, BLOCK_N, BLOCK_K, True,
-                            )
-                        else:
-                            _streaming_qk_tile(
-                                query_ptr, selected_k_ptr, query_linear, heads, qk_heads, qk_head_mask,
-                                sparse_count, sparse_offsets, sparse_mask, latent_l1, rope_l1, score_ub,
-                                BLOCK_M, BLOCK_N, BLOCK_K, False,
-                            )
-                        al.sync_block_set(
-                            "cube", "vector", 5,
-                            al.PIPE.PIPE_FIX, al.PIPE.PIPE_V,
-                        )
+            if KV_IS_PA:
+                bt_row_ptr = block_table_ptr + batch_idx.to(tl.int64) * max_blocks
+                key_batch_base = key_base_u64
+            else:
+                bt_row_ptr = sparse_row_ptr
+                key_batch_base = (
+                    key_base_u64
+                    + batch_idx.to(tl.uint64) * kv_capacity.to(tl.uint64) * 656
+                )
 
-                # Stream each long-row block through QK and PV. A short
-                # row publishes P once and keeps it live across output blocks.
-                if COMPACT_PV:
-                    if output_block == 0:
-                        al.sync_block_wait(
-                            "vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1
-                        )
-                    if PV_BLOCK_N == LATENT_DIM:
-                        v_panel = latent_l1
-                    else:
-                        v_panel = bl.subview(
-                            latent_l1, [0, output_block * PV_BLOCK_N],
-                            [BLOCK_N, PV_BLOCK_N], [1, 1],
-                        )
-                    if COMPACT_H8:
-                        p_panel = bl.subview(
-                            probability_l1, [0, 0], [BLOCK_M, PV_BLOCK_K], [1, 1],
-                        )
-                    else:
-                        p_panel = probability_l1
-                    accumulator = tl.dot(
-                        bl.to_tensor(p_panel, writable=False),
-                        bl.to_tensor(v_panel, writable=False),
-                    )
-                    if output_block == output_blocks - 1:
-                        al.sync_block_set(
-                            "cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3
-                        )
-                    if output_block != 0:
-                        al.sync_block_wait(
-                            "vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX
-                        )
-                    al.fixpipe(
-                        accumulator, pv_ub,
-                        dual_dst_mode=al.FixpipeDualDstMode.ROW_SPLIT,
-                    )
-                    al.sync_block_set(
-                        "cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V
-                    )
-                elif use_l1:
-                    if output_block == 0:
-                        al.sync_block_wait(
-                            "vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1
-                        )
-                    v_panel = bl.subview(
-                        latent_l1, [0, output_block * PV_BLOCK_N],
-                        [BLOCK_N, PV_BLOCK_N], [1, 1],
-                    )
-                    selected_v = bl.to_tensor(v_panel, writable=False)
-                    accumulator_0 = tl.dot(bl.to_tensor(probability_l1_0), selected_v)
-                    accumulator_1 = tl.dot(bl.to_tensor(probability_l1_1), selected_v)
-                    if output_block == output_blocks - 1:
-                        al.sync_block_set(
-                            "cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3
-                        )
-                    _store_streaming_pv_accumulator(
-                        accumulator_ptr, accumulator_0, accumulator_1, query_linear, heads,
-                        qk_head_block, output_offsets, output_mask, tileid, tilecnt,
-                        BLOCK_M, PV_BLOCK_M,
-                    )
+            with tla.scope.vector():
+                sub = tla.sub_block_id()
+                sub_h_start = h_start + sub * VM
+                valid_rows = tla.maximum(0, tla.minimum(VM, n1 - sub_h_start))
+                for ev in tl.static_range(4):
+                    tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE2, ev)
+                    tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, ev)
+
+                if GR == 16:
+                    half_bn_pf0 = tla.select(is_tiny, 16, tla.select(is_med, 32, HALF_BN))
+                    do_pf0 = (not is_tiny) | (sub == 0)
                 else:
-                    accumulator_0 = tl.zeros(
-                        (PV_BLOCK_M, PV_BLOCK_N), dtype=tl.float32
+                    half_bn_pf0 = HALF_BN
+                    do_pf0 = True
+
+                # Immediately launch (tile 0, chunk 0) KV gather on cycle 1!
+                if do_pf0:
+                    pf0_valid_in_tile = tla.minimum(BN, valid_count)
+                    pf0_g_base = sub * half_bn_pf0
+                    tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE2, 0)
+                    cur_any_invalid = 0
+                    g_abs_base = 0 + pf0_g_base
+                    if pf0_g_base + GR <= pf0_valid_in_tile:
+                        tok0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base, (1,)), bypass_dcache=False)
+                        tok_end = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + GR - 1, (1,)), bypass_dcache=False)
+                        is_contig = (tok0 >= 0) & (tok_end < kv_capacity) & ((tok_end - tok0) == (GR - 1))
+                        if KV_IS_PA:
+                            if PA_BLOCK_SHIFT >= 0:
+                                is_contig = is_contig & (((tok0 & PA_MASK) + GR) <= PA_BS)
+                            else:
+                                is_contig = is_contig & (((tok0 % block_size) + GR) <= block_size)
+                        if is_contig:
+                            for r_chk in tla.range(1, GR - 1):
+                                tk = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r_chk, (1,)), bypass_dcache=False)
+                                is_contig = is_contig & (tk == (tok0 + r_chk))
+                        if is_contig:
+                            if KV_IS_PA:
+                                if PA_BLOCK_SHIFT >= 0:
+                                    blk = tok0 >> PA_BLOCK_SHIFT
+                                    off = tok0 & PA_MASK
+                                else:
+                                    blk = tok0 // block_size
+                                    off = tok0 % block_size
+                                pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                if PA_BLOCK_SHIFT >= 0:
+                                    ptok0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                else:
+                                    ptok0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                            else:
+                                ptok0 = tok0.to(tl.int64)
+                            tla.load_gm_to_ub(
+                                tla.view(
+                                    (key_batch_base + ptok0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                    (GR, 656),
+                                    strides=(656, 1),
+                                ),
+                                tla.subview(raw0, offsets=(0, 0), sizes=(GR, 656)),
+                                params=L2_KEEP,
+                            )
+                        else:
+                            for pair in tla.range(GR // 2):
+                                r0 = pair * 2
+                                r1 = pair * 2 + 1
+                                tk0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r0, (1,)), bypass_dcache=False)
+                                tk1 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r1, (1,)), bypass_dcache=False)
+                                ok0 = (tk0 >= 0) & (tk0 < kv_capacity)
+                                ok1 = (tk1 >= 0) & (tk1 < kv_capacity)
+                                if ok0 & ok1:
+                                    if KV_IS_PA:
+                                        if PA_BLOCK_SHIFT >= 0:
+                                            blk = tk0 >> PA_BLOCK_SHIFT
+                                            off = tk0 & PA_MASK
+                                        else:
+                                            blk = tk0 // block_size
+                                            off = tk0 % block_size
+                                        pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                        if PA_BLOCK_SHIFT >= 0:
+                                            pt0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                        else:
+                                            pt0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                    else:
+                                        pt0 = tk0.to(tl.int64)
+                                    if KV_IS_PA:
+                                        if PA_BLOCK_SHIFT >= 0:
+                                            blk = tk1 >> PA_BLOCK_SHIFT
+                                            off = tk1 & PA_MASK
+                                        else:
+                                            blk = tk1 // block_size
+                                            off = tk1 % block_size
+                                        pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                        if PA_BLOCK_SHIFT >= 0:
+                                            pt1 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                        else:
+                                            pt1 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                    else:
+                                        pt1 = tk1.to(tl.int64)
+                                    diff_p = pt1 - pt0
+                                    abs_d = tla.select(diff_p >= 0, diff_p, -diff_p)
+                                    if (abs_d > 0) & (abs_d <= 3270000):
+                                        base_p = tla.select(diff_p >= 0, pt0, pt1)
+                                        tla.load_gm_to_ub(
+                                            tla.view(
+                                                (key_batch_base + base_p.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                                (2, 656),
+                                                strides=(abs_d * 656, 1),
+                                            ),
+                                            tla.subview(raw0, offsets=(r0, 0), sizes=(2, 656)),
+                                            params=L2_KEEP,
+                                        )
+                                    else:
+                                        tla.load_gm_to_ub(
+                                            tla.view((key_batch_base + pt0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                            tla.subview(raw0_1d, offsets=(r0 * 672,), sizes=(656,)),
+                                            params=L2_KEEP,
+                                        )
+                                        tla.load_gm_to_ub(
+                                            tla.view((key_batch_base + pt1.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                            tla.subview(raw0_1d, offsets=(r1 * 672,), sizes=(656,)),
+                                            params=L2_KEEP,
+                                        )
+                                else:
+                                    cur_any_invalid = 1
+                                    if ok0:
+                                        if KV_IS_PA:
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                blk = tk0 >> PA_BLOCK_SHIFT
+                                                off = tk0 & PA_MASK
+                                            else:
+                                                blk = tk0 // block_size
+                                                off = tk0 % block_size
+                                            pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                pt0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                            else:
+                                                pt0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                        else:
+                                            pt0 = tk0.to(tl.int64)
+                                        tla.load_gm_to_ub(
+                                            tla.view((key_batch_base + pt0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                            tla.subview(raw0_1d, offsets=(r0 * 672,), sizes=(656,)),
+                                            params=L2_KEEP,
+                                        )
+                                    if ok1:
+                                        if KV_IS_PA:
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                blk = tk1 >> PA_BLOCK_SHIFT
+                                                off = tk1 & PA_MASK
+                                            else:
+                                                blk = tk1 // block_size
+                                                off = tk1 % block_size
+                                            pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                pt1 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                            else:
+                                                pt1 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                        else:
+                                            pt1 = tk1.to(tl.int64)
+                                        tla.load_gm_to_ub(
+                                            tla.view((key_batch_base + pt1.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                            tla.subview(raw0_1d, offsets=(r1 * 672,), sizes=(656,)),
+                                            params=L2_KEEP,
+                                        )
+                    else:
+                        cur_any_invalid = 1
+                        live_r = tla.maximum(0, pf0_valid_in_tile - pf0_g_base)
+                        if live_r > 0:
+                            tok0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base, (1,)), bypass_dcache=False)
+                            tok_end = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + live_r - 1, (1,)), bypass_dcache=False)
+                            is_contig = (tok0 >= 0) & (tok_end < kv_capacity) & ((tok_end - tok0) == (live_r - 1))
+                            if KV_IS_PA:
+                                if PA_BLOCK_SHIFT >= 0:
+                                    is_contig = is_contig & (((tok0 & PA_MASK) + live_r) <= PA_BS)
+                                else:
+                                    is_contig = is_contig & (((tok0 % block_size) + live_r) <= block_size)
+                            if is_contig:
+                                for r_chk in tla.range(1, live_r - 1):
+                                    tk = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r_chk, (1,)), bypass_dcache=False)
+                                    is_contig = is_contig & (tk == (tok0 + r_chk))
+                            if is_contig:
+                                if KV_IS_PA:
+                                    if PA_BLOCK_SHIFT >= 0:
+                                        blk = tok0 >> PA_BLOCK_SHIFT
+                                        off = tok0 & PA_MASK
+                                    else:
+                                        blk = tok0 // block_size
+                                        off = tok0 % block_size
+                                    pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                    if PA_BLOCK_SHIFT >= 0:
+                                        ptok0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                    else:
+                                        ptok0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                else:
+                                    ptok0 = tok0.to(tl.int64)
+                                tla.load_gm_to_ub(
+                                    tla.view(
+                                        (key_batch_base + ptok0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                        (live_r, 656),
+                                        strides=(656, 1),
+                                    ),
+                                    tla.subview(raw0, offsets=(0, 0), sizes=(live_r, 656)),
+                                    params=L2_KEEP,
+                                )
+                            else:
+                                for r in tla.range(live_r):
+                                    tok = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r, (1,)), bypass_dcache=False)
+                                    if (tok >= 0) & (tok < kv_capacity):
+                                        if KV_IS_PA:
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                blk = tok >> PA_BLOCK_SHIFT
+                                                off = tok & PA_MASK
+                                            else:
+                                                blk = tok // block_size
+                                                off = tok % block_size
+                                            pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                ptok = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                            else:
+                                                ptok = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                        else:
+                                            ptok = tok.to(tl.int64)
+                                        tla.load_gm_to_ub(
+                                            tla.view((key_batch_base + ptok.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                            tla.subview(raw0_1d, offsets=(r * 672,), sizes=(656,)),
+                                            params=L2_KEEP,
+                                        )
+                    tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.V, 0)
+                    tla.store_scalar(
+                        tla.subview(pf_flag_ub, offsets=(0,), sizes=(1,)),
+                        cur_any_invalid,
                     )
-                    accumulator_1 = tl.zeros(
-                        (PV_BLOCK_M, PV_BLOCK_N), dtype=tl.float32
-                    )
-                    for sparse_start in tl.range(0, sparse_limit, BLOCK_N):
-                        sparse_offsets = sparse_start + tl.arange(0, BLOCK_N)
-                        sparse_mask = sparse_offsets < effective_count
-                        if not single_sparse_block:
-                            al.sync_block_wait(
-                                "vector", "cube", 4,
-                                al.PIPE.PIPE_V, al.PIPE.PIPE_FIX,
-                            )
-                            _streaming_qk_tile(
-                                query_ptr, selected_k_ptr, query_linear, heads, qk_heads, qk_head_mask,
-                                sparse_count, sparse_offsets, sparse_mask, latent_l1, rope_l1, score_ub,
-                                BLOCK_M, BLOCK_N, BLOCK_K, False,
-                            )
-                            al.sync_block_set(
-                                "cube", "vector", 5,
-                                al.PIPE.PIPE_FIX, al.PIPE.PIPE_V,
-                            )
-                        if output_block < score_output_blocks:
-                            al.sync_block_wait(
-                                "vector", "cube", 7,
-                                al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1,
-                            )
-                        selected_v = tl.load(
-                            selected_v_ptr
-                            + (query_linear * sparse_count
-                               + sparse_offsets[:, None])
-                            * LATENT_DIM
-                            + output_offsets[None, :],
-                            mask=sparse_mask[:, None] & output_mask[None, :],
-                            other=0.0,
+
+                # Hide multi-tile state init behind pf0_gather MTE2 latency!
+                if (num_tiles >= 2) & (valid_rows > 0):
+                    with tla.scope.simd():
+                        tla.simd.vsts(
+                            maximum[0],
+                            tla.simd.vdup(-3.4028234663852886e38, tl.float32),
                         )
-                        accumulator_0 += tl.dot(
-                            bl.to_tensor(probability_l1_0), selected_v
+                        zero_init_f = tla.simd.vdup(0.0, tl.float32)
+                        tla.simd.vsts(denominator[0], zero_init_f)
+                        tla.simd.vsts(chunk_sum_ub[0], zero_init_f)
+                        tla.simd.vsts(new_max_ub[0], zero_init_f)
+                        tla.simd.membar("VST_VLD")
+
+            # Pipelined main loop:
+            for iter_t in tla.range(0, num_tiles + 1):
+                if iter_t >= 1:
+                    t = iter_t - 1
+                    with tla.scope.cube():
+                        tla.sync.block_wait_flag(
+                            tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE1, FLAG_KV_READY
                         )
-                        accumulator_1 += tl.dot(
-                            bl.to_tensor(probability_l1_1), selected_v
+                        tla.sync.wait_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 0)
+                        if (GR == 16) and is_tiny:
+                            kv_16 = tla.reshape(
+                                tla.subview(kv_l1_1d, (0,), (36 * 256,)),
+                                (36, 1, 16, 16),
+                            )
+                            qk_16 = tla.subview(
+                                qk_l0c, (0, 0, 0, 0), (1, BM // 16, 16, 16)
+                            )
+                            tla.cube.mmad(
+                                q_l1, kv_16, qk_16, transpose_b=True, clear_accum=True
+                            )
+                            tla.sync.set_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 0)
+                            tla.sync.wait_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 0)
+                            score_16 = tla.reshape(
+                                tla.subview(score_ub_1d, (0,), (VM * 16,)), (VM, 16)
+                            )
+                            tla.copy_l0c_to_ub(
+                                qk_16,
+                                score_16,
+                                tla.FixpipeL0C2UBParams(
+                                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                    dual_dst_mode=tla.FixpipeDualDstMode.ROW_SPLIT,
+                                    sub_block_idx=None,
+                                ),
+                            )
+                        elif (GR == 16) and is_med:
+                            kv_64 = tla.reshape(
+                                tla.subview(kv_l1_1d, (0,), (36 * 4 * 256,)),
+                                (36, 4, 16, 16),
+                            )
+                            qk_64 = tla.subview(
+                                qk_l0c, (0, 0, 0, 0), (4, BM // 16, 16, 16)
+                            )
+                            tla.cube.mmad(
+                                q_l1, kv_64, qk_64, transpose_b=True, clear_accum=True
+                            )
+                            tla.sync.set_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 0)
+                            tla.sync.wait_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 0)
+                            score_64 = tla.reshape(
+                                tla.subview(score_ub_1d, (0,), (VM * 64,)), (VM, 64)
+                            )
+                            tla.copy_l0c_to_ub(
+                                qk_64,
+                                score_64,
+                                tla.FixpipeL0C2UBParams(
+                                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                    dual_dst_mode=tla.FixpipeDualDstMode.ROW_SPLIT,
+                                    sub_block_idx=None,
+                                ),
+                            )
+                        else:
+                            kv_cur = tla.subview(
+                                kv_l1,
+                                offsets=((t % 3) * 36, 0, 0, 0),
+                                sizes=(36, BN // 16, 16, 16),
+                            )
+                            tla.cube.mmad(
+                                q_l1,
+                                kv_cur,
+                                qk_l0c,
+                                transpose_b=True,
+                                clear_accum=True,
+                            )
+                            tla.sync.set_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 0)
+                            tla.sync.wait_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 0)
+                            if DOUBLE_BUF_SP:
+                                if t >= 2:
+                                    tla.sync.block_wait_flag(
+                                        tla.sync.MODE.BLOCK, tla.sync.PIPE.F, FLAG_SCORE_FREE
+                                    )
+                                score_slot = (t % 2) * VM
+                            else:
+                                if t >= 1:
+                                    tla.sync.block_wait_flag(
+                                        tla.sync.MODE.BLOCK, tla.sync.PIPE.F, FLAG_SCORE_FREE
+                                    )
+                                score_slot = 0
+                            score_cur = tla.subview(
+                                score_ub, offsets=(score_slot, 0), sizes=(VM, BN)
+                            )
+                            tla.copy_l0c_to_ub(
+                                qk_l0c,
+                                score_cur,
+                                tla.FixpipeL0C2UBParams(
+                                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                    dual_dst_mode=tla.FixpipeDualDstMode.ROW_SPLIT,
+                                    sub_block_idx=None,
+                                ),
+                            )
+                        tla.sync.set_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 0)
+                        tla.sync.block_set_flag(
+                            tla.sync.MODE.BLOCK, tla.sync.PIPE.F, FLAG_SCORE_TILE
                         )
-                        if not single_sparse_block or output_block == output_blocks - 1:
-                            al.sync_block_set(
-                                "cube", "vector", 6,
-                                al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3,
+
+                        if t >= 1:
+                            p_prev = tla.reshape(
+                                tla.subview(
+                                    kv_l1,
+                                    offsets=(((t - 1) % 3) * 36 + 32, 0, 0, 0),
+                                    sizes=(BM // 16, BN // 16, 16, 16),
+                                ),
+                                (BN // 16, BM // 16, 16, 16),
+                            )
+                            lat_prev = tla.subview(
+                                kv_l1,
+                                offsets=(((t - 1) % 3) * 36, 0, 0, 0),
+                                sizes=(32, BN // 16, 16, 16),
+                            )
+                            tla.sync.block_wait_flag(
+                                tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE1, FLAG_P_TILE
+                            )
+                            tla.sync.wait_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 1)
+                            tla.cube.mmad(p_prev, lat_prev, pv_l0c, clear_accum=True)
+                            tla.sync.set_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 1)
+                            tla.sync.wait_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 1)
+                            if t >= 2:
+                                tla.sync.block_wait_flag(
+                                    tla.sync.MODE.BLOCK, tla.sync.PIPE.F, FLAG_PV_FREE
+                                )
+                            tla.copy_l0c_to_ub(
+                                pv_l0c,
+                                pv_ub,
+                                tla.FixpipeL0C2UBParams(
+                                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                    dual_dst_mode=tla.FixpipeDualDstMode.ROW_SPLIT,
+                                    sub_block_idx=None,
+                                ),
+                            )
+                            tla.sync.set_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 1)
+                            tla.sync.block_set_flag(
+                                tla.sync.MODE.BLOCK, tla.sync.PIPE.F, FLAG_PV_TILE
                             )
 
-                    _store_streaming_pv_accumulator(
-                        accumulator_ptr, accumulator_0, accumulator_1, query_linear, heads,
-                        qk_head_block, output_offsets, output_mask, tileid, tilecnt,
-                        BLOCK_M, PV_BLOCK_M,
+                with tla.scope.vector():
+                    sub = tla.sub_block_id()
+                    sub_h_start = h_start + sub * VM
+                    valid_rows = tla.maximum(0, tla.minimum(VM, n1 - sub_h_start))
+                    if iter_t < num_tiles:
+                        g_tile_base = iter_t * BN
+                        g_valid_in_tile = tla.minimum(BN, valid_count - g_tile_base)
+                        if GR == 16:
+                            half_bn_eff = tla.select(
+                                is_tiny, 16, tla.select(is_med, 32, HALF_BN)
+                            )
+                            n_pairs_eff = tla.select(
+                                is_tiny,
+                                tla.select(sub == 0, 1, 0),
+                                tla.select(is_med, 1, NUM_CHUNK_PAIRS),
+                            )
+                        else:
+                            half_bn_eff = HALF_BN
+                            n_pairs_eff = NUM_CHUNK_PAIRS
+
+                        for p_pair in tla.range(n_pairs_eff):
+                            for p_sub in tl.static_range(2):
+                                p_step = p_pair * 2 + p_sub
+                                cur_slot = p_sub
+                                nxt_slot = 1 - p_sub
+                                if p_sub == 0:
+                                    p_raw = raw0
+                                    p_packed = packed0
+                                    in_raw = raw1
+                                    in_raw_1d = raw1_1d
+                                    run_sub = True
+                                    do_next_g = (not is_tiny) if GR == 16 else True
+                                else:
+                                    p_raw = raw1
+                                    p_packed = packed1
+                                    in_raw = raw0
+                                    in_raw_1d = raw0_1d
+                                    run_sub = (not is_tiny) if GR == 16 else True
+                                    do_next_g = p_pair + 1 < n_pairs_eff
+
+                                if run_sub:
+                                    prev_any_invalid = tla.load_scalar(
+                                        tla.subview(pf_flag_ub, offsets=(0,), sizes=(1,))
+                                    )
+
+                                    if do_next_g:
+                                        g_step = p_step + 1
+                                        cur_g_base = sub * half_bn_eff + g_step * GR
+                                        tla.sync.wait_flag(
+                                            tla.sync.PIPE.V, tla.sync.PIPE.MTE2, nxt_slot
+                                        )
+                                        next_any_invalid = 0
+                                        g_abs_base = g_tile_base + cur_g_base
+                                        if cur_g_base + GR <= g_valid_in_tile:
+                                            tok0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base, (1,)), bypass_dcache=False)
+                                            tok_end = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + GR - 1, (1,)), bypass_dcache=False)
+                                            is_contig = (tok0 >= 0) & (tok_end < kv_capacity) & ((tok_end - tok0) == (GR - 1))
+                                            if KV_IS_PA:
+                                                if PA_BLOCK_SHIFT >= 0:
+                                                    is_contig = is_contig & (((tok0 & PA_MASK) + GR) <= PA_BS)
+                                                else:
+                                                    is_contig = is_contig & (((tok0 % block_size) + GR) <= block_size)
+                                            if is_contig:
+                                                for r_chk in tla.range(1, GR - 1):
+                                                    tk = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r_chk, (1,)), bypass_dcache=False)
+                                                    is_contig = is_contig & (tk == (tok0 + r_chk))
+                                            if is_contig:
+                                                if KV_IS_PA:
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        blk = tok0 >> PA_BLOCK_SHIFT
+                                                        off = tok0 & PA_MASK
+                                                    else:
+                                                        blk = tok0 // block_size
+                                                        off = tok0 % block_size
+                                                    pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        ptok0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                    else:
+                                                        ptok0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                else:
+                                                    ptok0 = tok0.to(tl.int64)
+                                                tla.load_gm_to_ub(
+                                                    tla.view(
+                                                        (key_batch_base + ptok0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                                        (GR, 656),
+                                                        strides=(656, 1),
+                                                    ),
+                                                    tla.subview(in_raw, offsets=(0, 0), sizes=(GR, 656)),
+                                                    params=L2_KEEP,
+                                                )
+                                            else:
+                                                for pair in tla.range(GR // 2):
+                                                    r0 = pair * 2
+                                                    r1 = pair * 2 + 1
+                                                    tk0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r0, (1,)), bypass_dcache=False)
+                                                    tk1 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r1, (1,)), bypass_dcache=False)
+                                                    ok0 = (tk0 >= 0) & (tk0 < kv_capacity)
+                                                    ok1 = (tk1 >= 0) & (tk1 < kv_capacity)
+                                                    if ok0 & ok1:
+                                                        if KV_IS_PA:
+                                                            if PA_BLOCK_SHIFT >= 0:
+                                                                blk = tk0 >> PA_BLOCK_SHIFT
+                                                                off = tk0 & PA_MASK
+                                                            else:
+                                                                blk = tk0 // block_size
+                                                                off = tk0 % block_size
+                                                            pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                            if PA_BLOCK_SHIFT >= 0:
+                                                                pt0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                            else:
+                                                                pt0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                        else:
+                                                            pt0 = tk0.to(tl.int64)
+                                                        if KV_IS_PA:
+                                                            if PA_BLOCK_SHIFT >= 0:
+                                                                blk = tk1 >> PA_BLOCK_SHIFT
+                                                                off = tk1 & PA_MASK
+                                                            else:
+                                                                blk = tk1 // block_size
+                                                                off = tk1 % block_size
+                                                            pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                            if PA_BLOCK_SHIFT >= 0:
+                                                                pt1 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                            else:
+                                                                pt1 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                        else:
+                                                            pt1 = tk1.to(tl.int64)
+                                                        diff_p = pt1 - pt0
+                                                        abs_d = tla.select(diff_p >= 0, diff_p, -diff_p)
+                                                        if (abs_d > 0) & (abs_d <= 3270000):
+                                                            base_p = tla.select(diff_p >= 0, pt0, pt1)
+                                                            tla.load_gm_to_ub(
+                                                                tla.view(
+                                                                    (key_batch_base + base_p.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                                                    (2, 656),
+                                                                    strides=(abs_d * 656, 1),
+                                                                ),
+                                                                tla.subview(in_raw, offsets=(r0, 0), sizes=(2, 656)),
+                                                                params=L2_KEEP,
+                                                            )
+                                                        else:
+                                                            tla.load_gm_to_ub(
+                                                                tla.view((key_batch_base + pt0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                                tla.subview(in_raw_1d, offsets=(r0 * 672,), sizes=(656,)),
+                                                                params=L2_KEEP,
+                                                            )
+                                                            tla.load_gm_to_ub(
+                                                                tla.view((key_batch_base + pt1.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                                tla.subview(in_raw_1d, offsets=(r1 * 672,), sizes=(656,)),
+                                                                params=L2_KEEP,
+                                                            )
+                                                    else:
+                                                        next_any_invalid = 1
+                                                        if ok0:
+                                                            if KV_IS_PA:
+                                                                if PA_BLOCK_SHIFT >= 0:
+                                                                    blk = tk0 >> PA_BLOCK_SHIFT
+                                                                    off = tk0 & PA_MASK
+                                                                else:
+                                                                    blk = tk0 // block_size
+                                                                    off = tk0 % block_size
+                                                                pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                                if PA_BLOCK_SHIFT >= 0:
+                                                                    pt0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                                else:
+                                                                    pt0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                            else:
+                                                                pt0 = tk0.to(tl.int64)
+                                                            tla.load_gm_to_ub(
+                                                                tla.view((key_batch_base + pt0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                                tla.subview(in_raw_1d, offsets=(r0 * 672,), sizes=(656,)),
+                                                                params=L2_KEEP,
+                                                            )
+                                                        if ok1:
+                                                            if KV_IS_PA:
+                                                                if PA_BLOCK_SHIFT >= 0:
+                                                                    blk = tk1 >> PA_BLOCK_SHIFT
+                                                                    off = tk1 & PA_MASK
+                                                                else:
+                                                                    blk = tk1 // block_size
+                                                                    off = tk1 % block_size
+                                                                pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                                if PA_BLOCK_SHIFT >= 0:
+                                                                    pt1 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                                else:
+                                                                    pt1 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                            else:
+                                                                pt1 = tk1.to(tl.int64)
+                                                            tla.load_gm_to_ub(
+                                                                tla.view((key_batch_base + pt1.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                                tla.subview(in_raw_1d, offsets=(r1 * 672,), sizes=(656,)),
+                                                                params=L2_KEEP,
+                                                            )
+                                        else:
+                                            next_any_invalid = 1
+                                            live_r = tla.maximum(0, g_valid_in_tile - cur_g_base)
+                                            if live_r > 0:
+                                                tok0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base, (1,)), bypass_dcache=False)
+                                                tok_end = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + live_r - 1, (1,)), bypass_dcache=False)
+                                                is_contig = (tok0 >= 0) & (tok_end < kv_capacity) & ((tok_end - tok0) == (live_r - 1))
+                                                if KV_IS_PA:
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        is_contig = is_contig & (((tok0 & PA_MASK) + live_r) <= PA_BS)
+                                                    else:
+                                                        is_contig = is_contig & (((tok0 % block_size) + live_r) <= block_size)
+                                                if is_contig:
+                                                    for r_chk in tla.range(1, live_r - 1):
+                                                        tk = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r_chk, (1,)), bypass_dcache=False)
+                                                        is_contig = is_contig & (tk == (tok0 + r_chk))
+                                                if is_contig:
+                                                    if KV_IS_PA:
+                                                        if PA_BLOCK_SHIFT >= 0:
+                                                            blk = tok0 >> PA_BLOCK_SHIFT
+                                                            off = tok0 & PA_MASK
+                                                        else:
+                                                            blk = tok0 // block_size
+                                                            off = tok0 % block_size
+                                                        pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                        if PA_BLOCK_SHIFT >= 0:
+                                                            ptok0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                        else:
+                                                            ptok0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                    else:
+                                                        ptok0 = tok0.to(tl.int64)
+                                                    tla.load_gm_to_ub(
+                                                        tla.view(
+                                                            (key_batch_base + ptok0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                                            (live_r, 656),
+                                                            strides=(656, 1),
+                                                        ),
+                                                        tla.subview(in_raw, offsets=(0, 0), sizes=(live_r, 656)),
+                                                        params=L2_KEEP,
+                                                    )
+                                                else:
+                                                    for r in tla.range(live_r):
+                                                        tok = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r, (1,)), bypass_dcache=False)
+                                                        if (tok >= 0) & (tok < kv_capacity):
+                                                            if KV_IS_PA:
+                                                                if PA_BLOCK_SHIFT >= 0:
+                                                                    blk = tok >> PA_BLOCK_SHIFT
+                                                                    off = tok & PA_MASK
+                                                                else:
+                                                                    blk = tok // block_size
+                                                                    off = tok % block_size
+                                                                pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                                if PA_BLOCK_SHIFT >= 0:
+                                                                    ptok = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                                else:
+                                                                    ptok = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                            else:
+                                                                ptok = tok.to(tl.int64)
+                                                            tla.load_gm_to_ub(
+                                                                tla.view((key_batch_base + ptok.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                                tla.subview(in_raw_1d, offsets=(r * 672,), sizes=(656,)),
+                                                                params=L2_KEEP,
+                                                            )
+                                        tla.sync.set_flag(
+                                            tla.sync.PIPE.MTE2, tla.sync.PIPE.V, nxt_slot
+                                        )
+                                        tla.store_scalar(
+                                            tla.subview(pf_flag_ub, offsets=(0,), sizes=(1,)),
+                                            next_any_invalid,
+                                        )
+
+                                    tla.sync.wait_flag(
+                                        tla.sync.PIPE.MTE2, tla.sync.PIPE.V, cur_slot
+                                    )
+                                    if prev_any_invalid != 0:
+                                        p_base = sub * half_bn_eff + p_step * GR
+                                        for local_row in tla.range(GR):
+                                            pos = p_base + local_row
+                                            if pos < g_valid_in_tile:
+                                                tok = tla.load_scalar(
+                                                    tla.view(
+                                                        sparse_row_ptr + g_tile_base + pos,
+                                                        (1,),
+                                                    ),
+                                                    bypass_dcache=False,
+                                                )
+                                                row_ok = (tok >= 0) & (tok < kv_capacity)
+                                            else:
+                                                row_ok = False
+                                            if not row_ok:
+                                                with tla.scope.simd():
+                                                    z8 = tla.simd.vdup(0, tl.int8)
+                                                    tla.simd.vsts(
+                                                        p_raw[local_row, 0],
+                                                        z8,
+                                                        dist="NORM_B8",
+                                                    )
+                                                    tla.simd.vsts(
+                                                        p_raw[local_row, 256],
+                                                        z8,
+                                                        dist="NORM_B8",
+                                                    )
+                                                    tla.simd.vsts(
+                                                        p_raw[local_row, 416],
+                                                        z8,
+                                                        dist="NORM_B8",
+                                                    )
+                                        with tla.scope.simd():
+                                            tla.simd.membar("VST_VLD")
+
+                                    tla.sync.wait_flag(
+                                        tla.sync.PIPE.MTE3, tla.sync.PIPE.V, cur_slot
+                                    )
+                                    with tla.scope.simd():
+                                        half_mask = tla.simd.pset(16, tla.simd.PAT.VL64)
+                                        idx_s0 = tla.simd.vdup(32, tl.uint32)
+                                        idx_s1 = tla.simd.vdup(33, tl.uint32)
+                                        idx_s2 = tla.simd.vdup(34, tl.uint32)
+                                        idx_s3 = tla.simd.vdup(35, tl.uint32)
+                                        zero_f = tla.simd.vdup(0.0, tl.float32)
+                                        if KV_DTYPE_STR == "hifloat8":
+                                            one_f = tla.simd.vdup(1.0, tl.float32)
+                                            neg_one_f = tla.simd.vdup(-1.0, tl.float32)
+                                            c_08 = tla.simd.vdup(0x08, tl.uint32)
+                                            c_88 = tla.simd.vdup(0x88, tl.uint32)
+                                            c_ff = tla.simd.vdup(0xFF, tl.uint32)
+                                        if KV_DTYPE_STR == "fp8":
+                                            for local_row in tla.range(0, GR, 2):
+                                                r0 = local_row
+                                                r1 = local_row + 1
+                                                tail_a = tla.simd.vlds(
+                                                    p_raw[r0, 512], dist="NORM"
+                                                )
+                                                tail_b = tla.simd.vlds(
+                                                    p_raw[r1, 512], dist="NORM"
+                                                )
+                                                tla.simd.vsstb(
+                                                    tla.simd.vbitcast(tail_a, Q_BITCAST_STR),
+                                                    p_packed[32, r0 * 16],
+                                                    GRP * 16,
+                                                    mask=half_mask,
+                                                )
+                                                tla.simd.vsstb(
+                                                    tla.simd.vbitcast(tail_b, Q_BITCAST_STR),
+                                                    p_packed[32, r1 * 16],
+                                                    GRP * 16,
+                                                    mask=half_mask,
+                                                )
+                                                tail_f32_a = tla.simd.vbitcast(tail_a, "f32")
+                                                tail_f32_b = tla.simd.vbitcast(tail_b, "f32")
+                                                for g in tl.static_range(4):
+                                                    idx_sg = (
+                                                        idx_s0
+                                                        if g == 0
+                                                        else (
+                                                            idx_s1
+                                                            if g == 1
+                                                            else (
+                                                                idx_s2
+                                                                if g == 2
+                                                                else idx_s3
+                                                            )
+                                                        )
+                                                    )
+                                                    sc_a = tla.simd.vselr(tail_f32_a, idx_sg)
+                                                    sc_b = tla.simd.vselr(tail_f32_b, idx_sg)
+                                                    v0_a = tla.simd.vlds(
+                                                        p_raw[r0, g * 128],
+                                                        dist="UNPK4_B8",
+                                                    )
+                                                    v1_a = tla.simd.vlds(
+                                                        p_raw[r0, g * 128 + 64],
+                                                        dist="UNPK4_B8",
+                                                    )
+                                                    v0_b = tla.simd.vlds(
+                                                        p_raw[r1, g * 128],
+                                                        dist="UNPK4_B8",
+                                                    )
+                                                    v1_b = tla.simd.vlds(
+                                                        p_raw[r1, g * 128 + 64],
+                                                        dist="UNPK4_B8",
+                                                    )
+                                                    f0_a = tla.simd.vextf(
+                                                        tla.simd.vbitcast(
+                                                            v0_a, "fp8e4nv"
+                                                        ),
+                                                        tl.float32,
+                                                    )
+                                                    f1_a = tla.simd.vextf(
+                                                        tla.simd.vbitcast(
+                                                            v1_a, "fp8e4nv"
+                                                        ),
+                                                        tl.float32,
+                                                    )
+                                                    f0_b = tla.simd.vextf(
+                                                        tla.simd.vbitcast(
+                                                            v0_b, "fp8e4nv"
+                                                        ),
+                                                        tl.float32,
+                                                    )
+                                                    f1_b = tla.simd.vextf(
+                                                        tla.simd.vbitcast(
+                                                            v1_b, "fp8e4nv"
+                                                        ),
+                                                        tl.float32,
+                                                    )
+                                                    m0_a = tla.simd.vmul(f0_a, sc_a)
+                                                    m1_a = tla.simd.vmul(f1_a, sc_a)
+                                                    m0_b = tla.simd.vmul(f0_b, sc_b)
+                                                    m1_b = tla.simd.vmul(f1_b, sc_b)
+                                                    q0_a = tla.simd.vcvt(
+                                                        m0_a,
+                                                        Q_DTYPE,
+                                                        round=tla.simd.ROUND.R,
+                                                    )
+                                                    q1_a = tla.simd.vcvt(
+                                                        m1_a,
+                                                        Q_DTYPE,
+                                                        round=tla.simd.ROUND.R,
+                                                    )
+                                                    q0_b = tla.simd.vcvt(
+                                                        m0_b,
+                                                        Q_DTYPE,
+                                                        round=tla.simd.ROUND.R,
+                                                    )
+                                                    q1_b = tla.simd.vcvt(
+                                                        m1_b,
+                                                        Q_DTYPE,
+                                                        round=tla.simd.ROUND.R,
+                                                    )
+                                                    pv_a, _ = tla.simd.vdintlv(q0_a, q1_a)
+                                                    pv_b, _ = tla.simd.vdintlv(q0_b, q1_b)
+                                                    tla.simd.vsstb(
+                                                        pv_a,
+                                                        p_packed[g * 8, r0 * 16],
+                                                        GRP * 16,
+                                                    )
+                                                    tla.simd.vsstb(
+                                                        pv_b,
+                                                        p_packed[g * 8, r1 * 16],
+                                                        GRP * 16,
+                                                    )
+                                        else:
+                                            for local_row in tla.range(GR):
+                                                tail_i8 = tla.simd.vlds(
+                                                    p_raw[local_row, 512], dist="NORM"
+                                                )
+                                                tla.simd.vsstb(
+                                                    tla.simd.vbitcast(tail_i8, Q_BITCAST_STR),
+                                                    p_packed[32, local_row * 16],
+                                                    GRP * 16,
+                                                    mask=half_mask,
+                                                )
+                                                tail_f32 = tla.simd.vbitcast(tail_i8, "f32")
+                                                for g in tl.static_range(4):
+                                                    idx_sg = (
+                                                        idx_s0
+                                                        if g == 0
+                                                        else (
+                                                            idx_s1
+                                                            if g == 1
+                                                            else (
+                                                                idx_s2
+                                                                if g == 2
+                                                                else idx_s3
+                                                            )
+                                                        )
+                                                    )
+                                                    sc = tla.simd.vselr(tail_f32, idx_sg)
+                                                    v0_i8 = tla.simd.vlds(
+                                                        p_raw[local_row, g * 128],
+                                                        dist="UNPK4_B8",
+                                                    )
+                                                    v1_i8 = tla.simd.vlds(
+                                                        p_raw[local_row, g * 128 + 64],
+                                                        dist="UNPK4_B8",
+                                                    )
+                                                    if KV_DTYPE_STR == "int8":
+                                                        h0 = tla.simd.vcvt(
+                                                            v0_i8,
+                                                            tl.float16,
+                                                            part=tla.simd.PART.EVEN,
+                                                        )
+                                                        h1 = tla.simd.vcvt(
+                                                            v1_i8,
+                                                            tl.float16,
+                                                            part=tla.simd.PART.EVEN,
+                                                        )
+                                                        f0 = tla.simd.vextf(
+                                                            h0, tl.float32, part=tla.simd.PART.EVEN
+                                                        )
+                                                        f1 = tla.simd.vextf(
+                                                            h1, tl.float32, part=tla.simd.PART.EVEN
+                                                        )
+                                                    else:
+                                                        u0 = tla.simd.vand(
+                                                            tla.simd.vbitcast(v0_i8, "u32"),
+                                                            c_ff,
+                                                        )
+                                                        u1 = tla.simd.vand(
+                                                            tla.simd.vbitcast(v1_i8, "u32"),
+                                                            c_ff,
+                                                        )
+                                                        f0 = tla.simd.vsel(
+                                                            tla.simd.vcmp(
+                                                                u0, c_08, op=tla.simd.CMP.EQ
+                                                            ),
+                                                            one_f,
+                                                            tla.simd.vsel(
+                                                                tla.simd.vcmp(
+                                                                    u0, c_88, op=tla.simd.CMP.EQ
+                                                                ),
+                                                                neg_one_f,
+                                                                zero_f,
+                                                            ),
+                                                        )
+                                                        f1 = tla.simd.vsel(
+                                                            tla.simd.vcmp(
+                                                                u1, c_08, op=tla.simd.CMP.EQ
+                                                            ),
+                                                            one_f,
+                                                            tla.simd.vsel(
+                                                                tla.simd.vcmp(
+                                                                    u1, c_88, op=tla.simd.CMP.EQ
+                                                                ),
+                                                                neg_one_f,
+                                                                zero_f,
+                                                            ),
+                                                        )
+                                                    m0 = tla.simd.vmul(f0, sc)
+                                                    m1 = tla.simd.vmul(f1, sc)
+                                                    q0 = tla.simd.vcvt(
+                                                        m0,
+                                                        Q_DTYPE,
+                                                        round=tla.simd.ROUND.R,
+                                                    )
+                                                    q1 = tla.simd.vcvt(
+                                                        m1,
+                                                        Q_DTYPE,
+                                                        round=tla.simd.ROUND.R,
+                                                    )
+                                                    pv_nz, _ = tla.simd.vdintlv(q0, q1)
+                                                    tla.simd.vsstb(
+                                                        pv_nz,
+                                                        p_packed[g * 8, local_row * 16],
+                                                        GRP * 16,
+                                                    )
+                                    tla.sync.set_flag(
+                                        tla.sync.PIPE.V, tla.sync.PIPE.MTE2, cur_slot
+                                    )
+                                    tla.sync.set_flag(
+                                        tla.sync.PIPE.V, tla.sync.PIPE.MTE3, cur_slot
+                                    )
+                                    tla.sync.wait_flag(
+                                        tla.sync.PIPE.V, tla.sync.PIPE.MTE3, cur_slot
+                                    )
+                                    pos_l1 = sub * half_bn_eff + p_step * GR
+                                    src_packed = tla.subview(
+                                        p_packed,
+                                        offsets=(0, 0),
+                                        sizes=(36, GR * 16),
+                                    )
+                                    if (GR == 16) and is_tiny:
+                                        kv_16_flat = tla.reshape(
+                                            tla.subview(kv_l1_1d, (0,), (36 * 256,)),
+                                            (36, 16 * 16),
+                                        )
+                                        tla.copy_ub_to_l1(src_packed, kv_16_flat)
+                                    elif (GR == 16) and is_med:
+                                        kv_64_flat = tla.reshape(
+                                            tla.subview(kv_l1_1d, (0,), (36 * 4 * 256,)),
+                                            (36, 64 * 16),
+                                        )
+                                        tla.copy_ub_to_l1(
+                                            src_packed,
+                                            tla.subview(
+                                                kv_64_flat,
+                                                offsets=(0, pos_l1 * 16),
+                                                sizes=(36, 16 * 16),
+                                            ),
+                                        )
+                                    else:
+                                        tla.copy_ub_to_l1(
+                                            src_packed,
+                                            tla.subview(
+                                                kv_l1_flat,
+                                                offsets=((iter_t % 3) * 36, pos_l1 * 16),
+                                                sizes=(36, GR * 16),
+                                            ),
+                                        )
+                                    tla.sync.set_flag(
+                                        tla.sync.PIPE.MTE3, tla.sync.PIPE.V, cur_slot
+                                    )
+
+                        tla.sync.block_set_flag(
+                            tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE3, FLAG_KV_READY
+                        )
+
+                        # Load ids_ub[iter_t % 2] only if this sub-block owns active heads!
+                        if valid_rows > 0:
+                            ids_slot = iter_t % 2
+                            ids_ev = 2 + ids_slot
+                            ids_base = ids_slot * BN
+                            n_load_ids = tla.minimum(BN, sparse_count - g_tile_base)
+                            tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE2, ids_ev)
+                            if n_load_ids == BN:
+                                tla.load_gm_to_ub(
+                                    tla.view(sparse_row_ptr + g_tile_base, (BN,)),
+                                    tla.subview(ids_ub, offsets=(ids_base,), sizes=(BN,)),
+                                    params=L2_KEEP,
+                                )
+                            else:
+                                tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.S, 0)
+                                tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.S, 0)
+                                for k in tla.range(n_load_ids):
+                                    tok_val = tla.load_scalar(
+                                        tla.view(sparse_row_ptr + g_tile_base + k, (1,)),
+                                        bypass_dcache=False,
+                                    )
+                                    tla.store_scalar(
+                                        tla.subview(
+                                            ids_ub,
+                                            offsets=(ids_base + k,),
+                                            sizes=(1,),
+                                        ),
+                                        tok_val,
+                                    )
+                                for k in tla.range(n_load_ids, BN):
+                                    tla.store_scalar(
+                                        tla.subview(
+                                            ids_ub,
+                                            offsets=(ids_base + k,),
+                                            sizes=(1,),
+                                        ),
+                                        -1,
+                                    )
+                                tla.sync.set_flag(tla.sync.PIPE.S, tla.sync.PIPE.V, 0)
+                                tla.sync.wait_flag(tla.sync.PIPE.S, tla.sync.PIPE.V, 0)
+                            tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.V, ids_ev)
+
+                        # Prefetch (iter_t + 1, chunk 0) into raw0 after signaling FLAG_KV_READY
+                        if iter_t + 1 < num_tiles:
+                            pf_valid_in_tile = tla.minimum(
+                                BN, valid_count - (iter_t + 1) * BN
+                            )
+                            pf_g_base = sub * HALF_BN
+                            tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE2, 0)
+                            pf_any_invalid = 0
+                            g_abs_base = (iter_t + 1) * BN + pf_g_base
+                            if pf_g_base + GR <= pf_valid_in_tile:
+                                tok0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base, (1,)), bypass_dcache=False)
+                                tok_end = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + GR - 1, (1,)), bypass_dcache=False)
+                                is_contig = (tok0 >= 0) & (tok_end < kv_capacity) & ((tok_end - tok0) == (GR - 1))
+                                if KV_IS_PA:
+                                    if PA_BLOCK_SHIFT >= 0:
+                                        is_contig = is_contig & (((tok0 & PA_MASK) + GR) <= PA_BS)
+                                    else:
+                                        is_contig = is_contig & (((tok0 % block_size) + GR) <= block_size)
+                                if is_contig:
+                                    for r_chk in tla.range(1, GR - 1):
+                                        tk = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r_chk, (1,)), bypass_dcache=False)
+                                        is_contig = is_contig & (tk == (tok0 + r_chk))
+                                if is_contig:
+                                    if KV_IS_PA:
+                                        if PA_BLOCK_SHIFT >= 0:
+                                            blk = tok0 >> PA_BLOCK_SHIFT
+                                            off = tok0 & PA_MASK
+                                        else:
+                                            blk = tok0 // block_size
+                                            off = tok0 % block_size
+                                        pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                        if PA_BLOCK_SHIFT >= 0:
+                                            ptok0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                        else:
+                                            ptok0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                    else:
+                                        ptok0 = tok0.to(tl.int64)
+                                    tla.load_gm_to_ub(
+                                        tla.view(
+                                            (key_batch_base + ptok0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                            (GR, 656),
+                                            strides=(656, 1),
+                                        ),
+                                        tla.subview(raw0, offsets=(0, 0), sizes=(GR, 656)),
+                                        params=L2_KEEP,
+                                    )
+                                else:
+                                    for pair in tla.range(GR // 2):
+                                        r0 = pair * 2
+                                        r1 = pair * 2 + 1
+                                        tk0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r0, (1,)), bypass_dcache=False)
+                                        tk1 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r1, (1,)), bypass_dcache=False)
+                                        ok0 = (tk0 >= 0) & (tk0 < kv_capacity)
+                                        ok1 = (tk1 >= 0) & (tk1 < kv_capacity)
+                                        if ok0 & ok1:
+                                            if KV_IS_PA:
+                                                if PA_BLOCK_SHIFT >= 0:
+                                                    blk = tk0 >> PA_BLOCK_SHIFT
+                                                    off = tk0 & PA_MASK
+                                                else:
+                                                    blk = tk0 // block_size
+                                                    off = tk0 % block_size
+                                                pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                if PA_BLOCK_SHIFT >= 0:
+                                                    pt0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                else:
+                                                    pt0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                            else:
+                                                pt0 = tk0.to(tl.int64)
+                                            if KV_IS_PA:
+                                                if PA_BLOCK_SHIFT >= 0:
+                                                    blk = tk1 >> PA_BLOCK_SHIFT
+                                                    off = tk1 & PA_MASK
+                                                else:
+                                                    blk = tk1 // block_size
+                                                    off = tk1 % block_size
+                                                pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                if PA_BLOCK_SHIFT >= 0:
+                                                    pt1 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                else:
+                                                    pt1 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                            else:
+                                                pt1 = tk1.to(tl.int64)
+                                            diff_p = pt1 - pt0
+                                            abs_d = tla.select(diff_p >= 0, diff_p, -diff_p)
+                                            if (abs_d > 0) & (abs_d <= 3270000):
+                                                base_p = tla.select(diff_p >= 0, pt0, pt1)
+                                                tla.load_gm_to_ub(
+                                                    tla.view(
+                                                        (key_batch_base + base_p.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                                        (2, 656),
+                                                        strides=(abs_d * 656, 1),
+                                                    ),
+                                                    tla.subview(raw0, offsets=(r0, 0), sizes=(2, 656)),
+                                                    params=L2_KEEP,
+                                                )
+                                            else:
+                                                tla.load_gm_to_ub(
+                                                    tla.view((key_batch_base + pt0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                    tla.subview(raw0_1d, offsets=(r0 * 672,), sizes=(656,)),
+                                                    params=L2_KEEP,
+                                                )
+                                                tla.load_gm_to_ub(
+                                                    tla.view((key_batch_base + pt1.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                    tla.subview(raw0_1d, offsets=(r1 * 672,), sizes=(656,)),
+                                                    params=L2_KEEP,
+                                                )
+                                        else:
+                                            pf_any_invalid = 1
+                                            if ok0:
+                                                if KV_IS_PA:
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        blk = tk0 >> PA_BLOCK_SHIFT
+                                                        off = tk0 & PA_MASK
+                                                    else:
+                                                        blk = tk0 // block_size
+                                                        off = tk0 % block_size
+                                                    pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        pt0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                    else:
+                                                        pt0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                else:
+                                                    pt0 = tk0.to(tl.int64)
+                                                tla.load_gm_to_ub(
+                                                    tla.view((key_batch_base + pt0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                    tla.subview(raw0_1d, offsets=(r0 * 672,), sizes=(656,)),
+                                                    params=L2_KEEP,
+                                                )
+                                            if ok1:
+                                                if KV_IS_PA:
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        blk = tk1 >> PA_BLOCK_SHIFT
+                                                        off = tk1 & PA_MASK
+                                                    else:
+                                                        blk = tk1 // block_size
+                                                        off = tk1 % block_size
+                                                    pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        pt1 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                    else:
+                                                        pt1 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                else:
+                                                    pt1 = tk1.to(tl.int64)
+                                                tla.load_gm_to_ub(
+                                                    tla.view((key_batch_base + pt1.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                    tla.subview(raw0_1d, offsets=(r1 * 672,), sizes=(656,)),
+                                                    params=L2_KEEP,
+                                                )
+                            else:
+                                pf_any_invalid = 1
+                                live_r = tla.maximum(0, pf_valid_in_tile - pf_g_base)
+                                if live_r > 0:
+                                    tok0 = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base, (1,)), bypass_dcache=False)
+                                    tok_end = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + live_r - 1, (1,)), bypass_dcache=False)
+                                    is_contig = (tok0 >= 0) & (tok_end < kv_capacity) & ((tok_end - tok0) == (live_r - 1))
+                                    if KV_IS_PA:
+                                        if PA_BLOCK_SHIFT >= 0:
+                                            is_contig = is_contig & (((tok0 & PA_MASK) + live_r) <= PA_BS)
+                                        else:
+                                            is_contig = is_contig & (((tok0 % block_size) + live_r) <= block_size)
+                                    if is_contig:
+                                        for r_chk in tla.range(1, live_r - 1):
+                                            tk = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r_chk, (1,)), bypass_dcache=False)
+                                            is_contig = is_contig & (tk == (tok0 + r_chk))
+                                    if is_contig:
+                                        if KV_IS_PA:
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                blk = tok0 >> PA_BLOCK_SHIFT
+                                                off = tok0 & PA_MASK
+                                            else:
+                                                blk = tok0 // block_size
+                                                off = tok0 % block_size
+                                            pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                            if PA_BLOCK_SHIFT >= 0:
+                                                ptok0 = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                            else:
+                                                ptok0 = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                        else:
+                                            ptok0 = tok0.to(tl.int64)
+                                        tla.load_gm_to_ub(
+                                            tla.view(
+                                                (key_batch_base + ptok0.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)),
+                                                (live_r, 656),
+                                                strides=(656, 1),
+                                            ),
+                                            tla.subview(raw0, offsets=(0, 0), sizes=(live_r, 656)),
+                                            params=L2_KEEP,
+                                        )
+                                    else:
+                                        for r in tla.range(live_r):
+                                            tok = tla.load_scalar(tla.view(sparse_row_ptr + g_abs_base + r, (1,)), bypass_dcache=False)
+                                            if (tok >= 0) & (tok < kv_capacity):
+                                                if KV_IS_PA:
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        blk = tok >> PA_BLOCK_SHIFT
+                                                        off = tok & PA_MASK
+                                                    else:
+                                                        blk = tok // block_size
+                                                        off = tok % block_size
+                                                    pblk = tla.load_scalar(tla.view(bt_row_ptr + blk, (1,)), bypass_dcache=False)
+                                                    if PA_BLOCK_SHIFT >= 0:
+                                                        ptok = (pblk.to(tl.int64) << PA_BLOCK_SHIFT) + off.to(tl.int64)
+                                                    else:
+                                                        ptok = pblk.to(tl.int64) * block_size.to(tl.int64) + off.to(tl.int64)
+                                                else:
+                                                    ptok = tok.to(tl.int64)
+                                                tla.load_gm_to_ub(
+                                                    tla.view((key_batch_base + ptok.to(tl.uint64) * 656).to(tl.pointer_type(tl.int8)), (656,)),
+                                                    tla.subview(raw0_1d, offsets=(r * 672,), sizes=(656,)),
+                                                    params=L2_KEEP,
+                                                )
+                            tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.V, 0)
+                            tla.store_scalar(
+                                tla.subview(pf_flag_ub, offsets=(0,), sizes=(1,)),
+                                pf_any_invalid,
+                            )
+
+                    if iter_t >= 1:
+                        t = iter_t - 1
+                        tla.sync.block_wait_flag(
+                            tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_SCORE_TILE
+                        )
+                        if valid_rows > 0:
+                            s_tile_base = t * BN
+                            s_ids_slot = t % 2
+                            s_ids_ev = 2 + s_ids_slot
+                            s_ids_base = s_ids_slot * BN
+                            s_valid_in_tile = tla.minimum(BN, valid_count - s_tile_base)
+                            if DOUBLE_BUF_SP:
+                                score_slot = (t % 2) * VM
+                            else:
+                                score_slot = 0
+                            score_cur = tla.subview(
+                                score_ub, offsets=(score_slot, 0), sizes=(VM, BN)
+                            )
+                            corr_base = (t % 2) * 64
+
+                            tla.sync.wait_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.V, s_ids_ev)
+                            tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 2)
+                            if (GR == 16) and (is_tiny | is_med):
+                                s_row_stride = tla.select(is_tiny, 16, 64)
+                                with tla.scope.simd():
+                                    cap_v = tla.simd.vdup(kv_capacity, tl.int32)
+                                    len_v = tla.simd.vdup(valid_count, tl.int32)
+                                    id0 = tla.simd.vlds(ids_ub[0])
+                                    valid0 = tla.simd.pand(
+                                        tla.simd.vcmp(id0, cap_v, op=tla.simd.CMP.ULT),
+                                        tla.simd.vcmp(tla.simd.vci(0), len_v, op=tla.simd.CMP.LT),
+                                    )
+                                    scale_v = tla.simd.vdup(SOFTMAX_SCALE, tl.float32)
+                                    neg_large = tla.simd.vdup(
+                                        -3.4028234663852886e38, tl.float32
+                                    )
+                                    zero_f = tla.simd.vdup(0.0, tl.float32)
+                                    p64_mask = tla.simd.pset(16, tla.simd.PAT.VL64)
+                                    for row in tla.range(0, VM, 2):
+                                        r0 = row
+                                        r1 = row + 1
+                                        s0_a = tla.simd.vsel(
+                                            valid0,
+                                            tla.simd.vmul(
+                                                tla.simd.vlds(score_ub_1d[r0 * s_row_stride]),
+                                                scale_v,
+                                            ),
+                                            neg_large,
+                                        )
+                                        s0_b = tla.simd.vsel(
+                                            valid0,
+                                            tla.simd.vmul(
+                                                tla.simd.vlds(score_ub_1d[r1 * s_row_stride]),
+                                                scale_v,
+                                            ),
+                                            neg_large,
+                                        )
+                                        rmax_a = tla.simd.vdupv(tla.simd.vcmax(s0_a))
+                                        rmax_b = tla.simd.vdupv(tla.simd.vcmax(s0_b))
+                                        e0_a = tla.simd.vsel(
+                                            valid0, tla.simd.vexpdif(s0_a, rmax_a), zero_f
+                                        )
+                                        e0_b = tla.simd.vsel(
+                                            valid0, tla.simd.vexpdif(s0_b, rmax_b), zero_f
+                                        )
+                                        tla.simd.vsts(
+                                            denominator[r0],
+                                            tla.simd.vcadd(e0_a),
+                                            dist="ONEPT_B32",
+                                        )
+                                        tla.simd.vsts(
+                                            denominator[r1],
+                                            tla.simd.vcadd(e0_b),
+                                            dist="ONEPT_B32",
+                                        )
+                                        c0_a = tla.simd.vcvt(
+                                            e0_a, Q_DTYPE, round=P_ROUND_MODE
+                                        )
+                                        c0_b = tla.simd.vcvt(
+                                            e0_b, Q_DTYPE, round=P_ROUND_MODE
+                                        )
+                                        pa, _ = tla.simd.vdintlv(c0_a, c0_a)
+                                        pb, _ = tla.simd.vdintlv(c0_b, c0_b)
+                                        tla.simd.vsstb(
+                                            pa,
+                                            prob_ub[0, r0 * 16],
+                                            (VM + 1) * 16,
+                                            mask=p64_mask,
+                                        )
+                                        tla.simd.vsstb(
+                                            pb,
+                                            prob_ub[0, r1 * 16],
+                                            (VM + 1) * 16,
+                                            mask=p64_mask,
+                                        )
+                                    tla.simd.membar("VST_VLD")
+                                tla.sync.set_flag(
+                                    tla.sync.PIPE.V, tla.sync.PIPE.MTE2, s_ids_ev
+                                )
+                                tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 2)
+                                tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 2)
+                                if is_tiny:
+                                    p_16_dst = tla.reshape(
+                                        tla.subview(
+                                            kv_l1_1d,
+                                            (36 * 4 * 256,),
+                                            (1 * (BM // 16) * 256,),
+                                        ),
+                                        (1, BM * 16),
+                                    )
+                                    tla.copy_ub_to_l1(
+                                        tla.subview(
+                                            prob_ub,
+                                            offsets=(0, 0),
+                                            sizes=(1, VM * 16),
+                                        ),
+                                        tla.subview(
+                                            p_16_dst,
+                                            offsets=(0, sub * VM * 16),
+                                            sizes=(1, VM * 16),
+                                        ),
+                                    )
+                                else:
+                                    p_64_dst = tla.reshape(
+                                        tla.subview(
+                                            kv_l1_1d,
+                                            (36 * 4 * 256,),
+                                            (4 * (BM // 16) * 256,),
+                                        ),
+                                        (4, BM * 16),
+                                    )
+                                    tla.copy_ub_to_l1(
+                                        tla.subview(
+                                            prob_ub,
+                                            offsets=(0, 0),
+                                            sizes=(4, VM * 16),
+                                        ),
+                                        tla.subview(
+                                            p_64_dst,
+                                            offsets=(0, sub * VM * 16),
+                                            sizes=(4, VM * 16),
+                                        ),
+                                    )
+                                tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 2)
+                                tla.sync.block_set_flag(
+                                    tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE3, FLAG_P_TILE
+                                )
+                            else:
+                                if t == 0:
+                                    with tla.scope.simd():
+                                        cap_v = tla.simd.vdup(kv_capacity, tl.int32)
+                                        len_v = tla.simd.vdup(s_valid_in_tile, tl.int32)
+                                        id0 = tla.simd.vlds(ids_ub[s_ids_base])
+                                        id1 = tla.simd.vlds(ids_ub[s_ids_base + 64])
+                                        valid0 = tla.simd.pand(
+                                            tla.simd.vcmp(id0, cap_v, op=tla.simd.CMP.ULT),
+                                            tla.simd.vcmp(tla.simd.vci(0), len_v, op=tla.simd.CMP.LT),
+                                        )
+                                        valid1 = tla.simd.pand(
+                                            tla.simd.vcmp(id1, cap_v, op=tla.simd.CMP.ULT),
+                                            tla.simd.vcmp(tla.simd.vci(64), len_v, op=tla.simd.CMP.LT),
+                                        )
+                                        scale_v = tla.simd.vdup(SOFTMAX_SCALE, tl.float32)
+                                        neg_large = tla.simd.vdup(
+                                            -3.4028234663852886e38, tl.float32
+                                        )
+                                        zero_f = tla.simd.vdup(0.0, tl.float32)
+                                        for row in tla.range(0, VM, 2):
+                                            r0 = row
+                                            r1 = row + 1
+                                            raw_s0_a = tla.simd.vlds(score_cur[r0, 0])
+                                            raw_s1_a = tla.simd.vlds(score_cur[r0, 64])
+                                            raw_s0_b = tla.simd.vlds(score_cur[r1, 0])
+                                            raw_s1_b = tla.simd.vlds(score_cur[r1, 64])
+                                            m0_a = tla.simd.vmul(raw_s0_a, scale_v)
+                                            m1_a = tla.simd.vmul(raw_s1_a, scale_v)
+                                            m0_b = tla.simd.vmul(raw_s0_b, scale_v)
+                                            m1_b = tla.simd.vmul(raw_s1_b, scale_v)
+                                            s0_a = tla.simd.vsel(valid0, m0_a, neg_large)
+                                            s1_a = tla.simd.vsel(valid1, m1_a, neg_large)
+                                            s0_b = tla.simd.vsel(valid0, m0_b, neg_large)
+                                            s1_b = tla.simd.vsel(valid1, m1_b, neg_large)
+                                            rmax_a = tla.simd.vdupv(
+                                                tla.simd.vcmax(tla.simd.vmax(s0_a, s1_a))
+                                            )
+                                            rmax_b = tla.simd.vdupv(
+                                                tla.simd.vcmax(tla.simd.vmax(s0_b, s1_b))
+                                            )
+                                            tla.simd.vsts(
+                                                maximum[r0], rmax_a, dist="ONEPT_B32"
+                                            )
+                                            tla.simd.vsts(
+                                                maximum[r1], rmax_b, dist="ONEPT_B32"
+                                            )
+                                            ed0_a = tla.simd.vexpdif(s0_a, rmax_a)
+                                            ed1_a = tla.simd.vexpdif(s1_a, rmax_a)
+                                            ed0_b = tla.simd.vexpdif(s0_b, rmax_b)
+                                            ed1_b = tla.simd.vexpdif(s1_b, rmax_b)
+                                            e0_a = tla.simd.vsel(valid0, ed0_a, zero_f)
+                                            e1_a = tla.simd.vsel(valid1, ed1_a, zero_f)
+                                            e0_b = tla.simd.vsel(valid0, ed0_b, zero_f)
+                                            e1_b = tla.simd.vsel(valid1, ed1_b, zero_f)
+                                            csum_a = tla.simd.vcadd(tla.simd.vadd(e0_a, e1_a))
+                                            csum_b = tla.simd.vcadd(tla.simd.vadd(e0_b, e1_b))
+                                            tla.simd.vsts(
+                                                denominator[r0], csum_a, dist="ONEPT_B32"
+                                            )
+                                            tla.simd.vsts(
+                                                denominator[r1], csum_b, dist="ONEPT_B32"
+                                            )
+                                            c0_a = tla.simd.vcvt(
+                                                e0_a, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            c1_a = tla.simd.vcvt(
+                                                e1_a, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            c0_b = tla.simd.vcvt(
+                                                e0_b, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            c1_b = tla.simd.vcvt(
+                                                e1_b, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            pa, _ = tla.simd.vdintlv(c0_a, c1_a)
+                                            pb, _ = tla.simd.vdintlv(c0_b, c1_b)
+                                            tla.simd.vsstb(
+                                                pa,
+                                                prob_ub[0, r0 * 16],
+                                                (VM + 1) * 16,
+                                            )
+                                            tla.simd.vsstb(
+                                                pb,
+                                                prob_ub[0, r1 * 16],
+                                                (VM + 1) * 16,
+                                            )
+                                        tla.simd.membar("VST_VLD")
+                                else:
+                                    with tla.scope.simd():
+                                        cap_v = tla.simd.vdup(kv_capacity, tl.int32)
+                                        len_v = tla.simd.vdup(s_valid_in_tile, tl.int32)
+                                        id0 = tla.simd.vlds(ids_ub[s_ids_base])
+                                        id1 = tla.simd.vlds(ids_ub[s_ids_base + 64])
+                                        valid0 = tla.simd.pand(
+                                            tla.simd.vcmp(id0, cap_v, op=tla.simd.CMP.ULT),
+                                            tla.simd.vcmp(tla.simd.vci(0), len_v, op=tla.simd.CMP.LT),
+                                        )
+                                        valid1 = tla.simd.pand(
+                                            tla.simd.vcmp(id1, cap_v, op=tla.simd.CMP.ULT),
+                                            tla.simd.vcmp(tla.simd.vci(64), len_v, op=tla.simd.CMP.LT),
+                                        )
+                                        scale_v = tla.simd.vdup(SOFTMAX_SCALE, tl.float32)
+                                        neg_large = tla.simd.vdup(
+                                            -3.4028234663852886e38, tl.float32
+                                        )
+                                        zero_f = tla.simd.vdup(0.0, tl.float32)
+                                        for row in tla.range(0, VM, 2):
+                                            r0 = row
+                                            r1 = row + 1
+                                            raw_s0_a = tla.simd.vlds(score_cur[r0, 0])
+                                            raw_s1_a = tla.simd.vlds(score_cur[r0, 64])
+                                            raw_s0_b = tla.simd.vlds(score_cur[r1, 0])
+                                            raw_s1_b = tla.simd.vlds(score_cur[r1, 64])
+                                            omax_a = tla.simd.vlds(
+                                                maximum[r0], dist="BRC_B32"
+                                            )
+                                            omax_b = tla.simd.vlds(
+                                                maximum[r1], dist="BRC_B32"
+                                            )
+                                            m0_a = tla.simd.vmul(raw_s0_a, scale_v)
+                                            m1_a = tla.simd.vmul(raw_s1_a, scale_v)
+                                            m0_b = tla.simd.vmul(raw_s0_b, scale_v)
+                                            m1_b = tla.simd.vmul(raw_s1_b, scale_v)
+                                            s0_a = tla.simd.vsel(valid0, m0_a, neg_large)
+                                            s1_a = tla.simd.vsel(valid1, m1_a, neg_large)
+                                            s0_b = tla.simd.vsel(valid0, m0_b, neg_large)
+                                            s1_b = tla.simd.vsel(valid1, m1_b, neg_large)
+                                            rmax_a = tla.simd.vdupv(
+                                                tla.simd.vcmax(tla.simd.vmax(s0_a, s1_a))
+                                            )
+                                            rmax_b = tla.simd.vdupv(
+                                                tla.simd.vcmax(tla.simd.vmax(s0_b, s1_b))
+                                            )
+                                            nmax_a = tla.simd.vmax(omax_a, rmax_a)
+                                            nmax_b = tla.simd.vmax(omax_b, rmax_b)
+                                            tla.simd.vsts(
+                                                new_max_ub[r0], nmax_a, dist="ONEPT_B32"
+                                            )
+                                            tla.simd.vsts(
+                                                new_max_ub[r1], nmax_b, dist="ONEPT_B32"
+                                            )
+                                            ed0_a = tla.simd.vexpdif(s0_a, nmax_a)
+                                            ed1_a = tla.simd.vexpdif(s1_a, nmax_a)
+                                            ed0_b = tla.simd.vexpdif(s0_b, nmax_b)
+                                            ed1_b = tla.simd.vexpdif(s1_b, nmax_b)
+                                            e0_a = tla.simd.vsel(valid0, ed0_a, zero_f)
+                                            e1_a = tla.simd.vsel(valid1, ed1_a, zero_f)
+                                            e0_b = tla.simd.vsel(valid0, ed0_b, zero_f)
+                                            e1_b = tla.simd.vsel(valid1, ed1_b, zero_f)
+                                            csum_a = tla.simd.vcadd(tla.simd.vadd(e0_a, e1_a))
+                                            csum_b = tla.simd.vcadd(tla.simd.vadd(e0_b, e1_b))
+                                            tla.simd.vsts(
+                                                chunk_sum_ub[r0], csum_a, dist="ONEPT_B32"
+                                            )
+                                            tla.simd.vsts(
+                                                chunk_sum_ub[r1], csum_b, dist="ONEPT_B32"
+                                            )
+                                            c0_a = tla.simd.vcvt(
+                                                e0_a, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            c1_a = tla.simd.vcvt(
+                                                e1_a, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            c0_b = tla.simd.vcvt(
+                                                e0_b, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            c1_b = tla.simd.vcvt(
+                                                e1_b, Q_DTYPE, round=P_ROUND_MODE
+                                            )
+                                            pa, _ = tla.simd.vdintlv(c0_a, c1_a)
+                                            pb, _ = tla.simd.vdintlv(c0_b, c1_b)
+                                            tla.simd.vsstb(
+                                                pa,
+                                                prob_ub[0, r0 * 16],
+                                                (VM + 1) * 16,
+                                            )
+                                            tla.simd.vsstb(
+                                                pb,
+                                                prob_ub[0, r1 * 16],
+                                                (VM + 1) * 16,
+                                            )
+                                        tla.simd.membar("VST_VLD")
+                                tla.sync.set_flag(
+                                    tla.sync.PIPE.V, tla.sync.PIPE.MTE2, s_ids_ev
+                                )
+                                tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 2)
+
+                                if DOUBLE_BUF_SP:
+                                    if t < num_tiles - 2:
+                                        tla.sync.block_set_flag(
+                                            tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_SCORE_FREE
+                                        )
+                                else:
+                                    if t < num_tiles - 1:
+                                        tla.sync.block_set_flag(
+                                            tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_SCORE_FREE
+                                        )
+
+                                p_dst = tla.reshape(
+                                    tla.subview(
+                                        kv_l1,
+                                        offsets=((t % 3) * 36 + 32, 0, 0, 0),
+                                        sizes=(BM // 16, BN // 16, 16, 16),
+                                    ),
+                                    (BN // 16, BM * 16),
+                                )
+                                tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 2)
+                                tla.copy_ub_to_l1(
+                                    tla.subview(
+                                        prob_ub, offsets=(0, 0), sizes=(BN // 16, VM * 16)
+                                    ),
+                                    tla.subview(
+                                        p_dst,
+                                        offsets=(0, sub * VM * 16),
+                                        sizes=(BN // 16, VM * 16),
+                                    ),
+                                )
+                                tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 2)
+                                tla.sync.block_set_flag(
+                                    tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE3, FLAG_P_TILE
+                                )
+
+                                if t >= 1:
+                                    with tla.scope.simd():
+                                        old_max_vec = tla.simd.vlds(maximum[0])
+                                        new_max_vec = tla.simd.vlds(new_max_ub[0])
+                                        alpha_vec = tla.simd.vexpdif(old_max_vec, new_max_vec)
+                                        tla.simd.vsts(maximum[0], new_max_vec)
+                                        prev_sum_vec = tla.simd.vlds(denominator[0])
+                                        chunk_sum_vec = tla.simd.vlds(chunk_sum_ub[0])
+                                        total_sum_vec = tla.simd.vmula(
+                                            chunk_sum_vec, prev_sum_vec, alpha_vec
+                                        )
+                                        tla.simd.vsts(denominator[0], total_sum_vec)
+                                        tla.simd.vsts(corrections[corr_base], alpha_vec)
+                                        tla.simd.membar("VST_VLD")
+
+                                    tla.sync.block_wait_flag(
+                                        tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_PV_TILE
+                                    )
+                                    prev_corr_base = ((t - 1) % 2) * 64
+                                    if t == 1:
+                                        with tla.scope.simd():
+                                            for row in tla.range(0, VM, 2):
+                                                r0 = row
+                                                r1 = row + 1
+                                                for col in tl.static_range(0, 8, 2):
+                                                    c0 = col * 64
+                                                    c1 = c0 + 64
+                                                    v00 = tla.simd.vlds(pv_ub[r0, c0])
+                                                    v01 = tla.simd.vlds(pv_ub[r0, c1])
+                                                    v10 = tla.simd.vlds(pv_ub[r1, c0])
+                                                    v11 = tla.simd.vlds(pv_ub[r1, c1])
+                                                    tla.simd.vsts(acc_ub[r0, c0], v00)
+                                                    tla.simd.vsts(acc_ub[r0, c1], v01)
+                                                    tla.simd.vsts(acc_ub[r1, c0], v10)
+                                                    tla.simd.vsts(acc_ub[r1, c1], v11)
+                                            tla.simd.membar("VST_VLD")
+                                    else:
+                                        with tla.scope.simd():
+                                            for row in tla.range(0, VM, 2):
+                                                r0 = row
+                                                r1 = row + 1
+                                                alp0 = tla.simd.vlds(
+                                                    corrections[prev_corr_base + r0],
+                                                    dist="BRC_B32",
+                                                )
+                                                alp1 = tla.simd.vlds(
+                                                    corrections[prev_corr_base + r1],
+                                                    dist="BRC_B32",
+                                                )
+                                                for col in tl.static_range(0, 8, 2):
+                                                    c0 = col * 64
+                                                    c1 = c0 + 64
+                                                    p00 = tla.simd.vlds(pv_ub[r0, c0])
+                                                    a00 = tla.simd.vlds(acc_ub[r0, c0])
+                                                    p10 = tla.simd.vlds(pv_ub[r1, c0])
+                                                    a10 = tla.simd.vlds(acc_ub[r1, c0])
+                                                    p01 = tla.simd.vlds(pv_ub[r0, c1])
+                                                    a01 = tla.simd.vlds(acc_ub[r0, c1])
+                                                    p11 = tla.simd.vlds(pv_ub[r1, c1])
+                                                    a11 = tla.simd.vlds(acc_ub[r1, c1])
+                                                    o00 = tla.simd.vmula(p00, a00, alp0)
+                                                    o10 = tla.simd.vmula(p10, a10, alp1)
+                                                    o01 = tla.simd.vmula(p01, a01, alp0)
+                                                    o11 = tla.simd.vmula(p11, a11, alp1)
+                                                    tla.simd.vsts(acc_ub[r0, c0], o00)
+                                                    tla.simd.vsts(acc_ub[r1, c0], o10)
+                                                    tla.simd.vsts(acc_ub[r0, c1], o01)
+                                                    tla.simd.vsts(acc_ub[r1, c1], o11)
+                                            tla.simd.membar("VST_VLD")
+                                    tla.sync.block_set_flag(
+                                        tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_PV_FREE
+                                    )
+                        else:
+                            # Idle head-group sub-block (e.g. AIV1 for H <= 8): skip Softmax/P/Acc!
+                            if not ((GR == 16) and (is_tiny | is_med)):
+                                if DOUBLE_BUF_SP:
+                                    if t < num_tiles - 2:
+                                        tla.sync.block_set_flag(
+                                            tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_SCORE_FREE
+                                        )
+                                else:
+                                    if t < num_tiles - 1:
+                                        tla.sync.block_set_flag(
+                                            tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_SCORE_FREE
+                                        )
+                            tla.sync.block_set_flag(
+                                tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE3, FLAG_P_TILE
+                            )
+                            if t >= 1:
+                                tla.sync.block_wait_flag(
+                                    tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_PV_TILE
+                                )
+                                tla.sync.block_set_flag(
+                                    tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_PV_FREE
+                                )
+
+            # Drain: BMM2(num_tiles - 1), final accumulator merge, exact div, and store.
+            with tla.scope.cube():
+                tla.sync.block_wait_flag(
+                    tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE1, FLAG_P_TILE
+                )
+                tla.sync.wait_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 1)
+                if (GR == 16) and is_tiny:
+                    p_last_16 = tla.reshape(
+                        tla.subview(
+                            kv_l1_1d, (36 * 4 * 256,), (1 * (BM // 16) * 256,)
+                        ),
+                        (1, BM // 16, 16, 16),
                     )
-        # Consume the final UB release before reusing event IDs.
-        al.sync_block_wait(
-            "vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX
-        )
-
-
-@triton.jit
-def _live_sparse_prefix_count(row_ptr, limit):
-    """Clip a TopK row with a contiguous negative padding suffix."""
-    count = limit
-    if limit > 0:
-        # Fresh indexer output normally fills the causal prefix.
-        if tl.load(row_ptr + limit - 1) < 0:
-            begin = 0
-            end = limit - 1
-            while begin < end:
-                middle = begin + (end - begin) // 2
-                token = tl.load(row_ptr + middle)
-                begin = tl.where(token >= 0, middle + 1, begin)
-                end = tl.where(token < 0, middle, end)
-            count = begin
-    return count
-
-
-@triton.jit
-def _load_four_paged_keys(key_address, first_record):
-    """Read four consecutive packed FP8 records and arrange their 16-wide L1 slabs."""
-    records = first_record + tl.arange(0, 4)
-    quant_ptr = key_address.to(tl.pointer_type(tl.float8e4nv))
-    scale_ptr = (key_address + SCALE_BYTE_OFFSET).to(tl.pointer_type(tl.float32))
-    rope_ptr = (key_address + ROPE_BYTE_OFFSET).to(tl.pointer_type(tl.bfloat16))
-    # Use a separate strided load for each field. Strides are in elements.
-    quant = tl.load(quant_ptr + records[:, None] * PACKED_K_DIM + tl.arange(0, LATENT_DIM)[None, :])
-    scales = tl.load(
-        scale_ptr + records[:, None] * (PACKED_K_DIM // 4) + tl.arange(0, LATENT_DIM // SCALE_GROUP)[None, :]
-    )
-    rope = tl.load(rope_ptr + records[:, None] * (PACKED_K_DIM // 2) + tl.arange(0, ROPE_DIM)[None, :])
-    groups = quant.to(tl.float32).reshape(4, LATENT_DIM // SCALE_GROUP, SCALE_GROUP)
-    latent = (groups * scales[:, :, None]).to(tl.bfloat16)
-    latent = latent.reshape(4, LATENT_DIM // 16, 16).trans(1, 0, 2).reshape(LATENT_DIM // 16, 64)
-    rope = rope.reshape(4, ROPE_DIM // 16, 16).trans(1, 0, 2).reshape(ROPE_DIM // 16, 64)
-    return latent, rope
-
-
-@triton.jit
-def _prepare_sparse_kv_l1(
-    ios, arg_ptr, tileid, effective_count, latent_l1, rope_l1,
-    BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_ROPE: tl.constexpr,
-    QUERY_DTYPE: tl.constexpr, KV_DTYPE: tl.constexpr,
-    KV_IS_HIFLOAT8: tl.constexpr, KV_IS_PA: tl.constexpr,
-    BALANCE_LIVE_KEYS: tl.constexpr = False,
-):
-    # Cube views these allocations in zN order. Vector writes the same
-    # physical addresses as strided ND buffer views.
-    HALF_ROWS: tl.constexpr = BLOCK_N // 2
-    LATENT_ROWS_PER_LINE: tl.constexpr = BLOCK_D // 16
-    ROPE_ROWS_PER_LINE: tl.constexpr = BLOCK_ROPE // 16
-    LATENT_LINE_STRIDE: tl.constexpr = BLOCK_N // LATENT_ROWS_PER_LINE
-    ROPE_LINE_STRIDE: tl.constexpr = BLOCK_N // ROPE_ROWS_PER_LINE
-    LATENT_HALF_LINES: tl.constexpr = HALF_ROWS // LATENT_ROWS_PER_LINE
-    ROPE_HALF_LINES: tl.constexpr = HALF_ROWS // ROPE_ROWS_PER_LINE
-
-    worker = al.sub_vec_id()
-    row_start = worker * HALF_ROWS
-    clear_half = True
-    if BALANCE_LIVE_KEYS:
-        tl.static_assert(BLOCK_N == 128)
-        # Compact 128-key tiles have 65–128 live keys. The first 64 slots
-        # will all be overwritten. Only worker 1 owns the padded suffix.
-        clear_half = (worker != 0) & (effective_count < BLOCK_N)
-    if clear_half:
-        if BLOCK_N == 16:
-            latent_zero = tl.full((BLOCK_D // 32, HALF_ROWS * 16), 0, tl.int16).to(
-                QUERY_DTYPE, bitcast=True
-            )
-            latent_zero_ub = bl.to_buffer(latent_zero, al.ascend_address_space.UB)
-            for slab in tl.static_range(2):
-                latent_half = bl.subview(
-                    latent_l1, [0, row_start * 16 + slab * BLOCK_N * 16],
-                    [BLOCK_D // 32, HALF_ROWS * 16], [1, 1],
-                )
-                al.copy(latent_zero_ub, latent_half)
-        elif BLOCK_N == 32:
-            # Both workers share one latent line and own disjoint key columns.
-            latent_zero = tl.full((BLOCK_D // 16, HALF_ROWS * 16), 0, tl.int16).to(
-                QUERY_DTYPE, bitcast=True
-            )
-            latent_half = bl.subview(
-                latent_l1, [0, row_start * 16],
-                [BLOCK_D // 16, HALF_ROWS * 16], [1, 1],
-            )
-            al.copy(bl.to_buffer(latent_zero, al.ascend_address_space.UB), latent_half)
-        else:
-            latent_zero = tl.full((BLOCK_D // 16, BLOCK_D), 0, tl.int16).to(
-                QUERY_DTYPE, bitcast=True
-            )
-            latent_zero_ub = bl.to_buffer(latent_zero, al.ascend_address_space.UB)
-            for line in tl.static_range(LATENT_HALF_LINES):
-                latent_half = bl.subview(
-                    latent_l1, [worker * LATENT_HALF_LINES + line, 0],
-                    [BLOCK_D // 16, BLOCK_D], [LATENT_LINE_STRIDE, 1],
-                )
-                al.copy(latent_zero_ub, latent_half)
-        rope_zero = tl.full((ROPE_HALF_LINES, BLOCK_ROPE), 0, tl.int16).to(
-            QUERY_DTYPE, bitcast=True
-        )
-        rope_zero_ub = bl.to_buffer(rope_zero, al.ascend_address_space.UB)
-        for feature in tl.range(0, BLOCK_ROPE // 16):
-            rope_half = bl.subview(
-                rope_l1, [feature * ROPE_LINE_STRIDE + worker * ROPE_HALF_LINES, 0],
-                [ROPE_HALF_LINES, BLOCK_ROPE], [1, 1],
-            )
-            al.copy(rope_zero_ub, rope_half)
-
-    q_seq = tl.load(arg_ptr + 1)
-    kv_capacity = tl.load(arg_ptr + 2)
-    sparse_count = tl.load(arg_ptr + 3)
-    pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-    key_address = tl.load(pointers).to(tl.uint64)
-    sparse_ptr = tl.load(pointers + 1).to(tl.pointer_type(tl.int32))
-    batch_idx = tileid // q_seq
-    if KV_IS_PA:
-        block_size = tl.load(arg_ptr + 13)
-        max_blocks = tl.load(arg_ptr + 14)
-        table = tl.load(pointers + 4).to(tl.pointer_type(tl.int32))
-
-    if BALANCE_LIVE_KEYS:
-        split = tl.cdiv(effective_count, 2)
-        row_start = tl.where(worker == 0, 0, split)
-        row_end = tl.where(worker == 0, split, effective_count)
-    else:
-        row_end = tl.minimum(effective_count, row_start + HALF_ROWS)
-
-    # The GLM indexer emits 0..live-1 below TopK during fresh prefill.
-    # Shuffled rows and rows spanning pages still need per-key translation.
-    if (BLOCK_N == 32 or BLOCK_N == 64 or BALANCE_LIVE_KEYS) and KV_IS_PA and (
-        QUERY_DTYPE == tl.bfloat16 and KV_DTYPE == tl.float8e4nv and not KV_IS_HIFLOAT8
-    ):
-        if (tl.load(arg_ptr + 6) == 8) & (effective_count <= block_size):
-            lanes = tl.arange(0, BLOCK_N)
-            ids = tl.load(sparse_ptr + tileid * sparse_count + lanes, lanes < effective_count, other=-1)
-            mismatch = tl.where((lanes < effective_count) & (ids != lanes), 1, 0)
-            if tl.sum(mismatch, 0) == 0:
-                page = tl.load(table + batch_idx * max_blocks)
-                first_record = page.to(tl.int64) * block_size
-                if BALANCE_LIVE_KEYS:
-                    # Only worker 1 clears padding. Rounding the split up to
-                    # four keeps worker 0 within its first 64 live slots.
-                    split = tl.cdiv(effective_count, 8) * 4
-                    row_start = tl.where(worker == 0, 0, split)
-                    row_end = tl.where(worker == 0, split, effective_count)
-                # Shorter tiles keep each worker within the half it cleared.
-                # Leave up to three keys to the common single-row loop.
-                stop = tl.maximum(row_start, row_end // 4 * 4)
-                for start in tl.range(row_start, stop, 4):
-                    latent_group, rope_group = _load_four_paged_keys(key_address, first_record + start)
-                    latent_dst = bl.subview(
-                        latent_l1, [start // LATENT_ROWS_PER_LINE, (start % LATENT_ROWS_PER_LINE) * 16],
-                        [BLOCK_D // 16, 64], [LATENT_LINE_STRIDE, 1],
+                    lat_last_16 = tla.reshape(
+                        tla.subview(kv_l1_1d, (0,), (32 * 256,)), (32, 1, 16, 16)
                     )
-                    rope_dst = bl.subview(
-                        rope_l1, [start // ROPE_ROWS_PER_LINE, 0],
-                        [BLOCK_ROPE // 16, 64], [ROPE_LINE_STRIDE, 1],
+                    tla.cube.mmad(p_last_16, lat_last_16, pv_l0c, clear_accum=True)
+                elif (GR == 16) and is_med:
+                    p_last_64 = tla.reshape(
+                        tla.subview(
+                            kv_l1_1d, (36 * 4 * 256,), (4 * (BM // 16) * 256,)
+                        ),
+                        (4, BM // 16, 16, 16),
                     )
-                    al.copy(bl.to_buffer(latent_group, al.ascend_address_space.UB), latent_dst)
-                    al.copy(bl.to_buffer(rope_group, al.ascend_address_space.UB), rope_dst)
-                row_start = stop
-
-    for row in tl.range(row_start, row_end):
-        token = tl.load(sparse_ptr + tileid * sparse_count + row)
-        if KV_IS_PA:
-            physical_block = tl.load(table + batch_idx * max_blocks + token // block_size)
-            record = physical_block.to(tl.int64) * block_size + token % block_size
-        else:
-            record = batch_idx.to(tl.int64) * kv_capacity + token
-        latent = _dequant_quantized_latent(
-            key_address, record, BLOCK_D, QUERY_DTYPE, KV_DTYPE, KV_IS_HIFLOAT8,
-        ).to(QUERY_DTYPE)
-        latent_ub = bl.to_buffer(
-            latent.reshape(BLOCK_D // 16, 16), al.ascend_address_space.UB
-        )
-        if BLOCK_N == 16:
-            # A physical row holds two consecutive zN feature slabs.
-            # The buffer API requires a tensor offset for a strided subview.
-            source_start = tl.full((), 0, tl.int32)
-            for slab in tl.static_range(2):
-                latent_src = bl.subview(
-                    latent_ub, [source_start + slab, 0], [BLOCK_D // 32, 16], [2, 1]
+                    lat_last_64 = tla.reshape(
+                        tla.subview(kv_l1_1d, (0,), (32 * 4 * 256,)), (32, 4, 16, 16)
+                    )
+                    tla.cube.mmad(p_last_64, lat_last_64, pv_l0c, clear_accum=True)
+                else:
+                    p_last = tla.reshape(
+                        tla.subview(
+                            kv_l1,
+                            offsets=(((num_tiles - 1) % 3) * 36 + 32, 0, 0, 0),
+                            sizes=(BM // 16, BN // 16, 16, 16),
+                        ),
+                        (BN // 16, BM // 16, 16, 16),
+                    )
+                    lat_last = tla.subview(
+                        kv_l1,
+                        offsets=(((num_tiles - 1) % 3) * 36, 0, 0, 0),
+                        sizes=(32, BN // 16, 16, 16),
+                    )
+                    tla.cube.mmad(p_last, lat_last, pv_l0c, clear_accum=True)
+                tla.sync.set_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 1)
+                tla.sync.wait_flag(tla.sync.PIPE.M, tla.sync.PIPE.F, 1)
+                if num_tiles >= 2:
+                    tla.sync.block_wait_flag(
+                        tla.sync.MODE.BLOCK, tla.sync.PIPE.F, FLAG_PV_FREE
+                    )
+                tla.copy_l0c_to_ub(
+                    pv_l0c,
+                    pv_ub,
+                    tla.FixpipeL0C2UBParams(
+                        dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                        dual_dst_mode=tla.FixpipeDualDstMode.ROW_SPLIT,
+                        sub_block_idx=None,
+                    ),
                 )
-                latent_dst = bl.subview(
-                    latent_l1, [0, row * 16 + slab * BLOCK_N * 16],
-                    [BLOCK_D // 32, 16], [1, 1],
+                tla.sync.set_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 1)
+                tla.sync.block_set_flag(
+                    tla.sync.MODE.BLOCK, tla.sync.PIPE.F, FLAG_PV_TILE
                 )
-                al.copy(latent_src, latent_dst)
-        else:
-            latent_panel = bl.subview(
-                latent_l1, [row // LATENT_ROWS_PER_LINE, (row % LATENT_ROWS_PER_LINE) * 16],
-                [BLOCK_D // 16, 16], [LATENT_LINE_STRIDE, 1],
-            )
-            al.copy(latent_ub, latent_panel)
-        record_address = key_address + record.to(tl.uint64) * PACKED_K_DIM
-        rope_ptr = (record_address + ROPE_BYTE_OFFSET).to(tl.pointer_type(QUERY_DTYPE))
-        rope = tl.load(rope_ptr + tl.arange(0, BLOCK_ROPE))
-        rope_panel = bl.subview(
-            rope_l1, [row // ROPE_ROWS_PER_LINE, (row % ROPE_ROWS_PER_LINE) * 16],
-            [BLOCK_ROPE // 16, 16], [ROPE_LINE_STRIDE, 1],
-        )
-        al.copy(
-            bl.to_buffer(rope.reshape(BLOCK_ROPE // 16, 16), al.ascend_address_space.UB),
-            rope_panel,
-        )
+                tla.sync.wait_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 0)
+                tla.sync.wait_flag(tla.sync.PIPE.F, tla.sync.PIPE.M, 1)
+                tla.sync.wait_flag(tla.sync.PIPE.M, tla.sync.PIPE.MTE1, 0)
+                tla.sync.wait_flag(tla.sync.PIPE.M, tla.sync.PIPE.MTE1, 1)
 
-
-@triton.jit
-def kv_quant_sparse_flash_attention_streaming_compute(
-    ios,
-    args,
-    tileid,
-    tilecnt,
-    BLOCK_D: tl.constexpr,
-    BLOCK_ROPE: tl.constexpr,
-    QUERY_DTYPE: tl.constexpr,
-    KV_DTYPE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    SOFTMAX_SCALE: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-    PV_BLOCK_M: tl.constexpr,
-    PV_BLOCK_N: tl.constexpr,
-    PV_BLOCK_K: tl.constexpr,
-    KV_IS_HIFLOAT8: tl.constexpr,
-    KV_IS_PA: tl.constexpr,
-    LIVE_KV_ONLY: tl.constexpr = False,
-    DIRECT_L1_KV: tl.constexpr = False,
-    SHORT_CUBE_KV: tl.constexpr = False,
-):
-    """V0/C1 fusion followed by streaming QK/softmax/PV deep fusion.
-
-    Each tile owns one query token. Blade inputs precede outputs:
-      ios: [key, sparse_indices, query, actual_seq_lengths_kv, block_table,
-            selected_k, selected_v, scores, probabilities,
-            pv_workspace, attention_out].
-      INT32 args: [B, S1, KV_CAPACITY, SPARSE_COUNT, TILE_RECORDS,
-                   RECORD_BLOCKS, N1, HEAD_BLOCKS, SPARSE_BLOCKS, SPARSE_MODE,
-                   PV_HEAD_BLOCKS, OUTPUT_BLOCKS, TILE_SPARSE, BLOCK_SIZE,
-                   MAX_BLOCKS].
-    The score and probability IO slots are retained for ABI compatibility.
-    The FP32 workspace holds aligned accumulators followed by per-head
-    denominators.
-    """
-    arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-    q_seq = tl.load(arg_ptr + 1)
-    sparse_count = tl.load(arg_ptr + 3)
-    sparse_mode = tl.load(arg_ptr + 9)
-    pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-    actual_kv_ptr = tl.load(pointers + 3).to(tl.pointer_type(tl.int32))
-    actual_kv = tl.load(actual_kv_ptr + tileid // q_seq, mask=tileid < tilecnt, other=0)
-    causal_count = actual_kv - q_seq + tileid % q_seq + 1
-    effective_count = tl.maximum(
-        0, tl.minimum(sparse_count, tl.where(sparse_mode == 3, causal_count, actual_kv))
-    )
-    if LIVE_KV_ONLY:
-        sparse_ptr = tl.load(pointers + 1).to(tl.pointer_type(tl.int32))
-        # Shared by V0 and both sides of the streaming handshake.
-        effective_count = _live_sparse_prefix_count(
-            sparse_ptr + tileid * sparse_count, effective_count
-        )
-
-    use_short_tile = False
-    use_32_key_tile = False
-    use_64_key_tile = False
-    use_128_key_tile = False
-    use_h8_128_key_tile = False
-    if SHORT_CUBE_KV:
-        tl.static_assert(DIRECT_L1_KV)
-        use_short_tile = effective_count <= 16
-        use_32_key_tile = effective_count <= 32
-        use_64_key_tile = effective_count <= 64
-        heads = tl.load(arg_ptr + 6)
-        use_128_key_tile = (heads <= 16) & (effective_count <= 128)
-        if KV_IS_PA and QUERY_DTYPE == tl.bfloat16 and KV_DTYPE == tl.float8e4nv:
-            use_h8_128_key_tile = use_128_key_tile & (heads == 8)
-    if use_short_tile:
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 64, 16,
-            BLOCK_K, SOFTMAX_SCALE, 32, LATENT_DIM, 16,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-        )
-    elif use_32_key_tile:
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 64, 32,
-            BLOCK_K, SOFTMAX_SCALE, 32, LATENT_DIM, 32,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-        )
-    elif use_64_key_tile:
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 64, 64,
-            BLOCK_K, SOFTMAX_SCALE, 32, 256, 64,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-        )
-    elif use_h8_128_key_tile:
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 8, 128,
-            BLOCK_K, SOFTMAX_SCALE, 4, 128, 128,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-            COMPACT_128=True,
-        )
-    elif use_128_key_tile:
-        # A single live key block can normalize the PV panels directly in UB.
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, 32, 128,
-            BLOCK_K, SOFTMAX_SCALE, 16, 128, 128,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-            COMPACT_128=True,
-        )
-    else:
-        _run_streaming_sparse_attention(
-            ios, args, arg_ptr, tileid, tilecnt, effective_count,
-            BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, BLOCK_M, BLOCK_N,
-            BLOCK_K, SOFTMAX_SCALE, PV_BLOCK_M, PV_BLOCK_N, PV_BLOCK_K,
-            KV_IS_HIFLOAT8, KV_IS_PA, LIVE_KV_ONLY, DIRECT_L1_KV,
-        )
-
-
-@triton.jit
-def _normalize_streaming_pv(
-    ios, arg_ptr, tileid, tilecnt, QUERY_DTYPE: tl.constexpr,
-    PV_WORKSPACE_INDEX: tl.constexpr, OUTPUT_INDEX: tl.constexpr,
-):
-    pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-    accumulator_ptr = tl.load(pointers + PV_WORKSPACE_INDEX).to(
-        tl.pointer_type(tl.float32)
-    )
-    heads = tl.load(arg_ptr + 6)
-    query_count = tl.load(arg_ptr).to(tl.int64) * tl.load(arg_ptr + 1)
-    denominator_ptr = accumulator_ptr + query_count * heads * LATENT_DIM
-    output_ptr = tl.load(pointers + OUTPUT_INDEX).to(tl.pointer_type(QUERY_DTYPE))
-    for head in tl.range(al.sub_vec_id(), heads, 2):
-        head_row = tileid * heads + head
-        denominator = tl.load(denominator_ptr + head_row, mask=tileid < tilecnt, other=0.0)
-        safe_sum = tl.where(denominator > 0.0, denominator, 1.0)
-        for output_start in tl.static_range(0, LATENT_DIM, 128):
-            offsets = head_row * LATENT_DIM + output_start + tl.arange(0, 128)
-            values = tl.load(accumulator_ptr + offsets, mask=tileid < tilecnt, other=0.0)
-            tl.store(
-                output_ptr + offsets, _cast_pv_dtype(values / safe_sum, QUERY_DTYPE),
-                mask=tileid < tilecnt,
-            )
-
-
-@triton.jit
-def _streaming_online_paged_attention(
-    ios, args, tileid, tilecnt, effective_count,
-    SOFTMAX_SCALE: tl.constexpr, QUERY_DTYPE: tl.constexpr,
-):
-    """Match native 128-key online updates, including BF16 P before PV.
-
-    Scaling each rounded P block to a final maximum before Cube PV changes
-    rounding. Native instead rescales the previous FP32 PV and denominator
-    when the running maximum changes, then adds the current block.
-    """
-    BM: tl.constexpr = 32
-    HM: tl.constexpr = 16
-    BN: tl.constexpr = 128
-    score_ub = bl.alloc(tl.float32, [HM, BN], al.ascend_address_space.UB)
-    pv_ub = bl.alloc(tl.float32, [HM, BN], al.ascend_address_space.UB)
-    probability_l1 = bl.alloc(QUERY_DTYPE, [BM, BN], al.ascend_address_space.L1)
-    ap = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-    heads = tl.load(ap + 6)
-    sparse_count = tl.load(ap + 3)
-    pointers = ios.to(tl.uint64).to(tl.pointer_type(tl.int64))
-    query_ptr = tl.load(pointers + 2).to(tl.pointer_type(QUERY_DTYPE))
-    key_ptr = tl.load(pointers + 5).to(tl.pointer_type(QUERY_DTYPE))
-    value_ptr = tl.load(pointers + 6).to(tl.pointer_type(QUERY_DTYPE))
-    output_ptr = tl.load(pointers + 10).to(tl.pointer_type(QUERY_DTYPE))
-    with al.scope(core_mode="vector"):
-        al.sync_block_set("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-        for head_block in tl.range(0, tl.cdiv(heads, BM)):
-            head = head_block * BM + al.sub_vec_id() * HM + tl.arange(0, HM)
-            for panel in tl.range(0, 4):
-                running_max = tl.full((HM, 1), -float("inf"), tl.float32)
-                running_sum = tl.full((HM, 1), 0.0, tl.float32)
-                accumulated = tl.full((HM, BN), 0.0, tl.float32)
-                for start in tl.range(0, tl.maximum(effective_count, 1), BN):
-                    al.sync_block_wait("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
-                    valid = (head[:, None] < heads) & (start + tl.arange(0, BN)[None, :] < effective_count)
-                    scores = bl.to_tensor(score_ub, writable=False) * SOFTMAX_SCALE
-                    scores = tl.where(valid, scores, -float("inf"))
-                    maximum = tl.maximum(running_max, tl.max(scores, 1, keep_dims=True))
-                    maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
-                    weights = tl.exp(scores - maximum)
-                    even, odd = tl.split(weights.reshape(HM, 64, 2))
-                    chunk_sum = tl.sum(even + odd, 1, keep_dims=True)
-                    correction = tl.exp(running_max - maximum)
-                    running_sum = running_sum * correction + chunk_sum
-                    running_max = maximum
-                    rounded = _cast_pv_dtype(weights, QUERY_DTYPE)
-                    packed = rounded.reshape(1, 16, 8, 16).trans(2, 0, 1, 3).reshape(HM, BN)
-                    al.sync_block_wait("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
-                    packed_ub = bl.to_buffer(packed, al.ascend_address_space.UB)
-                    for row in tl.static_range(2):
-                        source = bl.subview(packed_ub, [tl.full((), row, tl.int32), 0], [8, BN], [2, 1])
-                        target = bl.subview(probability_l1, [al.sub_vec_id() * 2 + row, 0], [8, BN], [4, 1])
-                        al.copy(source, target)
-                    al.sync_block_set("vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1)
-                    al.sync_block_set("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-                    al.sync_block_wait("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
-                    accumulated = accumulated * correction + bl.to_tensor(pv_ub, writable=False)
-                    al.sync_block_set("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-                safe_sum = tl.where(running_sum > 0.0, running_sum, 1.0)
-                cols = panel * BN + tl.arange(0, BN)
-                tl.store(output_ptr + (tileid * heads + head[:, None]) * LATENT_DIM + cols[None, :],
-                         _cast_pv_dtype(accumulated / safe_sum, QUERY_DTYPE),
-                         mask=(tileid < tilecnt) & (head[:, None] < heads))
-        al.sync_block_wait("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
-    with al.scope(core_mode="cube"):
-        al.sync_block_set("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
-        for head_block in tl.range(0, tl.cdiv(heads, BM)):
-            head = head_block * BM + tl.arange(0, BM)
-            for panel in tl.range(0, 4):
-                for start in tl.range(0, tl.maximum(effective_count, 1), BN):
-                    lanes = start + tl.arange(0, BN)
-                    mask = lanes < effective_count
-                    al.sync_block_wait("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-                    _streaming_qk_tile(query_ptr, key_ptr, tileid, heads, head, head < heads,
-                                       sparse_count, lanes, mask, probability_l1, probability_l1,
-                                       score_ub, BM, BN, 64, False)
-                    al.sync_block_set("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
-                    al.sync_block_wait("vector", "cube", 7, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1)
-                    cols = panel * BN + tl.arange(0, BN)
-                    values = tl.load(value_ptr + (tileid * sparse_count + lanes[:, None]) * LATENT_DIM + cols[None, :],
-                                     mask=mask[:, None], other=0.0)
-                    product = tl.dot(bl.to_tensor(probability_l1, writable=False), values)
-                    al.sync_block_set("cube", "vector", 6, al.PIPE.PIPE_MTE1, al.PIPE.PIPE_MTE3)
-                    al.sync_block_wait("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-                    al.fixpipe(product, pv_ub, dual_dst_mode=al.FixpipeDualDstMode.ROW_SPLIT)
-                    al.sync_block_set("cube", "vector", 5, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
-        al.sync_block_wait("vector", "cube", 4, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-
-
-@triton.jit
-def _run_streaming_sparse_attention(
-    ios,
-    args,
-    arg_ptr,
-    tileid,
-    tilecnt,
-    effective_count,
-    BLOCK_D: tl.constexpr,
-    BLOCK_ROPE: tl.constexpr,
-    QUERY_DTYPE: tl.constexpr,
-    KV_DTYPE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    SOFTMAX_SCALE: tl.constexpr,
-    PV_BLOCK_M: tl.constexpr,
-    PV_BLOCK_N: tl.constexpr,
-    PV_BLOCK_K: tl.constexpr,
-    KV_IS_HIFLOAT8: tl.constexpr,
-    KV_IS_PA: tl.constexpr,
-    LIVE_KV_ONLY: tl.constexpr,
-    DIRECT_L1_KV: tl.constexpr,
-    COMPACT_128: tl.constexpr = False,
-):
-    latent_l1 = None
-    rope_l1 = None
-    use_l1 = False
-    if DIRECT_L1_KV:
-        tl.static_assert(LIVE_KV_ONLY)
-        tl.static_assert(BLOCK_D == LATENT_DIM and BLOCK_ROPE == ROPE_DIM)
-        tl.static_assert(BLOCK_K % 16 == 0 and ROPE_DIM % BLOCK_K == 0)
-        if BLOCK_N < 128 or COMPACT_128:
-            use_l1 = True
-        else:
-            use_l1 = effective_count <= BLOCK_N
-        latent_l1 = bl.alloc(
-            QUERY_DTYPE, [BLOCK_N, BLOCK_D], al.ascend_address_space.L1
-        )
-        rope_l1 = bl.alloc(
-            QUERY_DTYPE, [BLOCK_N, BLOCK_ROPE], al.ascend_address_space.L1
-        )
-
-    with al.scope(core_mode="vector"):
-        if use_l1:
-            _prepare_sparse_kv_l1(
-                ios, arg_ptr, tileid, effective_count, latent_l1, rope_l1,
-                BLOCK_N, BLOCK_D, BLOCK_ROPE, QUERY_DTYPE, KV_DTYPE, KV_IS_HIFLOAT8, KV_IS_PA,
-                BALANCE_LIVE_KEYS=COMPACT_128,
-            )
-            al.sync_block_set("vector", "cube", 8, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1)
-        else:
-            record_blocks = tl.load(arg_ptr + 5)
-            prepare_count = tilecnt * record_blocks
-            active_record_blocks = record_blocks
-            if LIVE_KV_ONLY:
-                tile_records = tl.load(arg_ptr + 4)
-                active_record_blocks = tl.cdiv(effective_count, tile_records)
-            # Partition active record blocks using the physical tile-ID stride.
-            for record_block in tl.range(al.sub_vec_id(), active_record_blocks, 2):
-                kv_quant_sparse_prepare_compute(
-                    ios, args, tileid * record_blocks + record_block, prepare_count,
-                    BLOCK_D=BLOCK_D, BLOCK_ROPE=BLOCK_ROPE,
-                    QUERY_DTYPE=QUERY_DTYPE, KV_DTYPE=KV_DTYPE,
-                    KV_IS_HIFLOAT8=KV_IS_HIFLOAT8, KV_IS_PA=KV_IS_PA,
-                    IO_INDICES=(0, 1, 5, 6), BLOCK_TABLE_INDEX=4,
-                    PA_ARG_INDICES=(13, 14), live_count=effective_count,
-                    LIVE_KV_ONLY=LIVE_KV_ONLY,
+            with tla.scope.vector():
+                sub = tla.sub_block_id()
+                sub_h_start = h_start + sub * VM
+                valid_rows = tla.maximum(0, tla.minimum(VM, n1 - sub_h_start))
+                if valid_rows > 0:
+                    # Overlap exact FP32 inv_den division with Cube final BMM2!
+                    with tla.scope.simd():
+                        zero_f = tla.simd.vdup(0.0, tl.float32)
+                        one_f = tla.simd.vdup(1.0, tl.float32)
+                        den_vec = tla.simd.vlds(denominator[0])
+                        den_ok = tla.simd.vcmp(den_vec, zero_f, op=tla.simd.CMP.GT)
+                        den_safe = tla.simd.vsel(den_ok, den_vec, one_f)
+                        inv_den_vec = tla.simd.vsel(
+                            den_ok,
+                            tla.simd.vdiv(one_f, den_safe, precision=tla.simd.PRECISION.EXACT),
+                            zero_f,
+                        )
+                        tla.simd.vsts(denominator[0], inv_den_vec)
+                        tla.simd.membar("VST_VLD")
+                tla.sync.block_wait_flag(
+                    tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_PV_TILE
                 )
-            al.sync_block_set("vector", "cube", 0)
-    with al.scope(core_mode="cube"):
-        if use_l1:
-            al.sync_block_wait("vector", "cube", 8, al.PIPE.PIPE_MTE3, al.PIPE.PIPE_MTE1)
-        else:
-            al.sync_block_wait("vector", "cube", 0)
-    PV_WORKSPACE_INDEX: tl.constexpr = 9
-    OUTPUT_INDEX: tl.constexpr = 10
-    if not use_l1 and LIVE_KV_ONLY:
-        _streaming_online_paged_attention(ios, args, tileid, tilecnt, effective_count,
-                                          SOFTMAX_SCALE, QUERY_DTYPE)
-    else:
-        kv_quant_sparse_streaming_attention_compute(
-            ios, args, tileid, tilecnt, effective_count, latent_l1, rope_l1, use_l1,
-            SOFTMAX_SCALE=SOFTMAX_SCALE,
-            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-            PV_BLOCK_M=PV_BLOCK_M, PV_BLOCK_N=PV_BLOCK_N,
-            PV_BLOCK_K=PV_BLOCK_K,
-            QUERY_DTYPE=QUERY_DTYPE,
-            QUERY_INDEX=2, SELECTED_K_INDEX=5, SELECTED_V_INDEX=6,
-            PV_WORKSPACE_INDEX=PV_WORKSPACE_INDEX, OUTPUT_INDEX=OUTPUT_INDEX,
-            ARG_INDICES=(3, 6, 11),
-            COMPACT_128=COMPACT_128,
-        )
-    if (BLOCK_N == 128 and not COMPACT_128) and (use_l1 or not LIVE_KV_ONLY):
-        with al.scope(core_mode="cube"):
-            al.sync_block_set("cube", "vector", 3)
-        with al.scope(core_mode="vector"):
-            al.sync_block_wait("cube", "vector", 3)
-            _normalize_streaming_pv(
-                ios, arg_ptr, tileid, tilecnt, QUERY_DTYPE,
-                PV_WORKSPACE_INDEX, OUTPUT_INDEX,
-            )
+                if valid_rows > 0:
+                    last_corr_base = ((num_tiles - 1) % 2) * 64
+                    for f in tl.static_range(VM // 8):
+                        f_valid = tla.maximum(0, tla.minimum(8, valid_rows - f * 8))
+                        if f_valid > 0:
+                            tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 3)
+                            if num_tiles == 1:
+                                with tla.scope.simd():
+                                    for lr in tla.range(0, 8, 2):
+                                        lr0 = lr
+                                        lr1 = lr + 1
+                                        row0 = f * 8 + lr0
+                                        row1 = row0 + 1
+                                        inv_den0 = tla.simd.vlds(
+                                            denominator[row0], dist="BRC_B32"
+                                        )
+                                        inv_den1 = tla.simd.vlds(
+                                            denominator[row1], dist="BRC_B32"
+                                        )
+                                        for col in tl.static_range(4):
+                                            c0 = col * 128
+                                            c1 = c0 + 64
+                                            v0_a = tla.simd.vlds(pv_ub[row0, c0])
+                                            v1_a = tla.simd.vlds(pv_ub[row0, c1])
+                                            v0_b = tla.simd.vlds(pv_ub[row1, c0])
+                                            v1_b = tla.simd.vlds(pv_ub[row1, c1])
+                                            n0_a = tla.simd.vmul(v0_a, inv_den0)
+                                            n1_a = tla.simd.vmul(v1_a, inv_den0)
+                                            n0_b = tla.simd.vmul(v0_b, inv_den1)
+                                            n1_b = tla.simd.vmul(v1_b, inv_den1)
+                                            out_pair_a, _ = tla.simd.vdintlv(
+                                                tla.simd.vcvt(n0_a, Q_DTYPE, round=P_ROUND_MODE),
+                                                tla.simd.vcvt(n1_a, Q_DTYPE, round=P_ROUND_MODE),
+                                            )
+                                            out_pair_b, _ = tla.simd.vdintlv(
+                                                tla.simd.vcvt(n0_b, Q_DTYPE, round=P_ROUND_MODE),
+                                                tla.simd.vcvt(n1_b, Q_DTYPE, round=P_ROUND_MODE),
+                                            )
+                                            tla.simd.vsts(output_ub[lr0, c0], out_pair_a)
+                                            tla.simd.vsts(output_ub[lr1, c0], out_pair_b)
+                            else:
+                                with tla.scope.simd():
+                                    for lr in tla.range(0, 8, 2):
+                                        lr0 = lr
+                                        lr1 = lr + 1
+                                        row0 = f * 8 + lr0
+                                        row1 = row0 + 1
+                                        alp0 = tla.simd.vlds(
+                                            corrections[last_corr_base + row0], dist="BRC_B32"
+                                        )
+                                        alp1 = tla.simd.vlds(
+                                            corrections[last_corr_base + row1], dist="BRC_B32"
+                                        )
+                                        inv_den0 = tla.simd.vlds(
+                                            denominator[row0], dist="BRC_B32"
+                                        )
+                                        inv_den1 = tla.simd.vlds(
+                                            denominator[row1], dist="BRC_B32"
+                                        )
+                                        for col in tl.static_range(4):
+                                            c0 = col * 128
+                                            c1 = c0 + 64
+                                            pv0_a = tla.simd.vlds(pv_ub[row0, c0])
+                                            ac0_a = tla.simd.vlds(acc_ub[row0, c0])
+                                            pv1_a = tla.simd.vlds(pv_ub[row0, c1])
+                                            ac1_a = tla.simd.vlds(acc_ub[row0, c1])
+                                            pv0_b = tla.simd.vlds(pv_ub[row1, c0])
+                                            ac0_b = tla.simd.vlds(acc_ub[row1, c0])
+                                            pv1_b = tla.simd.vlds(pv_ub[row1, c1])
+                                            ac1_b = tla.simd.vlds(acc_ub[row1, c1])
+                                            v0_a = tla.simd.vmula(pv0_a, ac0_a, alp0)
+                                            v1_a = tla.simd.vmula(pv1_a, ac1_a, alp0)
+                                            v0_b = tla.simd.vmula(pv0_b, ac0_b, alp1)
+                                            v1_b = tla.simd.vmula(pv1_b, ac1_b, alp1)
+                                            n0_a = tla.simd.vmul(v0_a, inv_den0)
+                                            n1_a = tla.simd.vmul(v1_a, inv_den0)
+                                            n0_b = tla.simd.vmul(v0_b, inv_den1)
+                                            n1_b = tla.simd.vmul(v1_b, inv_den1)
+                                            out_pair_a, _ = tla.simd.vdintlv(
+                                                tla.simd.vcvt(n0_a, Q_DTYPE, round=P_ROUND_MODE),
+                                                tla.simd.vcvt(n1_a, Q_DTYPE, round=P_ROUND_MODE),
+                                            )
+                                            out_pair_b, _ = tla.simd.vdintlv(
+                                                tla.simd.vcvt(n0_b, Q_DTYPE, round=P_ROUND_MODE),
+                                                tla.simd.vcvt(n1_b, Q_DTYPE, round=P_ROUND_MODE),
+                                            )
+                                            tla.simd.vsts(output_ub[lr0, c0], out_pair_a)
+                                            tla.simd.vsts(output_ub[lr1, c0], out_pair_b)
+                            tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 3)
+                            tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 3)
+
+                            out_row_base = (
+                                query_linear.to(tl.int64) * n1 + sub_h_start + f * 8
+                            ) * 512
+                            if f_valid == 8:
+                                tla.store_ub_to_gm(
+                                    output_ub,
+                                    tla.view(
+                                        out_ptr + out_row_base,
+                                        (8, 512),
+                                        strides=(512, 1),
+                                    ),
+                                )
+                            else:
+                                for r in tla.range(f_valid):
+                                    tla.store_ub_to_gm(
+                                        tla.subview(output_ub, offsets=(r, 0), sizes=(1, 512)),
+                                        tla.view(
+                                            out_ptr + out_row_base + r * 512,
+                                            (1, 512),
+                                            strides=(512, 1),
+                                        ),
+                                    )
+                            tla.sync.set_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, 3)
+
+                for ev in tl.static_range(4):
+                    tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE2, ev)
+                    tla.sync.wait_flag(tla.sync.PIPE.MTE3, tla.sync.PIPE.V, ev)
+                tla.sync.barrier(tla.sync.PIPE.MTE3)
+
+
+kv_quant_sparse_flash_attention_streaming_compute = (
+    kv_quant_sparse_flash_attention_compute
+)
