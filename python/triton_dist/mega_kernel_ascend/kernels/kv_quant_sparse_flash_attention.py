@@ -2757,8 +2757,11 @@ def kv_quant_sparse_flash_attention_compute(
                                             e1_a = tla.simd.vsel(valid1, ed1_a, zero_f)
                                             e0_b = tla.simd.vsel(valid0, ed0_b, zero_f)
                                             e1_b = tla.simd.vsel(valid1, ed1_b, zero_f)
-                                            csum_a = tla.simd.vcadd(tla.simd.vadd(e0_a, e1_a))
-                                            csum_b = tla.simd.vcadd(tla.simd.vadd(e0_b, e1_b))
+                                            # AscendC sums adjacent even/odd pairs before reduction.
+                                            even_a, odd_a = tla.simd.vdintlv(e0_a, e1_a)
+                                            csum_a = tla.simd.vcadd(tla.simd.vadd(even_a, odd_a))
+                                            even_b, odd_b = tla.simd.vdintlv(e0_b, e1_b)
+                                            csum_b = tla.simd.vcadd(tla.simd.vadd(even_b, odd_b))
                                             tla.simd.vsts(
                                                 denominator[r0], csum_a, dist="ONEPT_B32"
                                             )
@@ -2852,8 +2855,10 @@ def kv_quant_sparse_flash_attention_compute(
                                             e1_a = tla.simd.vsel(valid1, ed1_a, zero_f)
                                             e0_b = tla.simd.vsel(valid0, ed0_b, zero_f)
                                             e1_b = tla.simd.vsel(valid1, ed1_b, zero_f)
-                                            csum_a = tla.simd.vcadd(tla.simd.vadd(e0_a, e1_a))
-                                            csum_b = tla.simd.vcadd(tla.simd.vadd(e0_b, e1_b))
+                                            even_a, odd_a = tla.simd.vdintlv(e0_a, e1_a)
+                                            csum_a = tla.simd.vcadd(tla.simd.vadd(even_a, odd_a))
+                                            even_b, odd_b = tla.simd.vdintlv(e0_b, e1_b)
+                                            csum_b = tla.simd.vcadd(tla.simd.vadd(even_b, odd_b))
                                             tla.simd.vsts(
                                                 chunk_sum_ub[r0], csum_a, dist="ONEPT_B32"
                                             )
@@ -2933,8 +2938,8 @@ def kv_quant_sparse_flash_attention_compute(
                                         tla.simd.vsts(maximum[0], new_max_vec)
                                         prev_sum_vec = tla.simd.vlds(denominator[0])
                                         chunk_sum_vec = tla.simd.vlds(chunk_sum_ub[0])
-                                        total_sum_vec = tla.simd.vmula(
-                                            chunk_sum_vec, prev_sum_vec, alpha_vec
+                                        total_sum_vec = tla.simd.vadd(
+                                            tla.simd.vmul(prev_sum_vec, alpha_vec), chunk_sum_vec
                                         )
                                         tla.simd.vsts(denominator[0], total_sum_vec)
                                         tla.simd.vsts(corrections[corr_base], alpha_vec)
@@ -2985,10 +2990,10 @@ def kv_quant_sparse_flash_attention_compute(
                                                     a01 = tla.simd.vlds(acc_ub[r0, c1])
                                                     p11 = tla.simd.vlds(pv_ub[r1, c1])
                                                     a11 = tla.simd.vlds(acc_ub[r1, c1])
-                                                    o00 = tla.simd.vmula(p00, a00, alp0)
-                                                    o10 = tla.simd.vmula(p10, a10, alp1)
-                                                    o01 = tla.simd.vmula(p01, a01, alp0)
-                                                    o11 = tla.simd.vmula(p11, a11, alp1)
+                                                    o00 = tla.simd.vadd(tla.simd.vmul(a00, alp0), p00)
+                                                    o10 = tla.simd.vadd(tla.simd.vmul(a10, alp1), p10)
+                                                    o01 = tla.simd.vadd(tla.simd.vmul(a01, alp0), p01)
+                                                    o11 = tla.simd.vadd(tla.simd.vmul(a11, alp1), p11)
                                                     tla.simd.vsts(acc_ub[r0, c0], o00)
                                                     tla.simd.vsts(acc_ub[r1, c0], o10)
                                                     tla.simd.vsts(acc_ub[r0, c1], o01)
@@ -3021,7 +3026,8 @@ def kv_quant_sparse_flash_attention_compute(
                                     tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_PV_FREE
                                 )
 
-            # Drain: BMM2(num_tiles - 1), final accumulator merge, exact div, and store.
+            # Match AscendC by dividing the PV accumulator before casting the result.
+            # Drain: BMM2(num_tiles - 1), final accumulator merge, division, and store.
             with tla.scope.cube():
                 tla.sync.block_wait_flag(
                     tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE1, FLAG_P_TILE
@@ -3092,21 +3098,6 @@ def kv_quant_sparse_flash_attention_compute(
                 sub = tla.sub_block_id()
                 sub_h_start = h_start + sub * VM
                 valid_rows = tla.maximum(0, tla.minimum(VM, n1 - sub_h_start))
-                if valid_rows > 0:
-                    # Overlap exact FP32 inv_den division with Cube final BMM2!
-                    with tla.scope.simd():
-                        zero_f = tla.simd.vdup(0.0, tl.float32)
-                        one_f = tla.simd.vdup(1.0, tl.float32)
-                        den_vec = tla.simd.vlds(denominator[0])
-                        den_ok = tla.simd.vcmp(den_vec, zero_f, op=tla.simd.CMP.GT)
-                        den_safe = tla.simd.vsel(den_ok, den_vec, one_f)
-                        inv_den_vec = tla.simd.vsel(
-                            den_ok,
-                            tla.simd.vdiv(one_f, den_safe, precision=tla.simd.PRECISION.EXACT),
-                            zero_f,
-                        )
-                        tla.simd.vsts(denominator[0], inv_den_vec)
-                        tla.simd.membar("VST_VLD")
                 tla.sync.block_wait_flag(
                     tla.sync.MODE.BLOCK, tla.sync.PIPE.V, FLAG_PV_TILE
                 )
@@ -3123,11 +3114,17 @@ def kv_quant_sparse_flash_attention_compute(
                                         lr1 = lr + 1
                                         row0 = f * 8 + lr0
                                         row1 = row0 + 1
-                                        inv_den0 = tla.simd.vlds(
+                                        den0 = tla.simd.vlds(
                                             denominator[row0], dist="BRC_B32"
                                         )
-                                        inv_den1 = tla.simd.vlds(
+                                        positive0 = tla.simd.vcmp(
+                                            den0, tla.simd.vdup(0.0, tl.float32), op=tla.simd.CMP.GT
+                                        )
+                                        den1 = tla.simd.vlds(
                                             denominator[row1], dist="BRC_B32"
+                                        )
+                                        positive1 = tla.simd.vcmp(
+                                            den1, tla.simd.vdup(0.0, tl.float32), op=tla.simd.CMP.GT
                                         )
                                         for col in tl.static_range(4):
                                             c0 = col * 128
@@ -3136,10 +3133,10 @@ def kv_quant_sparse_flash_attention_compute(
                                             v1_a = tla.simd.vlds(pv_ub[row0, c1])
                                             v0_b = tla.simd.vlds(pv_ub[row1, c0])
                                             v1_b = tla.simd.vlds(pv_ub[row1, c1])
-                                            n0_a = tla.simd.vmul(v0_a, inv_den0)
-                                            n1_a = tla.simd.vmul(v1_a, inv_den0)
-                                            n0_b = tla.simd.vmul(v0_b, inv_den1)
-                                            n1_b = tla.simd.vmul(v1_b, inv_den1)
+                                            n0_a = tla.simd.vdiv(v0_a, den0, mask=positive0)
+                                            n1_a = tla.simd.vdiv(v1_a, den0, mask=positive0)
+                                            n0_b = tla.simd.vdiv(v0_b, den1, mask=positive1)
+                                            n1_b = tla.simd.vdiv(v1_b, den1, mask=positive1)
                                             out_pair_a, _ = tla.simd.vdintlv(
                                                 tla.simd.vcvt(n0_a, Q_DTYPE, round=P_ROUND_MODE),
                                                 tla.simd.vcvt(n1_a, Q_DTYPE, round=P_ROUND_MODE),
@@ -3163,11 +3160,17 @@ def kv_quant_sparse_flash_attention_compute(
                                         alp1 = tla.simd.vlds(
                                             corrections[last_corr_base + row1], dist="BRC_B32"
                                         )
-                                        inv_den0 = tla.simd.vlds(
+                                        den0 = tla.simd.vlds(
                                             denominator[row0], dist="BRC_B32"
                                         )
-                                        inv_den1 = tla.simd.vlds(
+                                        positive0 = tla.simd.vcmp(
+                                            den0, tla.simd.vdup(0.0, tl.float32), op=tla.simd.CMP.GT
+                                        )
+                                        den1 = tla.simd.vlds(
                                             denominator[row1], dist="BRC_B32"
+                                        )
+                                        positive1 = tla.simd.vcmp(
+                                            den1, tla.simd.vdup(0.0, tl.float32), op=tla.simd.CMP.GT
                                         )
                                         for col in tl.static_range(4):
                                             c0 = col * 128
@@ -3180,14 +3183,14 @@ def kv_quant_sparse_flash_attention_compute(
                                             ac0_b = tla.simd.vlds(acc_ub[row1, c0])
                                             pv1_b = tla.simd.vlds(pv_ub[row1, c1])
                                             ac1_b = tla.simd.vlds(acc_ub[row1, c1])
-                                            v0_a = tla.simd.vmula(pv0_a, ac0_a, alp0)
-                                            v1_a = tla.simd.vmula(pv1_a, ac1_a, alp0)
-                                            v0_b = tla.simd.vmula(pv0_b, ac0_b, alp1)
-                                            v1_b = tla.simd.vmula(pv1_b, ac1_b, alp1)
-                                            n0_a = tla.simd.vmul(v0_a, inv_den0)
-                                            n1_a = tla.simd.vmul(v1_a, inv_den0)
-                                            n0_b = tla.simd.vmul(v0_b, inv_den1)
-                                            n1_b = tla.simd.vmul(v1_b, inv_den1)
+                                            v0_a = tla.simd.vadd(tla.simd.vmul(ac0_a, alp0), pv0_a)
+                                            v1_a = tla.simd.vadd(tla.simd.vmul(ac1_a, alp0), pv1_a)
+                                            v0_b = tla.simd.vadd(tla.simd.vmul(ac0_b, alp1), pv0_b)
+                                            v1_b = tla.simd.vadd(tla.simd.vmul(ac1_b, alp1), pv1_b)
+                                            n0_a = tla.simd.vdiv(v0_a, den0, mask=positive0)
+                                            n1_a = tla.simd.vdiv(v1_a, den0, mask=positive0)
+                                            n0_b = tla.simd.vdiv(v0_b, den1, mask=positive1)
+                                            n1_b = tla.simd.vdiv(v1_b, den1, mask=positive1)
                                             out_pair_a, _ = tla.simd.vdintlv(
                                                 tla.simd.vcvt(n0_a, Q_DTYPE, round=P_ROUND_MODE),
                                                 tla.simd.vcvt(n1_a, Q_DTYPE, round=P_ROUND_MODE),
