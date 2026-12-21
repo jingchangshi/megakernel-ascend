@@ -18,6 +18,7 @@ from .dynamic_mx_quant import dynamic_mx_quant_rows_compute
 from .dynamic_quant_v2 import dynamic_quant_v2_compute
 from .gather_v2 import gather_v2_compute
 from .grouped_matmul_w4a8_swiglu_quant import grouped_matmul_w4a8_swiglu_quant_compute
+from .grouped_matmul_gateup_swiglu_ub_w4a8 import grouped_matmul_gateup_swiglu_ub_w4a8_compute
 from .matmul import (matmul_colmajor_compute, matmul_compute, matmul_lmhead_compute,
                      matmul_transpose_compute)
 from .matmul_mxfp8 import (
@@ -86,6 +87,7 @@ __all__ = [
     "grouped_matmul_w4a8_compute",
     "grouped_matmul_finalize_ub_w4a8_compute",
     "grouped_matmul_w4a8_swiglu_quant_compute",
+    "grouped_matmul_gateup_swiglu_ub_w4a8_compute",
     "index_compute",
     "index_3d_compute",
     "indexer_rope_compute",

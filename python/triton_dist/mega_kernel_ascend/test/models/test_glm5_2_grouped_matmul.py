@@ -49,6 +49,10 @@ class GroupedMatmulModelTests(unittest.TestCase):
                 inactive_experts.validate_inactive_expert_ops(builder, metadata)
                 for mutate, message in (
                     (lambda: setattr(captured.ops[1], "type", "unrelated"), "unsupported"),
+                    (lambda: setattr(captured.ops[2], "type", "tiled_grouped_matmul_gateup_swiglu_ub_w4a8"),
+                     "unsupported"),
+                    (lambda: setattr(captured.ops[-1], "type", "tiled_grouped_matmul_finalize_ub_w4a8"),
+                     "unsupported"),
                     (lambda: captured.ops[2].inputs.__setitem__(3, 99), "routing/GMM"),
                     (lambda: captured.ops[0].outputs.__setitem__(3, 99), "sort/count"),
                     (lambda: setattr(captured.tensors[1].desc, "dtype", DType.I64), "descriptor"),
@@ -248,6 +252,99 @@ class GroupedMatmulModelTests(unittest.TestCase):
         for has_moe in (False, True):
             plan = RuntimePlan(callback="libdefault_callback.so")
             self.assertIs(plan.for_graph(has_moe=has_moe), plan)
+
+    def test_separate_ub_provider_and_full_worker_dependencies(self):
+        builder = RuntimeProviderBuilder(tiling_options=TilingOptions(prune=False),
+            op_backends={"grouped_matmul_gateup_swiglu_ub": "td"})
+        self.addCleanup(builder.finalize)
+        inputs = list(self.inputs())
+        self.assertIs(inputs[6], inputs[5])  # GLM EP1 routing aliases active metadata.
+        outputs = builder.make_grouped_matmul_gateup_swiglu_ub(*inputs)
+        self.assertEqual(builder._op_table[0].op_type, "grouped_matmul_gateup_swiglu_ub_w4a8")
+        self.assertEqual(builder.provider("grouped_matmul_gateup_swiglu_quant"), "ascendc")
+        self.assertEqual([tuple(t.shape) for t in outputs],
+                         [(21, 256), (21, 128), (21, 2, 2), (21, 128), (6,)])
+        inputs[0], inputs[3], inputs[6] = outputs[1], outputs[2], outputs[4]
+        builder.make_grouped_matmul_gateup_swiglu_ub(*inputs)
+        workers = builder.tiling_table()[0].tilecnt
+        nodes = {(op, tile): op * workers + tile for op in (0, 1) for tile in range(workers)}
+        self.assertEqual({(e.src, e.dst) for e in builder._tile_edges(nodes)},
+                         {(p, workers + c) for p in range(workers) for c in range(workers)})
+
+    def test_separate_ub_gateup_registration_and_codegen(self):
+        from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
+        from triton_dist.mega_kernel_ascend.test.ops.test_grouped_matmul_gateup_swiglu_ub_host import problem
+        p = problem()
+        builder = ModelBuilder(prune=False)
+        try:
+            op = builder.make_grouped_matmul_gateup_swiglu_ub_w4a8(
+                *p.inputs, *p.outputs, dump_intermediates=True)
+            self.assertEqual(builder._op_table[op].op_type,
+                             "grouped_matmul_gateup_swiglu_ub_w4a8")
+            self.assertEqual(len(builder.tiling_table()[op].packed_args), 80)
+            source = builder._code_generator.generate_code(builder._op_table)
+            self.assertIn("grouped_matmul_gateup_swiglu_ub_w4a8_compute(ios, args, tileid, tilecnt, ", source)
+            self.assertNotIn("grouped_matmul_w4a8_swiglu_quant_compute(", source)
+        finally:
+            builder.finalize()
+
+    def test_ub_expert_dispatch_preserves_all_token_column_workers(self):
+        import os
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.context import RuntimeContext, ShapeOnlyContext
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.moe import Glm52MoEExpert
+
+        args = NS(n_routed_experts=256, num_experts_per_tok=8, hidden_size=6144,
+                  moe_intermediate_size=2048, tp_size=8, routed_scaling_factor=2.5)
+        gateup = {"td": "grouped_matmul_gateup_swiglu_ub_w4a8", "ascendc": "ascendc_grouped_matmul_w4a8_swiglu_ub"}
+        finalize = {"td": "grouped_matmul_finalize_ub_w4a8", "ascendc": "ascendc_grouped_matmul_w4a8_finalize_ub"}
+        for up, down in (("td", "td"), ("ascendc", "td"), ("td", "ascendc"), ("ascendc", "ascendc"),
+                         ("td", None), ("ascendc", None), (None, "td"), (None, "ascendc")):
+            with self.subTest(up=up, down=down), patch.dict(os.environ, {
+                    "MK_GLM52_FUSED_GATEUP_SWIGLU": "1", "MK_GLM52_FUSED_GATEUP_UB": "1" if up else "0",
+                    "MK_GLM52_FUSED_DOWN_FINALIZE": "1" if down else "0"}), ShapeOnlyContext().activate():
+                builder = RuntimeModelBuilder(
+                    context=RuntimeContext({}, device="cpu"), communication=Mock(), prune=False,
+                    runtime_plan=RuntimePlan(static_fusion=False),
+                    op_backends={"grouped_matmul_gateup_swiglu_ub": up or "td",
+                                 "grouped_matmul_finalize_ub": down or "td"})
+                self.addCleanup(builder.close)
+                expert = Glm52MoEExpert(builder, args)
+                expert(ShapeTensor((1, 6144), torch.bfloat16), ShapeTensor((1, 8), torch.float32),
+                       ShapeTensor((1, 8), torch.int32))
+                self.assertFalse(builder._inactive_expert_groups)
+                # BlockRT receives the TP MoE skip request at capture, then
+                # normalizes the entire session if either UB node is present.
+                skip = RuntimePlan(callback="libskip_inactive_callback.so", num_experts=256,
+                                   skip_steps=2, moe_experts_per_tile=8)
+                for plan in (RuntimePlan(), skip):
+                    for extend in (False, True):
+                        with self.subTest(callback=plan.callback, fused_extend=extend):
+                            builder.runtime_plan = plan
+                            builder._configure_dispatch(fused_extend=extend)
+                            self.assertEqual(builder.runtime_plan, RuntimePlan(callback="libdefault_callback.so"))
+                            self.assertFalse(builder._inactive_experts_enabled)
+                            self.assertEqual(builder._callback_metadata, {})
+
+                tasks = [op.op_type for op in builder._op_table.values()]
+                self.assertEqual([op for op in tasks if op in (*gateup.values(), *finalize.values())],
+                                 [op for op in (gateup.get(up), finalize.get(down)) if op])
+                if not (up and down):
+                    continue
+
+                # One decode token expands to eight expert rows. Every output
+                # column worker consumes all eight routed rows.
+                i, j = list(builder._op_table)[-2:]
+                table = builder.tiling_table()
+                self.assertEqual((table[i].tilecnt, table[j].tilecnt), (8, 24))
+                nodes = {(op, t): (op, t) for op in table for t in range(table[op].tilecnt)}
+                edges = {(e.src, e.dst) for e in builder._tile_edges(nodes) if e.src[0] == i and e.dst[0] == j}
+                self.assertEqual(edges, {((i, p), (j, c)) for p in range(8) for c in range(24)})
+
+    def test_independent_workers_override_the_session_callback_only_for_their_graph(self):
+        custom = RuntimePlan(callback="libprint_callback.so", static_fusion=True)
+        self.assertEqual(custom.for_graph(has_moe=True, independent_moe_tiles=True),
+                         RuntimePlan(callback="libdefault_callback.so", static_fusion=True))
+        self.assertIs(custom.for_graph(has_moe=True), custom)
 
     def test_explicit_callback_is_preserved_for_contract_validation(self):
         plan = RuntimePlan(callback="libskip_inactive_callback.so")

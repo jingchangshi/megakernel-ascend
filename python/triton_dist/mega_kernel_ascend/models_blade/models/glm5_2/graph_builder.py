@@ -266,6 +266,7 @@ class ReferenceModelBuilder(ModelBuilder):
     """Reference operator contracts implemented through native AscendC entries."""
 
     _MOE_NO_REUSE_OP_TYPES = frozenset({
+        "grouped_matmul_gateup_swiglu_ub_w4a8",
         "ascendc_grouped_matmul_w4a8_swiglu_ub",
         "ascendc_grouped_matmul_w4a8_finalize_ub", "grouped_matmul_finalize_ub_w4a8",
         "moe_gating_topk", "ascendc_moe_gating_topk",

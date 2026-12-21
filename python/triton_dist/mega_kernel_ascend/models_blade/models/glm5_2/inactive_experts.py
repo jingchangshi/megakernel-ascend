@@ -7,6 +7,19 @@ the callback's tile/dependency contract, without recognizing model operators.
 from triton_dist.mega_triton_kernel.core.op_graph import DType
 
 
+# BlockRT checks the captured operator names, shared by TD and AscendC.
+# UB workers own row or column blocks, not matching expert lanes.
+_INDEPENDENT_MOE_OPS = frozenset({
+    "tiled_grouped_matmul_gateup_swiglu_ub_w4a8",
+    "tiled_grouped_matmul_finalize_ub_w4a8",
+})
+
+
+def has_independent_moe_tiles(graph):
+    """Check the original capture before skip dependencies or storage are planned."""
+    return any(node.op_type in _INDEPENDENT_MOE_OPS for node in graph._nodes)
+
+
 def validate_inactive_expert_ops(builder, metadata):
     """Validate registration-ID groups against the original logical graph."""
     groups = metadata["inactive_expert_groups"]
