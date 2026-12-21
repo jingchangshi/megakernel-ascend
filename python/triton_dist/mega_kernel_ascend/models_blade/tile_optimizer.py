@@ -86,39 +86,78 @@ def _tables(graph, tiles):
 def prune_edges(graph, tiles, *, protected_ops=()):
     """Port of EdgePruner, including its ordered life-table propagation."""
     producers, pairs = _tables(graph, tiles)
-    lives = defaultdict(set)
+    num_ops = len(graph.ops)
+    # Build direct op-level producer adjacency once and propagate transitive
+    # ancestry bitmasks in topological order so coarse-binding life tables
+    # avoid O(N^2) Python set materialization.
+    direct_preds = [
+        tuple({producers[t] for t in op.inputs if t in producers and producers[t] != op.id})
+        for op in graph.ops
+    ]
+    anc_mask = [0] * num_ops
+    indeg = [len(preds) for preds in direct_preds]
+    succs = [[] for _ in range(num_ops)]
+    for dst_id, preds in enumerate(direct_preds):
+        for src_id in preds:
+            succs[src_id].append(dst_id)
+    topo_q = deque(op_id for op_id in range(num_ops) if indeg[op_id] == 0)
+    topo_order = []
+    while topo_q:
+        cur = topo_q.popleft()
+        topo_order.append(cur)
+        bits = anc_mask[cur] | (1 << cur)
+        anc_mask[cur] = bits
+        for nxt in succs[cur]:
+            anc_mask[nxt] |= bits
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                topo_q.append(nxt)
+    if len(topo_order) != num_ops:
+        # Fallback for any non-topological/cyclic synthetic graph.
+        for op_id in range(num_ops):
+            seen_bits = 0
+            q = deque([op_id])
+            while q:
+                cur = q.popleft()
+                bit = 1 << cur
+                if seen_bits & bit:
+                    continue
+                seen_bits |= bit
+                q.extend(direct_preds[cur])
+            anc_mask[op_id] = seen_bits
+
+    lives_mask = [0] * num_ops
+    has_live = [False] * num_ops
     for src, dst in tiles.coarse_bindings:
-        queue = deque([src])
-        while queue:
-            op = queue.popleft()
-            if op in lives[dst]:
-                continue
-            lives[dst].add(op)
-            queue.extend(producers[t] for t in graph.ops[op].inputs
-                         if t in producers and producers[t] != op)
+        lives_mask[dst] |= anc_mask[src]
+        has_live[dst] = True
+
     # Keep the source's behavior; this is not a general transitive reduction.
-    for op in range(len(graph.ops)):
-        if op not in lives:
+    for op in range(num_ops):
+        if not has_live[op]:
             continue
-        queue, seen = deque([op]), set()
+        queue, seen = deque([op]), {op}
         while queue:
-            pred = queue.popleft()
-            if pred in seen:
-                continue
-            seen.add(pred)
-            if pred in lives:
-                lives[op].update(lives[pred])
-            else:
-                queue.extend(producers[t] for t in graph.ops[pred].inputs
-                             if t in producers and producers[t] != pred)
+            cur = queue.popleft()
+            for pred in direct_preds[cur]:
+                if pred in seen:
+                    continue
+                seen.add(pred)
+                if has_live[pred]:
+                    lives_mask[op] |= lives_mask[pred]
+                else:
+                    queue.append(pred)
+
     edges = [replace(e) for e in tiles.edges]
     protected = set(protected_ops)
     for op in graph.ops:
-        predecessors = sorted({producers[t] for t in op.inputs
-                               if t in producers and producers[t] != op.id})
+        predecessors = sorted(direct_preds[op.id])
         for pred in predecessors:
+            pred_lives = lives_mask[pred]
+            if not pred_lives:
+                continue
             for redundant in predecessors:
-                if pred == redundant or redundant not in lives[pred]:
+                if pred == redundant or not ((pred_lives >> redundant) & 1):
                     continue
                 if op.id in protected or redundant in protected:
                     continue
@@ -131,6 +170,10 @@ def reduce_stars(graph, tiles, *, protected_ops=()):
     """Port of StarTopologyReducer's op-pair pass (tile pass is a source TODO)."""
     producers, pairs = _tables(graph, tiles)
     nodes, edges = list(tiles.nodes), list(tiles.edges)
+    live_incoming_by_dst = defaultdict(set)
+    for (p, d), incoming in pairs.items():
+        if incoming and edges[incoming[0]].origin != EdgeOrigin.Hidden:
+            live_incoming_by_dst[d].add(p)
     erased, protected = set(), set(protected_ops)
     for src, dst in tiles.coarse_bindings:
         if src in protected or dst in protected:
@@ -158,9 +201,7 @@ def reduce_stars(graph, tiles, *, protected_ops=()):
             continue
         # TD's borrowed cache aliases can also have WAR/WAW dependencies that
         # are not tensor inputs. They require the normal scoreboard join.
-        predecessors.update(p for (p, d), incoming in pairs.items()
-                            if d == dst and incoming and
-                            edges[incoming[0]].origin != EdgeOrigin.Hidden)
+        predecessors.update(live_incoming_by_dst.get(dst, ()))
         single = len(predecessors) == 1
         ns, nd = len(sources), len(targets)
         fuse = ns < ns * nd if single else (ns == 1 and nd > 1) or ns + nd < ns * nd

@@ -94,6 +94,18 @@ def atomic_add_s32(addr, val, _semantic=None):
     call_op.set_attr("distributed.core_type",
                      _semantic.builder.get_string_attr("cube_or_vector"))
 
+
+@builtin
+def dc_preload(addr, offset=0, _semantic=None):
+    """Guarded GM data-cache preload (dtile_dc_preload wrapper)."""
+    addr = _semantic.cast(_semantic.to_tensor(addr), tlc.uint64)
+    offset = _semantic.cast(_semantic.to_tensor(offset), tlc.int64)
+    call_op = _semantic.builder.create_extern_call(
+        "megakernel_op", "", "dtile_dc_preload",
+        [addr.handle, offset.handle], [], False)
+    call_op.set_attr("distributed.core_type",
+                     _semantic.builder.get_string_attr("cube_or_vector"))
+
 __all__ = [
     "wait_deps",
     "notify_tile_done",
@@ -104,4 +116,5 @@ __all__ = [
     "st_dev",
     "ld_dev",
     "atomic_add_s32",
+    "dc_preload",
 ]
