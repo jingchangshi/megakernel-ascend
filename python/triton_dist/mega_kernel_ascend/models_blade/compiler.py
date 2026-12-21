@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import fcntl
 import hashlib
+import os
 import shlex
 import threading
 from .runtime_artifacts import device_bitcode_identity
@@ -66,15 +68,108 @@ class DispatchNotPreparedError(RuntimeError):
     """Inference requested a dispatch binary that startup did not prepare."""
 
 
+def _canonical_triton_cache_dir() -> Path:
+    """Resolve the canonical Triton cache root for cross-process compile locks."""
+    try:
+        from triton import knobs
+
+        raw = getattr(getattr(knobs, "cache", None), "dir", None)
+    except Exception:
+        raw = None
+    if not raw:
+        raw = os.environ.get("TRITON_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".triton", "cache")
+    return Path(os.path.realpath(os.path.expanduser(str(raw))))
+
+
+@contextmanager
+def cross_process_compile_lock(artifact_key: str):
+    """Serialize identical cold compilations across processes sharing one cache root.
+
+    Using an OS-managed ``flock`` scoped to ``(canonical_cache_dir, artifact_key)``
+    avoids multi-rank cold compilation storms without introducing cross-rank barrier
+    deadlocks or store timeouts; the kernel releases the lock automatically on
+    process exit or crash.
+
+    There is intentionally no fallback to a different lock location (e.g. a
+    shared ``/tmp`` directory) when the canonical cache root is not writable:
+    two processes configured with different cache roots would then take the
+    same fallback lock path and silently believe they were coordinating with
+    each other, while actually compiling against unrelated disk caches. A
+    cache root that cannot hold the lock directory/file is a configuration
+    error and must surface as one, not be silently routed elsewhere.
+
+    Raises:
+        OSError: if the lock directory cannot be created, or the lock file
+            cannot be opened, under the canonical Triton cache root. The
+            error message includes the offending path.
+    """
+    digest = hashlib.sha256(artifact_key.encode("utf-8")).hexdigest()
+    lock_dir = _canonical_triton_cache_dir() / ".td_compile_locks"
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OSError(
+            f"cross_process_compile_lock: cannot create lock directory {lock_dir!s} "
+            f"({exc}). This directory is derived from the canonical Triton cache root "
+            "(TRITON_CACHE_DIR / triton.knobs.cache.dir); make it writable. There is no "
+            "fallback lock location -- using one would let processes with different "
+            "cache roots silently fail to coordinate.") from exc
+    lock_file = lock_dir / f"{digest}.lock"
+    try:
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o666)
+    except OSError as exc:
+        raise OSError(
+            f"cross_process_compile_lock: cannot open lock file {lock_file!s} ({exc}).") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def compile_dispatch(source: str, target, options, compile_fn, *, libraries=(), require_cached=False):
     """Compile once per dispatch identity and report whether it was reused.
 
-    ``compile_fn`` is called while holding the process-local lock.  This keeps
-    concurrent graph captures from racing into two identical bishengir
-    compilations.  The returned object is immutable for the purposes of
-    ``ModelBuilder`` and is retained until process exit. With ``require_cached``
-    a miss raises before calling ``compile_fn``, even if Triton's disk cache
-    might have contained the artifact.
+    Synchronization is layered so that waiting on another process's cold
+    compile never stalls unrelated process-local work:
+
+    1. ``_DISPATCH_ARTIFACT_LOCK`` (process-local) guards only the quick
+       ``_DISPATCH_ARTIFACT_CACHE`` lookup/write. It is released before
+       blocking on the cross-process lock below, and is never held across
+       ``compile_fn()``. Holding it for the whole call -- including the wait
+       for a cross-process lock that another process may hold for a long
+       cold compile -- would serialize every thread's cache hits and
+       ``require_cached`` lookups in this process behind that one compile,
+       even for completely unrelated dispatch identities.
+    2. On a process-local miss (and only when ``require_cached`` is not
+       set), ``cross_process_compile_lock`` is acquired, scoped to this
+       dispatch identity's key, to keep concurrent graph captures and
+       multi-rank cold starts from racing into duplicate bishengir
+       compilations. It is deadlock-free if ranks diverge or fail: the OS
+       releases it on process exit or crash.
+    3. After acquiring that lock, the process-local cache is rechecked:
+       another thread (in this process) may have won the race for the
+       cross-process lock first, compiled, and already populated the cache
+       while this thread was waiting -- in which case ``compile_fn`` is
+       skipped and the cached artifact is reused.
+
+    This does **not** remove the dependency on Triton's own on-disk compile
+    cache. ``compile_fn`` is still Triton's compile path, which consults (and
+    populates) that disk cache itself; the lock here only prevents two
+    processes/threads from *entering* that path concurrently for the same
+    identity. Whether a given call to ``compile_fn`` ends up doing real
+    compilation work or a fast disk-cache read-back still depends entirely
+    on the state of Triton's underlying disk cache -- this function adds
+    cross-process mutual exclusion and a process-local memo on top of it, it
+    does not bypass it.
+
+    The returned object is immutable for the purposes of ``ModelBuilder`` and
+    is retained until process exit. With ``require_cached`` a miss raises before
+    calling ``compile_fn``, even if Triton's disk cache might have contained
+    the artifact.
     """
     key = dispatch_artifact_key(source, target, options, libraries)
     with _DISPATCH_ARTIFACT_LOCK:
@@ -86,9 +181,19 @@ def compile_dispatch(source: str, target, options, compile_fn, *, libraries=(), 
                 f"dispatch binary was not prepared (key={key}); inference compilation is disabled. "
                 "Prepare this layout/configuration before freeze_dispatch(), or route the request "
                 "to a prepared layout.")
+
+    # Block on the cross-process lock without holding the process-local
+    # lock: an in-progress cold compile elsewhere must not stall other
+    # threads' cache hits or require_cached checks for other keys.
+    with cross_process_compile_lock(f"dispatch:{key}"):
+        with _DISPATCH_ARTIFACT_LOCK:
+            compiled = _DISPATCH_ARTIFACT_CACHE.get(key)
+            if compiled is not None:
+                return compiled, True
         compiled = compile_fn()
-        _DISPATCH_ARTIFACT_CACHE[key] = compiled
-        return compiled, False
+        with _DISPATCH_ARTIFACT_LOCK:
+            _DISPATCH_ARTIFACT_CACHE[key] = compiled
+    return compiled, False
 
 
 def clear_dispatch_artifact_cache() -> None:
