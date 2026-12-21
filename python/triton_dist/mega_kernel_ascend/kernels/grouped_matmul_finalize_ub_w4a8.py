@@ -5,30 +5,38 @@ import triton.language.extra.tla as tla
 from triton.language.extra.tla.sync import MODE, PIPE, block_set_flag, block_wait_flag, set_flag, wait_flag
 
 
+@tl.core.builtin
+def _load_cached(ptr, _semantic=None):
+    # The dispatcher invalidates DCache after waiting for dependencies.
+    # Arguments and routing inputs stay read-only throughout this tile.
+    buf = tla.view(ptr, (1,), _semantic=_semantic)
+    return tla.load_scalar(buf, bypass_dcache=False, _semantic=_semantic)
+
+
 @tla.jit
 def grouped_matmul_finalize_ub_w4a8_compute(ios, args, tileid, tilecnt):
     geometry = args.to(tl.pointer_type(tl.uint64))
-    m = tla.load_scalar(tla.view(geometry, (1,)))
-    n = tla.load_scalar(tla.view(geometry + 1, (1,))).to(tl.int32)
-    k = tla.load_scalar(tla.view(geometry + 2, (1,))).to(tl.int32)
-    topk = tla.load_scalar(tla.view(geometry + 5, (1,))).to(tl.int32)
-    has_skip = tla.load_scalar(tla.view(geometry + 6, (1,))) != 0
-    dump = tla.load_scalar(tla.view(geometry + 7, (1,))) != 0
-    stages = tla.load_scalar(tla.view(args.to(tl.pointer_type(tl.int32)) + 17, (1,)))
+    m = _load_cached(geometry)
+    n = _load_cached(geometry + 1).to(tl.int32)
+    k = _load_cached(geometry + 2).to(tl.int32)
+    topk = _load_cached(geometry + 5).to(tl.int32)
+    has_skip = _load_cached(geometry + 6) != 0
+    dump = _load_cached(geometry + 7) != 0
+    stages = _load_cached(args.to(tl.pointer_type(tl.int32)) + 17)
     tokens = (m // topk.to(tl.uint64)).to(tl.int32)
     ptr = ios.to(tl.pointer_type(tl.uint64))
-    x = tla.load_scalar(tla.view(ptr + 0, (1,))).to(tl.pointer_type(tl.float8e4nv))
-    w = tla.load_scalar(tla.view(ptr + 1, (1,))).to(tl.pointer_type(tl.uint8))
-    xs = tla.load_scalar(tla.view(ptr + 3, (1,))).to(tl.pointer_type(tl.uint8))
-    ws = tla.load_scalar(tla.view(ptr + 4, (1,))).to(tl.pointer_type(tl.uint8))
-    row_map = tla.load_scalar(tla.view(ptr + 7, (1,))).to(tl.pointer_type(tl.int32))
-    ids = tla.load_scalar(tla.view(ptr + 8, (1,))).to(tl.pointer_type(tl.int32))
-    routing = tla.load_scalar(tla.view(ptr + 9, (1,))).to(tl.pointer_type(tl.float32))
-    skip = tla.load_scalar(tla.view(ptr + 10, (1,))).to(tl.pointer_type(tl.bfloat16))
-    down = tla.load_scalar(tla.view(ptr + 11, (1,))).to(tl.pointer_type(tl.bfloat16))
-    y = tla.load_scalar(tla.view(ptr + 12, (1,))).to(tl.pointer_type(tl.bfloat16))
-    scale = tla.load_scalar(tla.view(args.to(tl.pointer_type(tl.float32)) + 16, (1,)))
-    tile_n = tla.load_scalar(tla.view(args.to(tl.pointer_type(tl.uint32)) + 18, (1,)))
+    x = _load_cached(ptr + 0).to(tl.pointer_type(tl.float8e4nv))
+    w = _load_cached(ptr + 1).to(tl.pointer_type(tl.uint8))
+    xs = _load_cached(ptr + 3).to(tl.pointer_type(tl.uint8))
+    ws = _load_cached(ptr + 4).to(tl.pointer_type(tl.uint8))
+    row_map = _load_cached(ptr + 7).to(tl.pointer_type(tl.int32))
+    ids = _load_cached(ptr + 8).to(tl.pointer_type(tl.int32))
+    routing = _load_cached(ptr + 9).to(tl.pointer_type(tl.float32))
+    skip = _load_cached(ptr + 10).to(tl.pointer_type(tl.bfloat16))
+    down = _load_cached(ptr + 11).to(tl.pointer_type(tl.bfloat16))
+    y = _load_cached(ptr + 12).to(tl.pointer_type(tl.bfloat16))
+    scale = _load_cached(args.to(tl.pointer_type(tl.float32)) + 16)
+    tile_n = _load_cached(args.to(tl.pointer_type(tl.uint32)) + 18)
     for variant in tl.static_range(3):
         if tile_n == (128 << variant):
             BN: tla.constexpr = 128 << variant
@@ -75,8 +83,8 @@ def grouped_matmul_finalize_ub_w4a8_compute(ios, args, tileid, tilecnt):
                 if q < count * topk:
                     token = job // columns
                     col = job % columns * BN
-                    row = tla.load_scalar(tla.view(row_map + rank * tokens + token, (1,))).to(tl.int64)
-                    expert = tla.load_scalar(tla.view(ids + token * topk + rank, (1,))).to(tl.int64)
+                    row = _load_cached(row_map + rank * tokens + token).to(tl.int64)
+                    expert = _load_cached(ids + token * topk + rank).to(tl.int64)
                     wa = w + expert * (k.to(tl.int64) * n // 2) + col * 16
                     xb = x + row * k
                     xa = xs + row * (k // 32)
@@ -217,7 +225,9 @@ def grouped_matmul_finalize_ub_w4a8_compute(ios, args, tileid, tilecnt):
                                                tla.view(y + row_offset, (cols,)))
                             if dump:
                                 for route in tla.range(topk):
-                                    row = tla.load_scalar(tla.view(row_map + route * tokens + token, (1,))).to(tl.int64)
+                                    row = _load_cached(
+                                        row_map + route * tokens + token
+                                    ).to(tl.int64)
                                     tla.store_ub_to_gm(tla.subview(projections, offsets=(route * BN,), sizes=(cols,)),
                                                        tla.view(down + row * n + col, (cols,)))
                             tla.sync.barrier(PIPE.ALL)
