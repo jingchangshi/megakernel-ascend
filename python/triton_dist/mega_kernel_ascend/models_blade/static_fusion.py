@@ -379,8 +379,10 @@ def _contract_fusions(builder, kernel_types):
     staged = {}
     for s, (_, cores) in zip(plans, groups):
         tasks = tuple(copy.copy(builder._op_table[i]) for i in s.op_ids)
+        from triton_dist.mega_kernel_ascend.core.registry import registry
         for wave in s.waves:
-            if any(t.extra_params.get("planned_collective") for p, t in enumerate(tasks) if p in wave):
+            if any(registry.is_collective(t.op_type) or t.extra_params.get("planned_collective")
+                   for p, t in enumerate(tasks) if p in wave):
                 if sum(s.counts[p] for p in wave) > s.workers:
                     raise ValueError("a collective fusion wave must fit all its tiles on concurrent workers")
         selected = set(s.op_ids)

@@ -764,9 +764,14 @@ class Glm52Runtime:
         self.export_options = dict(export_options or {})
         self.op_backends = dict(op_backends or {})
         self._dispatch_frozen = False
-        # One borrowed heap covers the largest BF16 model collective up to the
-        # configured token capacity, including graphs captured after prefill.
-        stage_bytes = int(capacity) * max(args.hidden_size, args.vocab_size // args.tp_size) * 2
+        # One shared heap covers stage-reusing (READ_DONE_ACK) collectives up to
+        # the configured token capacity: allreduce stages [capacity, hidden_size]
+        # and all_gather stages [comm_world, capacity, vocab_size // tp_size].
+        # Un-acked graphs (shmem_stage_reuse=False) allocate exact-sized per-graph
+        # heaps in SymmetricMemory.bind() from their actual planned memory report.
+        ar_stage_bytes = int(capacity) * int(args.hidden_size) * 2
+        ag_stage_bytes = comm_world * int(capacity) * (int(args.vocab_size) // int(args.tp_size)) * 2
+        stage_bytes = max(ar_stage_bytes, ag_stage_bytes)
         heap_bytes = ((SHMEM_PREFIX_BYTES + stage_bytes + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT
         self.communication = SymmetricMemory(
             comm_rank, comm_world, device, group=tp_group,

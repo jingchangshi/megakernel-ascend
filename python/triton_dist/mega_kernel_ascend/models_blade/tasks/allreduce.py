@@ -19,5 +19,6 @@ registry.register_op(op_type="allreduce", compute=allreduce_compute,
                      device_core="aiv",
                      compiler_options={'disable_hivm_auto_inject_sync': True},
                      tiling_spec_key="allreduce.1d",
+                     is_collective=True,
                      io_policy=OpIOPolicy(external=True, workspace_input_indices={1, 2},
                                           borrowed_workspace_inputs={1, 2}))

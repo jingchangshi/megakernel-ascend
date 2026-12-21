@@ -160,7 +160,8 @@ for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS + _MTP_OPS:
         wire_op_name=_wire,
         tiling_spec_key=_spec_key,
         io_policy=_MEMORY_IO_POLICIES.get(_op_type, OpIOPolicy(external=True)),
-        static_fusion=_wire in {"all_reduce", "dynamic_mx_quant"})
+        static_fusion=_wire in {"all_reduce", "dynamic_mx_quant"},
+        is_collective=_wire in {"all_reduce", "all_gather"})
 
 _register_op(op_type="ascendc_add", compute=ascendc_add_compute,
                      codegen_func=_codegen(ascendc_add_compute),

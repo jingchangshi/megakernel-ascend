@@ -88,6 +88,8 @@ class OpSpec:
     # Equivalent scalar C ABI entry for independently compiled native fusion.
     # Empty keeps arbitrary Triton computes on the existing inline path.
     native_fusion_symbol: str = ""
+    # Multi-rank TP collective requiring canonical serialization and co-residency.
+    is_collective: bool = False
 
 
 class Registry:
@@ -102,7 +104,8 @@ class Registry:
                     opgraph_omit_deps: bool = True, tiling_spec_key: str = "",
                     io_policy: Optional[OpIOPolicy] = None,
                     static_fusion: bool = False, native_fusion_symbol: str = "",
-                    compiler_options: Optional[Dict[str, Any]] = None, *,
+                    compiler_options: Optional[Dict[str, Any]] = None,
+                    is_collective: bool = False, *,
                     device_core: str) -> OpSpec:
         if op_type in self._op_mapping:
             raise ValueError(f"duplicate blade op registration for op_type={op_type!r}")
@@ -111,6 +114,8 @@ class Registry:
                 f"op_type={op_type!r} must declare a non-empty tiling_spec_key")
         if type(static_fusion) is not bool:
             raise TypeError("static_fusion must be bool")
+        if type(is_collective) is not bool:
+            raise TypeError("is_collective must be bool")
         if not isinstance(native_fusion_symbol, str) or (native_fusion_symbol and not native_fusion_symbol.isidentifier()):
             raise ValueError("native_fusion_symbol must be an empty string or a C identifier")
         if device_core not in ("aic", "aiv", "mix"):
@@ -123,6 +128,7 @@ class Registry:
                       native_fusion_symbol=native_fusion_symbol,
                       io_policy=io_policy or OpIOPolicy(),
                       compiler_options=dict(compiler_options or {}),
+                      is_collective=is_collective,
                       device_core=device_core)
 
         self._computes[op_type] = compute
@@ -149,6 +155,10 @@ class Registry:
         if op_type not in self._codegens:
             raise ValueError(f"No codegen registered for op {op_type}")
         return self._codegens[op_type]
+
+    def is_collective(self, op_type: str) -> bool:
+        spec = self._op_mapping.get(op_type)
+        return bool(spec.is_collective) if spec is not None else False
 
 
 registry = Registry()

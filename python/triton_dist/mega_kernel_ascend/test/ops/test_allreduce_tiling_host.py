@@ -34,7 +34,7 @@ def _problem(shape, world_size, budget):
     x = _Tensor(shape)
     n = x.numel()
     stage = _Tensor((world_size * n,))
-    sync = _Tensor((world_size + world_size) * 16, 4)
+    sync = _Tensor((world_size + world_size * (world_size + 1)) * 16, 4)
     y = _Tensor(shape)
     return TilingProblem("allreduce", (x, stage, sync), (y,), None, budget,
                          semantic_attrs={"world_size": world_size})

@@ -17,6 +17,9 @@ from types import SimpleNamespace
 
 ALIGNMENT = 128
 SHMEM_PREFIX_BYTES = 16 * 1024 * 1024
+ASCENDC_AG_WORKSPACE_BYTES = 100 * 1024 * 1024
+ASCENDC_AG_FLAG_OFFSET = 99 * 1024 * 1024
+ASCENDC_AG_FLAG_BYTES = ASCENDC_AG_WORKSPACE_BYTES - ASCENDC_AG_FLAG_OFFSET
 MAX_BYTES = (1 << 63) - 1
 
 
@@ -1224,6 +1227,7 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
     baseline = sum(align(size) for i, size in enumerate(sizes) if managed[i])
     offsets, report_blocks, addresses = [-1] * len(sizes), [], []
     pools = {pool.name: 0 for pool in MemoryPool if pool != MemoryPool.External}
+
     # Source assigns offsets in tensor ID order, after all block merges.
     for tid in range(len(sizes)):
         pool = MemoryPool(graph.tensors[tid].desc.pool_hint)
@@ -1264,6 +1268,52 @@ def plan_memory(graph, tiles, *, reuse=True, coarse_bindings=None, tensor_dump_e
                 pools=pools, tensors=addresses,
                 offsets=offsets, blocks=report_blocks, coarse_bindings=bindings,
                 filtered_coarse_bindings=filtered)
+
+
+def verify_shmem_stage_ordering(graph, tiles, report, *, world_size=1, collective_ops=()):
+    """Verify overlapping Pool 3 stages and multi-rank collectives are fully ordered."""
+    tensors = report.get("tensors") or ()
+    stage_spans = {}
+    for op in graph.ops:
+        spans = []
+        seen = set()
+        for tid in (*op.inputs, *op.outputs, *op.workspaces):
+            if not 0 <= tid < len(tensors):
+                continue
+            entry = tensors[tid]
+            if int(entry["pool"]) == 3 and int(entry["bytes"]) > 0:
+                span = (int(entry["offset"]), int(entry["offset"]) + int(entry["bytes"]))
+                if span not in seen:
+                    seen.add(span)
+                    spans.append(span)
+        if spans:
+            stage_spans[op.id] = tuple(spans)
+    collective_set = {int(op_id) for op_id in collective_ops if 0 <= int(op_id) < len(graph.ops)}
+    checked = set(stage_spans) | (collective_set if world_size > 1 else set())
+    if len(checked) < 2:
+        return
+    op_tiles = [[] for _ in graph.ops]
+    for node in tiles.nodes:
+        if node.op_id != 65535 and 0 <= node.op_id < len(graph.ops):
+            op_tiles[node.op_id].append(node.id)
+    fully_ordered = _fully_ordered_ops(tiles, op_tiles, checked)
+    ordered_ops = sorted(checked)
+    for i, u in enumerate(ordered_ops):
+        u_spans = stage_spans.get(u, ())
+        for v in ordered_ops[i + 1:]:
+            v_spans = stage_spans.get(v, ())
+            overlaps = any(max(us, vs) < min(ue, ve) for us, ue in u_spans for vs, ve in v_spans)
+            if overlaps and (u, v) not in fully_ordered and (v, u) not in fully_ordered:
+                raise RuntimeError(
+                    f"overlapping ShmemRecyclable stages between op {u} ({graph.ops[u].type}) "
+                    f"and op {v} ({graph.ops[v].type}) are not fully ordered in TileGraph"
+                )
+            if (world_size > 1 and u in collective_set and v in collective_set
+                    and (u, v) not in fully_ordered and (v, u) not in fully_ordered):
+                raise RuntimeError(
+                    f"multi-rank collectives op {u} ({graph.ops[u].type}) and op {v} "
+                    f"({graph.ops[v].type}) are not fully ordered in TileGraph"
+                )
 
 
 def planning_graph_bytes(graph):

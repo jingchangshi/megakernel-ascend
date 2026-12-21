@@ -26,17 +26,32 @@ class _Buffer:
 def test_comm_workspace_ranges():
     builder = ModelBuilder.__new__(ModelBuilder)
     builder._comm_workspace_ranges = []
-    builder._claim_comm_workspace(_Buffer(1024, 128), "stage")
+    builder._memory_policy = "external"
+    pending = builder._validate_comm_workspaces([(_Buffer(1024, 128), "stage")])
+    builder._commit_comm_workspaces(pending)
     for buffer in (_Buffer(1024, 1), _Buffer(1152, 64, 4), _Buffer(1000, 64)):
         try:
-            builder._claim_comm_workspace(buffer, "sync")
+            builder._validate_comm_workspaces([(buffer, "sync")])
         except ValueError:
             pass
         else:
             raise AssertionError("overlapping workspace view was accepted")
+    # Intra-call overlap between stage and sync is rejected with zero state mutation.
+    try:
+        builder._validate_comm_workspaces([
+            (_Buffer(2048, 128), "stage"),
+            (_Buffer(2100, 16, 4), "sync"),
+        ])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("intra-call overlapping stage/sync pair was accepted")
+    assert len(builder._comm_workspace_ranges) == 1
     # Adjacent ranges and equal numeric addresses on another device are safe.
-    builder._claim_comm_workspace(_Buffer(1280, 128), "adjacent")
-    builder._claim_comm_workspace(_Buffer(1024, 128, device="npu:1"), "other device")
+    builder._commit_comm_workspaces(builder._validate_comm_workspaces([
+        (_Buffer(1280, 128), "adjacent"),
+        (_Buffer(1024, 128, device="npu:1"), "other device"),
+    ]))
     assert len(builder._comm_workspace_ranges) == 3
 
 
@@ -71,7 +86,7 @@ def test_allreduce_fused_tiles_stay_resident():
         x = torch.empty(n, dtype=torch.bfloat16)
         output = torch.empty_like(x)
         stage = torch.empty(2 * n, dtype=torch.bfloat16)
-        sync = torch.empty((2 + 1) * budget * 16, dtype=torch.int32)
+        sync = torch.empty((2 + 2 * (2 + 1)) * 16, dtype=torch.int32)
         with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
             op_id = builder.make_allreduce(x, output, stage, sync, block_size=8192)
         entries = list(builder.tiling_table().values())
@@ -89,7 +104,7 @@ def test_allreduce_fused_tiles_stay_resident():
     x = torch.empty(n, dtype=torch.bfloat16)
     output = torch.empty_like(x)
     stage = torch.empty(8 * n, dtype=torch.bfloat16)
-    sync = torch.empty((8 + 1) * 8 * 16, dtype=torch.int32)
+    sync = torch.empty((8 + 8 * (8 + 1)) * 16, dtype=torch.int32)
     with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
         try:
             builder.make_allreduce(x, output, stage, sync, block_size=8192)

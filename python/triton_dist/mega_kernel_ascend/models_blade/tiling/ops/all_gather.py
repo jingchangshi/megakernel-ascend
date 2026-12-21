@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Row tiling for column-concat all_gather (local stage + remote pull)."""
+"""Row tiling for column-concat all_gather (peer-major pull + per-stager SET flags)."""
 import os
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -58,12 +58,11 @@ def _resident_tile_limit(problem) -> int:
     )
 
 
-def _sync_words(world_size: int, tilecnt: int) -> int:
-    # Peer-major: world_size ready counters (one per rank; that rank's
-    # peer-group stagers add world_size per call, so a reader waits for
-    # generation * world_size) plus one generation epoch slot per tile. tilecnt
-    # grows with the replication factor, so the epoch area grows with it.
-    return (world_size + tilecnt) * SYNC_FLAG_STRIDE
+def all_gather_sync_words(world_size: int, tilecnt: int) -> int:
+    return (int(world_size) * int(world_size) + 2 * int(tilecnt)) * SYNC_FLAG_STRIDE
+
+
+_sync_words = all_gather_sync_words
 
 
 def _max_reps_override() -> int:
@@ -255,12 +254,12 @@ class AllGatherSpec(RowTilingSpec):
                 f"the resident AIV budget {limit}. Raise the block dim."
             )
         sync = problem.inputs[2]
-        need = _sync_words(world_size, tilecnt)
+        need = all_gather_sync_words(world_size, tilecnt)
         if sync.numel() < need:
             raise ValueError(
-                "all_gather sync_shmem needs >= (world_size + tilecnt) * "
-                f"{SYNC_FLAG_STRIDE} = {need} words "
-                f"(tilecnt={tilecnt}), got {sync.numel()}"
+                "all_gather sync_shmem needs >= (world_size^2 + 2 * tilecnt) * "
+                f"{SYNC_FLAG_STRIDE} = {need} words for tilecnt={tilecnt}, "
+                f"got {sync.numel()}"
             )
         return RuntimeTiling(
             args={"M": m, "N": n},

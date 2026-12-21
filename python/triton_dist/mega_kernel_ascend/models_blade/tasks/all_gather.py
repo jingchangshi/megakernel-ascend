@@ -36,6 +36,7 @@ registry.register_op(
     wire_op_name="all_gather",
     device_core="aiv",
     tiling_spec_key="all_gather.rows",
+    is_collective=True,
     io_policy=OpIOPolicy(external=True, workspace_input_indices={1, 2},
                          borrowed_workspace_inputs={1, 2}),
 )
