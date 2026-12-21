@@ -1,8 +1,12 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := all
 
-.PHONY: all ci test_glm_td test_glm_mtp_td test_ops test_host
-ci: test_glm_td test_glm_mtp_td
+.PHONY: all ci test_glm_td test_glm_mtp_td test_glm_logical_tp8_td test_ops test_host
+# The CI recipes share device 0, even when make is invoked with -j.
+ifneq ($(filter ci,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
+ci: test_glm_td test_glm_mtp_td test_glm_logical_tp8_td
 
 TP_SIZE ?= 1
 LAYERS ?= 16
@@ -64,3 +68,14 @@ test_glm_mtp_%: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_go
 
 test_glm_mtp_td: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
 	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --mtp-steps 8 --decode-steps 50 --runtime-home $(MEGAKERNEL_ROOT) --device-id 0 --op-backends td
+
+# Run one physical rank with TP8 model shapes. Six accepted tokens per round
+# give 250 Verify rounds for the 1500-token output budget.
+# Set GLM52_MODEL_PATH to reuse a checkpoint instead of generating weights.
+test_glm_logical_tp8_td: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
+	$(MK_ENV) python3 $< --full-model --tp-size 8 --disable-comm --device-id 0 \
+		--tokens 120 --kv-prefix-tokens 3500 --output-tokens 1500 --accept-length 6 \
+		--mtp-steps 7 --capacity 6144 --verify-shaped-decode --mtp-fused-extend \
+		--op-backends td --atol 0 --rtol 0 --memory-sample-seconds 0 --seed 1 \
+		--runtime-home "$(MEGAKERNEL_ROOT)" \
+		$(if $(strip $(GLM52_MODEL_PATH)),--model-path "$(GLM52_MODEL_PATH)",--random-layer-sharing)
