@@ -7,6 +7,21 @@ import triton.language.extra.cann.extension as al
 
 
 @triton.jit
+def _refined_rstd(variance):
+    # Match the two-pass A5 LayerNorm's reciprocal-sqrt refinement. A single
+    # FP32 ULP here can move an Indexer Key across a BF16 rounding boundary.
+    reciprocal = tl.div_rn(1.0, variance)
+    root = tl.sqrt(reciprocal)
+    estimate = root * tl.fma((-0.5 * variance) * root, root, 1.5)
+    reciprocal_residual = tl.fma(-variance, reciprocal, 1.0)
+    squared_residual = tl.fma(-estimate, estimate, reciprocal)
+    residual = tl.fma(variance, squared_residual, reciprocal_residual)
+    refined = tl.fma(0.5, residual * estimate, estimate)
+    finite = (tl.abs(reciprocal) < float("inf")) & (variance < float("inf"))
+    return tl.where(finite, refined, tl.rsqrt(variance))
+
+
+@triton.jit
 def _normalize_row_batch(
     x_ptr, y_ptr, mean_ptr, rstd_ptr, gamma, beta, first, valid_rows,
     BLOCK_M: tl.constexpr, ROW_WIDTH: tl.constexpr, EPSILON: tl.constexpr, DTYPE: tl.constexpr,
@@ -28,7 +43,7 @@ def _normalize_row_batch(
     tl.store(mean_ptr + first + rows, mean, mask=active)
     centered = x - mean[:, None]
     variance = tl.sum(centered * centered, axis=1) * (1.0 / ROW_WIDTH)
-    rstd = tl.rsqrt(variance + EPSILON)
+    rstd = _refined_rstd(variance + EPSILON)
     tl.store(rstd_ptr + first + rows, rstd, mask=active)
     y = centered * rstd[:, None] * gamma[None, :] + beta[None, :]
     tl.store(y_tile, y.to(DTYPE), boundary_check=(0,))
