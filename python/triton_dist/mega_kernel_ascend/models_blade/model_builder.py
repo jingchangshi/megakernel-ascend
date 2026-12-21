@@ -1554,46 +1554,48 @@ class ModelBuilder:
         """Gather every rank's local[M, N] into output[M, N * WORLD_SIZE].
 
         Peer-major tiling: tile t serves peer ``t // reps`` and copies one row
-        chunk of it, so tilecnt == world_size * reps. Every tile of a peer
-        group owns the same output window (the full Shard
+        chunk of it, so tilecnt == world_size * reps (or 1 when world_size == 1).
+        Every tile of a peer group owns the same output window (the full shard
         ``output[:, pe*N:(pe+1)*N]``) and reads peer pe's staged buffer.
         Rank r's shard lands in ``output[:, r * N:(r + 1) * N]``. ``reps``
         fills the resident AIV budget (see all_gather_replication) and is 1
         when the shard has no spare rows. ``stage_shmem`` is symmetric of at
         least ``world_size * M * N`` elements. ``sync_shmem`` is a symmetric
-        int32 flag area of at least ``(world_size + tilecnt) * 16`` words:
-        world_size per-peer ready counters plus one generation epoch per
-        tile. A reader waits for ``generation * world_size`` on its peer's
-        counter, because each peer group's stager signals every peer once
-        and there is one stager per group. Zero ``sync_shmem`` before the
-        first launch; serialize rounds with a host barrier between
-        ``run()`` calls, as allreduce does. world_size=1 is a local copy and
-        does not touch the workspaces.
+        int32 flag area of at least ``(world_size^2 + 2 * tilecnt) * 16`` words:
+        ``world_size^2`` single-writer per-(src_rank, stager_id) ready SET flags,
+        ``tilecnt`` per-tile generation epochs, and ``tilecnt`` per-(reader,
+        chunk) READ_DONE_ACK SET flags. Zero ``sync_shmem`` before the first
+        launch; serialize rounds with a host barrier between ``run()`` calls, as
+        allreduce does. world_size=1 is a local copy and does not touch the
+        workspaces.
 
         Planned mode allocates the Triton kernel's symmetric stage and
         generation/counter workspaces directly.
         """
+        from .tiling.ops.all_gather import all_gather_sync_words
+
         rank = self._rank if rank is None else int(rank)
         world_size = self._world_size if world_size is None else int(world_size)
         if local.ndim != 2:
             raise ValueError(f"all_gather local must be 2D, got {tuple(local.shape)}")
+        m, n = map(int, local.shape)
         if self._memory_policy == "planned":
-            m, n = map(int, local.shape)
             stage_shmem = self._comm_tensor(
                 stage_shmem, "all_gather_stage", MemoryPool.ShmemRecyclable,
                 shape=(world_size * m * n,), dtype=local.dtype,
                 device=local.device)
-            # Peer-major tiling: world_size ready counters plus one epoch slot
-            # per tile, tilecnt == world_size * reps with reps <= intended
-            # block dim. Size for that ceiling up front; the exact need is
-            # re-checked against the resolved tilecnt after registration.
-            sync_words = max(256, (world_size + world_size * self._intended_block_dim) * 16)
+            # Peer-major tiling caps tilecnt at max(world_size, intended_block_dim)
+            # (tilecnt = world_size * reps with reps <= intended_block_dim // world_size).
+            # Reserve for that ceiling up front; the exact need is re-checked
+            # against the resolved tilecnt after registration.
+            budget = max(int(world_size), int(self._intended_block_dim))
+            sync_words = max(256, all_gather_sync_words(world_size, budget))
             sync_shmem = self._comm_tensor(
                 sync_shmem, "all_gather_sync", MemoryPool.ShmemPersistent,
                 shape=(sync_words,), dtype=torch.int32, device=local.device)
+
         if stage_shmem is None or sync_shmem is None:
             raise ValueError("external all_gather requires caller-allocated stage and sync workspaces")
-        m, n = map(int, local.shape)
         # Peer-major with replication; no TILE_ROWS split.
         assert stage_shmem.dtype == local.dtype, (
             f"stage_shmem dtype must match local, got {stage_shmem.dtype} vs "
@@ -1606,11 +1608,13 @@ class ModelBuilder:
         assert (
             sync_shmem.dtype == torch.int32
         ), f"sync_shmem must be int32, got {sync_shmem.dtype}"
-        assert sync_shmem.numel() >= world_size * 16, (
-            f"sync_shmem needs >= world_size * 16 = "
-            f"{world_size * 16} words for peer-ready counters, "
-            f"got {sync_shmem.numel()}"
-        )
+        min_tilecnt = world_size if world_size > 1 else 1
+        need_min = all_gather_sync_words(world_size, min_tilecnt)
+        if sync_shmem.numel() < need_min:
+            raise ValueError(
+                f"sync_shmem needs >= (world_size^2 + 2 * tilecnt) * 16 = "
+                f"{need_min} words, got {sync_shmem.numel()}"
+            )
         assert (
             local.is_contiguous()
             and output.is_contiguous()
@@ -1626,8 +1630,8 @@ class ModelBuilder:
             f"{local.device}, {output.device}, {stage_shmem.device}, "
             f"{sync_shmem.device}"
         )
-        self._claim_comm_workspace(stage_shmem, "all_gather stage_shmem")
-        self._claim_comm_workspace(sync_shmem, "all_gather sync_shmem")
+        self._claim_comm_workspace(stage_shmem, "all_gather stage_shmem", commit=False)
+        self._claim_comm_workspace(sync_shmem, "all_gather sync_shmem", commit=False)
         op_id = self._register_op(
             "all_gather",
             [[local, stage_shmem, sync_shmem], [output]],
@@ -1641,15 +1645,19 @@ class ModelBuilder:
             extra_params={"rank": rank, "world_size": world_size},
         )
         tilecnt = self.tiling_table()[op_id].tilecnt
-        sync_need = (world_size + int(tilecnt)) * 16
-        assert sync_shmem.numel() >= sync_need, (
-            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
-            f"{sync_need} words for resolved "
-            f"tilecnt={tilecnt}, got {sync_shmem.numel()}"
-        )
+        need = all_gather_sync_words(world_size, tilecnt)
+        if sync_shmem.numel() < need:
+            raise ValueError(
+                f"sync_shmem needs >= (world_size^2 + 2 * tilecnt) * 16 = "
+                f"{need} words for resolved tilecnt={tilecnt}, got {sync_shmem.numel()}"
+            )
+        if not (isinstance(stage_shmem, TensorRef) and self._memory_policy == "planned"):
+            self._claim_comm_workspace(stage_shmem, "all_gather stage_shmem")
+        if not (isinstance(sync_shmem, TensorRef) and self._memory_policy == "planned"):
+            self._claim_comm_workspace(sync_shmem, "all_gather sync_shmem")
         return op_id
 
-    def _claim_comm_workspace(self, buf: torch.Tensor, what: str) -> None:
+    def _claim_comm_workspace(self, buf: torch.Tensor, what: str, *, commit: bool = True) -> None:
         """Reject overlapping views of a collective's symmetric workspace."""
         if isinstance(buf, TensorRef) and self._memory_policy == "planned":
             if int(buf.pool_hint) == 3:
@@ -1664,7 +1672,8 @@ class ModelBuilder:
                 raise ValueError(
                     f"{what} overlaps a workspace already used by a collective "
                     "in this graph. Pass a distinct, non-overlapping buffer.")
-        self._comm_workspace_ranges.append((buf.device, start, end))
+        if commit:
+            self._comm_workspace_ranges.append((buf.device, start, end))
 
     def make_select_v2(
         self,
@@ -5912,7 +5921,8 @@ class ModelBuilder:
                 f"budget is {budget}")
         stage_shmem = self._comm_tensor(stage_shmem, "allreduce_stage", MemoryPool.ShmemRecyclable,
                                        shape=(n,), dtype=input.dtype, device=input.device)
-        sync_words = (self._world_size + tilecnt) * 16
+        from .tiling.ops.allreduce import allreduce_sync_words
+        sync_words = allreduce_sync_words(self._world_size, tilecnt)
         sync_shmem = self._comm_tensor(sync_shmem, "allreduce_sync", MemoryPool.ShmemPersistent,
                                       shape=(sync_words,), dtype=torch.int32, device=input.device)
         assert stage_shmem.dtype == torch.bfloat16, f"stage_shmem must be bf16, got {stage_shmem.dtype}"
@@ -5951,9 +5961,9 @@ class ModelBuilder:
         ``input`` is any regular local bf16 tensor. ``stage_shmem`` is a
         symmetric bf16 tensor of at least ``numel(input)`` elements:
         each card holds its own local copy. ``sync_shmem`` is a symmetric int32 area of at
-        least ``(world_size + tilecnt) * 16`` words: one ready flag per source
-        rank followed by one generation epoch per window, matching the vendor
-        sync layout. Zero it before the first launch and serialize rounds with
+        least ``(world_size + tilecnt * (world_size + 1)) * 16`` words: one ready SET flag
+        per source rank, one generation epoch per tile, and per-(tile, peer) READ_DONE ACK
+        SET flags. Zero it before the first launch and serialize rounds with
         the caller's host barrier, as the vendor harness does.
         """
         del layer_id
@@ -5980,9 +5990,10 @@ class ModelBuilder:
             f"got {stage_shmem.numel()}")
         assert sync_shmem.dtype == torch.int32, (
             f"sync_shmem must be int32, got {sync_shmem.dtype}")
-        sync_words = (self._world_size + tilecnt) * 16
+        from .tiling.ops.allreduce import allreduce_sync_words
+        sync_words = allreduce_sync_words(self._world_size, tilecnt)
         assert sync_shmem.numel() >= sync_words, (
-            f"sync_shmem needs >= (world_size + tilecnt) * 16 = "
+            f"sync_shmem needs >= (world_size + tilecnt * (world_size + 1)) * 16 = "
             f"{sync_words} words, got {sync_shmem.numel()}")
         assert input.is_contiguous() and output.is_contiguous() and \
             stage_shmem.is_contiguous() and sync_shmem.is_contiguous(), \
@@ -7218,10 +7229,18 @@ class ModelBuilder:
         import copy
         dump_enabled = self._graph.capture.tensor_dump_enabled
         cache = getattr(self, "_graph_plan_cache", None)
-        # Stage reuse remains enabled, but the ordinary AscendC/Triton
-        # collectives do not join remote readers before returning. A fast rank
-        # can overwrite the stage while a slower peer is still reading it.
-        reuse_shmem = True
+        tasks = [
+            child for task in program._op_table.values()
+            for child in (task.fusion.tasks if getattr(task, "fusion", None) else (task,))
+        ]
+        # Disable SHMEM stage reuse whenever a multi-rank graph uses an un-acked
+        # AscendC collective, because fast ranks can overwrite stage before slow
+        # peers finish reading. TD collectives have explicit READ_DONE_ACK ordering.
+        has_unacked_collective = any(
+            child.op_type in ("ascendc_all_reduce", "ascendc_all_gather")
+            for child in tasks
+        )
+        reuse_shmem = not (self._world_size > 1 and has_unacked_collective)
         key = f"{fingerprint}/{bool(reuse)}/{os.environ.get('MK_DISABLE_MEMORY_REUSE') == '1'}/{dump_enabled}/{reuse_shmem}"
         entry = None if cache is None else cache.get(key)
         cache_hit = entry is not None
@@ -7244,8 +7263,6 @@ class ModelBuilder:
                 if heap is None:
                     raise ValueError("planned SHMEM requires bind_shmem() before prepare()")
                 protocols = []
-                tasks = [child for task in program._op_table.values()
-                         for child in (task.fusion.tasks if getattr(task, "fusion", None) else (task,))]
                 for task in tasks:
                     kind = task.op_type
                     if kind == "allreduce":
