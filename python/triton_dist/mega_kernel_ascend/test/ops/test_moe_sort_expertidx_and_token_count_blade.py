@@ -27,8 +27,7 @@ import struct
 import torch
 
 # (N, mode, TOP_K); N = tokens * topK rides args[0], TOP_K rides args[1].
-# Decode uses N=TOP_K for a single token; it shares the 64-lane padded
-# kernel shape with every other N below 64.
+# The short top-8 path covers 1–4 tokens, including the 4-token MTP extend.
 # Each case pins one distinct behavior: n2050 exercises every pad lane
 # (tl.sort 2050 -> 4096 and the workspace Align8(N) ragged tail) under
 # random full-space routing; n3072 runs a second TOP_K through the same
@@ -44,11 +43,21 @@ import torch
 # this backend even though the tiling envelope would accept them.
 CASES = {
     "n8_k8": (8, "random", 8),
+    "n8_ties_k8": (8, "ties", 8),
+    "n8_k2": (8, "random", 2),  # Same route count, different inverse layout.
+    "n8_top_k8": (8, "top", 8),
+    "n16_k8": (16, "random", 8),
+    "n24_ties_k8": (24, "ties", 8),  # Padded sorting network.
+    "n32_k8": (32, "random", 8),
+    "n32_ties_k8": (32, "ties", 8),
+    "n40_k8": (40, "random", 8),  # First top-8 size outside the fast path.
     "n64_k8": (64, "random", 8),
     "n64_expert10_k8": (64, "expert10", 8),
     "n64_ties_k8": (64, "ties", 8),
     "n64_single_k8": (64, "single", 8),
     "n64_top_k8": (64, "top", 8),
+    "n960_k8": (960, "random", 8),  # GLM prefill (120 tokens).
+    "n962_top_k2": (962, "top", 2),  # Partial SIMD vector, with all routes tied.
     "n2050_k2": (2050, "random", 2),
     "n3072_k6": (3072, "random", 6),
     "single_k2": (512, "single", 2),
@@ -244,9 +253,15 @@ def run_case(case, device_id=0, expert_idx_cpu=None, repeat=1):
             n, top_k, 0, 256, 1, n, 1, n, n, n, 1, n, n)
 
         _, op_src = compile_exported(builder)
+        short_n = 0
+        log_n = 0
+        if top_k == 8 and n in (8, 16, 24, 32):
+            short_n = n
+            log_n = _next_pow2(n).bit_length() - 1
         assert (
             "moe_sort_expertidx_and_token_count_compute(ios, args, tileid, "
-            f"tilecnt, BLOCK_SORT={block_sort}, BLOCK_E={block_e})"
+            f"tilecnt, BLOCK_SORT={block_sort}, BLOCK_E={block_e}, "
+            f"SHORT_N={short_n}, LOG_N={log_n})"
         ) in op_src
         torch.npu.synchronize()
         failed_runs = []
@@ -256,9 +271,10 @@ def run_case(case, device_id=0, expert_idx_cpu=None, repeat=1):
         )
         for iteration in range(repeat):
             # Poison the entire allocation to expose missing metadata writes.
-            # Preserve the existing zero initialization of sort/map and padding.
+            # The generic path does not own the alignment gaps in the workspace.
             sort_expert_and_token_count.fill_(-1)
-            sort_expert_and_token_count[:metadata_start].zero_()
+            sort_expert_and_token_count[n:_align(n, 8)].zero_()
+            sort_expert_and_token_count[_align(n, 8) + n:metadata_start].zero_()
             source_row_to_dst.fill_(-1)
             expert_tokens_count.fill_(-1)
             active_experts.fill_(-1)
@@ -267,14 +283,16 @@ def run_case(case, device_id=0, expert_idx_cpu=None, repeat=1):
             torch.npu.synchronize()
             workspace_cpu = sort_expert_and_token_count.cpu()
             errors = []
+            active_cpu = active_experts.cpu()
             try:
                 check_metadata(
                     expert_idx_cpu,
                     workspace_cpu,
                     source_row_to_dst.cpu(),
                     expert_tokens_count.cpu(),
-                    active_experts.cpu(),
+                    active_cpu,
                 )
+                assert not active_cpu[1 + int(active_cpu[0]):].any(), "active expert padding must be zero"
             except AssertionError as error:
                 errors.append(str(error))
             if errors:
