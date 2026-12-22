@@ -224,7 +224,9 @@ class WeightLoader:
         start, stop = self._expert_range(num_experts, ep_size, ep_rank)
         if stop - start == num_experts:
             return
-        for layer_id in range(self.model_args.num_hidden_layers):
+        limit = self.model_args.num_hidden_layers + (
+            self.model_args.num_nextn_predict_layers if self.include_mtp else 0)
+        for layer_id in range(limit):
             prefix = f"model.layers.{layer_id}.mlp.experts."
             for suffix in ("up_proj.weight", "up_proj.weight_scale",
                            "down_proj.weight", "down_proj.weight_scale",

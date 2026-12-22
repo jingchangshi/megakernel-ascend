@@ -139,6 +139,10 @@ def _parser():
     parser.add_argument("--full-model", action="store_true")
     parser.add_argument("--tp-size", "--nproc-per-node", dest="tp_size", type=int, default=1)
     parser.add_argument(
+        "--ep-size", type=int, default=1,
+        help="expert parallel size; requires --tp-size 1 and one physical rank per EP rank",
+    )
+    parser.add_argument(
         "--disable-comm", action="store_true",
         help="run one physical rank while keeping --tp-size as the logical model TP",
     )
@@ -227,6 +231,13 @@ def _uses_fused_mtp(args):
     return args.mtp_steps > 1 if requested is None else requested
 
 
+def _physical_world_size(*, tp_size, ep_size=1, disable_comm=False):
+    """Number of physical worker processes/devices for one model layout."""
+    if disable_comm:
+        return 1
+    return int(ep_size) if int(ep_size) > 1 else int(tp_size)
+
+
 def _resolve_op_backends(value):
     if value is None:
         return None
@@ -245,6 +256,16 @@ def _validate(args, checkpoint):
             "GLM5.2 TP must be 1, 2, 4 or 8; head/weight dimensions cannot support arbitrary 3/5/6/7 ranks"
         )
     logical_tp = args.tp_size
+    ep_size = int(getattr(args, "ep_size", 1))
+    if ep_size < 1 or ep_size > 8:
+        raise ValueError("GLM5.2 EP must be in 1..8")
+    if ep_size > 1:
+        if args.tp_size != 1:
+            raise ValueError("EP expert parallelism requires logical TP=1")
+        if args.disable_comm:
+            raise ValueError("--disable-comm is incompatible with EP")
+        if int(checkpoint["n_routed_experts"]) % ep_size:
+            raise ValueError("checkpoint routed experts cannot divide EP size")
     logical_fixture = args.disable_comm and int(checkpoint["num_hidden_layers"]) == 10
     layers = (
         78 if logical_fixture and args.full_model
@@ -255,7 +276,8 @@ def _validate(args, checkpoint):
     for name in ("num_attention_heads", "intermediate_size", "moe_intermediate_size", "vocab_size"):
         if int(checkpoint[name]) % logical_tp:
             raise ValueError(f"checkpoint {name} cannot divide logical TP={logical_tp}")
-    physical_tp = 1 if args.disable_comm else args.tp_size
+    physical_tp = _physical_world_size(
+        tp_size=args.tp_size, ep_size=ep_size, disable_comm=args.disable_comm)
     if args.device_id < 0 or args.device_id + physical_tp > 8:
         raise ValueError("consecutive local devices must fit within device 0..7")
     if args.tokens < 1 or min(args.decode_steps, args.mtp_steps) < 0:
@@ -388,7 +410,10 @@ def _case_state(args, checkpoint, layers, ids, cann, runtime_home):
         # process count is separate so --disable-comm can run logical TP8 on
         # one device without invalidating the model/cache identity.
         "tp_size": args.tp_size,
-        "physical_tp_size": 1 if args.disable_comm else args.tp_size,
+        "ep_size": int(getattr(args, "ep_size", 1)),
+        "physical_tp_size": _physical_world_size(
+            tp_size=args.tp_size, ep_size=getattr(args, "ep_size", 1),
+            disable_comm=args.disable_comm),
         "tokens": ids,
         "capacity": args.capacity,
         "decode_steps": args.decode_steps,
@@ -880,7 +905,9 @@ def _port():
 
 def _worker_command(args, kind, case, result, reference=None):
     command = [sys.executable, "-u", "-B"]
-    physical_tp = 1 if args.disable_comm else args.tp_size
+    physical_tp = _physical_world_size(
+        tp_size=args.tp_size, ep_size=getattr(args, "ep_size", 1),
+        disable_comm=args.disable_comm)
     if physical_tp > 1:
         command += [
             "-m",
@@ -985,14 +1012,16 @@ def _execute_workers(args, kind, case, result, reference=None):
         memory_output=(result / "external_memory.json"
                        if args.performance and args.memory_sample_seconds > 0 else None),
         memory_interval=args.memory_sample_seconds,
-        memory_devices=1 if args.disable_comm else args.tp_size,
+        memory_devices=_physical_world_size(
+            tp_size=args.tp_size, ep_size=getattr(args, "ep_size", 1),
+            disable_comm=args.disable_comm),
     )
     if status:
         first = next(iter(_failure_details(result / f"{kind}.log")), "no error detail")
         raise RuntimeError(f"{kind} worker exit={status}: {first}; see {result / (kind + '.log')}")
 
 
-def _model_args(kind, checkpoint, count, size, rank):
+def _model_args(kind, checkpoint, count, size, rank, *, ep_size=1, ep_rank=0):
     if kind == "blockrt":
         from blockrt.models.glm_5_2.model_args import ModelArgsGLM5
     else:
@@ -1002,16 +1031,19 @@ def _model_args(kind, checkpoint, count, size, rank):
         if hasattr(args, key) and key != "mlp_quantization_plan":
             setattr(args, key, value)
     args.num_hidden_layers, args.tp_size, args.tp_rank = count, size, rank
+    args.ep_size, args.ep_rank = int(ep_size), int(ep_rank)
     # The reference loader iterates dense layers independently of total layers.
     args.first_k_dense_replace = min(args.first_k_dense_replace, count)
     return args
 
 
-def _mtp_model_args(kind, checkpoint, conditions, size, rank):
+def _mtp_model_args(kind, checkpoint, conditions, size, rank, *,
+                    ep_size=1, ep_rank=0):
     # Preserve the original NextN offset for reduced target tests, but keep
     # NextN outside the target prefix when a local fixture expands its layers.
     start = max(conditions["checkpoint_layers"], conditions["layers"])
-    return _model_args(kind, checkpoint, start, size, rank)
+    return _model_args(kind, checkpoint, start, size, rank,
+                       ep_size=ep_size, ep_rank=ep_rank)
 
 
 def _model_dict(args):
@@ -1464,7 +1496,10 @@ def _prepare_mtp_checkpoint(checkpoint, config, destination):
 
 def _mtp_weights(kind, args, checkpoint, device):
     loader = _mtp_weight_loader(kind)
-    common = dict(device=device, tp_size=args.tp_size, tp_rank=args.tp_rank)
+    common = dict(
+        device=device, tp_size=args.tp_size, tp_rank=args.tp_rank,
+        ep_size=int(getattr(args, "ep_size", 1)),
+        ep_rank=int(getattr(args, "ep_rank", 0)))
     local_args = copy.copy(args)
     local_args.num_hidden_layers = int(args.num_nextn_predict_layers)
     local_args.num_nextn_predict_layers = 0
@@ -2067,6 +2102,11 @@ def _worker(args, *, observer=None, audit_outputs=False):
     device_rope = {name: value.to(device) for name, value in request["rope"].items()}
     kind = args.worker
     logical_tp = int(conditions["tp_size"])
+    ep_size = int(conditions.get("ep_size", 1))
+    if ep_size > 1 and logical_tp != 1:
+        raise ValueError("EP requires logical TP=1")
+    ep_rank = rank if ep_size > 1 else 0
+    tp_rank = 0 if ep_size > 1 else rank
     logical_layers = None
     if conditions.get("disable_communication"):
         if size != 1:
@@ -2076,7 +2116,9 @@ def _worker(args, *, observer=None, audit_outputs=False):
         print(f"[LOGICAL_LOCAL] physical_ranks=1 logical_tp={logical_tp} "
               f"logical_layers={conditions['layers']} device_id={device_id} "
               f"communication=disabled", flush=True)
-    model_args = _model_args(kind, checkpoint, conditions["layers"], logical_tp, rank)
+    model_args = _model_args(
+        kind, checkpoint, conditions["layers"], logical_tp, tp_rank,
+        ep_size=ep_size, ep_rank=ep_rank)
     if kind == "blockrt":
         import blockrt
         import ascendmk_dp
@@ -2105,7 +2147,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
     dist.init_process_group(
         "hccl", init_method="env://" if size > 1 else f"tcp://127.0.0.1:{_port()}", rank=rank, world_size=size
     )
-    if kind == "blockrt" and logical_tp != size:
+    if kind == "blockrt" and conditions.get("disable_communication") and logical_tp != size:
         dist.get_world_size = lambda group=None: logical_tp
         dist.get_rank = lambda group=None: rank
     model = draft_runner = draft_model = None
@@ -2124,8 +2166,11 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 from blockrt.models.glm_5_2.weight_loader import load_glm5_2_weights
             weights = _random_checkpoint().load_weights(
                 load_glm5_2_weights, args.model_path, model_args, device=device,
-                tp_size=logical_tp, tp_rank=rank)
-            model = Glm52MegaKernel(model_args, weights, tp_size=logical_tp, tp_rank=rank)
+                tp_size=logical_tp, tp_rank=tp_rank,
+                ep_size=ep_size, ep_rank=ep_rank)
+            model = Glm52MegaKernel(
+                model_args, weights, tp_size=logical_tp, tp_rank=tp_rank,
+                ep_size=ep_size, ep_rank=ep_rank)
         else:
             if logical_layers is not None:
                 _install_logical_local_loader(kind, checkpoint, args.model_path, logical_layers)
@@ -2133,7 +2178,9 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 str(args.model_path),
                 layers=conditions["layers"],
                 tp_size=logical_tp,
-                tp_rank=rank,
+                tp_rank=tp_rank,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
                 device=device,
                 hardware=args.hardware,
                 capacity=conditions["capacity"],
@@ -2157,7 +2204,9 @@ def _worker(args, *, observer=None, audit_outputs=False):
             info = _step_info(info, device_rope, positions, device)
         outputs, requests = {}, []
         if conditions["mtp_steps"]:
-            mtp_args = _mtp_model_args(kind, checkpoint, conditions, logical_tp, rank)
+            mtp_args = _mtp_model_args(
+                kind, checkpoint, conditions, logical_tp, tp_rank,
+                ep_size=ep_size, ep_rank=ep_rank)
             if args.mtp_model_path is None:
                 raise ValueError("MTP worker requires the NextN-only checkpoint prepared by its parent")
             mtp_weights = _mtp_weights(kind, mtp_args, args.mtp_model_path, device)
@@ -2180,7 +2229,8 @@ def _worker(args, *, observer=None, audit_outputs=False):
 
                 mtp_weights["model.embed_tokens.weight"] = weights["model.embed_tokens.weight"]
                 draft_model = Glm52MTPMegaKernel(
-                    mtp_args, mtp_weights, tp_size=logical_tp, tp_rank=rank)
+                    mtp_args, mtp_weights, tp_size=logical_tp, tp_rank=tp_rank,
+                    ep_size=ep_size, ep_rank=ep_rank)
                 if schedule:
                     if __package__:
                         from .glm52_golden_compat import _configure_golden_fused_pages
@@ -2785,7 +2835,9 @@ def main(argv=None):
     golden = args.golden_root / "cases" / key
     stamp = f"{time.strftime('%Y%m%d_%H%M%S')}_{time.time_ns()}"
     run = args.actual_dir.resolve() if args.actual_dir else args.golden_root / "runs" / key / stamp
-    physical_tp = 1 if args.disable_comm else args.tp_size
+    physical_tp = _physical_world_size(
+        tp_size=args.tp_size, ep_size=getattr(args, "ep_size", 1),
+        disable_comm=args.disable_comm)
     _check_artifact_location(
         run, args.model_path, args.runtime_home, cann, args.golden_root / "cases"
     )
@@ -2802,7 +2854,8 @@ def main(argv=None):
         },
     )
     print(
-        f"[CASE] layers={layers} TP={args.tp_size} physical_TP={physical_tp} "
+        f"[CASE] layers={layers} TP={args.tp_size} EP={getattr(args, 'ep_size', 1)} "
+        f"physical_ranks={physical_tp} "
         f"tokens={len(ids)} decode={args.decode_steps} "
         f"MTP={args.mtp_steps}\n[GOLDEN] {golden}\n[ACTUAL] {run}",
         flush=True,
@@ -2873,7 +2926,8 @@ def main(argv=None):
                       file=sys.stderr, flush=True)
     if comparison is not None:
         if comparison["passed"]:
-            print(f"[ALLPASS] TP={args.tp_size} physical_TP={physical_tp} "
+            print(f"[ALLPASS] TP={args.tp_size} EP={getattr(args, 'ep_size', 1)} "
+                  f"physical_ranks={physical_tp} "
                   f"report={run / 'comparison.json'}", flush=True)
         else:
             first = comparison["first_failure"]
