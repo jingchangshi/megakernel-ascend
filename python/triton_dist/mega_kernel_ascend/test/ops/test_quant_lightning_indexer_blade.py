@@ -5,6 +5,7 @@
 
 import os
 import struct
+import time
 
 import torch
 
@@ -104,9 +105,13 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
                 "signed": [-3, -2, -1, 1, 2, 3],
                 "wide": [-1e20, -1e-20, 1e-20, 1e20],
                 "zero_mixed": [0, -3, -2, -1, 1, 2, 3],
+                "signed_special": [-0.0, 0.0, -2, 1, float("-inf"), float("inf"), float("nan")],
                 "zero": [0],
+                # 255 strict winners followed by a full register of ties.
+                "append_boundary": [2] * 255 + [1] * 128,
                 "nonfinite": [-float("inf"), -1, 1, float("inf"), float("nan")],
                 "few_eligible": [float("nan"), float("nan"), float("nan"), 1],
+                "few_mixed": [float("nan"), float("nan"), float("nan"), 1, 3],
             }
             pattern = torch.tensor(patterns[score_pattern], dtype=scale_dtype)
             logical_key_scale_cpu = pattern[torch.arange(s2) % pattern.numel()].reshape(B, s2, 1)
@@ -195,6 +200,9 @@ def add_case(builder, key_layout, sparse_mode, qk_kind, s2=S2, query_length=S1,
 
 
 CASES = {
+    "indices_only_bf16_keys": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                   s2=641, key_length=641, sparse_count=300, ranked_fixture=True,
+                                   score_pattern="signed_special", indices_only=True),
     "indices_only_short_padding": dict(key_layout="PA_BSND", sparse_mode=3, qk_kind="fp8",
                                       s2=128, query_length=1, key_length=8, sparse_count=2048,
                                       ranked_fixture=True, indices_only=True),
@@ -241,6 +249,11 @@ CASES = {
     "fp8_fewer_eligible_than_k": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
                                       s2=641, key_length=641, sparse_count=300,
                                       ranked_fixture=True, score_pattern="few_eligible"),
+    "fp8_few_mixed": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8", s2=641,
+                          key_length=641, sparse_count=300, ranked_fixture=True, score_pattern="few_mixed"),
+    "fp8_append_boundary": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
+                                s2=2048, key_length=383, sparse_count=256, indices_only=True,
+                                ranked_fixture=True, score_pattern="append_boundary"),
     "fp8_histogram_k1": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
                              s2=641, key_length=641, sparse_count=1, ranked_fixture=True),
     "fp8_histogram_8192": dict(key_layout="BSND", sparse_mode=0, qk_kind="fp8",
@@ -292,25 +305,31 @@ def _prefill_case(builder, batches=1, rows=8, heads=32):
     return output, scores, expected_ids, expected_scores
 
 
-def _paged_boundary_case(builder, *, rows=8, actual_q=7, actual_k=2050):
-    heads, width, page, pages, keep = 32, 128, 128, 18, 2048
+def _paged_boundary_case(builder, *, rows=8, actual_q=7, actual_k=2050, pages=18, page=128, indices_only=False):
+    heads, width, keep = 32, 128, 2048
     capacity = pages * page
-    page_ids = (torch.arange(pages) * 7 + 3) % (pages + 1)
+    page_ids = (torch.arange(pages) * 5 + 3) % (pages + 1)
     q = torch.ones((1, rows, heads, width), dtype=torch.float8_e4m3fn)
     k = torch.ones((pages + 1, page, 1, width), dtype=torch.float8_e4m3fn)
     weights = torch.ones((1, rows, heads), dtype=torch.bfloat16)
-    weights[:, 1::2] = 2  # distinguish both rows in the paired accumulation
+    # Opposite rankings on adjacent AIVs expose stale or swapped rows.
+    weights[:, 1::2] = -1 if indices_only else 2
     qs = torch.ones((1, rows, heads))
     ks = (torch.arange((pages + 1) * page) % 5).float().view(-1, page, 1)
     ids = torch.full((1, rows, 1, keep), -7, device="npu", dtype=torch.int32)
-    scores = torch.full((1, rows, capacity), -7.0, device="npu")
-    builder.make_quant_lightning_indexer(
+    scores = None if indices_only else torch.full((1, rows, capacity), -7.0, device="npu")
+    op = builder.make_quant_lightning_indexer(
         q.npu(), k.npu(), weights.npu(), qs.npu(), ks.npu(),
         torch.tensor([actual_q], dtype=torch.int32, device="npu"),
         torch.tensor([actual_k], dtype=torch.int32, device="npu"),
         page_ids.int().view(1, -1).npu(), ids, scores,
         sparse_count=keep, sparse_mode=3, key_layout="PA_BSND",
     )
+    if indices_only:
+        resolved = builder.tiling_table()[op]
+        assert resolved.inner_block["LOCAL_CAP"] == capacity
+        assert resolved.tile_geometry["TILE_ROWS"] == 2
+        assert resolved.tilecnt == (rows + 1) // 2
     expected_ids = torch.full((1, rows, 1, keep), -7, dtype=torch.int32)
     expected_scores = torch.full((1, rows, capacity), -7.0)
     logical_scores = (heads * width * ks[page_ids].flatten()).bfloat16().float()
@@ -330,37 +349,77 @@ def _paged_boundary_case(builder, *, rows=8, actual_q=7, actual_k=2050):
     return ids, scores, expected_ids, expected_scores
 
 
-def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0):
+def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0, case_names=None, trace=False):
+    def mark(*args):
+        if trace:
+            print(time.strftime("%T"), "[QLI]", *args, flush=True)
+
+    selected = None if case_names is None else set(case_names)
+    mark("device", device_id, "pid", os.getpid(), "cases", case_names or "all")
     torch.npu.set_device(device_id)
     builder = builder_factory()
     try:
         results = []
         for name, case in CASES.items():
+            if selected is not None and name not in selected:
+                continue
+            mark("prepare", name)
             output, expected = add_case(builder, **case, expect_auto=expect_auto)
             results.append((name, output, expected))
-        score_cases = (
-            ("paired_prefill", _prefill_case(builder)),
-            ("four_row_g24", _prefill_case(builder, batches=2, rows=35, heads=24)),
-            ("paged_boundary", _paged_boundary_case(builder)),
-            ("paired_multiblock_topk", _paged_boundary_case(builder, rows=120, actual_q=120, actual_k=2049)),
+        score_factories = (
+            ("paired_prefill", lambda: _prefill_case(builder)),
+            ("four_row_g24", lambda: _prefill_case(builder, batches=2, rows=35, heads=24)),
+            ("paged_boundary", lambda: _paged_boundary_case(builder)),
+            ("paged_scale_pair", lambda: _paged_boundary_case(builder, pages=11, page=256, actual_k=2311,
+                                                               indices_only=True)),
+            ("paged_scale_odd", lambda: _paged_boundary_case(builder, pages=7, page=384, actual_k=2459)),
+            ("paged_decode", lambda: _paged_boundary_case(builder, pages=48, actual_q=8, actual_k=3508, indices_only=True)),
+            ("paged_mtp_tail", lambda: _paged_boundary_case(builder, pages=48, rows=7, actual_q=7, actual_k=4099,
+                                                    indices_only=True)),
+            ("paired_multiblock_topk", lambda: _paged_boundary_case(builder, rows=120, actual_q=120, actual_k=2049)),
         )
+        score_cases = []
+        for name, make in score_factories:
+            if selected is None or name in selected:
+                mark("prepare", name)
+                score_cases.append((name, make()))
+        names = [item[0] for item in results + score_cases]
+        if not names or (selected is not None and selected != set(names)):
+            raise ValueError(f"Invalid QLI selection: {case_names}")
+        if trace:
+            for name, resolved in zip(names, builder.tiling_table().values()):
+                mark("tiling", name, "tiles", resolved.tilecnt, resolved.tile_geometry, resolved.inner_block)
+            mark("sync inputs")
+            torch.npu.synchronize(device_id)
+            mark("compile", names)
         # Like the abs tests, compile all dtype/layout cases into one graph
         # and launch once: the driver retains its first kernel per device.
         source, op_src = compile_exported(builder)
         assert "quant_lightning_indexer_compute(" in op_src
-        for case in CASES.values():
+        mark("compiled")
+        for case_name, _, _ in results:
+            case = CASES[case_name]
             assert f"IS_INT8={int(case['qk_kind'] == 'int8')}" in op_src
             assert f"IS_PA={int(case['key_layout'] == 'PA_BSND')}" in op_src
         for resolved in builder.tiling_table().values():
             for name, value in resolved.inner_block.items():
                 assert f"{name}={value}" in op_src
         assert builder.tile_dependency_gap() is None
+        mark("builder.run begin")
         builder.run(device_id=device_id)
+        if trace:
+            mark("builder.run returned, sync begin")
+            torch.npu.synchronize(device_id)
+            mark("sync complete")
         for name, (ids, scores, reference_ids, reference_scores) in score_cases:
+            mark("check", name)
             torch.testing.assert_close(ids.cpu(), reference_ids, atol=0, rtol=0)
-            torch.testing.assert_close(scores.cpu(), reference_scores, atol=0, rtol=0)
-            print(f"[PASS] quant_lightning_indexer {name} indices and scores")
+            if scores is not None:
+                torch.testing.assert_close(scores.cpu(), reference_scores, atol=0, rtol=0)
+            checked = "indices and scores" if scores is not None else "indices"
+            print(f"[PASS] quant_lightning_indexer {name} {checked}")
         for name, output, expected in results:
+            mark("check", name)
             if CASES[name].get("ranked_fixture"):
                 torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0,
                                            msg=lambda error: f"{name}: {error}")
@@ -368,7 +427,9 @@ def run_cases(builder_factory=ModelBuilder, *, expect_auto=False, device_id=0):
                 _check_index_sets(output.cpu(), expected)
             print(f"[PASS] quant_lightning_indexer {name}")
     finally:
+        mark("finalize")
         builder.finalize()
+        mark("finalized")
 
 
 def main():
