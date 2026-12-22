@@ -112,6 +112,42 @@ class MoeEPGraphTest(unittest.TestCase):
         self.assertEqual(grouped.io_tensors[0][1].shape[0], 128)
         self.assertEqual(len(builder._inactive_expert_groups), 0)
 
+    def test_mtp_ep_loads_per_expert_shards_on_rank_one(self):
+        import torch
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.mtp_weights import (
+            prepare_mtp_weights,
+        )
+
+        args = ModelArgsGLM5(num_hidden_layers=4, n_routed_experts=4, ep_size=2, ep_rank=1)
+        prefix = "model.layers.4.mlp.experts."
+
+        def weight(expert, offset):
+            return torch.full((1, 2), expert + offset, dtype=torch.uint8)
+
+        expected_up = torch.stack([torch.cat((weight(e, 0), weight(e, 10))) for e in (2, 3)])
+        expected_down = torch.stack([weight(e, 20) for e in (2, 3)])
+        for numbering, experts in (
+            ("full", {0: 0, 1: 1, 2: 2, 3: 3}),
+            ("global shard", {2: 2, 3: 3}),
+            ("local shard", {0: 2, 1: 3}),
+        ):
+            with self.subTest(numbering=numbering):
+                weights = {
+                    f"{prefix}{expert_id}.{projection}.{suffix}": weight(expert, offset)
+                    for expert_id, expert in experts.items()
+                    for projection, offset in (("gate_proj", 0), ("up_proj", 10), ("down_proj", 20))
+                    for suffix in ("weight", "weight_scale")
+                }
+                mapped = prepare_mtp_weights(weights, args)
+                for suffix in ("weight", "weight_scale"):
+                    torch.testing.assert_close(mapped[f"{prefix}up_proj.{suffix}"], expected_up)
+                    torch.testing.assert_close(mapped[f"{prefix}down_proj.{suffix}"], expected_down)
+                if numbering == "local shard":
+                    incomplete = {key: value for key, value in weights.items()
+                                  if key.startswith(f"{prefix}0.")}
+                    with self.assertRaisesRegex(KeyError, "missing MTP MoE expert"):
+                        prepare_mtp_weights(incomplete, args)
+
 
 if __name__ == "__main__":
     unittest.main()

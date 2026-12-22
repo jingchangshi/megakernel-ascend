@@ -38,7 +38,11 @@ def _split_expert_key(name):
 
 
 def _slice_or_filter_mtp_experts(weights, args):
-    """Map rank-local or full MTP routed expert tensors to local EP shards."""
+    """Shard full MTP weights or assemble an existing rank-local shard.
+
+    Per-expert keys use global IDs unless a layer has exactly the complete
+    zero-based set of local IDs.
+    """
     num_experts, ep_size, start, stop = _expert_partition(args)
     if ep_size == 1:
         return dict(weights)
@@ -52,9 +56,7 @@ def _slice_or_filter_mtp_experts(weights, args):
             continue
         prefix, expert_id, suffix = parts
         if expert_id is not None:
-            if start <= expert_id < stop:
-                per_expert.setdefault(prefix, {}).setdefault(
-                    expert_id, {})[suffix] = value
+            per_expert.setdefault(prefix, {}).setdefault(expert_id, {})[suffix] = value
             continue
         if (suffix in _STACKED_EXPERT_SUFFIXES and hasattr(value, "shape")
                 and int(getattr(value, "ndim", 0)) > 0):
@@ -65,6 +67,9 @@ def _slice_or_filter_mtp_experts(weights, args):
                     f"{name}: expert shard has {int(value.shape[0])} entries, "
                     f"expected {num_experts} or {local_experts}")
         result[name] = value
+    local_ids = range(local_experts)
+    local_id_set = set(local_ids)
+    global_ids = range(start, stop)
     for prefix, by_expert in per_expert.items():
         has_up = any(key in result for key in (
             prefix + "up_proj.weight", prefix + "w13_weight"))
@@ -74,7 +79,8 @@ def _slice_or_filter_mtp_experts(weights, args):
             continue
         import torch
         gate_up, gate_up_scale, down, down_scale = [], [], [], []
-        for expert_id in range(start, stop):
+        expert_ids = local_ids if by_expert.keys() == local_id_set else global_ids
+        for expert_id in expert_ids:
             entry = by_expert.get(expert_id)
             if entry is None:
                 raise KeyError(f"missing MTP MoE expert {expert_id} under {prefix}")

@@ -17,16 +17,18 @@ _FUSED_OVERRIDE_FIELDS = tuple(
 )
 
 
-def _replay_layout(value):
-    """Describe capture inputs without tensor contents, addresses or rank-local device IDs."""
+def _replay_layout(value, storage_ids):
+    """Describe capture inputs and their storage aliases with rank-independent IDs."""
     if isinstance(value, torch.Tensor):
-        return (tuple(value.shape), str(value.dtype), value.device.type, tuple(value.stride()))
+        storage_id = storage_ids.setdefault(storage_key(value), len(storage_ids))
+        return (tuple(value.shape), str(value.dtype), value.device.type, tuple(value.stride()),
+                storage_id, value.storage_offset())
     if isinstance(value, (list, tuple)):
-        return (type(value).__name__, tuple(_replay_layout(item) for item in value))
+        return (type(value).__name__, tuple(_replay_layout(item, storage_ids) for item in value))
     if isinstance(value, dict):
-        return tuple(sorted((key, _replay_layout(item)) for key, item in value.items()))
+        return tuple((key, _replay_layout(value[key], storage_ids)) for key in sorted(value))
     if isinstance(value, ForwardBatchInfo):
-        return tuple(_replay_layout(getattr(value, field.name)) for field in fields(value))
+        return tuple(_replay_layout(getattr(value, field.name), storage_ids) for field in fields(value))
     return value
 
 
@@ -159,7 +161,7 @@ class Glm52MTPGraphRunner:
             # the same graph layouts in the same order.
             cache_key = self.runtime.communication.local_graph_cache_key(
                 ("mtp", self.runtime.ep_size, num_spec_steps, key.num_mtp_layers,
-                 key.return_step_logits, _replay_layout(replay_inputs)))
+                 key.return_step_logits, _replay_layout(replay_inputs, {})))
         entry = self.graph_cache.get(cache_key)
         if self.fused_extend:
             bindings = self._fused_bindings(
