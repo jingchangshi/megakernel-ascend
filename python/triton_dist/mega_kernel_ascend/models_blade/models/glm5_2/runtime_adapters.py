@@ -770,8 +770,11 @@ def _unavailable(op):
     return call
 
 ASCENDC_MOE_UB = MOE_UB_COMPONENTS.keys() - RuntimeProviderBuilder.TD_ADAPTERS
+_NATIVE_MOE_EP_OPS = frozenset({
+    "moe_metadata_exchange", "moe_dispatch", "moe_combine",
+})
 
-for _op in set(ASCENDC_DEBUG_BACKENDS) - RuntimeProviderBuilder.TD_ADAPTERS:
+for _op in set(ASCENDC_DEBUG_BACKENDS) - RuntimeProviderBuilder.TD_ADAPTERS - _NATIVE_MOE_EP_OPS:
     setattr(RuntimeProviderBuilder, "make_" + _op, _unavailable(_op))
 
 __all__ = ["ASCENDC_DEBUG_BACKENDS", "RuntimeProviderBuilder"]

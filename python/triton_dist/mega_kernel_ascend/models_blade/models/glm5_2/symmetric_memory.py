@@ -58,6 +58,11 @@ class SymmetricMemory:
             raise RuntimeError("TP runtime call order differs across ranks")
         return [peer[1] for peer in peers]
 
+    def local_graph_cache_key(self, layout):
+        """Deterministic rank-independent key; no host rendezvous on replay."""
+        return "tp/" + hashlib.sha256(
+            json.dumps(layout).encode("utf-8")).hexdigest()
+
     def graph_cache_key(self, layout, binding, cache):
         """Agree on a shared EP graph layout before capture or replay."""
         binding_hash = hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()

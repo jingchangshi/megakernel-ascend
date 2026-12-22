@@ -58,6 +58,7 @@ class MoeEPGraphTest(unittest.TestCase):
             self.assertEqual(types[op], 1)
         grouped = next(task for task in builder._op_table.values()
                        if task.op_type in ("ascendc_grouped_matmul_gateup_swiglu",
+                                           "ascendc_grouped_matmul_w4a8_swiglu_ub",
                                            "ascendc_grouped_matmul_w4a8",
                                            "ascendc_grouped_matmul_down"))
         self.assertEqual(grouped.io_tensors[0][1].shape[0], 128)
