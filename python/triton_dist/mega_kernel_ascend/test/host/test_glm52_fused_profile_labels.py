@@ -1,7 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Host-only checks for GLM MoE UB profile labels and provider selection."""
 from contextlib import ExitStack
-import importlib.util
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -10,10 +9,12 @@ import tempfile
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
-PATH = Path(__file__).resolve().parents[1] / "models/glm5_2_pipeline_observers.py"
-spec = importlib.util.spec_from_file_location("fused_profile_observers", PATH)
-observers = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(observers)
+from _file_import import load_module_from_path
+
+observers = load_module_from_path(
+    "fused_profile_observers",
+    Path(__file__).resolve().parents[1] / "models/glm5_2_pipeline_observers.py",
+)
 OPERATORS = ("grouped_matmul_gateup_swiglu_quant", "grouped_matmul_w4a8", "moe_finalize_routing_v2",
              "grouped_matmul_gateup_swiglu_ub", "grouped_matmul_finalize_ub")
 
