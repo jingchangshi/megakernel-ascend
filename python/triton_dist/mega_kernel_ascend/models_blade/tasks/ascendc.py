@@ -143,6 +143,12 @@ _MEMORY_IO_POLICIES = {
                                     borrowed_workspace_outputs={1, 2}),
     "ascendc_all_gather": OpIOPolicy(external=True, workspace_input_indices={1},
                                     workspace_output_indices={1}, borrowed_workspace_outputs={1}),
+    "ascendc_moe_metadata_exchange": OpIOPolicy(
+        external=True, workspace_output_indices={1}, borrowed_workspace_outputs={1}),
+    "ascendc_moe_dispatch": OpIOPolicy(
+        external=True, workspace_output_indices={4}, borrowed_workspace_outputs={4}),
+    "ascendc_moe_combine": OpIOPolicy(
+        external=True, workspace_output_indices={1}, borrowed_workspace_outputs={1}),
 }
 
 for _op_type, _wire, _compute, _spec_key in _WAVE1_OPS + _MTP_OPS:

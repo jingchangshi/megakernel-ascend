@@ -52,11 +52,12 @@ class MoeEPCommunication:
     """
 
     def __init__(self, builder: ReferenceModelBuilder, *, global_experts: int,
-                 ep_size: int, ep_rank: int):
+                 ep_size: int, ep_rank: int, prefix: str = ""):
         self.builder = builder
         self.global_experts = int(global_experts)
         self.ep_size = int(ep_size)
         self.ep_rank = int(ep_rank)
+        self.prefix = prefix
         if not 1 <= self.ep_size <= 8:
             raise ValueError("EP rank_size must be in [1, 8]")
         if self.global_experts % self.ep_size:
@@ -73,6 +74,18 @@ class MoeEPCommunication:
         combine_bytes = send_rows * hidden * 2
         return 2048 + aligned_x + max(scale_bytes, combine_bytes)
 
+    def _allocate_comm(self, nbytes: int):
+        """Allocate the vendor EP stage on the shared symmetric heap when planned."""
+        name = (self.prefix + ".ep_comm") if self.prefix else "moe_ep_comm"
+        if getattr(self.builder, "_memory_policy", "external") == "planned":
+            from triton_dist.mega_triton_kernel.core.op_graph import MemoryPool
+            context = getattr(self.builder, "context", None)
+            device = getattr(context, "device", torch.device("cpu"))
+            return self.builder._comm_tensor(
+                None, name, MemoryPool.ShmemRecyclable,
+                shape=(int(nbytes),), dtype=torch.uint8, device=device)
+        return tensor((int(nbytes),), torch.uint8, name=name, no_reuse=True)
+
     def __call__(self, expanded_x, expanded_scale, global_cumsum):
         total, hidden = int(expanded_x.shape[0]), int(expanded_x.shape[1])
         local_experts = self.global_experts // self.ep_size
@@ -82,12 +95,7 @@ class MoeEPCommunication:
                             torch.uint8).view(torch.float8_e8m0fnu)
         local_cumsum = tensor((local_experts,), torch.int64)
         local_active = tensor((local_experts + 1,), torch.int32)
-        comm = tensor((self._comm_bytes(total, hidden, self.ep_size),),
-                      torch.uint8, no_reuse=True)
-        context = getattr(self.builder, "context", None)
-        if hasattr(self.builder, "_symmetric") and context is not None and \
-                hasattr(context, "symmetric_allocator"):
-            self.builder._symmetric(comm)
+        comm = self._allocate_comm(self._comm_bytes(total, hidden, self.ep_size))
         self.builder.make_moe_metadata_exchange(
             global_cumsum, matrix, comm,
             rank=self.ep_rank, rank_size=self.ep_size,
@@ -197,7 +205,7 @@ class Glm52MoEExpert:
         self.ep_rank = int(getattr(args, "ep_rank", 0))
         self.global_experts = int(args.n_routed_experts)
         self.local_experts = self.global_experts // self.ep_size
-        groups = self.global_experts
+        groups = self.local_experts
         hidden = int(args.hidden_size)
         intermediate = int(args.moe_intermediate_size // args.tp_size)
         self.prefix = prefix
@@ -217,12 +225,10 @@ class Glm52MoEExpert:
         self.down_scale = parameter(f"{prefix}.down_proj.weight_scale",
             (groups, hidden, (intermediate + 63) // 64, 2),
             torch.uint8, layout="mxscale")
-        start = self.ep_rank * self.local_experts
-        stop = start + self.local_experts
-        self.up_proj_local = self.up_proj[start:stop]
-        self.up_scale_local = self.up_scale[start:stop]
-        self.down_proj_local = self.down_proj[start:stop]
-        self.down_scale_local = self.down_scale[start:stop]
+        self.up_proj_local = self.up_proj
+        self.up_scale_local = self.up_scale
+        self.down_proj_local = self.down_proj
+        self.down_scale_local = self.down_scale
         self.init_routing = MoeInitRouting(builder, args.n_routed_experts)
         self.activ = SwigluGroupQuant(builder, -1, args.num_experts_per_tok)
         self.finalize_routing = MoeFinalizeRouting(builder, moe_scale=args.routed_scaling_factor)
@@ -234,7 +240,8 @@ class Glm52MoEExpert:
             not in {"0", "false", "off"})
         self.ep_comm = (
             MoeEPCommunication(builder, global_experts=self.global_experts,
-                               ep_size=self.ep_size, ep_rank=self.ep_rank)
+                               ep_size=self.ep_size, ep_rank=self.ep_rank,
+                               prefix=self.prefix)
             if self.ep_size > 1 else None)
         use_moe_ub = getattr(builder, "use_moe_ub", lambda op: True)
         self.fuse_gateup_ub = (self.fuse_gateup_swiglu

@@ -614,7 +614,10 @@ class ModelBuilder:
             self._graph.validate_op(op_type, *io_tensors, policy=io_policy)
             if any(int((extra_params or {}).get(key, 1)) > 1 for key in ("world_size", "rank_size")):
                 if op_type not in ("all_gather", "ascendc_all_gather",
-                                   "ascendc_all_reduce", "allreduce"):
+                                   "ascendc_all_reduce", "allreduce",
+                                   "ascendc_moe_metadata_exchange",
+                                   "ascendc_moe_dispatch",
+                                   "ascendc_moe_combine"):
                     raise ValueError(
                         f"{op_type} (rank={self._rank}, world_size={self._world_size}) "
                         "does not support the planned SHMEM layout")
@@ -710,7 +713,10 @@ class ModelBuilder:
 
         collective = self._memory_policy == "planned" and bool((extra_params or {}).get("planned_collective"))
         source_collective = (self._memory_policy == "planned"
-                             and op_type in ("ascendc_all_reduce", "ascendc_all_gather"))
+                             and op_type in ("ascendc_all_reduce", "ascendc_all_gather",
+                                             "ascendc_moe_metadata_exchange",
+                                             "ascendc_moe_dispatch",
+                                             "ascendc_moe_combine"))
         if collective or source_collective:
             ranks = int((extra_params or {}).get("world_size", (extra_params or {}).get("rank_size", 1)))
             if ranks != self._world_size or int((extra_params or {}).get("rank", self._rank)) != self._rank:
@@ -2784,6 +2790,11 @@ class ModelBuilder:
             rank_size = self._world_size
         if global_expert_num is None:
             global_expert_num = int(local_expert_cumsum.numel())
+        if self._memory_policy == "planned":
+            comm_shmem = self._comm_tensor(
+                comm_shmem, "moe_ep_comm", MemoryPool.ShmemRecyclable,
+                shape=comm_shmem.shape, dtype=comm_shmem.dtype,
+                device=comm_shmem.device)
         assert local_expert_cumsum.ndim == 1
         assert local_expert_cumsum.dtype == torch.int64
         assert expert_cumsum_matrix.dtype == torch.int64
@@ -2861,6 +2872,11 @@ class ModelBuilder:
             rank_size = self._world_size
         if global_expert_num is None:
             global_expert_num = int(expert_cumsum_matrix.shape[0])
+        if self._memory_policy == "planned":
+            comm_shmem = self._comm_tensor(
+                comm_shmem, "moe_ep_comm", MemoryPool.ShmemRecyclable,
+                shape=comm_shmem.shape, dtype=comm_shmem.dtype,
+                device=comm_shmem.device)
         send_rows, hidden = int(expanded_x.shape[0]), int(expanded_x.shape[1])
         assert expanded_x.ndim == 2 and expanded_scale.ndim == 3
         assert expanded_x.dtype == torch.float8_e4m3fn
@@ -2945,6 +2961,11 @@ class ModelBuilder:
             rank_size = self._world_size
         if global_expert_num is None:
             global_expert_num = int(expert_cumsum_matrix.shape[0])
+        if self._memory_policy == "planned":
+            comm_shmem = self._comm_tensor(
+                comm_shmem, "moe_ep_comm", MemoryPool.ShmemRecyclable,
+                shape=comm_shmem.shape, dtype=comm_shmem.dtype,
+                device=comm_shmem.device)
         capacity_rows, hidden = (int(local_expert_output.shape[0]),
                                  int(local_expert_output.shape[1]))
         assert local_expert_output.ndim == 2

@@ -28,6 +28,27 @@ class WeightLoader:
         self.model_dir = Path(model_dir)
         self.include_mtp = include_mtp
 
+    @staticmethod
+    def _expert_range(num_experts: int, ep_size: int, ep_rank: int):
+        if ep_size < 1 or not 0 <= ep_rank < ep_size:
+            raise ValueError("invalid EP size/rank")
+        if num_experts % ep_size:
+            raise ValueError("routed experts must divide EP size")
+        local = num_experts // ep_size
+        start = ep_rank * local
+        return start, start + local
+
+    @staticmethod
+    def _is_local_expert_key(key: str, start: int, stop: int) -> bool:
+        marker = ".mlp.experts."
+        if marker not in key:
+            return True
+        rest = key.split(marker, 1)[1]
+        expert, dot, _ = rest.partition(".")
+        if dot and expert.isdigit():
+            return start <= int(expert) < stop
+        return True
+
     def _shard_names(self) -> list[Path]:
         """Resolve index-listed shards or deterministic glob-discovered shards."""
         if not self.model_dir.is_dir():
@@ -54,12 +75,15 @@ class WeightLoader:
                 "model.safetensors or model-*.safetensors")
         return paths
 
-    def _load_raw(self, *, tp_size=1, tp_rank=0) -> dict[str, Any]:
+    def _load_raw(self, *, tp_size=1, tp_rank=0,
+                  ep_size=1, ep_rank=0) -> dict[str, Any]:
         """Read selected tensors without materializing unrelated checkpoint layers."""
         try:
             from safetensors import safe_open
         except ImportError as exc:
             raise RuntimeError("safetensors is required to load GLM5.2 weights") from exc
+        expert_start, expert_stop = self._expert_range(
+            self.model_args.n_routed_experts, ep_size, ep_rank)
         limit = self.model_args.num_hidden_layers + (self.model_args.num_nextn_predict_layers if self.include_mtp else 0)
         index_path = self.model_dir / self.INDEX_FILE
         if index_path.exists():
@@ -67,8 +91,10 @@ class WeightLoader:
             templates = index.get("metadata", {}).get("random_layer_templates", {})
             result: dict[str, Any] = {}
             selected = [key for key in index.get("weight_map", {})
-                        if not key.startswith("model.layers.")
-                        or int(key.split(".")[2]) < limit]
+                        if (not key.startswith("model.layers.")
+                            or int(key.split(".")[2]) < limit)
+                        and (ep_size == 1 or self._is_local_expert_key(
+                            key, expert_start, expert_stop))]
             by_shard: dict[str, list[str]] = {}
             for key in selected:
                 by_shard.setdefault(index["weight_map"][key], []).append(key)
@@ -112,22 +138,32 @@ class WeightLoader:
                 for key in shard.keys():
                     if key.startswith("model.layers.") and int(key.split(".")[2]) >= limit:
                         continue
+                    if ep_size != 1 and not self._is_local_expert_key(
+                            key, expert_start, expert_stop):
+                        continue
                     result[key] = shard.get_tensor(key)
         return result
 
     def load(self, *, device: str = "cpu", fuse_moe: bool = True,
-             tp_size: int = 1, tp_rank: int = 0) -> dict[str, Any]:
+             tp_size: int = 1, tp_rank: int = 0,
+             ep_size: int = 1, ep_rank: int = 0) -> dict[str, Any]:
         """Load weights and optionally fuse routed MoE gate/up projections.
 
         ``device`` is applied after loading.  ``fuse_moe=True`` changes only
         logical keys and concatenates tensors; it does not perform NPU format
         casts or padding.
         """
+        self._expert_range(self.model_args.n_routed_experts, ep_size, ep_rank)
+        if ep_size > 1 and tp_size > 1:
+            raise NotImplementedError("EP expert parallelism requires TP1")
         if tp_size > 1 and not (self.model_dir / self.INDEX_FILE).is_file():
             raise ValueError("TP>1 rank-local loading requires model.safetensors.index.json")
         if (tp_size, tp_rank) != (self.model_args.tp_size, self.model_args.tp_rank):
             raise ValueError("loader TP size/rank must match model_args")
-        raw = self._load_raw(tp_size=tp_size, tp_rank=tp_rank)
+        raw = self._load_raw(tp_size=tp_size, tp_rank=tp_rank,
+                             ep_size=ep_size, ep_rank=ep_rank)
+        if ep_size > 1:
+            self._slice_pre_fused_experts(raw, ep_size, ep_rank)
         if tp_size > 1:
             # Expert tensors were sliced by safetensors above. Apply the
             # ordinary column/row-parallel rules to every remaining tensor.
@@ -146,7 +182,8 @@ class WeightLoader:
         }
         result = dict(raw) if self.include_mtp else selected
         if fuse_moe:
-            self._fuse_moe(result, raw, device="cpu")
+            self._fuse_moe(result, raw, device="cpu",
+                           ep_size=ep_size, ep_rank=ep_rank)
         normalize_projection_keys(result, self.model_args, include_mtp=self.include_mtp)
         if tp_size > 1:
             import torch
@@ -180,14 +217,37 @@ class WeightLoader:
         """Move tensor-like values while leaving non-tensor metadata untouched."""
         return value.to(device) if device != "cpu" and hasattr(value, "to") else value
 
+    def _slice_pre_fused_experts(self, weights: dict[str, Any],
+                                 ep_size: int, ep_rank: int) -> None:
+        """Slice already fused checkpoint expert stacks to the local EP range."""
+        num_experts = self.model_args.n_routed_experts
+        start, stop = self._expert_range(num_experts, ep_size, ep_rank)
+        if stop - start == num_experts:
+            return
+        for layer_id in range(self.model_args.num_hidden_layers):
+            prefix = f"model.layers.{layer_id}.mlp.experts."
+            for suffix in ("up_proj.weight", "up_proj.weight_scale",
+                           "down_proj.weight", "down_proj.weight_scale",
+                           "w13_weight", "w13_weight_scale",
+                           "w2_weight", "w2_weight_scale"):
+                key = prefix + suffix
+                value = weights.get(key)
+                if value is None or getattr(value, "ndim", 0) == 0:
+                    continue
+                if int(value.shape[0]) != num_experts:
+                    continue
+                weights[key] = value[start:stop].contiguous()
+
     def _fuse_moe(self, result: dict[str, Any], raw: Mapping[str, Any],
-                  *, device: str) -> None:
+                  *, device: str, ep_size: int = 1, ep_rank: int = 0) -> None:
         """Fuse per-expert gate/up/down keys into grouped-projection tensors."""
         import torch
+        start, stop = self._expert_range(
+            self.model_args.n_routed_experts, ep_size, ep_rank)
 
         # Index the original keys once, including optional tensors under each expert.
         keys_by_layer = defaultdict(list)
-        expert_ids = {str(i) for i in range(self.model_args.n_routed_experts)}
+        expert_ids = {str(i) for i in range(start, stop)}
         for key in result:
             layer, marker, parameter = key.partition(".mlp.experts.")
             expert, dot, _ = parameter.partition(".")
@@ -202,7 +262,7 @@ class WeightLoader:
             if prefix + "up_proj.weight" in raw or prefix + "w13_weight" in raw:
                 continue
             gate_up, gate_up_scale, down, down_scale = [], [], [], []
-            for expert_id in range(self.model_args.n_routed_experts):
+            for expert_id in range(start, stop):
                 base = f"{prefix}{expert_id}."
                 required = (
                     base + "gate_proj.weight", base + "up_proj.weight",
@@ -241,10 +301,12 @@ class WeightLoader:
 def load_glm5_2_weights(model_dir: str | Path,
                         model_args: Optional[ModelArgsGLM5] = None,
                         *, device: str = "cpu", fuse_moe: bool = True, include_mtp=False,
-                        tp_size: int = 1, tp_rank: int = 0) -> dict[str, Any]:
+                        tp_size: int = 1, tp_rank: int = 0,
+                        ep_size: int = 1, ep_rank: int = 0) -> dict[str, Any]:
     """Convenience wrapper around :class:`WeightLoader`."""
     return WeightLoader(model_args or ModelArgsGLM5(), model_dir, include_mtp=include_mtp).load(
-        device=device, fuse_moe=fuse_moe, tp_size=tp_size, tp_rank=tp_rank)
+        device=device, fuse_moe=fuse_moe, tp_size=tp_size, tp_rank=tp_rank,
+        ep_size=ep_size, ep_rank=ep_rank)
 
 
 def normalize_projection_keys(weights, args, *, include_mtp=False):

@@ -11,6 +11,7 @@ ci: test_glm_td test_glm_mtp_td test_glm_logical_tp8_td
 TP_SIZE ?= 1
 LAYERS ?= 16
 TOKENS ?= 16
+DECODE_STEPS ?= 0
 
 MEGAKERNEL_ROOT ?= $(abspath ../megakernel)
 MEGAKERNEL_OUT ?= $(MEGAKERNEL_ROOT)/output
@@ -36,6 +37,28 @@ MK_ENV = TRITON_ALWAYS_COMPILE=1 MEGA_KERNEL_HOME=$(MEGAKERNEL_OUT) LD_LIBRARY_P
 #            grouped_matmul_w4a8 grouped_matmul_gateup_swiglu_quant
 # TD comm:   allreduce all_gather
 # AscendC smoke: vector + moe + comm above, plus cube_mix
+
+# ---------------------------------------------------------------------------
+# GLM5.2 expert-parallel (EP) accuracy workflow.
+# Blade generates reference outputs, TD runs the EP implementation, and
+# compare_glm52.py checks final_hidden/logits. Stage outputs are manifest.json
+# files so make only executes missing or outdated stages.
+# ---------------------------------------------------------------------------
+.PHONY: test_glm52_ep test_glm52_ep_blade test_glm52_ep_td test_glm52_ep_compare
+EP_SIZE ?= 2
+EP_CAPACITY ?= 6144
+EP_ATOL ?= 0.05
+EP_RTOL ?= 0.02
+EP_MODEL_PATH ?= $(GLM52_MODEL_PATH)
+EP_BLADE_DIR ?= runs/blade_ep$(EP_SIZE)_l$(LAYERS)_t$(TOKENS)_d$(DECODE_STEPS)_c$(EP_CAPACITY)_m$(if $(strip $(EP_MODEL_PATH)),$(notdir $(patsubst %/,%,$(EP_MODEL_PATH))),none)
+EP_TD_DIR ?= runs/td_ep$(EP_SIZE)_l$(LAYERS)_t$(TOKENS)_d$(DECODE_STEPS)_c$(EP_CAPACITY)_m$(if $(strip $(EP_MODEL_PATH)),$(notdir $(patsubst %/,%,$(EP_MODEL_PATH))),none)
+.PHONY: $(EP_TD_DIR)/comparison.json
+
+# Preserve intermediate files for inspection/reuse.
+.SECONDARY:
+
+# Delete a failed output target so the next make invocation retries it.
+.DELETE_ON_ERROR:
 
 all: test_add_blade_1d test_add_blade test_ascendc_add test_ascendc_add_rms_norm test_matmul_blade \
      test_abs_blade test_tiling_dispatch test_tiling_framework_completeness \
@@ -79,3 +102,40 @@ test_glm_logical_tp8_td: python/triton_dist/mega_kernel_ascend/test/models/test_
 		--op-backends td --atol 0 --rtol 0 --memory-sample-seconds 0 --seed 1 \
 		--runtime-home "$(MEGAKERNEL_ROOT)" \
 		$(if $(strip $(GLM52_MODEL_PATH)),--model-path "$(GLM52_MODEL_PATH)",--random-layer-sharing)
+
+# --- GLM5.2 EP reference, TD execution, and accuracy comparison targets ---
+
+$(EP_BLADE_DIR)/manifest.json: python/triton_dist/mega_kernel_ascend/test/models/test_glm52_ep_blade.py
+	@mkdir -p $(@D)
+	@$(MK_ENV) MEGA_RUNTIME_HOME=$(MEGAKERNEL_ROOT) python3 -m torch.distributed.run --standalone --nproc-per-node=$(EP_SIZE) --max-restarts=0 \
+	  python/triton_dist/mega_kernel_ascend/test/models/test_glm52_ep_blade.py \
+	  --ep-size $(EP_SIZE) --layers $(LAYERS) --tokens $(TOKENS) \
+	  --decode-steps $(DECODE_STEPS) --capacity $(EP_CAPACITY) --device-id 0 \
+	  $(if $(strip $(EP_MODEL_PATH)),--model-path $(EP_MODEL_PATH),) \
+	  --out-dir $(EP_BLADE_DIR) > $@.log 2>&1 || { status=$$?; tail -80 $@.log; exit $$status; }
+	@echo "[LOG] $@.log"
+
+$(EP_TD_DIR)/manifest.json: python/triton_dist/mega_kernel_ascend/test/models/test_glm52_ep.py $(EP_BLADE_DIR)/manifest.json
+	@mkdir -p $(@D)
+	@$(MK_ENV) python3 -m torch.distributed.run --standalone --nproc-per-node=$(EP_SIZE) --max-restarts=0 \
+	  python/triton_dist/mega_kernel_ascend/test/models/test_glm52_ep.py \
+	  --ep-size $(EP_SIZE) --layers $(LAYERS) --tokens $(TOKENS) \
+	  --decode-steps $(DECODE_STEPS) --capacity $(EP_CAPACITY) --device-id 0 \
+	  $(if $(strip $(EP_MODEL_PATH)),--model-path $(EP_MODEL_PATH),) \
+	  --request $(EP_BLADE_DIR)/request.pt --out-dir $(EP_TD_DIR) > $@.log 2>&1 || { status=$$?; tail -80 $@.log; exit $$status; }
+	@echo "[LOG] $@.log"
+
+$(EP_TD_DIR)/comparison.json: python/triton_dist/mega_kernel_ascend/test/models/compare_glm52.py $(EP_BLADE_DIR)/manifest.json $(EP_TD_DIR)/manifest.json
+	@mkdir -p $(@D)
+	@$(MK_ENV) python3 python/triton_dist/mega_kernel_ascend/test/models/compare_glm52.py \
+	  --blade $(EP_BLADE_DIR) --td $(EP_TD_DIR) \
+	  --atol $(EP_ATOL) --rtol $(EP_RTOL) --report $@ > $@.log 2>&1 || { status=$$?; tail -80 $@.log; exit $$status; }
+	@echo "[LOG] $@.log"
+
+test_glm52_ep_blade: $(EP_BLADE_DIR)/manifest.json
+
+test_glm52_ep_td: $(EP_TD_DIR)/manifest.json
+
+test_glm52_ep_compare: $(EP_TD_DIR)/comparison.json
+
+test_glm52_ep: $(EP_TD_DIR)/comparison.json

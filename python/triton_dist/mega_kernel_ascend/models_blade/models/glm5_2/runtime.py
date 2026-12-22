@@ -817,7 +817,8 @@ class Glm52Runtime:
         if include_mtp and args.num_hidden_layers != load_model_args(path).num_hidden_layers:
             raise ValueError("MTP requires the full target layer configuration")
         weights = load_glm5_2_weights(path, args, include_mtp=include_mtp,
-                                      tp_size=tp_size, tp_rank=tp_rank)
+                                      tp_size=tp_size, tp_rank=tp_rank,
+                                      ep_size=ep_size, ep_rank=ep_rank)
         kwargs["weights_rank_local"] = True
         runtime = cls(args, weights, **kwargs)
         if include_mtp:
@@ -957,8 +958,9 @@ class Glm52Runtime:
         ep = self.ep_size > 1
         if ep:
             binding = _cache_binding_signature(info)
-            # Every EP rank agrees on layout; its rank and KV addresses are local.
-            key = self.communication.graph_cache_key(("target", self.ep_size, key), binding, self.cache)
+            # Match Golden/BlockRT: the key is rank-independent and local.
+            key = self.communication.local_graph_cache_key(
+                ("target", self.ep_size, key))
         entry = self.cache.get(key)
         if entry is None:
             builder = self._builder()
