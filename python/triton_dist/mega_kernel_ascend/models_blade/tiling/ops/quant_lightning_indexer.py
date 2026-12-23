@@ -26,13 +26,40 @@ QLI_ROWS_V1 = TilingContract(
         "B", "S1", "G", "D", "S2", "SPARSE_COUNT", "SPARSE_MODE",
         "KEY_LAYOUT", "BLOCK_SIZE", "MAX_BLOCKS", "TILE_ROWS",
     )),
-    inner_block_fields=frozenset({"BLOCK_S2", "BLOCK_D", "BLOCK_G", "BLOCK_TOPK", "BLOCK_TOPK_KEEP"}),
+    inner_block_fields=frozenset({"BLOCK_S2", "BLOCK_D", "BLOCK_G", "BLOCK_TOPK", "BLOCK_TOPK_KEEP", "LOCAL_CAP"}),
     tile_geometry_fields=frozenset({"TILE_ROWS"}),
 )
 
 
 def query_block_rows(query):
     return 2 if int(query.shape[0]) * int(query.shape[1]) <= 64 else 4
+
+
+def key_window_tiles(query, block_s2):
+    # One K panel per MMAD and one L0C accumulator per panel.
+    return 2 if int(query.shape[0]) * int(query.shape[1]) <= 256 and block_s2 == 128 else 1
+
+
+_UB_LIMIT = 216 * 1024  # Regbase MIX reserves the rest for cache.
+
+
+def _ub_budget(problem):
+    size = problem.hardware.ub_bytes if problem.hardware else None
+    return min(int(size), _UB_LIMIT) if size else _UB_LIMIT
+
+
+def _resident_bytes(rows, group, width, keep, capacity):
+    # Per AIV: two FIX slots, factors, FP8 keys and output indices. Reserve
+    # scratch for histogram reductions, scale/score vectors and alignment.
+    qk = 2 * rows * group * max(width, 64) * 4
+    factors = rows * group * 4
+    # Histogram storage doubles as aligned GT/EQ staging. The fused first
+    # byte is already live during scoring for one row per vector core.
+    scoring = qk + factors + (4 * capacity if rows == 1 else 0)
+    # Keep the previous 16-bit position allowance as headroom so fusing
+    # index expansion does not change which shapes use local selection.
+    selection = capacity * 4 + keep * (4 + 2) + 256 * 4
+    return rows * capacity * 2 + max(scoring, selection) + 32 * 1024
 
 
 def _attrs(problem):
@@ -46,7 +73,7 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
     contract = QLI_ROWS_V1
     # Like grouped_matmul_w4a8, MIX dispatch is budgeted per Cube core.
     engine = "aic"
-    buffer_depths = MappingProxyType({"l1": 2, "l0a": 2, "l0b": 2, "l0c": 1, "ub": 1})
+    buffer_depths = MappingProxyType({"l1": 3, "l0a": 2, "l0b": 2, "l0c": 1, "ub": 1})
     default_configs = ()
 
     @staticmethod
@@ -90,12 +117,23 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
         if layout == 2:
             block_s2 = min(block_s2, page_size & -page_size)
         block_g = max(16, 1 << (int(problem.inputs[0].shape[2]) - 1).bit_length())
-        # Logical candidate-capacity metadata stays independent of the
-        # 32-lane vectors used by the streaming selection consumer.
         keep = max(256, 1 << (sparse_count - 1).bit_length())
+        query = problem.inputs[0]
+        rows = query_block_rows(query) // 2
+        # Size from the allocated KV range, never the current replay length.
+        # Beyond one
+        # merge chunk retain streaming and its history/tie ordering.
+        capacity = cdiv(s2, 256) * 256
+        if query.dtype == torch.int8 or capacity > 16384:
+            capacity = 0
+        elif _resident_bytes(rows, block_g, block_s2, keep, capacity) > _ub_budget(problem):
+            # Small FP8 rows may have only a placeholder GM score buffer.
+            if 2 * int(problem.outputs[3].shape[-1]) < s2:
+                raise ValueError("QLI needs either more UB or a full encoded score workspace")
+            capacity = 0
         return {
             "BLOCK_S2": block_s2, "BLOCK_D": 128,
-            "BLOCK_G": block_g,
+            "BLOCK_G": block_g, "LOCAL_CAP": capacity,
             # Runtime traversal window; no full-trunk UB allocation is needed.
             "BLOCK_TOPK": max(keep, min(16384, 1 << (max(s2, 256) - 1).bit_length())), "BLOCK_TOPK_KEEP": keep,
         }
@@ -267,29 +305,42 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
     def estimate_resources(self, problem, inner_block):
         block_s2 = int(inner_block["BLOCK_S2"])
         block_d = int(inner_block["BLOCK_D"])
-        qk_bytes = int(problem.inputs[0].element_size())
+        query = problem.inputs[0]
+        qk_bytes = int(query.element_size())
         block_g = int(inner_block["BLOCK_G"])
-        # Cube computes [S2,D] @ [D,G]. Each AIV receives half the key rows.
-        a_bytes = block_s2 * block_d * qk_bytes
-        b_bytes = block_g * block_d * qk_bytes
-        # One head's QK, conversion/rounding, weighted contribution and
-        # accumulator are live; there is no [S2/2,G] gather allocation.
-        score_block = (block_s2 // 2) * 32 + block_s2 * 40
-        # Full score loads, local FP32 lane IDs, masks and reduction operands.
-        # Previous/best score and absolute index are scalar loop state.
-        selection_state = 32 * (8 + 6 * 4 + 4)
-        resident = max(score_block, selection_state) + 32 * 1024
-        # Regbase MIX/SIMT reserves cache space: the default usable UB budget
-        # is 216 KiB, even if the supplied hardware profile reports more UB.
+        query_rows = query_block_rows(query)
+        rows = query_rows // 2
+        # Q stays in L1 while each of the three K banks holds a window.
+        k_tiles = key_window_tiles(query, block_s2)
+        m = query_rows * block_g
+        pitch = max(64, block_s2)
+        a_bytes = m * block_d * qk_bytes
+        b_bytes = pitch * block_d * qk_bytes
+        product_bytes = k_tiles * m * pitch * 4
+        keep = int(inner_block["BLOCK_TOPK_KEEP"])
+        capacity = int(inner_block["LOCAL_CAP"])
+        resident = _resident_bytes(rows, block_g, block_s2, keep, capacity)
+        overlap = k_tiles == 2 and rows == 1 and capacity > 0 and 3 * product_bytes <= 256 * 1024
+        if overlap:
+            # One extra 128-column panel in each QK slot during scoring.
+            resident += 2 * rows * block_g * pitch * 4
+        if not capacity:
+            # Streaming selection follows scoring. The two stages can reuse UB.
+            compact = problem.inputs[0].dtype != torch.int8
+            chunk = 16384 if compact else 6144
+            cap = int(inner_block["BLOCK_TOPK"])
+            extent = min(chunk, cap) + keep
+            merge = 3 * extent * (2 if compact else 4) + 4 * keep * 4 + 256 * 4
+            resident = max(resident, merge + 32 * 1024)
         profile_ub = problem.hardware.ub_bytes if problem.hardware else None
-        reserved = max(0, int(profile_ub) - 216 * 1024) if profile_ub is not None else 0
+        reserved = max(0, int(profile_ub) - _UB_LIMIT) if profile_ub else 0
         return ResourceEstimate(
             engine=self.engine,
             ub_bytes=resident + reserved,
-            l1_bytes=(a_bytes + b_bytes) * self.buffer_depths["l1"],
+            l1_bytes=a_bytes + self.buffer_depths["l1"] * k_tiles * b_bytes,
             l0a_bytes=a_bytes * self.buffer_depths["l0a"],
-            l0b_bytes=b_bytes * self.buffer_depths["l0b"],
-            l0c_bytes=block_s2 * block_g * 4 * self.buffer_depths["l0c"],
+            l0b_bytes=b_bytes * self.buffer_depths["l0b"] * (k_tiles if overlap else 1),
+            l0c_bytes=product_bytes * (3 if overlap else 1),
             aic_parallelism_limit=(
                 problem.hardware.aic_count if problem.hardware else None),
         )
@@ -323,21 +374,29 @@ class QuantLightningIndexerSpec(FixedInnerBlockSpec):
         shape = tuple(int(x) for x in tensor.shape)
         if shape == ():
             return TileFootprint.whole(tensor)
-        # Query/weights/query-scale, output and workspace share the flattened
-        # (B,S1) row split. Never identify K as a row tensor just because S2=S1.
         b = int(resolved.runtime.args["B"])
         s1 = int(resolved.runtime.args["S1"])
         tile_rows = int(resolved.runtime.args["TILE_ROWS"])
-        is_row_tensor = role == "output" or (role == "input" and index in (0, 2, 3))
-        if is_row_tensor and len(shape) >= 2 and shape[:2] == (b, s1):
-            batch, tile = divmod(int(tile_id), cdiv(s1, tile_rows))
+        batch, tile = divmod(int(tile_id), cdiv(s1, tile_rows))
+        if not 0 <= batch < b:
+            return None
+        # Match AscendC's publication boundary for sparse indices. Consumers
+        # must see all query windows in the batch before using the index table.
+        if role == "output":
+            if index == 0 and len(shape) == 4:
+                return TileFootprint((batch, 0, 0, 0), (1,) + shape[1:])
+            return TileFootprint.whole(tensor)
+        if role == "input" and index in (0, 2, 3) and shape[:2] == (b, s1):
             start = tile * tile_rows
-            if batch >= b:
-                return None
             return TileFootprint(
                 (batch, start) + (0,) * (len(shape) - 2),
                 (1, min(tile_rows, s1 - start)) + shape[2:],
             )
+        # Paged K and scales can refer to any physical page across batches.
+        if role == "input" and shape[0] == b:
+            dense_k = index in (1, 4) and int(resolved.runtime.args["KEY_LAYOUT"]) == 0
+            if dense_k or index in (5, 6, 7):
+                return TileFootprint((batch,) + (0,) * (len(shape) - 1), (1,) + shape[1:])
         return TileFootprint.whole(tensor)
 
 

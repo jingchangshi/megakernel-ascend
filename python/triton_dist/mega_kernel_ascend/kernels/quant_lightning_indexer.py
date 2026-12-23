@@ -1,539 +1,846 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Quant Lightning Indexer compute for the Blade megakernel."""
 
-import triton
 import triton.language as tl
-import triton.language.extra.cann.extension as al
-import triton.extension.buffer.language as bl
 import triton.language.extra.tla as tla
 from triton.language.core import builtin
-
-
-@triton.jit
-def _qli_round_score(score):
-    # Native ReduceSumFinalize uses CAST_ROUND: finite BF16 midpoints
-    # round away from zero. A one-bin change here changes TopK membership.
-    bits = score.to(tl.uint32, bitcast=True)
-    midpoint = (bits & 0xffff) == 0x8000
-    finite = (bits & 0x7fffffff) < 0x7f800000
-    bits = tl.where(midpoint & finite, bits + 1, bits)
-    return bits.to(tl.float32, bitcast=True).to(tl.bfloat16).to(tl.float32)
-
-
-@triton.jit
-def _qli_score_codes(scores, COMPACT: tl.constexpr):
-    bits = scores.to(tl.int32, bitcast=True)
-    magnitude = bits & 0x7fffffff
-    bits = tl.where(magnitude == 0, 0, bits)
-    ordered = bits ^ ((bits >> 31) & 0x7fffffff)
-    if COMPACT:
-        codes = ((ordered >> 16) + 32768).to(tl.uint32)
-    else:
-        codes = ordered.to(tl.uint32) ^ 0x80000000
-    return tl.where(magnitude <= 0x7f800000, codes, 0)
-
-
-@triton.jit
-def _qli_bin16(counts, rank, zero):
-    lanes = tl.arange(0, 16) + zero
-    prefix = counts
-    for shift in tl.static_range(4):
-        step = 1 << shift
-        prefix += tl.where(lanes >= step, tl.gather(prefix, tl.maximum(lanes - step, 0), 0), 0)
-    selected = tl.min(tl.where(prefix >= rank, lanes, 15), 0)
-    return selected, tl.sum(tl.where(lanes < selected, counts, 0), 0)
-
-
-@triton.jit
-def _qli_histogram_bin(counts, rank, zero):
-    groups = tl.sum(tl.reshape(counts, (16, 16)), 1)
-    group, preceding = _qli_bin16(groups, rank, zero)
-    local = tl.gather(counts, group * 16 + tl.arange(0, 16), 0)
-    lane, before_lane = _qli_bin16(local, rank - preceding, zero)
-    return group * 16 + lane, preceding + before_lane
+from triton.language.extra.tla.sync import MODE, PIPE, block_set_flag, block_wait_flag
 
 
 @builtin
-def _qli_tla_ub(buf, _semantic=None):
-    """Alias a BL allocation in a TLA SIMD scope of an ordinary TD export."""
-    from triton._C.libtriton.ascend import ir
-    from triton.language.extra.tla.builder import setup_unified_builder
+def _qli_accumulate(acc, values, weight, _semantic=None):
+    """Accumulate one head without materializing a tensor between vector ops."""
+    if values.dtype == tla.int32:
+        values = tla.simd.vcvt(values, tla.float32, _semantic=_semantic)
+        values = tla.simd.vmuls(values, 1.0 / 1024.0, _semantic=_semantic)
+        values = tla.simd.vcvt(values, tla.float16, sat=False, _semantic=_semantic)
+        values = tla.simd.vcvt(values, tla.float32, _semantic=_semantic)
+        values = tla.simd.vmaxs(values, 0.0, _semantic=_semantic)
+    return tla.simd.vmula(acc, values, weight, _semantic=_semantic)
 
+
+@builtin
+def _qli_bf16_keys(lo, hi, _semantic=None):
+    """Combine the even BF16 lanes of both halves before encoding signed keys."""
+    simd = tla.simd
+    low = simd.vcvt(lo, tla.bfloat16, round=simd.ROUND.A, sat=False, _semantic=_semantic)
+    high = simd.vcvt(hi, tla.bfloat16, round=simd.ROUND.A, sat=False, _semantic=_semantic)
+    # BF16 conversion writes the even halfwords of each register.
+    bits, _ = simd.vdintlv(simd.vbitcast(low, "uint16", _semantic=_semantic),
+                           simd.vbitcast(high, "uint16", _semantic=_semantic), _semantic=_semantic)
+    magnitude = simd.vand(bits, simd.vdup(0x7fff, tla.uint16, _semantic=_semantic), _semantic=_semantic)
+    zero = simd.vdup(0, tla.uint16, _semantic=_semantic)
+    # Both signed zeros map to 0x8000. Only strictly negative values invert.
+    negative = simd.vcmps(bits, 0x8000, op=simd.CMP.UGT, _semantic=_semantic)
+    positive_key = simd.vor(bits, simd.vdup(0x8000, tla.uint16, _semantic=_semantic), _semantic=_semantic)
+    negative_key = simd.vxor(bits, simd.vdup(0xffff, tla.uint16, _semantic=_semantic), _semantic=_semantic)
+    key = simd.vsel(negative, negative_key, positive_key, _semantic=_semantic)
+    nan = simd.vcmps(magnitude, 0x7f80, op=simd.CMP.UGT, _semantic=_semantic)
+    return simd.vsel(nan, zero, key, _semantic=_semantic), low, high, nan
+
+
+@builtin
+def _qli_histogram256(src, bins, _semantic=None):
+    """Emit the A5 histogram library operation directly on two TLA UB views."""
     builder = _semantic.builder
-    if not hasattr(builder, "create_simd_ave_vsqz"):
-        setup_unified_builder(builder, ir.tla_builder(buf.handle.get_context(), builder.options.arch))
-    return tla.buffer(buf.handle, tla.buffer_type(tuple(buf.shape), buf.dtype, "ub"))
+    parse = builder._ascend_builder.parse_attr
+    attrs = {
+        "hivm.pipe": parse("#hivm.pipe<PIPE_V>"),
+        "hivm.tcore_type": parse("#hivm.tcore_type<VECTOR>"),
+        "hivm.vf_mode": parse("#hivm.vf_mode<SIMT>"),
+    }
+    # Use the unified builder to preserve the enclosing loop's insertion point.
+    builder.create_custom_op("__builtin_histogram", attrs, [src.handle, builder.get_int64(256)],
+                             [bins.handle], [{}, {}, {}])
 
 
-@triton.jit
-def _qli_stage_merge(scores, keys, old_codes, history_count, start, end, zero, COMPACT: tl.constexpr):
-    CODE: tl.constexpr = tl.uint16 if COMPACT else tl.uint32
-    history = tl.cdiv(history_count, 256) * 256
-    lanes = tl.arange(0, 256) + zero
-    for block in tl.range(0, history, 256):
-        previous = tl.gather(bl.to_tensor(old_codes), block + lanes, 0)
-        dst = bl.subview(keys, (block // 16, 0), (16, 16), (1, 1))
-        values = tl.where(block + lanes < history_count, previous, 0).to(CODE)
-        al.copy(bl.to_buffer(tl.reshape(values, (16, 16)), al.ascend_address_space.UB), dst)
-    for block in tl.range(0, end - start, 256):
-        offsets = start + block + lanes
-        values = tl.load(scores + offsets, offsets < end, other=0)
-        if COMPACT:
-            vals = values
-        else:
-            vals = tl.where(offsets < end, _qli_score_codes(values, False), 0)
-        dst = bl.subview(keys, ((history + block) // 16, 0), (16, 16), (1, 1))
-        al.copy(bl.to_buffer(tl.reshape(vals.to(CODE), (16, 16)), al.ascend_address_space.UB), dst)
-    return history
+@builtin
+def _qli_append(dst, offset, packed, _semantic=None, _generator=None):
+    """Append a packed SIMD register at an unaligned element offset."""
+    from triton._C.libtriton.ascend import ir
+
+    # TLA vsts does not expose AVE's unaligned attribute. Identify only this
+    # SIMD block's store, and reject ambiguous lowering before code generation.
+    block = _generator.builder.get_insertion_block().id()
+    builder = ir.tla_builder(dst.handle.get_context(), _semantic.builder.options.arch)
+    stores = []
+
+    def visit(op):
+        if op.get_name() == "ave.hir.masked_store" and op.get_block().id() == block:
+            stores.append(op)
+
+    tla.simd.vsts(dst, [offset], packed, dist="NORM_B16" if dst.dtype == tla.int16 else "NORM_B32", _semantic=_semantic)
+    _generator.module.walk(visit)
+    if len(stores) != 1:
+        raise ValueError("QLI append requires exactly one SIMD store in this block")
+    builder.set_op_attr(stores[0], "ave.unaligned_ub_access", builder.parse_attr("#ave.unaligned_ub_access"))
 
 
-@triton.jit
-def _qli_threshold(keys, first, available, count, zero, COMPACT: tl.constexpr):
-    lanes = tl.arange(0, 256) + zero
-    threshold = zero.to(tl.uint32)
-    remaining = count
-    eligible = zero
-    BYTES: tl.constexpr = 2 if COMPACT else 4
-    for byte in tl.static_range(BYTES - 1, -1, -1):
-        counts = tl.full((256,), zero, tl.int32)
-        for block in tl.range(0, available, 256):
-            src = bl.subview(keys, ((first + block) // 16, 0), (16, 16), (1, 1))
-            vals = tl.reshape(bl.to_tensor(src), (256,)).to(tl.uint32)
-            valid = (vals != 0) & (block + lanes < available)
-            if byte < BYTES - 1:
-                valid &= (vals >> (8 * (byte + 1))) == (threshold >> (8 * (byte + 1)))
-            bins = tl.where(valid, 255 - ((vals >> (8 * byte)) & 255), 0).to(tl.int32)
-            counts += tl.histogram(bins, 256) - tl.where(lanes == 0, tl.sum((~valid).to(tl.int32), 0), 0)
-        if byte == BYTES - 1:
-            eligible = tl.minimum(count, tl.sum(counts, 0))
-            remaining = eligible
-        bucket, before = _qli_histogram_bin(counts, tl.maximum(1, remaining), zero)
-        threshold |= (255 - bucket).to(tl.uint32) << (8 * byte)
-        remaining -= before
-    return threshold, eligible
-
-
-@triton.jit
-def _qli_collect(scores, output, keys, first, old_ids, old_codes, new_ids, new_codes,
-                 history_count, start, end, count, zero, COMPACT: tl.constexpr,
-                 MERGING: tl.constexpr, FINAL: tl.constexpr):
-    # Keep the GM transfer and the TLA SIMD collection in the same JIT helper.
-    if MERGING:
-        history = _qli_stage_merge(scores, keys, old_codes, history_count, start, end, zero, COMPACT)
-        available = history + end - start
-    else:
-        history = zero
-        available = end
-    threshold, eligible = _qli_threshold(keys, first, available, count, zero, COMPACT)
-
-    # A register contains 64 indices. Select both streams with the same mask.
-    # Only intermediate merges carry score codes forward to the next chunk.
-    codes = tla.reshape(_qli_tla_ub(keys), (keys.shape[0] * 16,))
-    old_ids = _qli_tla_ub(old_ids)
-    dst_ids = _qli_tla_ub(new_ids)
-    dst_codes = _qli_tla_ub(new_codes)
-    tally = tla.alloc((1,), tl.int32, space="ub")
-    written = zero
-    for phase in tl.static_range(2):
-        for part in tl.static_range(2 if MERGING else 1):
-            if MERGING and part == 0:
-                begin, end = zero, history
-            else:
-                begin, end = history, available
-            for pos in tl.range(begin, end, 64):
-                if written < eligible:
-                    with tla.scope.simd():
-                        if COMPACT:
-                            half = tla.simd.vlds(codes[first + pos], dist="UNPK_B16")
-                            vals = tla.simd.vunpack(half, tl.uint32, part=tla.simd.PART.EVEN)
-                        else:
-                            vals = tla.simd.vlds(codes[first + pos])
-                        valid = tla.simd.tail_mask(tl.minimum(64, available - pos))
-                        valid = tla.simd.vcmps(vals, 0, valid, op=tla.simd.CMP.NE)
-                        if phase == 0:
-                            hits = tla.simd.vcmps(vals, threshold, valid, op=tla.simd.CMP.UGT)
-                        else:
-                            hits = tla.simd.vcmps(vals, threshold, valid, op=tla.simd.CMP.EQ)
-                        if MERGING and part == 0:
-                            indices = tla.simd.vlds(old_ids[pos])
-                        else:
-                            indices = tla.simd.vci(start + pos - history)
-                        size = tla.simd.vcadd(tla.simd.vdup(1, tl.int32), hits)
-                        # A normal UB vector store needs an aligned address. Rotate the
-                        # packed lanes into the two aligned registers touched by this append.
-                        base = (written // 64) * 64
-                        offset = written - base
-                        lane = tla.simd.vci(-offset)
-                        source = tla.simd.vand(lane, tla.simd.vdup(63, tl.int32))
-                        order = tla.simd.vbitcast(source, "uint32")
-                        packed_ids = tla.simd.vselr(tla.simd.vsqz(indices, hits), order)
-                        if not FINAL:
-                            packed_codes = tla.simd.vselr(tla.simd.vsqz(vals, hits), order)
-                        in_range = tla.simd.vcmp(source, tla.simd.vdupv(size), op=tla.simd.CMP.LT)
-                        active = tla.simd.vcmps(source, eligible - written, in_range, op=tla.simd.CMP.LT)
-                        first_mask = tla.simd.vcmps(lane, 0, active, op=tla.simd.CMP.GE)
-                        tla.simd.vsts(dst_ids[base], packed_ids, mask=first_mask)
-                        if not FINAL:
-                            tla.simd.vsts(dst_codes[base], packed_codes, mask=first_mask)
-                        if base + 64 < eligible:
-                            next_mask = tla.simd.vcmps(lane, 0, active, op=tla.simd.CMP.LT)
-                            tla.simd.vsts(dst_ids[base + 64], packed_ids, mask=next_mask)
-                            if not FINAL:
-                                tla.simd.vsts(dst_codes[base + 64], packed_codes, mask=next_mask)
-                        tla.simd.vsts(tally[0], size, dist="ONEPT_B32")
-                        tla.simd.membar("VST_LD")
-                    written = tl.minimum(eligible, written + tla.load_scalar(tally))
-    with tla.scope.simd():
-        tla.simd.membar("VST_VLD")
-    if FINAL:
-        lanes = tl.arange(0, new_ids.shape[0])
-        ids = bl.to_tensor(new_ids)
-        tl.store(output + lanes, tl.where(lanes < written, ids, 0x7fffffff), mask=lanes < count)
-    return written
-
-
-@triton.jit
-def _qli_topk(scores, local_codes, local_row, output, visible, count, zero, KEEP: tl.constexpr,
-              CAP: tl.constexpr, LOCAL_CAP: tl.constexpr, COMPACT: tl.constexpr):
-    ids_b = bl.alloc(tl.int32, [KEEP], al.ascend_address_space.UB)
-    if LOCAL_CAP:
-        # These keys were encoded at score production. No staging or merge history.
-        _qli_collect(scores, output, local_codes, local_row * LOCAL_CAP, ids_b, None, ids_b, ids_b,
-                    zero, zero, visible, count, zero, True, False, True)
-    else:
-        CHUNK: tl.constexpr = 16384 if COMPACT else 6144
-        CODE: tl.constexpr = tl.uint16 if COMPACT else tl.uint32
-        # CAP bounds S2 only when smaller than CHUNK. Otherwise streaming is required.
-        NEW: tl.constexpr = min(CHUNK, CAP)
-        EXTENT: tl.constexpr = NEW + (KEEP if CAP >= CHUNK else 0)
-        keys = bl.alloc(CODE, [EXTENT // 16, 16], al.ascend_address_space.UB)
-        ids_a = bl.alloc(tl.int32, [KEEP], al.ascend_address_space.UB)
-        codes_a = bl.alloc(tl.uint32, [KEEP], al.ascend_address_space.UB)
-        codes_b = bl.alloc(tl.uint32, [KEEP], al.ascend_address_space.UB)
-        history_count = zero
-        final_start = ((visible - 1) // CHUNK) * CHUNK
-        for start in tl.range(0, final_start, CHUNK):
-            if (start // CHUNK) % 2 == 0:
-                history_count = _qli_collect(scores, output, keys, zero, ids_a, codes_a, ids_b, codes_b,
-                                            history_count, start, start + CHUNK, count, zero, COMPACT, True, False)
-            else:
-                history_count = _qli_collect(scores, output, keys, zero, ids_b, codes_b, ids_a, codes_a,
-                                            history_count, start, start + CHUNK, count, zero, COMPACT, True, False)
-        if (final_start // CHUNK) % 2 == 0:
-            _qli_collect(scores, output, keys, zero, ids_a, codes_a, ids_b, codes_b,
-                        history_count, final_start, visible, count, zero, COMPACT, True, True)
-        else:
-            _qli_collect(scores, output, keys, zero, ids_b, codes_b, ids_a, codes_a,
-                        history_count, final_start, visible, count, zero, COMPACT, True, True)
-
-
-@triton.jit
-def _qli_visible(actual_q, actual_k, query, s2, mode):
-    return tl.maximum(0, tl.minimum(s2, tl.where(mode == 3, actual_k - actual_q + query + 1, actual_k)))
-
-
-@triton.jit
-def _qli_accumulate(slot, head, factors, factor_index, acc, BLOCK_S2: tl.constexpr, IS_INT8: tl.constexpr):
-    src = bl.subview(slot, (head, 0), (1, BLOCK_S2), (1, 1))
-    value = tl.maximum(tl.reshape(bl.to_tensor(src), (BLOCK_S2,)).to(tl.float32), 0.0)
-    if IS_INT8:
-        value = (value * (1.0 / 1024.0)).to(tl.float16).to(tl.float32)
-    factor = tl.gather(factors, tl.broadcast_to(factor_index, (1,)), 0)
-    return tl.fma(value, factor, acc)
-
-
-@triton.jit
-def _qli_prepare_factors(
-    factors_ub, weight_ptr, query_scale_ptr, row_base, split, valid_rows, HEADS: tl.constexpr,
-    HALF_ROWS: tl.constexpr, BLOCK_G: tl.constexpr, IS_INT8: tl.constexpr, UB: tl.constexpr,
-):
-    sub = al.sub_vec_id().to(tl.int32)
-    for r in tl.static_range(HALF_ROWS):
-        row_offset = sub * split + r
-        heads = tl.arange(0, BLOCK_G)
-        valid = (r < split) & (row_offset < valid_rows) & (heads < HEADS)
-        off = (row_base + row_offset) * HEADS + heads
-        factors = (tl.load(weight_ptr + off, valid, other=0).to(tl.float32) *
-                   tl.load(query_scale_ptr + off, valid, other=0).to(tl.float32))
-        if IS_INT8:
-            factors = factors.to(tl.float16).to(tl.float32)
-        dest = bl.subview(factors_ub, (r * BLOCK_G,), (BLOCK_G,), (1,))
-        al.copy(bl.to_buffer(factors, UB), dest)
-    for flag in tl.static_range(2):
-        al.sync_block_set("vector", "cube", 2 + flag, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-
-
-@triton.jit
-def _qli_produce_qk(
-    query_ptr, key_ptr, block_table_ptr, qk_ub, row_base, leading, valid_rows, chunks, last_visible,
-    batch, D, S2, MAX_BLOCKS, BLOCK_SIZE, HEADS: tl.constexpr, QUERY_ROWS: tl.constexpr,
-    HALF_ROWS: tl.constexpr, BLOCK_G: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_S2: tl.constexpr,
-    QK_ZERO: tl.constexpr, ACC_DTYPE: tl.constexpr, IS_PA: tl.constexpr,
-):
-    m = tl.arange(0, QUERY_ROWS * BLOCK_G)
-    d = tl.arange(0, BLOCK_D)
-    q = tl.load(query_ptr + (row_base * HEADS + m - leading)[:, None] * D + d[None, :],
-                ((m >= leading) & (m < leading + valid_rows * HEADS))[:, None], other=QK_ZERO)
-    q_l1 = bl.to_buffer(q, al.ascend_address_space.L1)
-    for chunk in tl.range(0, chunks):
-        start = chunk * BLOCK_S2
-        parity = chunk % 2
-        slot = bl.subview(qk_ub, (parity * HALF_ROWS * BLOCK_G, 0),
-                          (HALF_ROWS * BLOCK_G, BLOCK_S2), (1, 1))
-        n = tl.arange(0, BLOCK_S2)
-        if IS_PA:
-            # BLOCK_S2 divides the page width, including non-power-of-two pages.
-            page = tl.load(block_table_ptr + batch * MAX_BLOCKS + start // BLOCK_SIZE)
-            token = page.to(tl.int64) * BLOCK_SIZE + start % BLOCK_SIZE
-        else:
-            token = batch.to(tl.int64) * S2 + start
-        key = tl.load(key_ptr + (token + n[:, None]) * D + d[None, :],
-                      (start + n < last_visible)[:, None], other=QK_ZERO)
-        dot = tl.dot(bl.to_tensor(q_l1), tl.trans(key), out_dtype=ACC_DTYPE)
-        al.sync_block_wait("vector", "cube", 2 + parity, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-        al.fixpipe(dot, slot, dual_dst_mode=al.FixpipeDualDstMode.ROW_SPLIT)
-        al.sync_block_set("cube", "vector", parity, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
-    for flag in tl.static_range(2):
-        al.sync_block_wait("vector", "cube", 2 + flag, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-
-
-@triton.jit
-def _qli_consume_qk(
-    key_scale_ptr, block_table_ptr, workspace_ptr, encoded_ptr, qk_ub, factors_ub, local_codes,
-    row_base, group_start, split, leading, valid_rows, chunks, last_visible, batch, actual_q, actual_k,
-    S2, SPARSE_MODE, SPARSE_COUNT, BLOCK_SIZE, MAX_BLOCKS,
-    BLOCK_S2: tl.constexpr, BLOCK_G: tl.constexpr, HALF_ROWS: tl.constexpr, HEADS: tl.constexpr,
-    IS_PA: tl.constexpr, IS_INT8: tl.constexpr, LOCAL_CAP: tl.constexpr, ENCODED_STRIDE: tl.constexpr,
-    UB: tl.constexpr, INDICES_ONLY: tl.constexpr,
-):
-    for chunk in tl.range(0, chunks):
-        start = chunk * BLOCK_S2
-        n = start + tl.arange(0, BLOCK_S2)
-        if IS_PA:
-            # BLOCK_S2 divides the page width, so this tile reads one contiguous scale slice.
-            page = tl.load(block_table_ptr + batch * MAX_BLOCKS + start // BLOCK_SIZE)
-            scale_start = page.to(tl.int64) * BLOCK_SIZE + start % BLOCK_SIZE
-        else:
-            scale_start = batch.to(tl.int64) * S2 + start
-        scale = tl.load(key_scale_ptr + scale_start + tl.arange(0, BLOCK_S2),
-                        n < last_visible, other=0).to(tl.float32)
-        parity = chunk % 2
-        slot = bl.subview(qk_ub, (parity * HALF_ROWS * BLOCK_G, 0),
-                          (HALF_ROWS * BLOCK_G, BLOCK_S2), (1, 1))
-        al.sync_block_wait("cube", "vector", parity, al.PIPE.PIPE_FIX, al.PIPE.PIPE_V)
-        sub = al.sub_vec_id().to(tl.int32)
-        owned = tl.minimum(split, valid_rows - sub * split)
-        ub_head = tl.where(sub == 0, leading, 0)
-        factors = bl.to_tensor(factors_ub)
-        sum0 = tl.full((BLOCK_S2,), 0.0, tl.float32)
-        sum1 = tl.full((BLOCK_S2,), 0.0, tl.float32)
-        if owned == 2:
-            if not INDICES_ONLY and not IS_INT8 and BLOCK_S2 >= 64:
-                # One VF accumulates paired FP8 rows in head order. Broadcast
-                # each UB factor directly into a 64-lane FP32 register.
-                matrix = _qli_tla_ub(qk_ub)
-                weights = _qli_tla_ub(factors_ub)
-                row0_buf = bl.alloc(tl.float32, [BLOCK_S2], UB)
-                row1_buf = bl.alloc(tl.float32, [BLOCK_S2], UB)
-                row0 = _qli_tla_ub(row0_buf)
-                row1 = _qli_tla_ub(row1_buf)
-                first_head = parity * HALF_ROWS * BLOCK_G + ub_head
-                with tla.scope.simd():
-                    for part in tl.static_range(BLOCK_S2 // 64):
-                        acc0 = tla.simd.vdup(0.0, tl.float32)
-                        acc1 = tla.simd.vdup(0.0, tl.float32)
-                        for h in range(HEADS):
-                            w0 = tla.simd.vlds(weights[h], dist="BRC_B32")
-                            w1 = tla.simd.vlds(weights[BLOCK_G + h], dist="BRC_B32")
-                            x0 = tla.simd.vlds(matrix[first_head + h, part * 64])
-                            x1 = tla.simd.vlds(matrix[first_head + HEADS + h, part * 64])
-                            acc0 = tla.simd.vmula(acc0, tla.simd.vmaxs(x0, 0.0), w0)
-                            acc1 = tla.simd.vmula(acc1, tla.simd.vmaxs(x1, 0.0), w1)
-                        tla.simd.vsts(row0[part * 64], acc0, dist="NORM_B32")
-                        tla.simd.vsts(row1[part * 64], acc1, dist="NORM_B32")
-                    tla.simd.membar("VST_VLD")
-                sum0 = bl.to_tensor(row0_buf, writable=False)
-                sum1 = bl.to_tensor(row1_buf, writable=False)
-            else:
-                for h in tl.range(0, HEADS):
-                    sum0 = _qli_accumulate(slot, ub_head + h, factors, h, sum0, BLOCK_S2, IS_INT8)
-                    sum1 = _qli_accumulate(slot, ub_head + HEADS + h, factors, BLOCK_G + h,
-                                           sum1, BLOCK_S2, IS_INT8)
-        elif owned == 1:
-            for h in tl.range(0, HEADS, 2):
-                sum0 = _qli_accumulate(slot, ub_head + h, factors, h, sum0, BLOCK_S2, IS_INT8)
-                sum1 = _qli_accumulate(slot, ub_head + h + 1, factors, h + 1, sum1, BLOCK_S2, IS_INT8)
-            sum0 += sum1
-        al.sync_block_set("vector", "cube", 2 + parity, al.PIPE.PIPE_V, al.PIPE.PIPE_FIX)
-        for r in tl.static_range(HALF_ROWS):
-            if r < owned:
-                off = sub * split + r
-                row = row_base + off
-                visible = _qli_visible(actual_q, actual_k, group_start + off, S2, SPARSE_MODE)
-                if r == 0:
-                    score = sum0 * scale
-                else:
-                    score = sum1 * scale
-                if not IS_INT8:
-                    score = _qli_round_score(score)
-                    if visible >= SPARSE_COUNT:
-                        codes = _qli_score_codes(score, True).to(tl.uint16)
-                        if LOCAL_CAP:
-                            dest = bl.subview(local_codes, ((r * LOCAL_CAP + start) // 16, 0),
-                                              (BLOCK_S2 // 16, 16), (1, 1))
-                            al.copy(bl.to_buffer(tl.reshape(codes, (BLOCK_S2 // 16, 16)), UB), dest)
-                        else:
-                            tl.store(encoded_ptr + row * ENCODED_STRIDE + n, codes, n < visible)
-                if not INDICES_ONLY:
-                    tl.store(workspace_ptr + row * S2 + n, tl.where(n < visible, score, -float("inf")), n < S2)
-                elif IS_INT8:
-                    tl.store(workspace_ptr + row * S2 + n, score, n < visible)
-
-
-@triton.jit
-def _qli_write_indices(
-    output_ptr, workspace_ptr, encoded_ptr, local_codes, row_base, group_start, split, valid_rows,
-    actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, tail_start, HALF_ROWS: tl.constexpr,
-    BLOCK_TOPK_KEEP: tl.constexpr, BLOCK_TOPK: tl.constexpr, IS_INT8: tl.constexpr,
-    LOCAL_CAP: tl.constexpr, ENCODED_STRIDE: tl.constexpr,
-    INDICES_ONLY: tl.constexpr,
-):
-    sub = al.sub_vec_id().to(tl.int32)
-    for r in tl.static_range(HALF_ROWS):
-        off = sub * split + r
-        if (r < split) & (off < valid_rows):
-            row = row_base + off
-            visible = _qli_visible(actual_q, actual_k, group_start + off, S2, SPARSE_MODE)
-            if not INDICES_ONLY:
-                for start in tl.range(tail_start, S2, 4096):
-                    n = start + tl.arange(0, 4096)
-                    tl.store(workspace_ptr + row * S2 + n, -float("inf"), n < S2)
-            indices = output_ptr + row * SPARSE_COUNT
-            if visible < SPARSE_COUNT:
-                lane = tl.arange(0, BLOCK_TOPK_KEEP)
-                tl.store(indices + lane, tl.where(lane < visible, lane, -1), lane < SPARSE_COUNT)
-            else:
-                if not IS_INT8 and not LOCAL_CAP:
-                    scores = encoded_ptr + row * ENCODED_STRIDE
-                else:
-                    scores = workspace_ptr + row * S2
-                _qli_topk(scores, local_codes, r, indices, visible, SPARSE_COUNT,
-                          tl.minimum(S2, 0), BLOCK_TOPK_KEEP, BLOCK_TOPK,
-                          LOCAL_CAP, not IS_INT8)
-
-
-@triton.jit
+@tla.jit
 def quant_lightning_indexer_compute(
     ios,
     args,
     tileid,
     tilecnt,
-    BLOCK_S2: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    BLOCK_G: tl.constexpr,
-    BLOCK_TOPK: tl.constexpr,
-    BLOCK_TOPK_KEEP: tl.constexpr,
-    QK_DTYPE: tl.constexpr,
-    WEIGHT_DTYPE: tl.constexpr,
-    SCALE_DTYPE: tl.constexpr,
-    IS_INT8: tl.constexpr,
-    IS_PA: tl.constexpr,
-    ENCODED_STRIDE: tl.constexpr,
-    QUERY_ROWS: tl.constexpr,
-    HEADS: tl.constexpr,
-    INDICES_ONLY: tl.constexpr = False,
+    BLOCK_S2: tla.constexpr,
+    BLOCK_D: tla.constexpr,
+    BLOCK_G: tla.constexpr,
+    BLOCK_TOPK: tla.constexpr,
+    BLOCK_TOPK_KEEP: tla.constexpr,
+    LOCAL_CAP: tla.constexpr,
+    FP16_SCALE: tla.constexpr,
+    K_TILES: tla.constexpr,
+    IS_INT8: tla.constexpr,
+    IS_PA: tla.constexpr,
+    BLOCK_SIZE: tla.constexpr,
+    SCALE_TILES: tla.constexpr,
+    ENCODED_STRIDE: tla.constexpr,
+    QUERY_ROWS: tla.constexpr,
+    HEADS: tla.constexpr,
+    INDICES_ONLY: tla.constexpr = False,
 ):
     """Compute one or more complete ``(batch, query)`` TopK rows per tile.
 
-    Cube computes K @ Q.T; Vector applies the native rounding and weights.
-    Scores are materialized in the caller-provided FP32 workspace in S2
-    blocks. FP8 scoring also produces the 16-bit keys used by TopK.
+    Cube computes Q @ K.T; Vector applies the native rounding and weights.
+    FP8 scoring produces 16-bit keys in UB or GM. Only callers requesting
+    scores and the INT8 merge path need a full FP32 score workspace.
     Long rows select candidates with byte histograms and publish greater-than-
     cutoff indices before ties, retaining source candidate order in each merge.
     Rows with fewer visible keys than K write sequential indices and pad with -1.
     """
-    arg_ptr = args.to(tl.uint64).to(tl.pointer_type(tl.int32))
-    B = tl.load(arg_ptr + 0)
-    S1 = tl.load(arg_ptr + 1)
-    G = tl.load(arg_ptr + 2)
-    D = tl.load(arg_ptr + 3)
-    S2 = tl.load(arg_ptr + 4)
-    SPARSE_COUNT = tl.load(arg_ptr + 5)
-    SPARSE_MODE = tl.load(arg_ptr + 6)
-    BLOCK_SIZE = tl.load(arg_ptr + 8)
-    MAX_BLOCKS = tl.load(arg_ptr + 9)
-    TILE_ROWS = tl.load(arg_ptr + 10)
+    QK_DTYPE: tla.constexpr = tla.int8 if IS_INT8 else tl.float8e4nv
+    WEIGHT_DTYPE: tla.constexpr = tla.float16 if FP16_SCALE else tla.bfloat16
+    SCALE_DTYPE: tla.constexpr = tla.float16 if FP16_SCALE else tla.float32
+    arg_ptr = args.to(tl.pointer_type(tla.int32))
+    S1 = tla.load_scalar(tla.view(arg_ptr + 1, (1,)), bypass_dcache=False)
+    S2 = tla.load_scalar(tla.view(arg_ptr + 4, (1,)), bypass_dcache=False)
+    SPARSE_COUNT = tla.load_scalar(tla.view(arg_ptr + 5, (1,)), bypass_dcache=False)
+    SPARSE_MODE = tla.load_scalar(tla.view(arg_ptr + 6, (1,)), bypass_dcache=False)
+    MAX_BLOCKS = tla.load_scalar(tla.view(arg_ptr + 9, (1,)), bypass_dcache=False)
+    TILE_ROWS = tla.load_scalar(tla.view(arg_ptr + 10, (1,)), bypass_dcache=False)
 
-    base = ios.to(tl.uint64)
-    query_ptr = tl.load(base.to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(QK_DTYPE))
-    key_ptr = tl.load((base + 8).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(QK_DTYPE))
-    weight_ptr = tl.load((base + 16).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(WEIGHT_DTYPE))
-    query_scale_ptr = tl.load((base + 24).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(SCALE_DTYPE))
-    key_scale_ptr = tl.load((base + 32).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(SCALE_DTYPE))
-    actual_q_ptr = tl.load((base + 40).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(tl.int32))
-    actual_k_ptr = tl.load((base + 48).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(tl.int32))
-    block_table_ptr = tl.load((base + 56).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(tl.int32))
-    output_ptr = tl.load((base + 64).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(tl.int32))
-    workspace_ptr = tl.load((base + 72).to(tl.pointer_type(tl.int64))).to(
-        tl.pointer_type(tl.float32))
+    base = ios.to(tl.pointer_type(tla.int64))
+    actual_q_ptr = tla.load_scalar(tla.view(base + 5, (1,)), bypass_dcache=False).to(
+        tl.pointer_type(tla.int32))
+    actual_k_ptr = tla.load_scalar(tla.view(base + 6, (1,)), bypass_dcache=False).to(
+        tl.pointer_type(tla.int32))
+    output_ptr = tla.load_scalar(tla.view(base + 8, (1,)), bypass_dcache=False).to(
+        tl.pointer_type(tla.int32))
+    workspace_ptr = tla.load_scalar(tla.view(base + 9, (1,)), bypass_dcache=False).to(
+        tl.pointer_type(tla.float32))
 
-    ACC_DTYPE: tl.constexpr = tl.int32 if IS_INT8 else tl.float32
-    QK_ZERO: tl.constexpr = 0 if IS_INT8 else 0.0
-    HALF_ROWS: tl.constexpr = QUERY_ROWS // 2
-    UB: tl.constexpr = al.ascend_address_space.UB
-    LOCAL_CAP: tl.constexpr = BLOCK_TOPK if not IS_INT8 and BLOCK_TOPK <= 4096 else 0
-    qk_ub = bl.alloc(ACC_DTYPE, [2 * HALF_ROWS * BLOCK_G, BLOCK_S2], UB)
-    factors_ub = bl.alloc(tl.float32, [HALF_ROWS * BLOCK_G], UB)
-    # Small FP8 rows keep encoded keys on chip from scoring through selection.
-    local_codes = bl.alloc(tl.uint16, [max(1, HALF_ROWS * LOCAL_CAP // 16), 16], UB)
-    encoded_ptr = tl.load((base + 88).to(tl.pointer_type(tl.int64))).to(tl.pointer_type(tl.uint16))
-    tiles_per_batch = tl.cdiv(S1, TILE_ROWS)
+    ACC_DTYPE: tla.constexpr = tla.int32 if IS_INT8 else tla.float32
+    HALF_ROWS: tla.constexpr = QUERY_ROWS // 2
+    HALF: tla.constexpr = HALF_ROWS * BLOCK_G
+    M: tla.constexpr = 2 * HALF
+    PITCH: tla.constexpr = max(64, BLOCK_S2)
+    # Bound page lookups per wave while preserving full page-local DMA runs.
+    SCALE_WAVE: tla.constexpr = min(16, 4 * SCALE_TILES)
+    KEEP: tla.constexpr = BLOCK_TOPK_KEEP
+    # KEEP is rounded up to a power of two, with a minimum of 256.
+    # Keep the MIX entry points and specialize only selection.
+    # Above that minimum K is strictly greater than KEEP/2. LOCAL_CAP
+    # bounds every replay length, including the last partially filled page.
+    SHORT_ONLY: tla.constexpr = INDICES_ONLY and KEEP > 256 and LOCAL_CAP > 0 and LOCAL_CAP <= KEEP // 2
+    CHUNK: tla.constexpr = 6144 if IS_INT8 else 16384
+    EXTENT: tla.constexpr = LOCAL_CAP if LOCAL_CAP else min(CHUNK, BLOCK_TOPK) + KEEP
+    WIDTH: tla.constexpr = 64 if IS_INT8 else 128
+    if not IS_INT8:
+        tla.static_assert(EXTENT <= 32767)
+    CODE: tla.constexpr = tla.uint32 if IS_INT8 else tla.uint16
+    POS: tla.constexpr = tla.int32 if IS_INT8 else tla.int16
+    OVERLAP: tla.constexpr = (K_TILES == 2 and HALF_ROWS == 1 and LOCAL_CAP > 0 and
+                              3 * K_TILES * M * PITCH * 4 <= 256 * 1024)
+    PANELS: tla.constexpr = 2 if OVERLAP else 1
+    matrix = tla.alloc((PANELS * PITCH // 64, 2 * HALF, 64), ACC_DTYPE, space="ub")
+    ROW_STRIDE: tla.constexpr = EXTENT
+    local = tla.alloc((HALF_ROWS * ROW_STRIDE if LOCAL_CAP else ROW_STRIDE,), CODE, space="ub")
+    lanes16 = tla.alloc((128,), tla.int16, space="ub")
+    digits = tla.alloc((EXTENT,), CODE, space="ub")
+    encoded_ptr = tla.load_scalar(tla.view(base + 11, (1,)), bypass_dcache=False).to(tl.pointer_type(tla.uint16))
+    tiles_per_batch = tla.cdiv(S1, TILE_ROWS)
     batch = tileid // tiles_per_batch
-    first = ((tileid % tiles_per_batch) * TILE_ROWS).to(tl.int32)
-    actual_q = tl.minimum(tl.load(actual_q_ptr + batch), S1)
-    actual_k = tl.load(actual_k_ptr + batch)
-    tile_end = tl.minimum(first + TILE_ROWS, actual_q)
-    for group_start in tl.range(first, tile_end, QUERY_ROWS):
-        valid_rows = tl.minimum(tile_end - group_start, QUERY_ROWS)
-        split = tl.cdiv(valid_rows, 2)
-        leading = HALF_ROWS * BLOCK_G - split * HEADS
-        row_base = batch.to(tl.int64) * S1 + group_start
-        last_visible = _qli_visible(actual_q, actual_k, group_start + valid_rows - 1, S2, SPARSE_MODE)
-        # Visibility increases across causal rows. All rows in this window
-        # emit sequential indices when its last row has fewer than K keys.
+    first = ((tileid % tiles_per_batch) * TILE_ROWS).to(tla.int32)
+    actual_q = tla.minimum(tla.load_scalar(tla.view(actual_q_ptr + batch, (1,)), bypass_dcache=False), S1)
+    actual_k = tla.load_scalar(tla.view(actual_k_ptr + batch, (1,)), bypass_dcache=False)
+    tile_end = tla.minimum(first + TILE_ROWS, actual_q)
+    for group_start in tla.range(first, tile_end, QUERY_ROWS):
+        valid_rows = tla.minimum(tile_end - group_start, QUERY_ROWS)
+        # Split once for Q loading, scoring and output. The odd tail belongs to AIV0.
+        split = tla.cdiv(valid_rows, 2)
+        row_base = batch.to(tla.int64) * S1 + group_start
+        base_k = actual_k - actual_q + group_start + 1
+        last_visible = tla.maximum(0, tla.minimum(S2, tla.select(SPARSE_MODE == 3, base_k + valid_rows - 1, actual_k)))
+        chunks = tla.cdiv(last_visible, BLOCK_S2)
         if not INDICES_ONLY or last_visible >= SPARSE_COUNT:
-            chunks = tl.cdiv(last_visible, BLOCK_S2)
-            with al.scope(core_mode="vector"):
-                _qli_prepare_factors(
-                    factors_ub, weight_ptr, query_scale_ptr, row_base, split, valid_rows, HEADS, HALF_ROWS,
-                    BLOCK_G, IS_INT8, UB,
-                )
-            with al.scope(core_mode="cube"):
-                _qli_produce_qk(
-                    query_ptr, key_ptr, block_table_ptr, qk_ub, row_base, leading, valid_rows, chunks,
-                    last_visible, batch, D, S2, MAX_BLOCKS, BLOCK_SIZE, HEADS, QUERY_ROWS, HALF_ROWS,
-                    BLOCK_G, BLOCK_D, BLOCK_S2, QK_ZERO, ACC_DTYPE, IS_PA,
-                )
-            with al.scope(core_mode="vector"):
-                _qli_consume_qk(
-                    key_scale_ptr, block_table_ptr, workspace_ptr, encoded_ptr, qk_ub, factors_ub,
-                    local_codes, row_base, group_start, split, leading, valid_rows, chunks, last_visible,
-                    batch, actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, BLOCK_SIZE, MAX_BLOCKS,
-                    BLOCK_S2, BLOCK_G, HALF_ROWS, HEADS, IS_PA, IS_INT8, LOCAL_CAP,
-                    ENCODED_STRIDE, UB, INDICES_ONLY,
-                )
-        with al.scope(core_mode="vector"):
-            _qli_write_indices(
-                output_ptr, workspace_ptr, encoded_ptr, local_codes, row_base, group_start, split,
-                valid_rows, actual_q, actual_k, S2, SPARSE_MODE, SPARSE_COUNT, tl.cdiv(last_visible, BLOCK_S2) * BLOCK_S2, HALF_ROWS,
-                BLOCK_TOPK_KEEP, BLOCK_TOPK, IS_INT8, LOCAL_CAP, ENCODED_STRIDE, INDICES_ONLY,
-            )
+            # Short indices-only rows need only lengths and the output.
+            query_ptr = tla.load_scalar(tla.view(base, (1,)), bypass_dcache=False).to(
+                tl.pointer_type(QK_DTYPE))
+            key_ptr = tla.load_scalar(tla.view(base + 1, (1,)), bypass_dcache=False).to(
+                tl.pointer_type(QK_DTYPE))
+            weight_ptr = tla.load_scalar(tla.view(base + 2, (1,)), bypass_dcache=False).to(
+                tl.pointer_type(WEIGHT_DTYPE))
+            query_scale_ptr = tla.load_scalar(tla.view(base + 3, (1,)), bypass_dcache=False).to(
+                tl.pointer_type(SCALE_DTYPE))
+            key_scale_ptr = tla.load_scalar(tla.view(base + 4, (1,)), bypass_dcache=False).to(
+                tl.pointer_type(SCALE_DTYPE))
+            block_table_ptr = tla.load_scalar(tla.view(base + 7, (1,)), bypass_dcache=False).to(
+                tl.pointer_type(tla.int32))
+            with tla.scope.cube():
+                a = tla.alloc((BLOCK_D // 32, M // 16, 16, 32), QK_DTYPE, space="l1")
+                if (valid_rows == QUERY_ROWS) & (HEADS == BLOCK_G):
+                    tla.load_gm_to_l1(tla.view(query_ptr + row_base * HEADS * BLOCK_D, (M, BLOCK_D)), a)
+                else:
+                    for side in tla.static_range(2):
+                        live = tla.minimum(split, valid_rows - side * split)
+                        if live > 0:
+                            src = tla.view(query_ptr + (row_base + side * split) * HEADS * BLOCK_D, (live * HEADS, BLOCK_D))
+                            slab = tla.subview(a, (0, side * (HALF // 16), 0, 0), (BLOCK_D // 32, HALF // 16, 16, 32))
+                            tla.load_gm_to_l1(src, slab)
+                # Three independent L1 allocations keep a future ND2NZ
+                # disjoint from both the current MMAD and the pending one.
+                # MMAD consumes i-1 with overlap, i-2 otherwise. Empty prologue /
+                # drain ticks never publish QK flags or read page metadata.
+                BANK_K: tla.constexpr = BLOCK_D // 32 if OVERLAP else K_TILES * (BLOCK_D // 32)
+                BANK_N: tla.constexpr = K_TILES * PITCH // 16 if OVERLAP else PITCH // 16
+                bank0 = tla.alloc((BANK_K, BANK_N, 16, 32), QK_DTYPE, space="l1")
+                bank1 = tla.alloc((BANK_K, BANK_N, 16, 32), QK_DTYPE, space="l1")
+                bank2 = tla.alloc((BANK_K, BANK_N, 16, 32), QK_DTYPE, space="l1")
+                # Place each independently paged K slab along N of the same
+                # NZ matrix. One MMAD shares Q across all slabs of a window.
+                tla.static_assert(K_TILES == 1 or K_TILES == 2)
+                tla.static_assert(K_TILES * M * PITCH * 4 <= 256 * 1024)
+                out0 = tla.alloc((BANK_N, M // 16, 16, 16), ACC_DTYPE, space="l0c")
+                if K_TILES == 2:
+                    out1 = tla.alloc((BANK_N, M // 16, 16, 16), ACC_DTYPE, space="l0c")
+                if OVERLAP:
+                    out2 = tla.alloc((BANK_N, M // 16, 16, 16), ACC_DTYPE, space="l0c")
+                windows = tla.cdiv(chunks, K_TILES)
+                DELAY: tla.constexpr = 2
+                for tick in tla.range(0, windows + DELAY, 3):
+                    for phase_c in tla.static_range(3):
+                        window = tick + phase_c
+                        incoming = bank0 if phase_c == 0 else bank1 if phase_c == 1 else bank2
+                        if OVERLAP:
+                            ready = bank2 if phase_c == 0 else bank0 if phase_c == 1 else bank1
+                        else:
+                            ready = bank1 if phase_c == 0 else bank2 if phase_c == 1 else bank0
+                        if window < windows:
+                            prefetch = window * K_TILES
+                            if OVERLAP and IS_PA and BLOCK_SIZE == BLOCK_S2 and prefetch + 1 < chunks:
+                                # Consecutive logical pages may be physically unrelated.
+                                table = block_table_ptr + batch * MAX_BLOCKS + prefetch
+                                p0 = tla.load_scalar(tla.view(table, (1,)), bypass_dcache=False)
+                                p1 = tla.load_scalar(tla.view(table + 1, (1,)), bypass_dcache=False)
+                                addr = key_ptr + p0.to(tla.int64) * BLOCK_SIZE * BLOCK_D
+                                if p1 == p0 + 1:
+                                    tla.load_gm_to_l1(tla.view(addr, (2 * BLOCK_SIZE, BLOCK_D)), incoming)
+                                else:
+                                    for part_k in tla.static_range(2):
+                                        pp = p0 if part_k == 0 else p1
+                                        slab_k = tla.subview(incoming, (0, part_k * (PITCH // 16), 0, 0),
+                                                             (BLOCK_D // 32, PITCH // 16, 16, 32))
+                                        tla.load_gm_to_l1(tla.view(key_ptr + pp.to(tla.int64) * BLOCK_SIZE * BLOCK_D,
+                                                                  (BLOCK_SIZE, BLOCK_D)), slab_k)
+                            else:
+                                for part in tla.static_range(K_TILES):
+                                    if part == 0 or prefetch + part < chunks:
+                                        start_c = (prefetch + part) * BLOCK_S2
+                                        if IS_PA:
+                                            page_c = tla.load_scalar(tla.view(block_table_ptr + batch * MAX_BLOCKS +
+                                                                              start_c // BLOCK_SIZE, (1,)), bypass_dcache=False)
+                                            token = page_c.to(tla.int64) * BLOCK_SIZE + start_c % BLOCK_SIZE
+                                        else:
+                                            token = batch.to(tla.int64) * S2 + start_c
+                                        k0 = 0 if OVERLAP else part * (BLOCK_D // 32)
+                                        n0 = part * (PITCH // 16) if OVERLAP else 0
+                                        pending = tla.subview(incoming, (k0, n0, 0, 0),
+                                                              (BLOCK_D // 32, PITCH // 16, 16, 32))
+                                        if IS_PA:
+                                            tla.load_gm_to_l1(tla.view(key_ptr + token * BLOCK_D, (BLOCK_S2, BLOCK_D)), pending)
+                                        else:
+                                            live_c = tla.minimum(BLOCK_S2, S2 - start_c)
+                                            tla.load_gm_to_l1(tla.view(key_ptr + token * BLOCK_D, (live_c, BLOCK_D)), pending)
+                        if OVERLAP:
+                            # At tick i compute i-1, then publish i-2. The last tick
+                            # drains the pending product without reading a new page.
+                            product = out0 if phase_c == 0 else out1 if phase_c == 1 else out2
+                            previous = out2 if phase_c == 0 else out0 if phase_c == 1 else out1
+                            if (window >= 1) & (window < windows + 1):
+                                if (window - 1) * K_TILES + 1 >= chunks:
+                                    tail = tla.subview(product, (0, 0, 0, 0), (PITCH // 16, M // 16, 16, 16))
+                                    tla.cube.mmad(a, ready, tail, transpose_b=True, clear_accum=True, real_n=PITCH)
+                                else:
+                                    tla.cube.mmad(a, ready, product, transpose_b=True, clear_accum=True)
+                        if (window >= DELAY) & (window < windows + DELAY):
+                            step = (window - DELAY) * K_TILES
+                            # One hand-off per window. The tail only publishes
+                            # initialized planes. Both AIVs return the slot.
+                            for part_m in tla.static_range(K_TILES):
+                                if OVERLAP:
+                                    emit = tla.minimum(chunks - step, K_TILES) == part_m + 1
+                                else:
+                                    emit = step + part_m < chunks
+                                if emit:
+                                    WIDTH_N: tla.constexpr = (part_m + 1) * PITCH if OVERLAP else PITCH
+                                    if OVERLAP:
+                                        acc = tla.subview(previous, (0, 0, 0, 0), (WIDTH_N // 16, M // 16, 16, 16))
+                                    else:
+                                        current = tla.subview(ready, (part_m * (BLOCK_D // 32), 0, 0, 0),
+                                                              (BLOCK_D // 32, PITCH // 16, 16, 32))
+                                        acc = out0 if part_m == 0 else out1
+                                        tla.cube.mmad(a, current, acc, transpose_b=True, clear_accum=True)
+                                    slot = (window - DELAY) % 2 if OVERLAP else (step + part_m) % 2
+                                    block_wait_flag(MODE.BLOCK, PIPE.F, 2 + slot)
+                                    # A batch of ND planes uses ND_PARA. RegBase widens
+                                    # NZ2ND to the UB row stride, so keep it exactly 64.
+                                    planes = tla.reshape(acc, (WIDTH_N // 64, 4, M // 16, 16, 16))
+                                    dst = tla.subview(matrix, (0, slot * HALF, 0), (WIDTH_N // 64, HALF, 64))
+                                    tla.copy_l0c_to_ub(planes, dst, tla.FixpipeL0C2UBParams(
+                                        pre_relu=tla.FixpipePreReluMode.NO_RELU if IS_INT8 else
+                                        tla.FixpipePreReluMode.NORMAL_RELU,
+                                        dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                        dual_dst_mode=tla.FixpipeDualDstMode.ROW_SPLIT, sub_block_idx=None))
+                                    block_set_flag(MODE.BLOCK, PIPE.F, slot)
+                for flag in tla.static_range(2):
+                    block_wait_flag(MODE.BLOCK, PIPE.F, 2 + flag)
+            with tla.scope.vector():
+                sub = tla.sub_block_id().to(tla.int32)
+                owned = tla.minimum(split, valid_rows - sub * split)
+                weights = tla.alloc((HALF_ROWS, 64), tla.float32, space="ub")
+                w = tla.alloc((64,), WEIGHT_DTYPE, space="ub")
+                qs = tla.alloc((64,), SCALE_DTYPE, space="ub")
+                scores = tla.alloc((HALF_ROWS * PITCH,), tla.float32, space="ub")
+                tmp = tla.alloc((HALF_ROWS * 128,), tla.uint16, space="ub")
+                for flag_v in tla.static_range(2):
+                    block_set_flag(MODE.BLOCK, PIPE.V, 2 + flag_v)
+                with tla.scope.simd():
+                    lower = tla.simd.vpack(tla.simd.vci(0))
+                    upper = tla.simd.vpack(tla.simd.vci(64), part=tla.simd.PART.ODD)
+                    tla.simd.vsts(lanes16[0], tla.simd.vsel(tla.simd.pset(16, tla.simd.PAT.VL64), lower, upper))
+                for rr in tla.range(0, owned):
+                    offset = (row_base + sub * split + rr) * HEADS
+                    tla.load_gm_to_ub(tla.view(weight_ptr + offset, (HEADS,)), tla.subview(w, (0,), (HEADS,)))
+                    tla.load_gm_to_ub(tla.view(query_scale_ptr + offset, (HEADS,)), tla.subview(qs, (0,), (HEADS,)))
+                    with tla.scope.simd():
+                        raw = tla.simd.vextf(tla.simd.vlds(w[0], dist="UNPK_B16"), tla.float32)
+                        if FP16_SCALE:
+                            qscale = tla.simd.vextf(tla.simd.vlds(qs[0], dist="UNPK_B16"), tla.float32)
+                        else:
+                            qscale = tla.simd.vlds(qs[0])
+                        factor = tla.simd.vmul(raw, qscale)
+                        if IS_INT8:
+                            factor = tla.simd.vcvt(tla.simd.vcvt(factor, tla.float16, sat=False), tla.float32)
+                        tla.simd.vsts(weights[rr, 0], factor)
+                # The idle AIV still waits for and releases every FIX slot.
+                for wave in tla.range(0, chunks, SCALE_WAVE):
+                    stop = tla.minimum(wave + SCALE_WAVE, chunks)
+                    scale_ring = tla.alloc((SCALE_WAVE, PITCH), SCALE_DTYPE, space="ub")
+                    tla.annotate_multi_buffer(scale_ring, 2)
+                    if owned > 0:
+                        flat = tla.reshape(scale_ring, (SCALE_WAVE * PITCH,))
+                        if OVERLAP and IS_PA and BLOCK_SIZE == BLOCK_S2 and SCALE_WAVE == 4 and stop == wave + 4:
+                            # Only coalesce physical runs. A partial wave never reads
+                            # an unused entry, even if the page table has spare slots.
+                            pages = block_table_ptr + batch * MAX_BLOCKS + wave
+                            pg0 = tla.load_scalar(tla.view(pages, (1,)), bypass_dcache=False)
+                            pg1 = tla.load_scalar(tla.view(pages + 1, (1,)), bypass_dcache=False)
+                            pg2 = tla.load_scalar(tla.view(pages + 2, (1,)), bypass_dcache=False)
+                            pg3 = tla.load_scalar(tla.view(pages + 3, (1,)), bypass_dcache=False)
+                            if (pg1 == pg0 + 1) & (pg2 == pg0 + 2) & (pg3 == pg0 + 3):
+                                tla.load_gm_to_ub(tla.view(key_scale_ptr + pg0.to(tla.int64) * BLOCK_SIZE, (4 * PITCH,)), flat)
+                            else:
+                                for page_id in tla.static_range(4):
+                                    phys = pg0 if page_id == 0 else pg1 if page_id == 1 else pg2 if page_id == 2 else pg3
+                                    tla.load_gm_to_ub(tla.view(key_scale_ptr + phys.to(tla.int64) * BLOCK_SIZE, (PITCH,)),
+                                                      tla.subview(flat, (page_id * PITCH,), (PITCH,)))
+                        else:
+                            for load_idx in tla.range(wave, stop, SCALE_TILES):
+                                start_s = load_idx * BLOCK_S2
+                                if IS_PA:
+                                    page = tla.load_scalar(tla.view(block_table_ptr + batch * MAX_BLOCKS +
+                                                                   start_s // BLOCK_SIZE, (1,)), bypass_dcache=False)
+                                    scale_start = page.to(tla.int64) * BLOCK_SIZE + start_s % BLOCK_SIZE
+                                else:
+                                    scale_start = batch.to(tla.int64) * S2 + start_s
+                                dst_s = (load_idx - wave) * PITCH
+                                if IS_PA and SCALE_TILES == 1:
+                                    # PA allocates whole physical pages, including the last one.
+                                    tla.load_gm_to_ub(tla.view(key_scale_ptr + scale_start, (BLOCK_S2,)),
+                                                      tla.subview(flat, (dst_s,), (BLOCK_S2,)))
+                                else:
+                                    run = tla.minimum(SCALE_TILES, stop - load_idx) * BLOCK_S2
+                                    live_scale = tla.minimum(run, S2 - start_s)
+                                    tla.load_gm_to_ub(tla.view(key_scale_ptr + scale_start, (live_scale,)),
+                                                      tla.subview(flat, (dst_s,), (live_scale,)))
+                    FUSE_PAIR: tla.constexpr = OVERLAP and INDICES_ONLY and not FP16_SCALE and HEADS % 2 == 0
+                    for chunk in tla.range(wave, stop, 2 if FUSE_PAIR else 1):
+                        start = chunk * BLOCK_S2
+                        live_s = tla.minimum(BLOCK_S2, S2 - start)
+                        scales = tla.reshape(tla.subview(scale_ring, (chunk - wave, 0), (1, PITCH)), (PITCH,))
+                        slot_v = (chunk // PANELS) % 2
+                        plane = 0 if FUSE_PAIR else (chunk % PANELS) * (PITCH // 64)
+                        if FUSE_PAIR or chunk % PANELS == 0:
+                            block_wait_flag(MODE.BLOCK, PIPE.V, slot_v)
+                        if FUSE_PAIR and chunk + 1 < stop:
+                            # Both panels have arrived. Broadcast each pair of factors
+                            # once, preserving the even/odd reduction order per panel.
+                            if owned > 0:
+                                head = slot_v * HALF
+                                with tla.scope.simd():
+                                    even0 = tla.simd.vdup(0.0, tla.float32)
+                                    odd0 = tla.simd.vdup(0.0, tla.float32)
+                                    even1 = tla.simd.vdup(0.0, tla.float32)
+                                    odd1 = tla.simd.vdup(0.0, tla.float32)
+                                    even2 = tla.simd.vdup(0.0, tla.float32)
+                                    odd2 = tla.simd.vdup(0.0, tla.float32)
+                                    even3 = tla.simd.vdup(0.0, tla.float32)
+                                    odd3 = tla.simd.vdup(0.0, tla.float32)
+                                    for hp in range(HEADS // 2):
+                                        h = hp * 2
+                                        w0 = tla.simd.vlds(weights[0, h], dist="BRC_B32")
+                                        w1 = tla.simd.vlds(weights[0, h + 1], dist="BRC_B32")
+                                        even0 = tla.simd.vmula(even0, tla.simd.vlds(matrix[0, head + h, 0]), w0)
+                                        odd0 = tla.simd.vmula(odd0, tla.simd.vlds(matrix[0, head + h + 1, 0]), w1)
+                                        even1 = tla.simd.vmula(even1, tla.simd.vlds(matrix[1, head + h, 0]), w0)
+                                        odd1 = tla.simd.vmula(odd1, tla.simd.vlds(matrix[1, head + h + 1, 0]), w1)
+                                        even2 = tla.simd.vmula(even2, tla.simd.vlds(matrix[2, head + h, 0]), w0)
+                                        odd2 = tla.simd.vmula(odd2, tla.simd.vlds(matrix[2, head + h + 1, 0]), w1)
+                                        even3 = tla.simd.vmula(even3, tla.simd.vlds(matrix[3, head + h, 0]), w0)
+                                        odd3 = tla.simd.vmula(odd3, tla.simd.vlds(matrix[3, head + h + 1, 0]), w1)
+                                    for panel in tla.static_range(2):
+                                        scale_row = chunk - wave + panel
+                                        sl = tla.simd.vlds(scale_ring[scale_row, 0])
+                                        sh = tla.simd.vlds(scale_ring[scale_row, 64])
+                                        lo = tla.simd.vadd(even0, odd0) if panel == 0 else tla.simd.vadd(even2, odd2)
+                                        hi = tla.simd.vadd(even1, odd1) if panel == 0 else tla.simd.vadd(even3, odd3)
+                                        codes, _, _, nan = _qli_bf16_keys(tla.simd.vmul(lo, sl), tla.simd.vmul(hi, sh))
+                                        pos = start + panel * PITCH
+                                        tla.simd.vsts(local[pos], codes)
+                                        high8 = tla.simd.vsel(nan, tla.simd.vdup(256, CODE), tla.simd.vshrs(codes, 8))
+                                        tla.simd.vsts(digits[pos], high8)
+                        else:
+                            # The single-row path sums even/odd heads separately.
+                            # Two rows share one head loop and both scale registers.
+                            for dual in tla.static_range(HALF_ROWS):
+                                if owned == dual + 1:
+                                    head = slot_v * HALF
+                                    with tla.scope.simd():
+                                        lo = tla.simd.vdup(0.0, tla.float32)
+                                        hi = tla.simd.vdup(0.0, tla.float32)
+                                        other = tla.simd.vdup(0.0, tla.float32)
+                                        other_hi = tla.simd.vdup(0.0, tla.float32)
+                                        if dual:
+                                            for h in range(HEADS):
+                                                w0 = tla.simd.vlds(weights[0, h], dist="BRC_B32")
+                                                w1 = tla.simd.vlds(weights[1, h], dist="BRC_B32")
+                                                lo = _qli_accumulate(lo, tla.simd.vlds(matrix[plane, head + h, 0]), w0)
+                                                other = _qli_accumulate(other, tla.simd.vlds(matrix[plane, head + HEADS + h, 0]), w1)
+                                                if PITCH == 128:
+                                                    hi = _qli_accumulate(hi, tla.simd.vlds(matrix[plane + 1, head + h, 0]), w0)
+                                                    other_hi = _qli_accumulate(other_hi, tla.simd.vlds(matrix[plane + 1, head + HEADS + h, 0]), w1)
+                                        else:
+                                            for pair in range(HEADS // 2):
+                                                h0 = pair * 2
+                                                w0 = tla.simd.vlds(weights[0, h0], dist="BRC_B32")
+                                                w1 = tla.simd.vlds(weights[0, h0 + 1], dist="BRC_B32")
+                                                lo = _qli_accumulate(lo, tla.simd.vlds(matrix[plane, head + h0, 0]), w0)
+                                                other = _qli_accumulate(other, tla.simd.vlds(matrix[plane, head + h0 + 1, 0]), w1)
+                                                if PITCH == 128:
+                                                    hi = _qli_accumulate(hi, tla.simd.vlds(matrix[plane + 1, head + h0, 0]), w0)
+                                                    other_hi = _qli_accumulate(other_hi, tla.simd.vlds(matrix[plane + 1, head + h0 + 1, 0]), w1)
+                                            if HEADS % 2:
+                                                tail = tla.simd.vlds(weights[0, HEADS - 1], dist="BRC_B32")
+                                                lo = _qli_accumulate(lo, tla.simd.vlds(matrix[plane, head + HEADS - 1, 0]), tail)
+                                                if PITCH == 128:
+                                                    hi = _qli_accumulate(hi, tla.simd.vlds(matrix[plane + 1, head + HEADS - 1, 0]), tail)
+                                            lo = tla.simd.vadd(lo, other)
+                                            hi = tla.simd.vadd(hi, other_hi)
+                                        if FP16_SCALE:
+                                            sl = tla.simd.vextf(tla.simd.vlds(scales[0], dist="UNPK_B16"), tla.float32)
+                                        else:
+                                            sl = tla.simd.vlds(scales[0])
+                                        if PITCH == 128:
+                                            if FP16_SCALE:
+                                                sh = tla.simd.vextf(tla.simd.vlds(scales[64], dist="UNPK_B16"), tla.float32)
+                                            else:
+                                                sh = tla.simd.vlds(scales[64])
+                                        for rr_out in tla.static_range(dual + 1):
+                                            low = tla.simd.vmul(lo if rr_out == 0 else other, sl)
+                                            high = hi
+                                            if PITCH == 128:
+                                                high = tla.simd.vmul(hi if rr_out == 0 else other_hi, sh)
+                                            if not IS_INT8:
+                                                codes, rounded_lo, rounded_hi, nan_mask = _qli_bf16_keys(low, high)
+                                                if LOCAL_CAP:
+                                                    active = tla.simd.pset(16, tla.simd.PAT.ALL if BLOCK_S2 == 128 else
+                                                                           tla.simd.PAT.VL64 if BLOCK_S2 == 64 else
+                                                                           tla.simd.PAT.VL32 if BLOCK_S2 == 32 else tla.simd.PAT.VL16)
+                                                    tla.simd.vsts(local[rr_out * ROW_STRIDE + start], codes, mask=active)
+                                                    if HALF_ROWS == 1:
+                                                        high_byte = tla.simd.vshrs(codes, 8)
+                                                        first_byte = tla.simd.vsel(nan_mask, tla.simd.vdup(256, CODE), high_byte)
+                                                        tla.simd.vsts(digits[start], first_byte, mask=active)
+                                                else:
+                                                    tla.simd.vsts(tmp[rr_out * 128], codes)
+                                                if not INDICES_ONLY:
+                                                    low = tla.simd.vcvt(rounded_lo, tla.float32)
+                                                    high = tla.simd.vcvt(rounded_hi, tla.float32)
+                                            if not INDICES_ONLY or IS_INT8:
+                                                tla.simd.vsts(scores[rr_out * PITCH], low)
+                                                if PITCH == 128:
+                                                    tla.simd.vsts(scores[rr_out * PITCH + 64], high)
+                        if FUSE_PAIR or (chunk % PANELS == PANELS - 1) | (chunk + 1 == chunks):
+                            block_set_flag(MODE.BLOCK, PIPE.V, 2 + slot_v)
+                        if not LOCAL_CAP or not INDICES_ONLY:
+                            for r in tla.range(0, owned):
+                                off = sub * split + r
+                                row = row_base + off
+                                visible = tla.maximum(0, tla.minimum(S2, tla.select(SPARSE_MODE == 3, base_k + off, actual_k)))
+                                live_out = tla.minimum(live_s, visible - start)
+                                if live_out > 0:
+                                    if not IS_INT8 and not LOCAL_CAP:
+                                        tla.store_ub_to_gm(tla.subview(tmp, (r * 128,), (live_out,)),
+                                                           tla.view(encoded_ptr + row * ENCODED_STRIDE + start, (live_out,)))
+                                    if not INDICES_ONLY or IS_INT8:
+                                        tla.store_ub_to_gm(tla.subview(scores, (r * PITCH,), (live_out,)),
+                                                           tla.view(workspace_ptr + row * S2 + start, (live_out,)))
+                if not LOCAL_CAP:
+                    tla.sync.set_flag(PIPE.MTE3, PIPE.MTE2, 0)
+                    tla.sync.wait_flag(PIPE.MTE3, PIPE.MTE2, 0)
+        with tla.scope.vector():
+            v = tla.sub_block_id().to(tla.int32)
+            winners = tla.alloc((KEEP,), tla.int32, space="ub")
+            scratch = tla.alloc((KEEP + WIDTH,), POS, space="ub")
+            bins = tla.alloc((256,), tla.int32, space="ub")
+            choice = tla.alloc((16,), tla.int32, space="ub")
+            sizes = tla.alloc((EXTENT // (2 * WIDTH), 8), tla.int32, space="ub")
+            for lane_r in tla.range(0, tla.minimum(split, valid_rows - v * split)):
+                delta = v * split + lane_r
+                idx = row_base + delta
+                length = tla.maximum(0, tla.minimum(S2, tla.select(SPARSE_MODE == 3, base_k + delta, actual_k)))
+                if not INDICES_ONLY:
+                    pad = tla.alloc((256,), tla.float32, space="ub")
+                    tla.fill(pad, -float("inf"))
+                    for tail_pos in tla.range(length, S2, 256):
+                        left = tla.minimum(S2 - tail_pos, 256)
+                        tla.store_ub_to_gm(tla.subview(pad, (0,), (left,)),
+                                           tla.view(workspace_ptr + idx * S2 + tail_pos, (left,)))
+                if SHORT_ONLY or length < SPARSE_COUNT:
+                    live_groups = tla.cdiv(length, 64)
+                    with tla.scope.simd():
+                        padding = tla.simd.vdup(-1, tla.int32)
+                        for p in range(live_groups):
+                            seq = tla.simd.vci(p * 64)
+                            live_p = tla.simd.vcmps(seq, length, op=tla.simd.CMP.LT)
+                            tla.simd.vsts(winners[p * 64], tla.simd.vsel(live_p, seq, padding))
+                        if SHORT_ONLY:
+                            # One UB row can be reused for every query. Only the
+                            # prefix up to the capacity can ever contain valid IDs.
+                            for pad_group in range(live_groups, LOCAL_CAP // 64):
+                                tla.simd.vsts(winners[pad_group * 64], padding)
+                            for tail_group in range(LOCAL_CAP // 256, KEEP // 256):
+                                for segment in tla.static_range(4):
+                                    tla.simd.vsts(winners[tail_group * 256 + segment * 64], padding)
+                        else:
+                            for pad_group in range(live_groups, KEEP // 64):
+                                tla.simd.vsts(winners[pad_group * 64], padding)
+                else:
+                    if not LOCAL_CAP:
+                        # Merge the previous winners before each fresh chunk.
+                        # Keep 32-bit global IDs even when local ranks fit in 16 bits.
+                        history = tla.alloc((KEEP,), tla.int32, space="ub")
+                        next_codes = tla.alloc((KEEP,), CODE, space="ub")
+                        with tla.scope.simd():
+                            for z0 in range(KEEP // WIDTH):
+                                tla.simd.vsts(local[z0 * WIDTH], tla.simd.vdup(0, CODE))
+                    STEP: tla.constexpr = LOCAL_CAP if LOCAL_CAP else CHUNK
+                    for begin in tla.range(0, length, STEP):
+                        if LOCAL_CAP:
+                            key_start = lane_r * ROW_STRIDE
+                            num_keys = length
+                        else:
+                            take = tla.minimum(CHUNK, length - begin)
+                            if IS_INT8:
+                                staging = tla.alloc((256,), tla.float32, space="ub")
+                                for j in tla.range(0, take, 256):
+                                    live_j = tla.minimum(take - j, 256)
+                                    # The conversion below consumes four full FP32 registers.
+                                    if live_j < 256:
+                                        tla.fill(staging, 0.0)
+                                    tla.load_gm_to_ub(tla.view(workspace_ptr + idx * S2 + begin + j, (live_j,)),
+                                                      tla.subview(staging, (0,), (live_j,)))
+                                    with tla.scope.simd():
+                                        for k in range(4):
+                                            raw32 = tla.simd.vbitcast(tla.simd.vlds(staging[k * 64]), "uint32")
+                                            mag = tla.simd.vand(raw32, tla.simd.vdup(2147483647, tla.uint32))
+                                            z = tla.simd.vdup(0, tla.uint32)
+                                            bits = tla.simd.vsel(tla.simd.vcmps(mag, 0, op=tla.simd.CMP.EQ), z, raw32)
+                                            sign = tla.simd.vcmps(bits, 2147483647, op=tla.simd.CMP.UGT)
+                                            flip = tla.simd.vsel(sign, tla.simd.vdup(4294967295, tla.uint32),
+                                                                  tla.simd.vdup(2147483648, tla.uint32))
+                                            finite = tla.simd.vcmps(mag, 2139095040, op=tla.simd.CMP.ULE)
+                                            ordered = tla.simd.vsel(finite, tla.simd.vxor(bits, flip), z)
+                                            tla.simd.vsts(local[KEEP + j + k * 64], ordered)
+                            else:
+                                if take % WIDTH != 0:
+                                    tail = KEEP + (take // WIDTH) * WIDTH
+                                    with tla.scope.simd():
+                                        tla.simd.vsts(local[tail], tla.simd.vdup(0, CODE))
+                                tla.load_gm_to_ub(tla.view(encoded_ptr + idx * ENCODED_STRIDE + begin, (take,)),
+                                                  tla.subview(local, (KEEP,), (take,)))
+                            key_start = length - length
+                            num_keys = KEEP + take
+                        BITS: tla.constexpr = 32 if IS_INT8 else 16
+                        SIGNED: tla.constexpr = tla.int32 if IS_INT8 else tla.int16
+                        groups = tla.cdiv(num_keys, WIDTH)
+                        pairs = tla.cdiv(groups, 2)
+                        with tla.scope.simd():
+                            if IS_INT8:
+                                lanes = tla.simd.vci(0)
+                            else:
+                                lanes = tla.simd.vlds(lanes16[0])
+                            last_pos = (groups - 1) * WIDTH
+                            inside = tla.simd.vcmps(lanes, (num_keys - last_pos).to(SIGNED), op=tla.simd.CMP.LT)
+                            end_keys = tla.simd.vlds(local[key_start + last_pos])
+                            final_keys = tla.simd.vsel(inside, end_keys, tla.simd.vdup(0, CODE))
+                            tla.simd.vsts(local[key_start + last_pos], final_keys)
+                            for pad in range(groups, pairs * 2):
+                                tla.simd.vsts(local[key_start + pad * WIDTH], tla.simd.vdup(0, CODE))
+                            if LOCAL_CAP and HALF_ROWS == 1:
+                                # Derive the last histogram group from the same sanitized keys as the collector.
+                                live_byte = tla.simd.vcmps(final_keys, 0, op=tla.simd.CMP.NE)
+                                end_byte = tla.simd.vsel(live_byte, tla.simd.vshrs(final_keys, 8), tla.simd.vdup(256, CODE))
+                                tla.simd.vsts(digits[last_pos], end_byte)
+                            tla.simd.membar("VST_VLD")
+                        # MSD radix selection. 256 is outside the histogram and
+                        # excludes padding, NaNs and keys in other prefixes.
+                        prefix = num_keys - num_keys
+                        rank = SPARSE_COUNT
+                        for digit in tla.static_range(BITS // 8):
+                            shift = BITS - 8 * (digit + 1)
+                            if not IS_INT8 and digit == 1:
+                                # The last rank is one-based within this high byte. Map
+                                # nonmatches to bin 0: no positive suffix changes, and
+                                # bin 0 can only win when no positive suffix reaches rank.
+                                low_bytes = tla.alloc((EXTENT,), tla.uint8, space="ub")
+                                # Consume the first decision on the vector pipe. The pair
+                                # padding above makes both 128-key loads valid on the tail.
+                                with tla.scope.simd():
+                                    tla.simd.membar("VST_VLD")
+                                    packed_high = tla.simd.vlds(choice[0], dist="BRC_B32")
+                                    high16 = tla.simd.vpack(tla.simd.vbitcast(packed_high, "uint32"))
+                                    high8 = tla.simd.vdupv(tla.simd.vpack(high16))
+                                    zero8 = tla.simd.vdup(0, tla.uint8)
+                                    for pair_idx in range(pairs):
+                                        off8 = pair_idx * (2 * WIDTH)
+                                        left16 = tla.simd.vlds(local[key_start + off8])
+                                        right16 = tla.simd.vlds(local[key_start + off8 + WIDTH])
+                                        low8, parent8 = tla.simd.vdintlv(tla.simd.vbitcast(left16, "uint8"),
+                                                                         tla.simd.vbitcast(right16, "uint8"))
+                                        match = tla.simd.vcmp(parent8, high8, op=tla.simd.CMP.EQ)
+                                        tla.simd.vsts(low_bytes[off8], tla.simd.vsel(match, low8, zero8))
+                                    tla.simd.membar("VST_VLD")
+                                _qli_histogram256(tla.subview(low_bytes, (0,), (pairs * (2 * WIDTH),)), bins)
+                            else:
+                                if digit > 0 or not LOCAL_CAP or HALF_ROWS != 1:
+                                    with tla.scope.simd():
+                                        invalid = tla.simd.vdup(256, CODE)
+                                        byte_mask = tla.simd.vdup(255, CODE)
+                                        for group in range(groups):
+                                            hist_values = tla.simd.vlds(local[key_start + group * WIDTH])
+                                            hist_live = tla.simd.vcmps(hist_values, 0, op=tla.simd.CMP.NE)
+                                            if digit > 0:
+                                                parent = tla.simd.vshrs(hist_values, shift + 8)
+                                                hist_live = tla.simd.vcmps(parent, prefix.to(CODE), hist_live, op=tla.simd.CMP.EQ)
+                                            byte = tla.simd.vand(tla.simd.vshrs(hist_values, shift), byte_mask)
+                                            tla.simd.vsts(digits[group * WIDTH], tla.simd.vsel(hist_live, byte, invalid))
+                                        tla.simd.membar("VST_VLD")
+                                _qli_histogram256(tla.subview(digits, (0,), (groups * WIDTH,)), bins)
+                            with tla.scope.simd():
+                                tla.simd.membar("VST_VLD")
+                                b0 = tla.simd.vlds(bins[0])
+                                b1 = tla.simd.vlds(bins[64])
+                                b2 = tla.simd.vlds(bins[128])
+                                b3 = tla.simd.vlds(bins[192])
+                                # Select one of four registers, then the lane.
+                                # rank stays one-based within the hist_selected prefix.
+                                hist_top = tla.simd.vadd(b2, b3)
+                                if not IS_INT8 and digit == 1:
+                                    high_word = tla.simd.vlds(choice[0], dist="BRC_B32")
+                                    target = tla.simd.vshrs(high_word, 8)
+                                else:
+                                    target = tla.simd.vdup(rank, tla.int32)
+                                if digit == 0:
+                                    # Later digits inherit a rank already bounded by the selected bin.
+                                    hist_bottom = tla.simd.vadd(b0, b1)
+                                    total = tla.simd.vdupv(tla.simd.vcadd(tla.simd.vadd(hist_top, hist_bottom)))
+                                    target = tla.simd.vmaxs(tla.simd.vmin(target, total), 1)
+                                # Three independent suffix totals avoid a second dependent reduction.
+                                n3 = tla.simd.vdupv(tla.simd.vcadd(b3))
+                                n23 = tla.simd.vdupv(tla.simd.vcadd(hist_top))
+                                n123 = tla.simd.vdupv(tla.simd.vcadd(tla.simd.vadd(b1, hist_top)))
+                                take3 = tla.simd.vcmp(n3, target, op=tla.simd.CMP.GE)
+                                take23 = tla.simd.vcmp(n23, target, op=tla.simd.CMP.GE)
+                                take123 = tla.simd.vcmp(n123, target, op=tla.simd.CMP.GE)
+                                zero32 = tla.simd.vdup(0, tla.int32)
+                                counts = tla.simd.vsel(take23, tla.simd.vsel(take3, b3, b2),
+                                                       tla.simd.vsel(take123, b1, b0))
+                                before = tla.simd.vsel(take23, tla.simd.vsel(take3, zero32, n3),
+                                                       tla.simd.vsel(take123, n23, n123))
+                                target = tla.simd.vsub(target, before)
+                                high_base = tla.simd.vsel(take3, tla.simd.vdup(192, tla.int32), tla.simd.vdup(128, tla.int32))
+                                low_base = tla.simd.vsel(take123, tla.simd.vdup(64, tla.int32), zero32)
+                                base_byte = tla.simd.vsel(take23, high_base, low_base)
+                                lane_ids = tla.simd.vci(0)
+                                # Inclusive suffix counts. Clamp shuffle indices even for discarded lanes.
+                                suffix = counts
+                                for bit_id in tla.static_range(6):
+                                    shuffle_src = tla.simd.vci(1 << bit_id)
+                                    inside_reg = tla.simd.vcmps(shuffle_src, 64, op=tla.simd.CMP.LT)
+                                    safe_lane = tla.simd.vmins(shuffle_src, 63)
+                                    offsets32 = tla.simd.vbitcast(safe_lane, "uint32")
+                                    next_sum = tla.simd.vselr(suffix, offsets32, mask=inside_reg)
+                                    suffix = tla.simd.vadd(suffix, next_sum)
+                                # Enough is a prefix ending at the cutoff. Empty histograms select lane 0.
+                                enough = tla.simd.vcmp(suffix, target, op=tla.simd.CMP.GE)
+                                lane = tla.simd.vcmax(tla.simd.vsel(enough, lane_ids, zero32))
+                                # The low byte is the bin,
+                                # the remaining bits hold the next rank (at most 2048).
+                                decision = tla.simd.vadd(base_byte, lane)
+                                if digit + 1 < BITS // 8:
+                                    skipped = tla.simd.vcadd(tla.simd.vsel(enough, zero32, counts))
+                                    next_rank = tla.simd.vsub(target, skipped)
+                                    decision = tla.simd.vor(decision, tla.simd.vshls(next_rank, 8))
+                                if not IS_INT8 and digit == 1:
+                                    hi_bin = tla.simd.vand(high_word, tla.simd.vdup(255, tla.int32))
+                                    cutoff_word = tla.simd.vor(tla.simd.vshls(hi_bin, 8), decision)
+                                    tla.simd.vsts(choice[8], cutoff_word, dist="ONEPT_B32")
+                                else:
+                                    tla.simd.vsts(choice[0], decision, dist="ONEPT_B32")
+                                if IS_INT8 or digit == 1:
+                                    tla.simd.membar("VST_LD")
+                            if IS_INT8:
+                                word = tla.load_scalar(tla.subview(choice, (0,), (1,)))
+                                if digit + 1 < BITS // 8:
+                                    rank = word >> 8
+                                prefix = (prefix << 8) | (word & 255)
+                        if not IS_INT8:
+                            prefix = tla.load_scalar(tla.subview(choice, (8,), (1,)))
+                        limit = prefix.to(CODE)
+                        # Zero means unwritten. Encode position i as i + 1 so index zero
+                        # cannot be confused with padding or a missing append.
+                        with tla.scope.simd():
+                            for init in range(KEEP // WIDTH):
+                                tla.simd.vsts(scratch[init * WIDTH], tla.simd.vdup(0, POS))
+                            tla.simd.membar("VST_VST")
+                            cutoff = tla.simd.vdup(limit, CODE)
+                            units = tla.simd.vdup(1, SIGNED)
+                            radix = tla.simd.vdup(-256, SIGNED)
+                            zeros = tla.simd.vdup(0, SIGNED)
+                            # Two adjacent count pairs share one 32-bit read.
+                            # GT - 256*EQ fits signed 16 bits even for 128 ties.
+                            for g in range(pairs):
+                                a0 = tla.simd.vlds(local[key_start + g * (2 * WIDTH)])
+                                a1 = tla.simd.vlds(local[key_start + g * (2 * WIDTH) + WIDTH])
+                                gt0 = tla.simd.vcmp(a0, cutoff, op=tla.simd.CMP.UGT)
+                                gt1 = tla.simd.vcmp(a1, cutoff, op=tla.simd.CMP.UGT)
+                                nz0 = tla.simd.vcmps(a0, 0, op=tla.simd.CMP.NE)
+                                nz1 = tla.simd.vcmps(a1, 0, op=tla.simd.CMP.NE)
+                                eq0 = tla.simd.vcmp(a0, cutoff, nz0, op=tla.simd.CMP.EQ)
+                                eq1 = tla.simd.vcmp(a1, cutoff, nz1, op=tla.simd.CMP.EQ)
+                                c0 = tla.simd.vcadd(tla.simd.vsel(gt0, units, tla.simd.vsel(eq0, radix, zeros)))
+                                c1 = tla.simd.vcadd(tla.simd.vsel(gt1, units, tla.simd.vsel(eq1, radix, zeros)))
+                                if not IS_INT8:
+                                    c0 = tla.simd.vbitcast(c0, "int32")
+                                    c1 = tla.simd.vbitcast(c1, "int32")
+                                lo_count = tla.simd.vand(c0, tla.simd.vdup(65535, tla.int32))
+                                both = tla.simd.vor(lo_count, tla.simd.vshls(c1, 16))
+                                tla.simd.vsts(sizes[g, 0], both, dist="ONEPT_B32")
+                            tla.simd.membar("VST_LD")
+                        kept = num_keys - num_keys
+                        lo_eq = pairs
+                        hi_eq = pairs - pairs
+                        # One cursor for both passes. Never publish EQ before GT.
+                        for phase in tla.static_range(2):
+                            left_pair = 0 if phase == 0 else tla.minimum(lo_eq, hi_eq)
+                            right_pair = pairs if phase == 0 else hi_eq
+                            for pair_id in tla.range(left_pair, right_pair):
+                                word = tla.load_scalar(tla.subview(sizes, (pair_id, 0), (1, 1)))
+                                if phase == 0:
+                                    has_eq = (word < 0) | ((word & 32768) != 0)
+                                    lo_eq = tla.select(has_eq & (lo_eq == pairs), pair_id, lo_eq)
+                                    hi_eq = tla.select(has_eq, pair_id + 1, hi_eq)
+                                for member in tla.static_range(2):
+                                    count = (word << 16) >> 16 if member == 0 else word >> 16
+                                    n = (count & 255) if phase == 0 else ((128 - count) >> 8)
+                                    if (n > 0) & (kept < SPARSE_COUNT):
+                                        pos = (pair_id * 2 + member) * WIDTH
+                                        with tla.scope.simd():
+                                            data = tla.simd.vlds(local[key_start + pos])
+                                            if IS_INT8:
+                                                ids_v = tla.simd.vci(pos + 1)
+                                            else:
+                                                ids_v = tla.simd.vadds(tla.simd.vlds(lanes16[0]), (pos + 1).to(tla.int16))
+                                            if phase == 0:
+                                                chosen = tla.simd.vcmps(data, limit, op=tla.simd.CMP.UGT)
+                                            else:
+                                                chosen = tla.simd.vcmps(data, limit, op=tla.simd.CMP.EQ)
+                                            _qli_append(scratch, kept, tla.simd.vsqz(ids_v, chosen))
+                                            tla.simd.membar("VST_VST")
+                                        kept += n
+                        kept = tla.minimum(kept, SPARSE_COUNT)
+                        with tla.scope.simd():
+                            tla.simd.membar("VST_VLD")
+                        if LOCAL_CAP:
+                            with tla.scope.simd():
+                                for p in range(KEEP // 64):
+                                    half = tla.simd.vlds(scratch[p * 64], dist="UNPK_B16")
+                                    ids = tla.simd.vunpack(half, tla.int32, part=tla.simd.PART.EVEN)
+                                    mask = tla.simd.vcmps(tla.simd.vci(p * 64), kept, op=tla.simd.CMP.LT)
+                                    ids = tla.simd.vadds(ids, -1)
+                                    mask = tla.simd.vcmps(ids, num_keys, mask, op=tla.simd.CMP.ULT)
+                                    tla.simd.vsts(winners[p * 64], tla.simd.vsel(mask, ids, tla.simd.vdup(2147483647, tla.int32)))
+                        else:
+                            valid_k = kept
+                            first_pos = tla.maximum(0, KEEP - begin)
+                            # Gather only committed positions. An FP8 merge spans at most
+                            # 16384 + 2048 keys, so widen before adding the GM offset.
+                            with tla.scope.simd():
+                                for page_id in range(KEEP // 64):
+                                    if IS_INT8:
+                                        loc = tla.simd.vlds(scratch[page_id * 64])
+                                    else:
+                                        raw_loc = tla.simd.vlds(scratch[page_id * 64], dist="UNPK_B16")
+                                        loc = tla.simd.vunpack(raw_loc, tla.int32, part=tla.simd.PART.EVEN)
+                                    commit = tla.simd.vcmps(tla.simd.vci(page_id * 64), valid_k, op=tla.simd.CMP.LT)
+                                    loc = tla.simd.vadds(loc, -1)
+                                    commit = tla.simd.vcmps(loc, first_pos, commit, op=tla.simd.CMP.UGE)
+                                    commit = tla.simd.vcmps(loc, num_keys, commit, op=tla.simd.CMP.ULT)
+                                    from_old = tla.simd.vcmps(loc, KEEP, commit, op=tla.simd.CMP.ULT)
+                                    safe_id = tla.simd.vsel(from_old, loc, tla.simd.vdup(0, tla.int32))
+                                    prev = tla.simd.vgather(history, tla.simd.vbitcast(safe_id, "uint32"), mask=from_old)
+                                    new_id = tla.simd.vadds(loc, begin - KEEP)
+                                    mapped = tla.simd.vsel(from_old, prev, new_id)
+                                    padded = tla.simd.vsel(commit, mapped, tla.simd.vdup(2147483647, tla.int32))
+                                    tla.simd.vsts(winners[page_id * 64], padded)
+                            if begin + take < length:
+                                with tla.scope.simd():
+                                    for batch_id in range(KEEP // WIDTH):
+                                        if IS_INT8:
+                                            ordinals = tla.simd.vci(batch_id * WIDTH)
+                                        else:
+                                            ordinals = tla.simd.vadds(tla.simd.vlds(lanes16[0]), (batch_id * WIDTH).to(tla.int16))
+                                        hit = tla.simd.vcmps(ordinals, valid_k.to(POS), op=tla.simd.CMP.LT)
+                                        pos_v = tla.simd.vlds(scratch[batch_id * WIDTH])
+                                        pos_v = tla.simd.vadds(pos_v, -1)
+                                        hit = tla.simd.vcmps(pos_v, first_pos.to(POS), hit, op=tla.simd.CMP.UGE)
+                                        hit = tla.simd.vcmps(pos_v, num_keys.to(POS), hit, op=tla.simd.CMP.ULT)
+                                        src_v = tla.simd.vsel(hit, pos_v, tla.simd.vdup(0, POS))
+                                        offsets = tla.simd.vbitcast(src_v, "uint32" if IS_INT8 else "uint16")
+                                        selected = tla.simd.vgather(local, offsets, mask=hit)
+                                        tla.simd.vsts(next_codes[batch_id * WIDTH], selected)
+                                tla.copy_ub_to_ub(winners, history)
+                                tla.copy_ub_to_ub(next_codes, tla.subview(local, (0,), (KEEP,)))
+                tla.store_ub_to_gm(tla.subview(winners, (0,), (SPARSE_COUNT,)),
+                                   tla.view(output_ptr + idx * SPARSE_COUNT, (SPARSE_COUNT,)))
