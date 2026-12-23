@@ -3,7 +3,8 @@
 
 from ...core.registry import OpIOPolicy, registry
 from ...core.task_base import OpTask
-from ...kernels.dynamic_quant_v2 import dynamic_quant_v2_compute
+from ...kernels.dynamic_quant_v2 import dynamic_quant_v2_compute, dynamic_quant_v2_indexer_compute
+from ..tiling.ops.dynamic_quant_v2 import DYNAMIC_QUANT_V2
 
 
 def codegen_dynamic_quant_v2(task: OpTask) -> str:
@@ -25,6 +26,26 @@ registry.register_op(
     op_type="dynamic_quant_v2",
     compute=dynamic_quant_v2_compute,
     codegen_func=codegen_dynamic_quant_v2,
+    wire_op_name="dynamic_quant_v2",
+    device_core="aiv",
+    tiling_spec_key="dynamic_quant_v2.rows",
+    io_policy=OpIOPolicy(external=True),
+)
+
+
+def codegen_dynamic_quant_v2_indexer(task: OpTask) -> str:
+    m = int(task.io_tensors[0][0].shape[0])
+    rows, extra = divmod(m, min(m, DYNAMIC_QUANT_V2.default_cores))
+    return (
+        "\ndynamic_quant_v2_indexer_compute(ios, args, tileid, tilecnt, "
+        f"BASE_ROWS={rows}, EXTRA_ROWS={extra})\n"
+    )
+
+
+registry.register_op(
+    op_type="dynamic_quant_v2_indexer",
+    compute=dynamic_quant_v2_indexer_compute,
+    codegen_func=codegen_dynamic_quant_v2_indexer,
     wire_op_name="dynamic_quant_v2",
     device_core="aiv",
     tiling_spec_key="dynamic_quant_v2.rows",

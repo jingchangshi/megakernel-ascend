@@ -60,7 +60,7 @@ class RmsNormRopeScatterSpec(RowTilingSpec):
     """
 
     key = "rms_norm_rope_scatter.rows"
-    policy_version = "v2"
+    policy_version = "v3"
     contract = RMS_NORM_ROPE_SCATTER_V1
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 2})
@@ -258,6 +258,11 @@ class RmsNormRopeScatterSpec(RowTilingSpec):
         if shape[0] != int(args["ROW"]):
             return None
         if index == 0:
+            # In single-row decode windows, use AscendC's shared row
+            # dependency for the KV/RoPE pair. A separate 64-column tail
+            # otherwise releases only the odd workers ahead of the KV tiles.
+            if int(args["ROW"]) <= 8 and rows == 1 and rms_head == 512 and rope_head == 64:
+                return TileFootprint((start, 0), (rows, rms_head + rope_head))
             # The activation halves are disjoint between the paired tiles.
             col_start = rms_head if is_rope else 0
             col_width = rope_head if is_rope else rms_head

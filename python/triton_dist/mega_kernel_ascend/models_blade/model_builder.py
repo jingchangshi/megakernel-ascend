@@ -1724,8 +1724,16 @@ class ModelBuilder:
         """
         if type(is_symmetrical) not in (bool, int) or is_symmetrical not in (0, 1):
             raise ValueError("is_symmetrical must be bool or integer 0/1")
+        op_type = "dynamic_quant_v2"
+        # Leave explicit row windows and user-supplied search spaces intact.
+        if (not is_symmetrical and x.ndim == 2 and x.shape[1] == 128
+                and tiling is None and TILE_ROWS is None and BLOCK_M is None and BLOCK_N is None
+                and self._selection_source is None and op_type not in self._tiling_spec_overrides
+                and op_type not in self._op_configs
+                and self._effective_options(tiling_options, configs=configs).configs is None):
+            op_type = "dynamic_quant_v2_indexer"
         return self._register_op(
-            "dynamic_quant_v2",
+            op_type,
             [[x], [y, scale, offset]],
             extra_params={"is_symmetrical": bool(is_symmetrical)},
             tiling=tiling,

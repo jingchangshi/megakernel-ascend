@@ -26,7 +26,7 @@ from ._contracts import row_contract
 @dataclass(frozen=True)
 class DynamicQuantV2Spec(RowTilingSpec):
     key = "dynamic_quant_v2.rows"
-    policy_version = "v5"
+    policy_version = "v6"
     contract = row_contract()
     engine = "aiv"
     buffer_depths = MappingProxyType({"ub": 1})
@@ -83,13 +83,30 @@ class DynamicQuantV2Spec(RowTilingSpec):
             output_ranges.append((name, output))
         return m, n
 
+    def _geometry_candidates(self, problem, inner_block):
+        if problem.op_type == "dynamic_quant_v2_indexer":
+            return (self._default_geometry(problem),)
+        return super()._geometry_candidates(problem, inner_block)
+
+    def resolve(self, problem, selection):
+        if problem.op_type != "dynamic_quant_v2_indexer":
+            return super().resolve(problem, selection)
+        m, n = self._shape(problem)
+        if n != 128 or problem.semantic_attrs.get("is_symmetrical"):
+            raise ValueError("the indexer kernel requires asymmetric quantization of 128-wide rows")
+        # AscendC assigns one extra row to each of the first M % workers
+        # tiles. The selection bounds the largest window. Pack the base size.
+        workers = min(m, self.default_cores)
+        return RuntimeTiling(args={"M": m, "N": n, "TILE_ROWS": m // workers}, tilecnt=workers)
+
     def estimate_resources(
         self, problem: TilingProblem, inner_block: Mapping[str, int]
     ) -> ResourceEstimate:
-        # Conservative streamed-column estimate; refine with the FP8 kernel.
+        # 160 rows of BF16 input, FP8 output and two FP32 statistics.
+        indexer_bytes = 160 * (128 * 3 + 8) if problem.op_type == "dynamic_quant_v2_indexer" else 0
         return ResourceEstimate(
             engine=self.engine,
-            ub_bytes=int(inner_block["BLOCK_N"]) * 32 + 128,
+            ub_bytes=max(indexer_bytes, int(inner_block["BLOCK_N"]) * 32 + 128),
             aiv_parallelism_limit=problem.hardware.aiv_count if problem.hardware else None,
         )
 
@@ -127,10 +144,12 @@ class DynamicQuantV2Spec(RowTilingSpec):
         """Describe the tensor region this tile accesses for dependency scheduling."""
         args = resolved.runtime.args
         m, n, rows = (int(args[key]) for key in ("M", "N", "TILE_ROWS"))
-        start = int(tile_id) * rows
-        if start < 0 or start >= m:
+        if not 0 <= tile_id < resolved.tilecnt:
             return None
-        size = min(rows, m - start)
+        # Uniform manual windows cover at least M rows, with a clipped tail.
+        extra = max(0, m - resolved.tilecnt * rows)
+        start = int(tile_id) * rows + min(tile_id, extra)
+        size = min(rows + int(tile_id < extra), m - start)
         # x and y cover every column of the assigned rows. Scale and offset
         # cover only one value per row, so their regions are one-dimensional.
         if (role, index) in (("input", 0), ("output", 0)):

@@ -134,7 +134,11 @@ def run_case(name, *, automatic, device_id=0):
             if automatic:
                 decision = builder.tiling_report()[op_id]
                 assert decision.origin == "provisional", decision.origin
-                assert decision.candidate_count > 1, decision.candidate_count
+                if not mode and x.shape[1] == 128:
+                    assert resolved.tilecnt == min(x.shape[0], 24)
+                    assert decision.candidate_count == 1
+                else:
+                    assert decision.candidate_count > 1, decision.candidate_count
                 assert decision.fallback_reason is None, decision.fallback_reason
                 assert decision.hardware_source == "pinned", decision.hardware_source
             else:
