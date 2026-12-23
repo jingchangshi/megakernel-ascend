@@ -82,6 +82,23 @@ class BladeLayeringAndParityTests(unittest.TestCase):
             "engine/cache.py",
             "engine/distributed_shmem.py",
             "engine/visualize.py",
+            "ir/__init__.py",
+            "ir/types.py",
+            "ir/ops.py",
+            "ir/graph.py",
+            "ir/verifier.py",
+            "frontend/__init__.py",
+            "frontend/manifest.py",
+            "frontend/registry.py",
+            "frontend/fx_tracer.py",
+            "passes/__init__.py",
+            "passes/parallel_partition.py",
+            "passes/quant_specialization.py",
+            "passes/provider_selection.py",
+            "passes/pipeline.py",
+            "backend/__init__.py",
+            "backend/emitter.py",
+            "backend/runner.py",
         ):
             self.assertIn(expected, rel_set, f"missing expected core module: {expected}")
 
@@ -136,6 +153,10 @@ class BladeLayeringAndParityTests(unittest.TestCase):
             "triton_dist/mega_kernel_ascend/models_blade/weights",
             "triton_dist/mega_kernel_ascend/models_blade/providers",
             "triton_dist/mega_kernel_ascend/models_blade/engine",
+            "triton_dist/mega_kernel_ascend/models_blade/ir",
+            "triton_dist/mega_kernel_ascend/models_blade/frontend",
+            "triton_dist/mega_kernel_ascend/models_blade/passes",
+            "triton_dist/mega_kernel_ascend/models_blade/backend",
         ):
             self.assertIn(f'"{pkg}"', text, f"setup.py missing wheel package entry: {pkg}")
 
