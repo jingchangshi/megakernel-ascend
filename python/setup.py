@@ -1467,6 +1467,7 @@ def get_packages():
             "triton_dist/mega_kernel_ascend/kernels/ascendc",
             "triton_dist/mega_kernel_ascend/models",
             "triton_dist/mega_kernel_ascend/models_blade",
+            "triton_dist/mega_kernel_ascend/models_blade/weights",
             "triton_dist/mega_kernel_ascend/models_blade/tasks",
             "triton_dist/mega_kernel_ascend/models_blade/tiling",
             "triton_dist/mega_kernel_ascend/models_blade/tiling/ops",
