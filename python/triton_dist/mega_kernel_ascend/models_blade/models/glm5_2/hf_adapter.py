@@ -895,10 +895,17 @@ class GlmMoeDsaHFAdapter(HFArchitectureAdapter):
             out.add_node(IR_VIEW, (src,), (dst,), name=dst)
             return dst
 
-        def _emit_reshape(src: str, shape: tuple[int, ...], hint: str = "reshape") -> str:
+        def _emit_reshape(
+            src: str,
+            shape: tuple[int, ...],
+            hint: str = "reshape",
+            *,
+            runtime_shape: Optional[tuple[int, ...]] = None,
+        ) -> str:
             src_t = out.tensors[src]
             dst = _t(hint, shape, src_t.dtype, role="view", view_source=src, view_kind="reshape")
-            out.add_node(IR_RESHAPE, (src,), (dst,), name=dst)
+            attrs = {"runtime_shape": tuple(runtime_shape)} if runtime_shape is not None else {}
+            out.add_node(IR_RESHAPE, (src,), (dst,), attrs=attrs, name=dst)
             return dst
 
         def _emit_dyn_mx_quant(
@@ -1199,11 +1206,13 @@ class GlmMoeDsaHFAdapter(HFArchitectureAdapter):
                         idx_k_upd,
                         (idx_k_buf_shape[0] // 128, 128, 1, index_head_dim),
                         hint=f"l{lid}_idx_k_4d",
+                        runtime_shape=(-1, 128, 1, index_head_dim),
                     )
                     idx_ks_3d = _emit_reshape(
                         idx_ks_upd,
                         (idx_ks_buf_shape[0] // 128, 128, 1),
                         hint=f"l{lid}_idx_ks_3d",
+                        runtime_shape=(-1, 128, 1),
                     )
                     topk_t = _t(f"l{lid}_topk", (tokens, 1, index_topk), torch.int32)
                     out.add_node(
@@ -1674,21 +1683,26 @@ def bind_glm5_2_batch_inputs(
     bound: dict[str, Any] = {"input_ids": input_ids}
     cache_layers = int(ir_graph.metadata["model_config"]["cache_layers"])
     for layer in range(cache_layers):
-        k_val = info.k_cache[layer] if isinstance(info.k_cache, (list, tuple)) else info.k_cache
+        if isinstance(info.k_cache, (list, tuple)):
+            k_val = info.k_cache[layer] if layer < len(info.k_cache) else None
+        else:
+            k_val = info.k_cache
         if k_val is not None:
             bound[f"k_cache.{layer}"] = k_val
-        ik_val = (
-            info.index_k_buffer[layer]
-            if isinstance(info.index_k_buffer, (list, tuple))
-            else info.index_k_buffer
-        )
+        if isinstance(info.index_k_buffer, (list, tuple)):
+            ik_val = info.index_k_buffer[layer] if layer < len(info.index_k_buffer) else None
+        else:
+            ik_val = info.index_k_buffer
         if ik_val is not None:
             bound[f"index_k_buffer.{layer}"] = ik_val
-        iks_val = (
-            info.index_k_scale_buffer[layer]
-            if isinstance(info.index_k_scale_buffer, (list, tuple))
-            else info.index_k_scale_buffer
-        )
+        if isinstance(info.index_k_scale_buffer, (list, tuple)):
+            iks_val = (
+                info.index_k_scale_buffer[layer]
+                if layer < len(info.index_k_scale_buffer)
+                else None
+            )
+        else:
+            iks_val = info.index_k_scale_buffer
         if iks_val is not None:
             bound[f"index_k_scale_buffer.{layer}"] = iks_val
     bound["q_seq_len"] = info.q_seq_len

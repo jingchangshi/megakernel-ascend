@@ -90,6 +90,12 @@ class BladeIREmitter:
         # follow the exact input -> parameters -> batch-inputs order.
         primary_ports = [p for p in graph.inputs if p == "input_ids"]
         remaining_ports = [p for p in graph.inputs if p != "input_ids"]
+        used_tensors = (
+            {inp for node in graph.nodes for inp in node.inputs}
+            | set(graph.outputs.values())
+            | set(graph.records.values())
+        )
+        is_runtime_ctx = hasattr(ctx, "device")
 
         def _bind_port(port: str) -> None:
             tname = graph.inputs[port]
@@ -98,6 +104,8 @@ class BladeIREmitter:
                 env[tname] = bound[port]
             elif tname in bound:
                 env[tname] = bound[tname]
+            elif is_runtime_ctx and tname not in used_tensors:
+                return
             else:
                 env[tname] = ctx.tensor(
                     ir_t.shape,
@@ -235,7 +243,8 @@ class BladeIREmitter:
             return
         if op == IR_RESHAPE:
             dst_t = graph.tensors[outs[0]]
-            publish(outs[0], inps[0].reshape(dst_t.shape))
+            target_shape = attrs.get("runtime_shape", dst_t.shape)
+            publish(outs[0], inps[0].reshape(target_shape))
             return
 
         if op == BLADE_GATHER_V2:
