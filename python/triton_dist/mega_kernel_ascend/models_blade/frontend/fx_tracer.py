@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import inspect
+import json
 from pathlib import Path
 from typing import Any, Optional
 
@@ -14,7 +16,7 @@ from ..ir.graph import StageGraphIR
 from ..ir.types import ExecutionSpec, StageKind
 from ..ir.verifier import IRVerifier
 from .manifest import CheckpointManifest
-from .registry import HFArchitectureAdapter, get_hf_architecture
+from .registry import HFArchitectureAdapter, get_hf_architecture, resolve_model_type
 
 
 class LeafModuleFXTracer(fx.Tracer):
@@ -28,6 +30,42 @@ class LeafModuleFXTracer(fx.Tracer):
         if self.adapter.is_leaf_module(m, module_qualified_name):
             return True
         return super().is_leaf_module(m, module_qualified_name)
+
+    def create_args_for_root(self, root_fn, is_module, concrete_args=None):
+        # Unwrap functools.wraps decorators on forward() so torch.fx patches
+        # the underlying code object whose co_varnames matches its signature.
+        unwrapped = inspect.unwrap(root_fn)
+        co = unwrapped.__code__
+        resolved_concrete = dict(concrete_args or {})
+        if co.co_flags & inspect.CO_VARKEYWORDS:
+            kw_idx = co.co_argcount + co.co_kwonlyargcount + (
+                1 if (co.co_flags & inspect.CO_VARARGS) else 0
+            )
+            kw_key = "**" + co.co_varnames[kw_idx]
+            resolved_concrete.setdefault(kw_key, {})
+        return super().create_args_for_root(
+            unwrapped,
+            is_module,
+            resolved_concrete or None,
+        )
+
+    def call_module(self, m: nn.Module, forward, args, kwargs):
+        ret = super().call_module(m, forward, args, kwargs)
+        qualname = self.path_of_module(m)
+        if self.is_leaf_module(m, qualname):
+            arity = self.adapter.leaf_return_arity(m, qualname)
+            if arity is not None:
+                return tuple(ret[i] for i in range(int(arity)))
+        return ret
+
+    def trace(self, root, concrete_args=None):
+        try:
+            return super().trace(root, concrete_args=concrete_args)
+        except Exception as exc:
+            raise RuntimeError(
+                f"LeafModuleFXTracer failed on {type(root).__name__}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from None
 
 
 def _load_meta_model(
@@ -51,7 +89,13 @@ def _load_meta_model(
         model_dir = Path(model_or_dir)
         if manifest is None:
             manifest = CheckpointManifest.from_dir(model_dir, layers_override=layers_override)
-        config = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
+        raw_cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+        if raw_cfg.get("model_type"):
+            config = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
+        else:
+            inferred_type = resolve_model_type(raw_cfg)
+            cfg_kwargs = {k: v for k, v in raw_cfg.items() if v is not None}
+            config = AutoConfig.for_model(inferred_type, **cfg_kwargs)
     else:
         raise TypeError(
             "model_or_dir must be a checkpoint path, PreTrainedConfig, or nn.Module"
@@ -88,6 +132,12 @@ def export_hf_stage_graph(
     tracer = LeafModuleFXTracer(adapter)
     concrete_args = adapter.trace_concrete_args(meta_model)
     fx_graph = tracer.trace(meta_model, concrete_args=concrete_args)
+    # Normalize placeholder annotations/codegen so PyTorch 2.7 FX GraphModule
+    # compilation handles PEP-604 unions and dict-typed concrete_args cleanly.
+    for node in fx_graph.nodes:
+        if node.op == "placeholder":
+            node.type = None
+    fx_graph._codegen = fx.graph.CodeGen()
     gm = fx.GraphModule(meta_model, fx_graph)
 
     stage_graph = adapter.lower_fx_to_stage_ir(

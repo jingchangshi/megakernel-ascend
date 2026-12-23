@@ -113,7 +113,7 @@ class IRVerifier:
 
     @staticmethod
     def _verify_ssa_and_nodes(graph: StageGraphIR) -> None:
-        predefined_roles = frozenset({"input", "parameter", "constant", "workspace", "comm"})
+        predefined_roles = frozenset({"input", "parameter", "constant"})
         defined = {
             name for name, tensor in graph.tensors.items()
             if tensor.role in predefined_roles

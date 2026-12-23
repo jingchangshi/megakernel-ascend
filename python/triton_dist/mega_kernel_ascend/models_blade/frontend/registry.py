@@ -17,6 +17,7 @@ class HFArchitectureAdapter(ABC):
     """Architecture-specific hooks for FX leaf capture and Tier-H/Tier-L lowering."""
 
     model_type: str = ""
+    architectures: tuple[str, ...] = ()
 
     def prepare_config(
         self,
@@ -30,6 +31,11 @@ class HFArchitectureAdapter(ABC):
     @abstractmethod
     def is_leaf_module(self, module: nn.Module, qualname: str) -> bool:
         """Return True to freeze ``module`` as an FX call_module leaf node."""
+
+    def leaf_return_arity(self, module: nn.Module, qualname: str) -> Optional[int]:
+        """Optional tuple arity for leaf modules unpacked by caller code during FX trace."""
+        del module, qualname
+        return None
 
     def trace_concrete_args(self, meta_model: nn.Module) -> dict[str, Any]:
         """Return concrete keyword arguments passed to torch.fx.Tracer.trace."""
@@ -60,6 +66,7 @@ class HFArchitectureAdapter(ABC):
 
 
 _HF_ARCHITECTURES: dict[str, Type[HFArchitectureAdapter]] = {}
+_ARCH_NAME_TO_MODEL_TYPE: dict[str, str] = {}
 
 
 def register_hf_architecture(
@@ -72,7 +79,24 @@ def register_hf_architecture(
     if not isinstance(adapter_cls, type) or not issubclass(adapter_cls, HFArchitectureAdapter):
         raise TypeError("adapter_cls must be a subclass of HFArchitectureAdapter")
     _HF_ARCHITECTURES[model_type] = adapter_cls
+    for arch in getattr(adapter_cls, "architectures", ()) or ():
+        _ARCH_NAME_TO_MODEL_TYPE[str(arch)] = model_type
     return adapter_cls
+
+
+def resolve_model_type(raw_config: dict[str, Any]) -> str:
+    """Resolve model_type from a config dict via explicit key or registered architecture."""
+    model_type = raw_config.get("model_type")
+    if isinstance(model_type, str) and model_type:
+        return model_type
+    for arch in raw_config.get("architectures") or ():
+        mapped = _ARCH_NAME_TO_MODEL_TYPE.get(str(arch))
+        if mapped:
+            return mapped
+    raise ValueError(
+        "config.json lacks 'model_type' and none of its 'architectures' match a "
+        f"registered HF adapter: architectures={raw_config.get('architectures')!r}"
+    )
 
 
 def get_hf_architecture(model_type: str) -> Type[HFArchitectureAdapter]:
@@ -95,6 +119,7 @@ def registered_hf_architectures() -> tuple[str, ...]:
 __all__ = [
     "HFArchitectureAdapter",
     "register_hf_architecture",
+    "resolve_model_type",
     "get_hf_architecture",
     "registered_hf_architectures",
 ]

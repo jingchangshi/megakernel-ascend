@@ -8,6 +8,12 @@ from .weight_loader import WeightLoader, load_glm5_2_weights
 from .elementwise import Abs, Add
 from .context import ShapeOnlyContext, RuntimeContext
 from .runtime import Glm52Runtime, PagedKVState, RuntimePlan, DEFAULT_MODEL_PATH
+from .hf_adapter import (
+    GlmMoeDsaHFAdapter,
+    Glm52HFGraphRuntime,
+    bind_glm5_2_batch_inputs,
+    build_glm5_2_hf_ir_graph,
+)
 from .modules.glm5_2_mtp import (
     Glm52MTPDraftOutput, Glm52MTPPhaseOutput, Glm52MTPSharedHead,
     Glm52MTPDecoderLayer, Glm52MTPModel, Glm52MTPProposer, Glm52SGLangMTPProposer,
@@ -23,6 +29,7 @@ __all__ = [
     "WeightLoader", "load_glm5_2_weights",
     "Add", "Abs",
     "ShapeOnlyContext", "RuntimeContext", "Glm52Runtime", "PagedKVState", "RuntimePlan", "DEFAULT_MODEL_PATH",
+    "GlmMoeDsaHFAdapter", "Glm52HFGraphRuntime", "bind_glm5_2_batch_inputs", "build_glm5_2_hf_ir_graph",
     "Glm52MTPDraftOutput", "Glm52MTPPhaseOutput", "Glm52MTPSharedHead",
     "Glm52MTPDecoderLayer", "Glm52MTPModel", "Glm52MTPProposer",
     "Glm52SGLangMTPProposer", "Glm52MTPGraphCacheKey", "Glm52MTPGraphRunner",

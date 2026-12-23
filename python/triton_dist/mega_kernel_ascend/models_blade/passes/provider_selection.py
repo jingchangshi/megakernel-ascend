@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Mapping, Optional
 
 from ..ir.graph import StageGraphIR
 from ..ir.ops import (
@@ -19,6 +20,64 @@ from ..providers.contracts import ASCENDC_DEBUG_BACKENDS, MOE_UB_COMPONENTS
 from ..providers.routed_builder import ASCENDC_MOE_UB, RuntimeProviderBuilder
 
 
+def normalize_op_backends(
+    op_backends: Optional[Mapping[str, str]],
+) -> dict[str, str]:
+    """Expand optional '*' wildcard and validate provider policy against contracts."""
+    if not op_backends:
+        return {}
+    expanded: dict[str, str] = {}
+    wildcard = op_backends.get("*")
+    if wildcard is not None:
+        if wildcard not in {"ascendc", "td", "auto"}:
+            raise ValueError(f"invalid wildcard provider: {wildcard!r}")
+        for op_name in ASCENDC_DEBUG_BACKENDS:
+            expanded[op_name] = wildcard
+    for op_name, val in op_backends.items():
+        if op_name == "*":
+            continue
+        expanded[op_name] = val
+    unknown = set(expanded) - set(ASCENDC_DEBUG_BACKENDS)
+    if unknown:
+        raise ValueError(f"unknown model operators in op_backends: {sorted(unknown)}")
+    invalid = set(expanded.values()) - {"ascendc", "td", "auto"}
+    if invalid:
+        raise ValueError(f"invalid provider names in op_backends: {sorted(invalid)}")
+    return expanded
+
+
+def resolve_provider_policy(
+    op_backends: Optional[Mapping[str, str]],
+) -> tuple[dict[str, str], frozenset[str]]:
+    """Return full op->provider map and explicitly selected UB op keys."""
+    expanded = normalize_op_backends(op_backends)
+    policy = dict(ASCENDC_DEBUG_BACKENDS)
+    policy.update(expanded)
+    explicit_ub = frozenset(MOE_UB_COMPONENTS.keys() & expanded.keys())
+    return policy, explicit_ub
+
+
+def resolve_op_provider(policy: Mapping[str, str], op_key: str) -> str:
+    val = policy.get(op_key, "ascendc")
+    if op_key in ASCENDC_MOE_UB:
+        return "ascendc"
+    if val == "auto":
+        return "td" if op_key in RuntimeProviderBuilder.TD_ADAPTERS else "ascendc"
+    return val
+
+
+def use_moe_ub_for_policy(
+    op_backends: Optional[Mapping[str, str]],
+    ub_op: str,
+) -> bool:
+    """Mirror RuntimeProviderBuilder.use_moe_ub statically from ExecutionSpec."""
+    policy, explicit_ub = resolve_provider_policy(op_backends)
+    return ub_op in explicit_ub or all(
+        resolve_op_provider(policy, name) == "ascendc"
+        for name in MOE_UB_COMPONENTS[ub_op]
+    )
+
+
 class ProviderSelectionPass:
     """Annotate every Tier-L node with its static provider and fusion mode."""
 
@@ -32,24 +91,10 @@ class ProviderSelectionPass:
                 "run QuantSpecializationPass first"
             )
 
-        policy = dict(ASCENDC_DEBUG_BACKENDS)
-        requested_backends = graph.execution_spec.op_backends
-        if requested_backends:
-            policy.update(requested_backends)
-        unknown = set(policy) - set(ASCENDC_DEBUG_BACKENDS)
-        if unknown:
-            raise ValueError(f"unknown model operators in op_backends: {sorted(unknown)}")
-        invalid = set(policy.values()) - {"ascendc", "td", "auto"}
-        if invalid:
-            raise ValueError(f"invalid provider names in op_backends: {sorted(invalid)}")
+        policy, _ = resolve_provider_policy(graph.execution_spec.op_backends)
 
         def resolve_provider(op_key: str) -> str:
-            val = policy.get(op_key, "ascendc")
-            if op_key in ASCENDC_MOE_UB:
-                return "ascendc"
-            if val == "auto":
-                return "td" if op_key in RuntimeProviderBuilder.TD_ADAPTERS else "ascendc"
-            return val
+            return resolve_op_provider(policy, op_key)
 
         new_nodes = []
         has_ub_moe = False
@@ -98,4 +143,10 @@ class ProviderSelectionPass:
         return out
 
 
-__all__ = ["ProviderSelectionPass"]
+__all__ = [
+    "ProviderSelectionPass",
+    "normalize_op_backends",
+    "resolve_provider_policy",
+    "resolve_op_provider",
+    "use_moe_ub_for_policy",
+]
