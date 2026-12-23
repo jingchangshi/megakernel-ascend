@@ -4,6 +4,7 @@
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+import triton.language.extra.tla as tla
 
 
 FP8_MAX = tl.constexpr(448.0)  # E4M3FN maximum finite value.
@@ -90,6 +91,72 @@ def _dynamic_quant_v2_fp8_row(
         # Round directly to FP8 (ties to even), without integer rounding.
         # The mask prevents the final partial chunk from writing past the row.
         tl.store(y_ptr + base + col, quantized.to(tl.float8e4nv, fp_downcast_rounding="rtne"), col < N)
+
+
+@tla.jit
+def dynamic_quant_v2_indexer_compute(
+    ios,
+    args,
+    tileid,
+    tilecnt,
+    BASE_ROWS: tl.constexpr,
+    EXTRA_ROWS: tl.constexpr,
+):
+    """Quantize complete asymmetric 128-wide rows in one GM pass."""
+    # Keep both halves of each 128-wide row in registers through quantization.
+    capacity: tl.constexpr = min(160, BASE_ROWS + (1 if EXTRA_ROWS else 0))
+    with tla.scope.vector():
+        table = ios.to(tl.pointer_type(tl.int64))
+        x = tla.load_scalar(tla.view(table, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.bfloat16))
+        y = tla.load_scalar(tla.view(table + 1, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.float8e4nv))
+        scales = tla.load_scalar(tla.view(table + 2, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.float32))
+        offsets = tla.load_scalar(tla.view(table + 3, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.float32))
+        tile = tileid.to(tl.int32)
+        start = tile * BASE_ROWS + tl.minimum(tile, EXTRA_ROWS)
+        count = BASE_ROWS + (tile < EXTRA_ROWS).to(tl.int32) if EXTRA_ROWS else BASE_ROWS
+        source = tla.alloc((capacity * 128,), tl.bfloat16)
+        result = tla.alloc((capacity * 128,), tl.float8e4nv)
+        scale_buf = tla.alloc((capacity,), tl.float32)
+        offset_buf = tla.alloc((capacity,), tl.float32)
+        for chunk in range(0, count, capacity):
+            row = start + chunk
+            live = tl.minimum(count - chunk, capacity)
+            pos = row.to(tl.int64) * 128
+            tla.load_gm_to_ub(tla.view(x + pos, (live * 128,)),
+                              tla.subview(source, (0,), (live * 128,)))
+            with tla.scope.simd():
+                first = tla.simd.pset(32, tla.simd.PAT.VL1)
+                one = tla.simd.vdup(1.0, tl.float32)
+                limit = tla.simd.vdup(448.0, tl.float32)
+                for i in tla.range(live):
+                    col = i * 128
+                    a = tla.simd.vcvt(tla.simd.vlds(source[col], dist="UNPK_B16"), tl.float32)
+                    b = tla.simd.vcvt(tla.simd.vlds(source[col + 64], dist="UNPK_B16"), tl.float32)
+                    hi = tla.simd.vcmax(tla.simd.vmax(a, b))
+                    lo = tla.simd.vcmin(tla.simd.vmin(a, b))
+                    span = tla.simd.vsub(hi, lo)
+                    constant = tla.simd.vcmps(span, 0.0, op=tla.simd.CMP.EQ)
+                    scale = tla.simd.vsel(constant, one, tla.simd.vmuls(span, 1.0 / 896.0))
+                    # Offset cancellation can move values across FP8 midpoints.
+                    ratio = tla.simd.vdiv(hi, scale, mask=first, precision=tla.simd.PRECISION.EXACT)
+                    offset = tla.simd.vsub(limit, ratio)
+                    index = tla.simd.vbitcast(tla.simd.vdup(i, tl.int32), "uint32")
+                    tla.simd.vscatter(scale, scale_buf, index, mask=first)
+                    tla.simd.vscatter(offset, offset_buf, index, mask=first)
+                    s = tla.simd.vdupv(scale)
+                    z = tla.simd.vdupv(offset)
+                    flat = tla.simd.vcmps(tla.simd.vdupv(span), 0.0, op=tla.simd.CMP.EQ)
+                    qa = tla.simd.vadd(tla.simd.vdiv(a, s, precision=tla.simd.PRECISION.EXACT), z)
+                    qb = tla.simd.vadd(tla.simd.vdiv(b, s, precision=tla.simd.PRECISION.EXACT), z)
+                    fa = tla.simd.vcvt(tla.simd.vsel(flat, limit, qa), tl.float8e4nv,
+                                       round=tla.simd.ROUND.R, sat=True)
+                    fb = tla.simd.vcvt(tla.simd.vsel(flat, limit, qb), tl.float8e4nv,
+                                       round=tla.simd.ROUND.R, sat=True)
+                    tla.simd.vsts(result[col], fa, dist="PK4_B32")
+                    tla.simd.vsts(result[col + 64], fb, dist="PK4_B32")
+            tla.store_ub_to_gm(tla.subview(result, (0,), (live * 128,)), tla.view(y + pos, (live * 128,)))
+            tla.store_ub_to_gm(tla.subview(scale_buf, (0,), (live,)), tla.view(scales + row, (live,)))
+            tla.store_ub_to_gm(tla.subview(offset_buf, (0,), (live,)), tla.view(offsets + row, (live,)))
 
 
 @triton.jit

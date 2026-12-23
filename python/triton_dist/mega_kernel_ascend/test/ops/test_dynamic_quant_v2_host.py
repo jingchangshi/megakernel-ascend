@@ -94,6 +94,38 @@ class DynamicQuantV2BladeHostTests(unittest.TestCase):
                         self.assertIsNone(DYNAMIC_QUANT_V2.tile_footprint(resolved, tile, tensors[0]))
                     self.assertIsNone(DYNAMIC_QUANT_V2.tile_footprint(resolved, 0, tensors[0], index=1))
 
+    def test_indexer_matches_ascendc_head_and_tail_windows(self):
+        for m in (1, 8, 23, 24, 25, 32, 69, 120, 256, 3840, 3841):
+            with self.subTest(m=m):
+                builder = self.make_builder()
+                tensors = make_tensors((m, 128))
+                op = builder.make_dynamic_quant_v2(*tensors)
+                resolved = builder.tiling_table()[op]
+                self.assertEqual(resolved.tilecnt, min(m, 24))
+                rows, heads = divmod(m, resolved.tilecnt)
+                start = 0
+                for tile in range(resolved.tilecnt):
+                    count = rows + int(tile < heads)
+                    for tensor, role, index in zip(tensors, ("input", "output", "output", "output"), (0, 0, 1, 2)):
+                        expected = (TileFootprint((start, 0), (count, 128)) if tensor.ndim == 2
+                                    else TileFootprint((start,), (count,)))
+                        self.assertEqual(builder._tile_footprint(op, tile, tensor, role=role, index=index), expected)
+                    start += count
+                self.assertEqual(start, m)
+
+    def test_indexer_manual_windows_are_not_rebalanced(self):
+        builder = self.make_builder()
+        x, y, scale, offset = make_tensors((70, 128))
+        op = builder.make_dynamic_quant_v2(x, y, scale, offset, TILE_ROWS=3)
+        self.assertEqual(builder._tile_footprint(op, 23, x, role="input", index=0),
+                         TileFootprint((69, 0), (1, 128)))
+
+    def test_indexer_keeps_custom_search_space(self):
+        builder = ModelBuilder(tiling_options=TilingOptions(prune=True), hardware=HardwareProfile.pinned("950"))
+        self.addCleanup(builder.finalize)
+        op = builder.make_dynamic_quant_v2(*make_tensors((128, 128)), configs=({"TILE_ROWS": 4},))
+        self.assertEqual(builder.tiling_table()[op].tilecnt, 32)
+
     def test_variable_size_launch_payloads_keep_dynamic_quant_op_order(self):
         builder = self.make_builder()
         builder.make_dynamic_quant_v2(*make_tensors(), TILE_ROWS=4)
@@ -110,7 +142,7 @@ class DynamicQuantV2BladeHostTests(unittest.TestCase):
         ])
 
     def test_fp8_codegen_specializes_mode_and_fixed_io(self):
-        self.assertEqual(DYNAMIC_QUANT_V2.policy_version, "v5")
+        self.assertEqual(DYNAMIC_QUANT_V2.policy_version, "v6")
         for mode in (False, True):
             with self.subTest(mode=mode):
                 builder = self.make_builder()
@@ -298,10 +330,10 @@ class DynamicQuantV2ValidationTests(unittest.TestCase):
         spec = DYNAMIC_QUANT_V2
         record = SimpleNamespace(origin="plan", validation_key={
             "tiling_spec_key": spec.key,
-            "policy_version": "v4",
+            "policy_version": "v5",
             "packed_fields": spec.contract.packed_layout.fields,
         })
-        with self.assertRaisesRegex(PlanError, "policy_version='v4'.*'v5'"):
+        with self.assertRaisesRegex(PlanError, "policy_version='v5'.*'v6'"):
             builder._decide_from_selection_source(
                 "dynamic_quant_v2", spec, spec.contract, None,
                 ("dynamic_quant_v2", 0), record, None,

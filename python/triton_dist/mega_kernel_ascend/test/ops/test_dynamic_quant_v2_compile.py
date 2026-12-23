@@ -106,7 +106,8 @@ def main(argv=None):
         ))
         # The binary compiler checks core limits separately from device
         # properties; its default implementation initializes a real NPU.
-        stack.enter_context(patch.object(NPUUtils, "has_device_limit", return_value=False))
+        if hasattr(NPUUtils, "has_device_limit"):
+            stack.enter_context(patch.object(NPUUtils, "has_device_limit", return_value=False))
         if args.backend == "direct":
             compile_direct(arch)
         else:
@@ -164,6 +165,14 @@ def compile_blade(arch):
                         is_symmetrical=mode,
                         **({} if automatic else {"TILE_ROWS": 3}),
                     )
+                if automatic:
+                    for m in (1, 8, 32, 120, 256, 3840, 3841):
+                        x = torch.empty((m, 128), dtype=torch.bfloat16)
+                        op = builder.make_dynamic_quant_v2(
+                            x, torch.empty_like(x, dtype=torch.float8_e4m3fn),
+                            torch.empty(m), torch.empty(m),
+                        )
+                        assert builder.tiling_table()[op].tilecnt == min(m, 24)
                 compile_exported(builder)
                 print(
                     f"[PASS] Blade {arch} "

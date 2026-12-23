@@ -192,29 +192,31 @@ def rms_norm_rope_scatter_compute(
     padded: tl.constexpr = groups * BLOCK_N
     reciprocal: tl.constexpr = 1.0 / kv
     with tla.scope.vector():
+        # Only immutable dispatch metadata is cached. Slots change on replay.
         params = args.to(tl.pointer_type(tl.int32))
-        rows = tla.load_scalar(tla.view(params, (1,)))
-        tile_rows = tla.load_scalar(tla.view(params + 3, (1,)))
-        pitch = tla.load_scalar(tla.view(params + 4, (1,)))
+        rows = tla.load_scalar(tla.view(params, (1,)), bypass_dcache=False)
+        tile_rows = tla.load_scalar(tla.view(params + 3, (1,)), bypass_dcache=False)
+        pitch = tla.load_scalar(tla.view(params + 4, (1,)), bypass_dcache=False)
         start = (tileid.to(tl.int32) // 2) * tile_rows
         end = tl.minimum(start + tile_rows, rows)
 
         table = ios.to(tl.pointer_type(tl.int64))
-        x = tla.load_scalar(tla.view(table, (1,))).to(tl.pointer_type(tl.float32))
-        slots = tla.load_scalar(tla.view(table + 5, (1,))).to(tl.pointer_type(tl.int64))
-        cache = tla.load_scalar(tla.view(table + 6, (1,)))
+        x = tla.load_scalar(tla.view(table, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.float32))
+        slots = tla.load_scalar(tla.view(table + 5, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.int64))
+        cache = tla.load_scalar(tla.view(table + 6, (1,)), bypass_dcache=False)
 
         if tileid % 2 == 0:
-            gamma = tla.load_scalar(tla.view(table + 1, (1,))).to(tl.pointer_type(tl.bfloat16))
+            gamma = tla.load_scalar(tla.view(table + 1, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.bfloat16))
             # 11 * padded + 256 B of UB. Keep the full activation in UB for both
             # passes and stage gamma once per window, independent of slot order.
             weight = tla.alloc((padded,), tl.bfloat16)
             source = tla.alloc((padded,), tl.float32)
-            rounded = tla.alloc((padded,), tl.float32)
+            if kv != 512:
+                rounded = tla.alloc((padded,), tl.float32)
             quant = tla.alloc((padded,), tl.float8e4nv)
             scales = tla.alloc((64,), tl.float32)
             if kv != padded:
-                tla.fill(weight, 0.0)
+                tla.fill(weight, 0)
                 tla.fill(source, 0.0)
             tla.load_gm_to_ub(tla.view(gamma, (kv,)), weight if kv == padded else tla.subview(weight, (0,), (kv,)))
             for row in range(start, end):
@@ -226,7 +228,8 @@ def rms_norm_rope_scatter_compute(
                     first = tla.simd.pset(32, tla.simd.PAT.VL1)
                     total = tla.simd.vdup(0.0, tl.float32)
                     # Match the 64-lane AscendC accumulation before ReduceSum.
-                    for part in tla.range(padded // 64):
+                    fragments = ()
+                    for part in tl.static_range(padded // 64):
                         col = part * 64
                         raw = tla.simd.vlds(source[col])
                         if kv != padded:
@@ -234,18 +237,26 @@ def rms_norm_rope_scatter_compute(
                             raw = tla.simd.vsel(live, raw, tla.simd.vdup(0.0, tl.float32))
                         bf = tla.simd.vcvt(raw, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
                         value = tla.simd.vcvt(bf, tl.float32)
-                        tla.simd.vsts(rounded[col], value, dist="NORM_B32")
+                        if kv == 512:
+                            fragments += (value,)
+                        else:
+                            tla.simd.vsts(rounded[col], value, dist="NORM_B32")
                         total = tla.simd.vadd(total, tla.simd.vmul(value, value))
                     mean = tla.simd.vmuls(tla.simd.vcadd(total), reciprocal, mask=first)
                     root = tla.simd.vsqrt(tla.simd.vadds(mean, EPSILON, mask=first), mask=first)
                     denom = tla.simd.vdupv(root)
-                    tla.simd.membar("VST_VLD")
-                    for group in tla.range(groups):
+                    if kv != 512:
+                        tla.simd.membar("VST_VLD")
+                    for group in tl.static_range(groups):
                         offset = group * BLOCK_N
                         g0 = tla.simd.vcvt(tla.simd.vlds(weight[offset], dist="UNPK_B16"), tl.float32)
                         g1 = tla.simd.vcvt(tla.simd.vlds(weight[offset + 64], dist="UNPK_B16"), tl.float32)
-                        y0 = tla.simd.vmul(tla.simd.vdiv(tla.simd.vlds(rounded[offset]), denom), g0)
-                        y1 = tla.simd.vmul(tla.simd.vdiv(tla.simd.vlds(rounded[offset + 64]), denom), g1)
+                        if kv == 512:
+                            x0, x1 = fragments[2 * group], fragments[2 * group + 1]
+                        else:
+                            x0, x1 = tla.simd.vlds(rounded[offset]), tla.simd.vlds(rounded[offset + 64])
+                        y0 = tla.simd.vmul(tla.simd.vdiv(x0, denom), g0)
+                        y1 = tla.simd.vmul(tla.simd.vdiv(x1, denom), g1)
                         # The second BF16 boundary precedes both amax and FP8 conversion.
                         b0 = tla.simd.vcvt(y0, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
                         b1 = tla.simd.vcvt(y1, tl.bfloat16, round=tla.simd.ROUND.R, sat=False)
@@ -275,16 +286,16 @@ def rms_norm_rope_scatter_compute(
                 # Only live scale bytes belong to the slot. Never write UB padding.
                 tla.store_ub_to_gm(tla.subview(scales, (0,), (groups,)), tla.view(scale_dst, (groups,)))
         else:
-            sin = tla.load_scalar(tla.view(table + 2, (1,))).to(tl.pointer_type(tl.bfloat16))
-            cos = tla.load_scalar(tla.view(table + 3, (1,))).to(tl.pointer_type(tl.bfloat16))
+            sin = tla.load_scalar(tla.view(table + 2, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.bfloat16))
+            cos = tla.load_scalar(tla.view(table + 3, (1,)), bypass_dcache=False).to(tl.pointer_type(tl.bfloat16))
             tail = tla.alloc((BLOCK_R,), tl.float32)
             sine = tla.alloc((BLOCK_R,), tl.bfloat16)
             cosine = tla.alloc((BLOCK_R,), tl.bfloat16)
             rotated = tla.alloc((BLOCK_R,), tl.bfloat16)
             if ROPE_SIZE != BLOCK_R:
                 tla.fill(tail, 0.0)
-                tla.fill(sine, 0.0)
-                tla.fill(cosine, 0.0)
+                tla.fill(sine, 0)
+                tla.fill(cosine, 0)
             for row in range(start, end):
                 slot = tla.load_scalar(tla.view(slots + row, (1,)))
                 kr_dst = (cache + slot * pitch + kv).to(tl.pointer_type(tl.bfloat16))

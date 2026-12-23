@@ -12,6 +12,7 @@ from triton_dist.mega_kernel_ascend.test.compile_utils import compile_exported
 from triton_dist.mega_kernel_ascend.models_blade.model_builder import ModelBuilder
 from triton_dist.mega_kernel_ascend.models_blade.tiling import (
     HardwareProfile,
+    TileFootprint,
     TilingOptions,
 )
 from triton_dist.mega_kernel_ascend.test.ops.test_rms_norm_rope_scatter_blade import (
@@ -79,7 +80,32 @@ def check_codegen(builder: ModelBuilder, src: str, *, op_src=None) -> None:
     assert decision.hardware_source == "pinned", decision.hardware_source
 
 
+def test_paired_activation_windows():
+    for m in (1, 8, 120):
+        builder = make_builder()
+        try:
+            x = torch.empty((m, KV_HEAD + ROPE_HEAD))
+            gamma = torch.empty(KV_HEAD, dtype=torch.bfloat16)
+            sin = torch.empty((m, ROPE_HEAD), dtype=torch.bfloat16)
+            slots = torch.empty(m, dtype=torch.int64)
+            cache = torch.empty((m, PITCH), dtype=torch.uint8)
+            op = builder._register_op(
+                "rms_norm_rope_scatter", [[x, gamma, sin, torch.empty_like(sin), cache, slots], [cache]],
+                extra_params={"rms_eps": RMS_EPS},
+            )
+            assert builder.tiling_table()[op].tilecnt == 2 * m
+            for tile in range(2 * m):
+                row, odd = divmod(tile, 2)
+                col = KV_HEAD if m == 120 and odd else 0
+                width = (ROPE_HEAD if odd else KV_HEAD) if m == 120 else KV_HEAD + ROPE_HEAD
+                assert builder._tile_footprint(op, tile, x, role="input", index=0) == TileFootprint(
+                    (row, col), (1, width))
+        finally:
+            builder.finalize()
+
+
 def main():
+    test_paired_activation_windows()
     device_id = 0
     torch.npu.set_device(device_id)
     torch.manual_seed(0)
