@@ -121,6 +121,7 @@ def export_hf_stage_graph(
     layers_override: Optional[int] = None,
     execution_spec: Optional[ExecutionSpec] = None,
     manifest: Optional[CheckpointManifest] = None,
+    symbolic: bool = False,
 ) -> StageGraphIR:
     """Export a HuggingFace model to a verified Tier-H StageGraphIR via torch.fx."""
     spec = execution_spec or ExecutionSpec()
@@ -148,6 +149,7 @@ def export_hf_stage_graph(
         num_blocks=num_blocks,
         execution_spec=spec,
         manifest=resolved_manifest,
+        symbolic=bool(symbolic),
     )
     stage_graph.metadata.setdefault(
         "fx_call_modules",

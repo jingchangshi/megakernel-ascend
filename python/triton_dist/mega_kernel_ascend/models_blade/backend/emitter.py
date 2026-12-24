@@ -77,6 +77,10 @@ class BladeIREmitter:
     ) -> dict[str, Any]:
         """Materialize tensors and register all Tier-L ops on ``builder``."""
         IRVerifier.verify(graph)
+        if graph.is_symbolic:
+            raise ValueError(
+                "BladeIREmitter requires concrete shapes; call graph.specialize_shapes(...) first"
+            )
         if graph.sharding_state != "rank_local" or graph.quant_state != "quantized_abi":
             raise ValueError(
                 "BladeIREmitter requires sharding_state='rank_local' and "
@@ -243,8 +247,7 @@ class BladeIREmitter:
             return
         if op == IR_RESHAPE:
             dst_t = graph.tensors[outs[0]]
-            target_shape = attrs.get("runtime_shape", dst_t.shape)
-            publish(outs[0], inps[0].reshape(target_shape))
+            publish(outs[0], inps[0].reshape(dst_t.shape))
             return
 
         if op == BLADE_GATHER_V2:

@@ -14,6 +14,7 @@ from .ops import (
     IR_VIEW,
     TIER_H_COMPUTE_OPS,
 )
+from .symbolic import SymExpr, sym_equal
 from .types import (
     VALID_QUANT_STATES,
     VALID_SHARDING_STATES,
@@ -62,7 +63,12 @@ class IRVerifier:
                 raise IRVerificationError(f"tensor {key!r} has invalid role {tensor.role!r}")
             if not isinstance(tensor.dtype, torch.dtype):
                 raise IRVerificationError(f"tensor {key!r} has non-torch dtype {tensor.dtype!r}")
-            if any(not isinstance(d, int) or d < 0 for d in tensor.shape):
+            if any(
+                (not isinstance(d, (int, SymExpr)))
+                or isinstance(d, bool)
+                or (isinstance(d, int) and d < 0)
+                for d in tensor.shape
+            ):
                 raise IRVerificationError(f"tensor {key!r} has invalid shape {tensor.shape!r}")
             if tensor.role == "parameter":
                 if tensor.param_spec is None:
@@ -80,7 +86,7 @@ class IRVerifier:
                         f"view tensor {key!r} references missing source {tensor.view_source!r}"
                     )
                 src = graph.tensors[tensor.view_source]
-                if src.nbytes != tensor.nbytes:
+                if not sym_equal(src.nbytes, tensor.nbytes):
                     raise IRVerificationError(
                         f"view tensor {key!r} breaks byte conservation: "
                         f"{tensor.nbytes} != {src.nbytes}"
@@ -152,12 +158,14 @@ class IRVerifier:
                     raise IRVerificationError(f"{node.op} requires 1 input and 1 output")
                 src = graph.tensors[node.inputs[0]]
                 dst = graph.tensors[node.outputs[0]]
-                if src.nbytes != dst.nbytes:
+                if not sym_equal(src.nbytes, dst.nbytes):
                     raise IRVerificationError(
                         f"{node.op} at op_id={node.op_id} violates byte conservation: "
                         f"{src.nbytes} != {dst.nbytes}"
                     )
-                if node.op == IR_RESHAPE and (src.dtype != dst.dtype or src.numel != dst.numel):
+                if node.op == IR_RESHAPE and (
+                    src.dtype != dst.dtype or not sym_equal(src.numel, dst.numel)
+                ):
                     raise IRVerificationError(
                         f"ir.reshape at op_id={node.op_id} must preserve dtype and numel"
                     )

@@ -7,7 +7,8 @@ from typing import Any, Literal, Mapping, Optional
 
 import torch
 
-from ..tensor_meta import ParameterSpec, _dtype_size, _product
+from ..tensor_meta import ParameterSpec, _dtype_size
+from .symbolic import DimLike, is_symbolic_dim, sym_product
 
 StageKind = Literal["prefill", "decode"]
 ShardingState = Literal["unsharded", "rank_local"]
@@ -74,7 +75,7 @@ class IRTensor:
     """Immutable SSA tensor value descriptor in StageGraphIR."""
 
     name: str
-    shape: tuple[int, ...]
+    shape: tuple[DimLike, ...]
     dtype: torch.dtype
     role: TensorRole = "activation"
     layout: str = "plain"
@@ -87,11 +88,15 @@ class IRTensor:
     comm_pool: Optional[str] = None
 
     @property
-    def numel(self) -> int:
-        return _product(self.shape)
+    def is_symbolic(self) -> bool:
+        return any(is_symbolic_dim(d) for d in self.shape) or is_symbolic_dim(self.init_value)
 
     @property
-    def nbytes(self) -> int:
+    def numel(self) -> DimLike:
+        return sym_product(self.shape)
+
+    @property
+    def nbytes(self) -> DimLike:
         return self.numel * _dtype_size(self.dtype)
 
 

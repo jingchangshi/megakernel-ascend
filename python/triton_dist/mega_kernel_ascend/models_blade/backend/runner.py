@@ -37,7 +37,8 @@ class GraphIRRuntime:
     def __init__(
         self,
         *,
-        graph_factory: Callable[..., StageGraphIR],
+        graph_factory: Optional[Callable[..., StageGraphIR]] = None,
+        symbolic_graph_factory: Optional[Callable[[], StageGraphIR]] = None,
         input_binder: Callable[[torch.Tensor, Any, StageGraphIR], dict[str, Any]],
         weights: Mapping[str, torch.Tensor],
         device: str | torch.device = "npu:0",
@@ -58,7 +59,10 @@ class GraphIRRuntime:
         store_namespace: str = "mk",
         kv_state: Any = None,
     ) -> None:
+        if graph_factory is None and symbolic_graph_factory is None:
+            raise ValueError("provide either graph_factory or symbolic_graph_factory")
         self.graph_factory = graph_factory
+        self.symbolic_graph_factory = symbolic_graph_factory
         self.input_binder = input_binder
         self.hardware = hardware
         self.prune = bool(prune)
@@ -70,6 +74,8 @@ class GraphIRRuntime:
         self.ep_size = int(ep_size)
         self._disable_communication = bool(disable_communication)
         self._dispatch_frozen = False
+        self.fx_trace_count: int = 0
+        self._symbolic_tier_l: Optional[StageGraphIR] = None
 
         comm_world = 1 if self._disable_communication else int(world_size)
         comm_rank = 0 if self._disable_communication else int(rank)
@@ -97,6 +103,9 @@ class GraphIRRuntime:
             self.last_outputs: dict[str, Any] = {}
             self.last_builder: Optional[CompiledSessionBuilder] = None
             self.last_ir: Optional[StageGraphIR] = None
+            if self.symbolic_graph_factory is not None:
+                self._symbolic_tier_l = self.symbolic_graph_factory()
+                self.fx_trace_count += 1
         except BaseException:
             self.communication.close()
             raise
@@ -119,15 +128,46 @@ class GraphIRRuntime:
         builder._require_cached_dispatch = self._dispatch_frozen
         return builder
 
-    def _get_ir(self, num_tokens: int, num_blocks: int, *, stage: str) -> StageGraphIR:
-        ir_key = (stage, int(num_tokens), int(num_blocks))
+    @staticmethod
+    def _infer_capacity_blocks(info: Any, active_blocks: int) -> int:
+        k_cache = getattr(info, "k_cache", None)
+        if isinstance(k_cache, (list, tuple)):
+            for buf in k_cache:
+                if buf is not None and getattr(buf, "ndim", 0) >= 1:
+                    return int(buf.shape[0])
+        elif k_cache is not None and getattr(k_cache, "ndim", 0) >= 1:
+            return int(k_cache.shape[0])
+        return max(1, int(active_blocks))
+
+    def _get_ir(
+        self,
+        num_tokens: int,
+        active_blocks: int,
+        capacity_blocks: int,
+        *,
+        stage: str,
+    ) -> StageGraphIR:
+        ir_key = (stage, int(num_tokens), int(active_blocks), int(capacity_blocks))
         ir_graph = self._ir_cache.get(ir_key)
         if ir_graph is None:
-            ir_graph = self.graph_factory(
-                stage=stage,
-                num_tokens=int(num_tokens),
-                num_blocks=int(num_blocks),
-            )
+            if self._symbolic_tier_l is not None:
+                ir_graph = self._symbolic_tier_l.specialize_shapes(
+                    {
+                        "num_tokens": int(num_tokens),
+                        "active_blocks": max(1, int(active_blocks)),
+                        "capacity_blocks": max(1, int(capacity_blocks)),
+                    },
+                    stage=stage,
+                    prune_unused_inputs=True,
+                )
+            else:
+                assert self.graph_factory is not None
+                ir_graph = self.graph_factory(
+                    stage=stage,
+                    num_tokens=int(num_tokens),
+                    num_blocks=int(active_blocks),
+                )
+                self.fx_trace_count += 1
             self._ir_cache[ir_key] = ir_graph
         return ir_graph
 
@@ -174,9 +214,10 @@ class GraphIRRuntime:
         dump: bool = False,
     ) -> tuple[StageGraphIR, dict[str, Any]]:
         num_tokens = int(input_ids.numel())
-        num_blocks = int(getattr(info, "num_blocks", 0) or 0)
+        active_blocks = max(1, int(getattr(info, "num_blocks", 0) or 0))
+        capacity_blocks = self._infer_capacity_blocks(info, active_blocks)
         stage = "decode" if num_tokens == 1 else "prefill"
-        ir_graph = self._get_ir(num_tokens, num_blocks, stage=stage)
+        ir_graph = self._get_ir(num_tokens, active_blocks, capacity_blocks, stage=stage)
         bound_inputs = self.input_binder(input_ids, info, ir_graph)
         with self.context.capture(builder, dump=dump):
             emitted_outputs = self.emitter.emit(
