@@ -19,12 +19,13 @@ class Glm52MTPMegaKernel:
                  ep_size=1, ep_rank=0, **runtime_kwargs):
         if model_args.num_nextn_predict_layers <= 0:
             raise ValueError("num_nextn_predict_layers must be positive")
-        if int(ep_size) > 1:
-            raise NotImplementedError("MTP expert parallelism is not supported")
+        if int(ep_size) > 1 and int(tp_size) > 1:
+            raise NotImplementedError("EP expert parallelism currently requires TP1")
         self.model_args = replace(deepcopy(model_args), tp_size=int(tp_size),
                                   tp_rank=int(tp_rank), ep_size=int(ep_size),
                                   ep_rank=int(ep_rank))
         self.tp_size, self.tp_rank = int(tp_size), int(tp_rank)
+        self.ep_size, self.ep_rank = int(ep_size), int(ep_rank)
         self._runtime_kwargs = dict(runtime_kwargs)
         self.runtime = None
         self.load_weights(weight_dict)

@@ -1,5 +1,5 @@
 """MTP capture/cache/launch using TD storage and compilation, not DAGCapture."""
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import torch
 
@@ -15,6 +15,21 @@ _FUSED_STEP_FIELDS = (
 _FUSED_OVERRIDE_FIELDS = tuple(
     name for name in ForwardBatchInfo.__dataclass_fields__ if name.endswith("_overrides")
 )
+
+
+def _replay_layout(value, storage_ids):
+    """Describe capture inputs and their storage aliases with rank-independent IDs."""
+    if isinstance(value, torch.Tensor):
+        storage_id = storage_ids.setdefault(storage_key(value), len(storage_ids))
+        return (tuple(value.shape), str(value.dtype), value.device.type, tuple(value.stride()),
+                storage_id, value.storage_offset())
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, tuple(_replay_layout(item, storage_ids) for item in value))
+    if isinstance(value, dict):
+        return tuple((key, _replay_layout(value[key], storage_ids)) for key in sorted(value))
+    if isinstance(value, ForwardBatchInfo):
+        return tuple(_replay_layout(getattr(value, field.name), storage_ids) for field in fields(value))
+    return value
 
 
 @dataclass(frozen=True)
@@ -134,7 +149,20 @@ class Glm52MTPGraphRunner:
             0,
             len(next_batch_infos or ()),
             bool(return_step_logits))
-        entry = self.graph_cache.get(key)
+        ep = int(getattr(self.runtime, "ep_size", 1)) > 1
+        cache_key = key
+        replay_inputs = (input_ids, positions, target_hidden_states,
+                         token_indices_to_sample, position_zero, infos)
+        if ep:
+            from ..runtime import (
+                _ReplayPlan, _cache_binding_pairs, _cache_binding_signature,
+            )
+            # As with the target EP runtime, ranks must capture and invalidate
+            # the same graph layouts in the same order.
+            cache_key = self.runtime.communication.local_graph_cache_key(
+                ("mtp", self.runtime.ep_size, num_spec_steps, key.num_mtp_layers,
+                 key.return_step_logits, _replay_layout(replay_inputs, {})))
+        entry = self.graph_cache.get(cache_key)
         if self.fused_extend:
             bindings = self._fused_bindings(
                 infos, input_ids, positions, target_hidden_states,
@@ -187,7 +215,11 @@ class Glm52MTPGraphRunner:
                                    owners=(draft, later, infos, input_ids, positions,
                                            target_hidden_states, token_indices_to_sample,
                                            position_zero, output))
-                self.graph_cache.put(key, entry)
+                if ep:
+                    entry.replay = _ReplayPlan(replay_inputs)
+                    entry.replay_binding = tuple(
+                        _cache_binding_signature(info) for info in infos)
+                self.graph_cache.put(cache_key, entry)
                 if self.fused_extend:
                     self._fused_signatures[key] = bindings
                 self.proposer = proposer
@@ -198,12 +230,21 @@ class Glm52MTPGraphRunner:
             except Exception:
                 builder.close()
                 raise
+        elif ep:
+            fixed = entry.replay.apply(replay_inputs)
+            binding = tuple(_cache_binding_signature(info) for info in infos)
+            if entry.replay_binding != binding:
+                pairs = []
+                for fixed_info, info in zip(fixed[-1], infos):
+                    pairs.extend(_cache_binding_pairs(fixed_info, info))
+                entry.builder.update_external_addrs(pairs, allow_unused=True)
+                entry.replay_binding = binding
         if _prepare_only:
             return entry.builder.compilation_report()
         try:
             entry.builder.run_pipeline(device_id=self.device_id, callback_path=callback_path)
         except Exception:
-            self.graph_cache.discard(key)
+            self.graph_cache.discard(cache_key)
             self.runtime.last_outputs, self.runtime.last_builder = {}, None
             self.runtime.mtp_model = None
             raise

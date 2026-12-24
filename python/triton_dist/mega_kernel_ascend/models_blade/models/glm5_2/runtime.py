@@ -1118,6 +1118,19 @@ class Glm52Runtime:
         mtp_args = model_args or self.args
         if mtp_args.num_hidden_layers < self.args.num_hidden_layers:
             raise ValueError("MTP layers overlap the target layer prefix")
+        mtp_ep = (int(getattr(mtp_args, "ep_size", 1)),
+                  int(getattr(mtp_args, "ep_rank", 0)))
+        if mtp_ep != (self.ep_size, self.ep_rank):
+            raise ValueError(
+                "MTP model args must match the target runtime EP configuration: "
+                f"mtp={mtp_ep}, target=({self.ep_size}, {self.ep_rank})")
+        mtp_tp = (int(getattr(mtp_args, "tp_size", 1)),
+                  int(getattr(mtp_args, "tp_rank", 0)))
+        target_tp = (int(self.args.tp_size), int(self.args.tp_rank))
+        if mtp_tp != target_tp:
+            raise ValueError(
+                "MTP model args must match the target runtime TP configuration: "
+                f"mtp={mtp_tp}, target={target_tp}")
         mapped = prepare_mtp_weights(weight_dict, mtp_args)
         infer_mlp_quantization(
             mapped, mtp_args, rank_local=True,
