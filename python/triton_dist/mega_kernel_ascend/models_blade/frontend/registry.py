@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Optional, Type
+from typing import Any, Optional, Sequence, Type
 
 import torch.fx as fx
 import torch.nn as nn
 
 from ..ir.graph import StageGraphIR
-from ..ir.types import ExecutionSpec, StageKind
+from ..ir.types import ExecutionSpec, IROpNode, StageKind
 from .manifest import CheckpointManifest
 
 
@@ -52,17 +52,41 @@ class HFArchitectureAdapter(ABC):
         num_blocks: Optional[int],
         execution_spec: ExecutionSpec,
         manifest: Optional[CheckpointManifest],
+        symbolic: bool = False,
     ) -> StageGraphIR:
         """Translate a leaf-frozen FX GraphModule into a Tier-H StageGraphIR."""
 
-    @abstractmethod
+    def supports_custom_tier_h_op(self, node: IROpNode) -> bool:
+        """Return True when this adapter owns parameter declaration and lowering for ``node``."""
+        del node
+        return False
+
+    def declare_custom_tier_h_params(self, qctx: Any, node: IROpNode) -> None:
+        """Declare architecture-private parameters for a custom Tier-H node."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement declare_custom_tier_h_params for {node.op!r}"
+        )
+
+    def lower_custom_tier_h_node(
+        self,
+        qctx: Any,
+        node: IROpNode,
+        inputs: Sequence[str],
+    ) -> Sequence[str]:
+        """Lower a custom Tier-H node to Tier-L ops on ``qctx.out``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement lower_custom_tier_h_node for {node.op!r}"
+        )
+
     def expand_quantized_tier_h(
         self,
         graph: StageGraphIR,
         *,
         manifest: Optional[CheckpointManifest] = None,
-    ) -> StageGraphIR:
-        """Expand a rank-local Tier-H StageGraphIR into quantized Tier-L ops."""
+    ) -> Optional[StageGraphIR]:
+        """Optional legacy full-graph override; return None to use generic QuantSpecializationPass."""
+        del graph, manifest
+        return None
 
 
 _HF_ARCHITECTURES: dict[str, Type[HFArchitectureAdapter]] = {}
