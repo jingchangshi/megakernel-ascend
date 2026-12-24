@@ -170,6 +170,10 @@ def _run_parity_case(
     )
     try:
         hf_steps = _run_sequence(hf_rt, prefill_ids, decode_ids, device)
+        assert hf_rt.fx_trace_count == 1, (
+            f"{label}: expected single symbolic FX trace across prefill+decode, "
+            f"got fx_trace_count={hf_rt.fx_trace_count}"
+        )
     finally:
         hf_rt.close()
         del hf_rt
@@ -177,6 +181,7 @@ def _run_parity_case(
         torch.npu.empty_cache()
 
     _compare_sequences(label, ref_steps, hf_steps)
+    print(f"[PASS] {label}: fx_trace_count == 1 verified across prefill(T={len(prefill_ids)}) + {len(decode_ids)} decode steps", flush=True)
 
 
 def parse_args():

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -25,10 +27,14 @@ _RANDOM_CKPT_MOD = load_module_from_path(
 # Import glm5_2 package so the glm_moe_dsa HF adapter is auto-registered.
 import triton_dist.mega_kernel_ascend.models_blade.models.glm5_2  # noqa: F401
 from triton_dist.mega_kernel_ascend.models_blade import tensor_meta
+from triton_dist.mega_kernel_ascend.models_blade.backend import BladeIREmitter
 from triton_dist.mega_kernel_ascend.models_blade.engine.visualize import tiling_report_json
 from triton_dist.mega_kernel_ascend.models_blade.frontend import (
+    CheckpointFormatError,
     CheckpointManifest,
     LeafModuleFXTracer,
+    UnsupportedCheckpointQuantError,
+    WeightQuantInfo,
     export_hf_stage_graph,
     get_hf_architecture,
 )
@@ -36,16 +42,35 @@ from triton_dist.mega_kernel_ascend.models_blade.ir import (
     IR_EMBEDDING,
     IR_LINEAR,
     IR_PAGED_SPARSE_LATENT_ATTN,
+    IR_RESHAPE,
     IR_RMS_NORM,
     IR_ROUTED_MOE,
     IR_SWIGLU_MLP,
     IR_VIEW,
+    SYM_ACTIVE_BLOCKS,
+    SYM_CAPACITY_BLOCKS,
+    SYM_TOKENS,
     ExecutionSpec,
     IRVerificationError,
     IRVerifier,
     StageGraphIR,
+    align_up,
+    sym_equal,
 )
-from triton_dist.mega_kernel_ascend.models_blade.ir.ops import BLADE_MATMUL_LMHEAD
+from triton_dist.mega_kernel_ascend.models_blade.ir.ops import (
+    BLADE_ADD_RMS_NORM,
+    BLADE_ALLREDUCE,
+    BLADE_ALL_GATHER,
+    BLADE_GATHER_V2,
+    BLADE_GROUPED_MATMUL_FINALIZE_UB,
+    BLADE_GROUPED_MATMUL_GATEUP_SWIGLU_UB,
+    BLADE_MATMUL_LMHEAD,
+    BLADE_MATMUL_MXFP8_COLMAJOR,
+    BLADE_MOE_GATING_TOPK,
+    BLADE_RMS_NORM,
+    BLADE_ROUTER_PROJECTION,
+    BLADE_SWIGLU,
+)
 from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.glm5_2_model import (
     ModelArgsGLM5,
     build_glm5_2_graph,
@@ -60,6 +85,25 @@ from triton_dist.mega_kernel_ascend.models_blade.passes import (
     QuantSpecializationPass,
     run_pass_pipeline,
 )
+from triton_dist.mega_kernel_ascend.models_blade.providers import BladeGraphBuilder
+from triton_dist.mega_kernel_ascend.models_blade.tiling import HardwareProfile, TilingOptions
+from triton_dist.mega_kernel_ascend.models_blade.weights import ShapeOnlyContext
+
+
+def _write_header_only_safetensors(path: Path, specs: dict[str, tuple[str, list[int]]]) -> None:
+    """Write a minimal valid safetensors file containing exact tensor header metadata."""
+    header: dict[str, dict] = {}
+    offset = 0
+    for name, (dtype_str, shape) in specs.items():
+        header[name] = {
+            "dtype": dtype_str,
+            "shape": shape,
+            "data_offsets": [offset, offset],
+        }
+    raw = json.dumps(header).encode("utf-8")
+    with path.open("wb") as stream:
+        stream.write(struct.pack("<Q", len(raw)))
+        stream.write(raw)
 
 
 class HFFXGraphIRParityTests(unittest.TestCase):
@@ -328,6 +372,280 @@ class HFFXGraphIRParityTests(unittest.TestCase):
 
     def test_byte_parity_l4_t8_tp1_ep8(self):
         self._assert_byte_for_byte_parity(layers=4, tokens=8, tp_size=1, ep_size=8)
+
+    def test_generic_quant_specialization_on_synthetic_virtual_architecture(self):
+        """QuantSpecializationPass lowers generic Tier-H ops with zero model-specific code."""
+        spec = ExecutionSpec(tp_size=2, tp_rank=0, op_backends={"*": "td"})
+        g = StageGraphIR(
+            stage="prefill",
+            model_type="synthetic_virtual_arch_no_plugin",
+            sharding_state="unsharded",
+            quant_state="logical_fp",
+            execution_spec=spec,
+        )
+        g.add_input("input_ids", (SYM_TOKENS,), torch.int32)
+        g.add_tensor("h0", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_node(
+            IR_EMBEDDING,
+            ("input_ids",),
+            ("h0",),
+            attrs={"prefix": "model.embed_tokens", "vocab_size": 512, "hidden_size": 256, "ctor_order": 0},
+        )
+        g.add_tensor("n0", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_node(
+            IR_RMS_NORM,
+            ("h0",),
+            ("n0",),
+            attrs={"prefix": "model.layers.0.input_layernorm", "hidden_size": 256, "eps": 1e-5, "fused_residual": False, "ctor_order": 1},
+        )
+        g.add_tensor("m0", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_node(
+            IR_SWIGLU_MLP,
+            ("n0",),
+            ("m0",),
+            attrs={"prefix": "model.layers.0.mlp", "layer_id": 0, "hidden_size": 256, "intermediate_size": 512, "ctor_order": 2},
+        )
+        g.add_tensor("n1", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_tensor("r1", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_node(
+            IR_RMS_NORM,
+            ("m0", "h0"),
+            ("n1", "r1"),
+            attrs={"prefix": "model.layers.1.input_layernorm", "hidden_size": 256, "eps": 1e-5, "fused_residual": True, "ctor_order": 3},
+        )
+        g.add_tensor("m1", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_node(
+            IR_ROUTED_MOE,
+            ("n1",),
+            ("m1",),
+            attrs={
+                "prefix": "model.layers.1.mlp",
+                "layer_id": 1,
+                "hidden_size": 256,
+                "moe_intermediate_size": 256,
+                "n_routed_experts": 16,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": 2,
+                "routed_scaling_factor": 1.0,
+                "ctor_order": 4,
+            },
+        )
+        g.add_tensor("final_h", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_tensor("final_r", (SYM_TOKENS, 256), torch.bfloat16)
+        g.add_node(
+            IR_RMS_NORM,
+            ("m1", "r1"),
+            ("final_h", "final_r"),
+            attrs={"prefix": "model.norm", "hidden_size": 256, "eps": 1e-5, "fused_residual": True, "ctor_order": 5},
+        )
+        g.add_tensor("logits", (SYM_TOKENS, 512), torch.bfloat16)
+        g.add_node(
+            IR_LINEAR,
+            ("final_h",),
+            ("logits",),
+            attrs={"prefix": "lm_head", "in_features": 256, "out_features": 512, "parallel": "colwise_gather", "kind": "lm_head", "ctor_order": 6},
+        )
+        g.mark_output("final_hidden", "final_h")
+        g.mark_output("logits", "logits")
+        IRVerifier.verify(g)
+        self.assertTrue(g.is_symbolic)
+
+        lowered_sym = run_pass_pipeline(g)
+        self.assertTrue(lowered_sym.is_symbolic)
+        self.assertEqual(lowered_sym.sharding_state, "rank_local")
+        self.assertEqual(lowered_sym.quant_state, "quantized_abi")
+
+        concrete = lowered_sym.specialize_shapes({"num_tokens": 4})
+        self.assertFalse(concrete.is_symbolic)
+        ops = [n.op for n in concrete.nodes]
+        for expected_op in (
+            BLADE_GATHER_V2,
+            BLADE_RMS_NORM,
+            BLADE_ADD_RMS_NORM,
+            BLADE_MATMUL_MXFP8_COLMAJOR,
+            BLADE_SWIGLU,
+            BLADE_ROUTER_PROJECTION,
+            BLADE_MOE_GATING_TOPK,
+            BLADE_GROUPED_MATMUL_GATEUP_SWIGLU_UB,
+            BLADE_GROUPED_MATMUL_FINALIZE_UB,
+            BLADE_ALLREDUCE,
+            BLADE_MATMUL_LMHEAD,
+            BLADE_ALL_GATHER,
+        ):
+            self.assertIn(expected_op, ops)
+        self.assertEqual(concrete.tensors[concrete.outputs["logits"]].shape, (4, 512))
+
+    def test_symbolic_export_single_trace_and_specialize_byte_parity(self):
+        # Verify symbolic algebra identities first.
+        self.assertTrue(sym_equal((SYM_CAPACITY_BLOCKS * 128) * 128, SYM_CAPACITY_BLOCKS * 16384))
+        self.assertTrue(sym_equal((SYM_CAPACITY_BLOCKS * 128) // 128, SYM_CAPACITY_BLOCKS))
+        self.assertTrue(sym_equal(align_up(SYM_TOKENS * 8, 8), SYM_TOKENS * 8))
+
+        args = ModelArgsGLM5(num_hidden_layers=4)
+        cfg = _hf_config_from_model_args(args)
+        spec = ExecutionSpec(tp_size=1, tp_rank=0, ep_size=1, ep_rank=0, hardware="950", prune=True)
+
+        trace_calls = 0
+        orig_trace = LeafModuleFXTracer.trace
+
+        def _counting_trace(tracer_self, root, concrete_args=None):
+            nonlocal trace_calls
+            trace_calls += 1
+            return orig_trace(tracer_self, root, concrete_args=concrete_args)
+
+        with patch.object(LeafModuleFXTracer, "trace", _counting_trace):
+            sym_tier_h = export_hf_stage_graph(cfg, stage="prefill", execution_spec=spec, symbolic=True)
+            self.assertTrue(sym_tier_h.is_symbolic)
+            sym_tier_l = run_pass_pipeline(sym_tier_h)
+            self.assertTrue(sym_tier_l.is_symbolic)
+            self.assertEqual(trace_calls, 1)
+
+            # 1 & 2. Specialize single symbolic mother graph to T=1 and T=8 and verify byte-exact parity.
+            for tokens in (1, 8):
+                stage = "decode" if tokens == 1 else "prefill"
+                base_ptr = tensor_meta._NEXT_PTR
+
+                with patch.object(tensor_meta, "_NEXT_PTR", base_ptr):
+                    ref_builder, _ = build_glm5_2_graph(
+                        args, tokens=tokens, hardware="950", prune=True, run_attention=True,
+                    )
+                    self.addCleanup(ref_builder.finalize)
+                    ref_bytes = ref_builder.build_opgraph()
+
+                concrete_ir = sym_tier_l.specialize_shapes(
+                    {"num_tokens": tokens, "active_blocks": 16, "capacity_blocks": 16},
+                    stage=stage,
+                    prune_unused_inputs=False,
+                )
+                self.assertFalse(concrete_ir.is_symbolic)
+                with patch.object(tensor_meta, "_NEXT_PTR", base_ptr):
+                    ctx = ShapeOnlyContext()
+                    ir_builder = BladeGraphBuilder(
+                        auto_declare=False,
+                        hardware=HardwareProfile.pinned("950"),
+                        tiling_options=TilingOptions(prune=True),
+                        context=ctx,
+                    )
+                    self.addCleanup(ir_builder.finalize)
+                    BladeIREmitter().emit(concrete_ir, ir_builder, ctx)
+                    ir_bytes = ir_builder.build_opgraph()
+
+                self.assertEqual(ir_bytes, ref_bytes)
+                self.assertEqual(tiling_report_json(ir_builder), tiling_report_json(ref_builder))
+
+            # 3. Specialize with decoupled active_blocks=1 vs capacity_blocks=32 and prune unused NextN ports.
+            decoupled = sym_tier_l.specialize_shapes(
+                {"num_tokens": 8, "active_blocks": 1, "capacity_blocks": 32},
+                stage="prefill",
+                prune_unused_inputs=True,
+            )
+            self.assertFalse(decoupled.is_symbolic)
+            self.assertEqual(decoupled.tensors[decoupled.inputs["block_tables"]].shape, (1, 1))
+            self.assertEqual(decoupled.tensors[decoupled.inputs["k_cache.0"]].shape, (32, 128, 1, 656))
+            self.assertNotIn("k_cache.4", decoupled.inputs)
+            idx_k_reshapes = [
+                decoupled.tensors[n.outputs[0]].shape
+                for n in decoupled.nodes
+                if n.op == IR_RESHAPE and "idx_k_4d" in n.name
+            ]
+            self.assertEqual(len(idx_k_reshapes), 3)  # layers 0, 1, 2 (layer 3 shares topk)
+            for shape in idx_k_reshapes:
+                self.assertEqual(shape, (32, 128, 1, 128))
+            # Zero additional FX traces across all 3 specializations!
+            self.assertEqual(trace_calls, 1)
+
+    def test_checkpoint_manifest_joint_weight_scale_formats_and_errors(self):
+        with tempfile.TemporaryDirectory(prefix="manifest_joint_") as tmpdir:
+            root = Path(tmpdir)
+            (root / "config.json").write_text(json.dumps({"model_type": "synthetic"}), encoding="utf-8")
+            _write_header_only_safetensors(
+                root / "model.safetensors",
+                {
+                    # 1. Valid BF16
+                    "m_bf16.weight": ("BF16", [64, 128]),
+                    # 2. Valid Ascend MXFP8
+                    "m_mxfp8.weight": ("F8_E4M3", [64, 128]),
+                    "m_mxfp8.weight_scale": ("U8", [64, 4]),
+                    # 3. Valid Ascend W4A8 (packed 2 FP4 per byte -> logical K=128, scale K/32=4)
+                    "m_w4a8.weight": ("U8", [64, 64]),
+                    "m_w4a8.weight_scale": ("U8", [64, 4]),
+                    # 4. GPU Blockwise FP8 (F8_E4M3 + F32 [N/128, K/128] weight_scale_inv)
+                    "m_gpu_fp8.weight": ("F8_E4M3", [256, 512]),
+                    "m_gpu_fp8.weight_scale_inv": ("F32", [2, 4]),
+                    # 5. Per-channel INT8 (I8 + F32 [N, 1])
+                    "m_int8_pc.weight": ("I8", [256, 512]),
+                    "m_int8_pc.weight_scale": ("F32", [256, 1]),
+                    # 6. Corrupted FP8 & U8 missing companion scale
+                    "m_bad_fp8_noscale.weight": ("F8_E4M3", [64, 128]),
+                    "m_bad_u8_noscale.weight": ("U8", [64, 64]),
+                    # 7. Ambiguous BF16 carrying stray scale
+                    "m_bad_bf16_scale.weight": ("BF16", [64, 128]),
+                    "m_bad_bf16_scale.weight_scale": ("F32", [64, 1]),
+                },
+            )
+            manifest = CheckpointManifest.from_dir(root)
+
+            bf16_info = manifest.inspect_weight_quant("m_bf16.weight")
+            self.assertEqual(bf16_info, WeightQuantInfo("bf16", "BF16", None, None, None))
+
+            mxfp8_info = manifest.inspect_weight_quant("m_mxfp8.weight")
+            self.assertEqual(
+                mxfp8_info,
+                WeightQuantInfo("w8a8_mxfp8", "F8_E4M3", "m_mxfp8.weight_scale", "U8", (1, 32)),
+            )
+
+            w4_info = manifest.inspect_weight_quant("m_w4a8.weight")
+            self.assertEqual(
+                w4_info,
+                WeightQuantInfo("w4a8_mxfp", "U8", "m_w4a8.weight_scale", "U8", (1, 32)),
+            )
+
+            gpu_fp8_info = manifest.inspect_weight_quant("m_gpu_fp8.weight")
+            self.assertEqual(
+                gpu_fp8_info,
+                WeightQuantInfo(
+                    "fp8_blockwise", "F8_E4M3", "m_gpu_fp8.weight_scale_inv", "F32", (128, 128),
+                ),
+            )
+
+            int8_pc_info = manifest.inspect_weight_quant("m_int8_pc.weight")
+            self.assertEqual(
+                int8_pc_info,
+                WeightQuantInfo(
+                    "int8_per_channel", "I8", "m_int8_pc.weight_scale", "F32", (1, 512),
+                ),
+            )
+
+            with self.assertRaises(CheckpointFormatError):
+                manifest.inspect_weight_quant("m_bad_fp8_noscale.weight")
+            with self.assertRaises(CheckpointFormatError):
+                manifest.inspect_weight_quant("m_bad_u8_noscale.weight")
+            with self.assertRaises(CheckpointFormatError):
+                manifest.inspect_weight_quant("m_bad_bf16_scale.weight")
+
+            # Verify QuantSpecializationPass rejects GPU fp8_blockwise and int8_per_channel cleanly.
+            for bad_prefix, expected_substr in (
+                ("m_gpu_fp8", "blockwise FP8"),
+                ("m_int8_pc", "int8_per_channel"),
+            ):
+                g = StageGraphIR(
+                    stage="decode",
+                    model_type="synthetic_virtual_arch_no_plugin",
+                    sharding_state="rank_local",
+                    quant_state="logical_fp",
+                )
+                g.add_input("x", (1, 512), torch.bfloat16)
+                g.add_tensor("y", (1, 256), torch.bfloat16)
+                g.add_node(
+                    IR_LINEAR,
+                    ("x",),
+                    ("y",),
+                    attrs={"prefix": bad_prefix, "in_features": 512, "out_features": 256},
+                )
+                g.mark_output("out", "y")
+                with self.assertRaises(UnsupportedCheckpointQuantError) as ctx_err:
+                    QuantSpecializationPass(manifest=manifest).run(g)
+                self.assertIn(expected_substr, str(ctx_err.exception))
 
 
 if __name__ == "__main__":
