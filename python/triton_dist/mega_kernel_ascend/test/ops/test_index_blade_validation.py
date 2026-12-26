@@ -45,22 +45,34 @@ class IndexValidationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # Run the actual wrapper without importing the device runtime.
-        path = Path(__file__).resolve().parents[2] / "models_blade/model_builder.py"
+        root = Path(__file__).resolve().parents[2]
+        path = root / "models_blade/op_builders/td/index_gather_scatter.py"
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
-        builder = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ModelBuilder")
+        builder = next(
+            n for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "TDIndexGatherScatterBuilderMixin"
+        )
         fn = next(n for n in builder.body if isinstance(n, ast.FunctionDef) and n.name == "make_index")
         fn.returns = None
         for arg in (*fn.args.args, *fn.args.kwonlyargs):
             arg.annotation = None
-        namespace = {"torch": SimpleNamespace(bfloat16="bfloat16", int32="int32", int64="int64")}
+        checks_path = root / "models_blade/op_builders/_checks.py"
+        checks_tree = ast.parse(checks_path.read_text(encoding="utf-8-sig"))
         overlap = next(
-            n for n in tree.body
+            n for n in checks_tree.body
             if isinstance(n, ast.FunctionDef) and n.name == "_assert_no_io_overlap"
         )
         overlap.returns = None
         for arg in (*overlap.args.args, *overlap.args.kwonlyargs):
             arg.annotation = None
-        exec(compile(ast.Module(body=[overlap, fn], type_ignores=[]), str(path), "exec"), namespace)
+        from triton_dist.mega_kernel_ascend.models_blade.memory import tensors_overlap
+        checks_ns = {"tensors_overlap": tensors_overlap}
+        exec(compile(ast.Module(body=[overlap], type_ignores=[]), str(checks_path), "exec"), checks_ns)
+        namespace = {
+            "torch": SimpleNamespace(bfloat16="bfloat16", int32="int32", int64="int64"),
+            "_checks": SimpleNamespace(_assert_no_io_overlap=checks_ns["_assert_no_io_overlap"]),
+        }
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
         cls.wrapper = staticmethod(namespace["make_index"])
 
     def call(self, x, ids, outputs, **kwargs):

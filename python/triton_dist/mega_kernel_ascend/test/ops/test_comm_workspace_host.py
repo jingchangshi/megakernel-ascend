@@ -72,7 +72,7 @@ def test_allreduce_fused_tiles_stay_resident():
         output = torch.empty_like(x)
         stage = torch.empty(2 * n, dtype=torch.bfloat16)
         sync = torch.empty((2 + 1) * budget * 16, dtype=torch.int32)
-        with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
+        with patch("triton_dist.mega_kernel_ascend.models_blade.op_builders._checks._assert_same_npu"):
             op_id = builder.make_allreduce(x, output, stage, sync, block_size=8192)
         entries = list(builder.tiling_table().values())
         assert len(entries) == 1
@@ -90,7 +90,7 @@ def test_allreduce_fused_tiles_stay_resident():
     output = torch.empty_like(x)
     stage = torch.empty(8 * n, dtype=torch.bfloat16)
     sync = torch.empty((8 + 1) * 8 * 16, dtype=torch.int32)
-    with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"):
+    with patch("triton_dist.mega_kernel_ascend.models_blade.op_builders._checks._assert_same_npu"):
         try:
             builder.make_allreduce(x, output, stage, sync, block_size=8192)
         except ValueError as error:

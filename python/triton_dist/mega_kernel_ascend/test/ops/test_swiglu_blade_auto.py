@@ -30,7 +30,7 @@ STAGES = 1
 
 # Graph/tiling tests use CPU metadata and never compile or launch. Only these
 # tests bypass the device guard; the public CPU-rejection test below keeps it.
-NPU_GUARD = "triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"
+NPU_GUARD = "triton_dist.mega_kernel_ascend.models_blade.op_builders._checks._assert_same_npu"
 
 
 class AutoTilingTests(unittest.TestCase):
