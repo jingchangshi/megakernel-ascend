@@ -2,22 +2,37 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := all
 
 .PHONY: all ci test_glm_td test_glm_mtp_td test_glm_logical_tp8_td test_ops test_host
-# The CI recipes share device 0, even when make is invoked with -j.
+# The CI recipes share one device, even when make is invoked with -j.
 ifneq ($(filter ci,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
-ci: test_host test_glm_td test_glm_mtp_td test_glm_logical_tp8_td
+ci: test_host test_glm_td test_glm_mtp_td test_glm_logical_tp8_td test_glm_decentralized_td
 
 TP_SIZE ?= 1
 LAYERS ?= 16
 TOKENS ?= 16
 DECODE_STEPS ?= 0
+DEVICE_ID ?= 0
+GOLDEN_ROOT ?=
 
 MEGAKERNEL_ROOT ?= $(abspath ../megakernel)
 MEGAKERNEL_OUT ?= $(MEGAKERNEL_ROOT)/output
 MEGAKERNEL_PY ?= $(MEGAKERNEL_ROOT)/python
+GOLDEN_ROOT_ARG = $(if $(strip $(GOLDEN_ROOT)),--golden-root "$(GOLDEN_ROOT)")
 
-MK_ENV = TRITON_ALWAYS_COMPILE=1 MEGA_KERNEL_HOME=$(MEGAKERNEL_OUT) LD_LIBRARY_PATH=$(MEGAKERNEL_ROOT):$(MEGAKERNEL_OUT):$(MEGAKERNEL_OUT)/lib:$$LD_LIBRARY_PATH PYTHONPATH=$(MEGAKERNEL_PY):$(MEGAKERNEL_OUT)/lib:$$PYTHONPATH
+# Map out-of-range DEVICE_ID into visible devices when ASCEND_RT_VISIBLE_DEVICES is set.
+_COMMA := ,
+_VISIBLE_COUNT := $(words $(subst $(_COMMA), ,$(ASCEND_RT_VISIBLE_DEVICES)))
+ifneq ($(_VISIBLE_COUNT),0)
+EFFECTIVE_DEVICE_ID := $(shell echo $$(( $(DEVICE_ID) % $(_VISIBLE_COUNT) )))
+ifneq ($(EFFECTIVE_DEVICE_ID),$(strip $(DEVICE_ID)))
+$(warning DEVICE_ID=$(DEVICE_ID) remapped to $(EFFECTIVE_DEVICE_ID) for ASCEND_RT_VISIBLE_DEVICES=$(ASCEND_RT_VISIBLE_DEVICES) ($(_VISIBLE_COUNT) devices))
+endif
+else
+EFFECTIVE_DEVICE_ID := $(DEVICE_ID)
+endif
+
+MK_ENV = TRITON_ALWAYS_COMPILE=1 MEGA_KERNEL_HOME=$(MEGAKERNEL_OUT) LD_LIBRARY_PATH=$(MEGAKERNEL_ROOT):$(MEGAKERNEL_OUT):$(MEGAKERNEL_OUT)/lib:$$LD_LIBRARY_PATH PYTHONPATH=$(MEGAKERNEL_PY):$(MEGAKERNEL_OUT)/lib:$$PYTHONPATH DEVICE_ID=$(EFFECTIVE_DEVICE_ID)
 
 # Supported op names (reference only; no longer maintained as list variables).
 # Use `make test_glm_<op>` or `make test_ascendc_<op>` for one op; the
@@ -69,38 +84,38 @@ test_%: python/triton_dist/mega_kernel_ascend/test/ops/test_%.py
 	$(MK_ENV) python3 $<
 
 test_host: python/triton_dist/mega_kernel_ascend/test/host
-	$(MK_ENV) python3 -m unittest discover -s $< -p "test_*.py" -v
+	$(MK_ENV) TORCH_DEVICE_BACKEND_AUTOLOAD=0 ASCEND_RT_VISIBLE_DEVICES= python3 -m unittest discover -s $< -p "test_*.py" -v
 
 test_ops:
 	$(MK_ENV) python3 -m pytest python/triton_dist/mega_kernel_ascend/test/ops -sv
 
 test_glm: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
-	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --runtime-home $(MEGAKERNEL_ROOT) --device-id 0
+	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --runtime-home $(MEGAKERNEL_ROOT) --device-id $(EFFECTIVE_DEVICE_ID) $(GOLDEN_ROOT_ARG)
 
 test_glm_%: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
-	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --runtime-home $(MEGAKERNEL_ROOT) --device-id 0 --td $*
+	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --runtime-home $(MEGAKERNEL_ROOT) --device-id $(EFFECTIVE_DEVICE_ID) $(GOLDEN_ROOT_ARG) --td $*
 
 test_glm_td: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
-	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --runtime-home $(MEGAKERNEL_ROOT) --device-id 0 --op-backends td
+	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --runtime-home $(MEGAKERNEL_ROOT) --device-id $(EFFECTIVE_DEVICE_ID) $(GOLDEN_ROOT_ARG) --op-backends td
 
 test_glm_mtp: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
-	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --mtp-steps 8 --decode-steps 50 --runtime-home $(MEGAKERNEL_ROOT) --device-id 0 --td rms_norm
+	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --mtp-steps 8 --decode-steps 50 --runtime-home $(MEGAKERNEL_ROOT) --device-id $(EFFECTIVE_DEVICE_ID) $(GOLDEN_ROOT_ARG) --td rms_norm
 
 test_glm_mtp_%: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
-	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --mtp-steps 8 --decode-steps 50 --runtime-home $(MEGAKERNEL_ROOT) --device-id 0 --td $*
+	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --mtp-steps 8 --decode-steps 50 --runtime-home $(MEGAKERNEL_ROOT) --device-id $(EFFECTIVE_DEVICE_ID) $(GOLDEN_ROOT_ARG) --td $*
 
 test_glm_mtp_td: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
-	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --mtp-steps 8 --decode-steps 50 --runtime-home $(MEGAKERNEL_ROOT) --device-id 0 --op-backends td
+	$(MK_ENV) python3 $< --layers $(LAYERS) --tokens $(TOKENS) --seed 1 --tp-size ${TP_SIZE} --mtp-steps 8 --decode-steps 50 --runtime-home $(MEGAKERNEL_ROOT) --device-id $(EFFECTIVE_DEVICE_ID) $(GOLDEN_ROOT_ARG) --op-backends td
 
 # Run one physical rank with TP8 model shapes. Six accepted tokens per round
 # give 250 Verify rounds for the 1500-token output budget.
 # Set GLM52_MODEL_PATH to reuse a checkpoint instead of generating weights.
 test_glm_logical_tp8_td: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
-	$(MK_ENV) python3 $< --full-model --tp-size 8 --disable-comm --device-id 0 \
+	$(MK_ENV) python3 $< --full-model --tp-size 8 --disable-comm --device-id $(EFFECTIVE_DEVICE_ID) \
 		--tokens 120 --kv-prefix-tokens 3500 --output-tokens 1500 --accept-length 6 \
 		--mtp-steps 7 --capacity 6144 --verify-shaped-decode --mtp-fused-extend \
 		--op-backends td --atol 0 --rtol 0 --memory-sample-seconds 0 --seed 1 \
-		--runtime-home "$(MEGAKERNEL_ROOT)" \
+		--runtime-home "$(MEGAKERNEL_ROOT)" $(GOLDEN_ROOT_ARG) \
 		$(if $(strip $(GLM52_MODEL_PATH)),--model-path "$(GLM52_MODEL_PATH)",--random-layer-sharing)
 
 # --- GLM5.2 EP reference, TD execution, and accuracy comparison targets ---
@@ -139,3 +154,14 @@ test_glm52_ep_td: $(EP_TD_DIR)/manifest.json
 test_glm52_ep_compare: $(EP_TD_DIR)/comparison.json
 
 test_glm52_ep: $(EP_TD_DIR)/comparison.json
+# Scheduler parity check. Both workers use the same cached BlockRT reference
+# and compare final outputs and KV caches at each step; final scope avoids
+# requiring a Dump build of the reference runtime.
+.PHONY: test_glm_decentralized_td
+test_glm_decentralized_td: python/triton_dist/mega_kernel_ascend/test/models/test_glm5_2_golden_pipeline.py
+	@set -e; for backend in aicpu decentralized; do \
+		$(MK_ENV) python3 $< --runtime-home "$(MEGAKERNEL_ROOT)" \
+			--layers 4 --tokens 8 --decode-steps 16 --seed 1 --tp-size $(TP_SIZE) \
+			--device-id "$(EFFECTIVE_DEVICE_ID)" $(GOLDEN_ROOT_ARG) --op-backends td --execution-backend $$backend \
+			--scope final --atol 0 --rtol 0 --no-precompile-dispatch --no-performance; \
+	done

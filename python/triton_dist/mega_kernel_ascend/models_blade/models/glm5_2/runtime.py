@@ -2,10 +2,13 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
+import io
 import json
 import logging
 import os
 from pathlib import Path
+import sys
+import time
 import weakref
 
 import torch
@@ -52,10 +55,15 @@ class RuntimePlan:
     skip_steps: int = 0
     moe_experts_per_tile: int = 1
     fusion_groups: tuple = ()
+    execution_backend: str = "aicpu"
 
     def __post_init__(self):
         if self.static_fusion and self.fusion_groups:
             raise ValueError("manual fusion_groups require static_fusion=False")
+        if self.execution_backend not in ("aicpu", "decentralized"):
+            raise ValueError(
+                f"execution_backend must be 'aicpu' or 'decentralized', got {self.execution_backend!r}"
+            )
 
     def cache_key(self):
         return (
@@ -65,6 +73,8 @@ class RuntimePlan:
             int(self.skip_steps),
             int(self.moe_experts_per_tile),
             tuple(self.fusion_groups),
+            self.execution_backend,
+            os.environ.get("MK_DEC_MOE_AFFINITY", "1"),
         )
 
     def for_graph(self, *, has_moe, independent_moe_tiles=False):
@@ -132,6 +142,37 @@ def load_model_args(checkpoint, *, layers=None, tp_size=1, tp_rank=0,
     return ModelArgsGLM5(**values)
 
 
+def _emit_atomic_stdout(line: str) -> None:
+    record = line if line.endswith("\n") else line + "\n"
+    try:
+        sys.stdout.flush()
+        os.write(sys.stdout.fileno(), record.encode("utf-8"))
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        sys.stdout.write(record)
+        sys.stdout.flush()
+
+
+@contextmanager
+def _trace_pipeline_stage(rank: int, stage: str, *, backend: str = ""):
+    if os.environ.get("MK_STAGE_TIMING") != "1":
+        yield
+        return
+    tag = f" backend={backend}" if backend else ""
+    _emit_atomic_stdout(f"[rank{rank}] [TD_STAGE_BEGIN] stage={stage}{tag}")
+    started = time.monotonic()
+    try:
+        yield
+    except BaseException as exc:
+        elapsed = time.monotonic() - started
+        _emit_atomic_stdout(
+            f"[rank{rank}] [TD_STAGE_ERROR] stage={stage}{tag} elapsed_s={elapsed:.3f} "
+            f"error={type(exc).__name__}"
+        )
+        raise
+    elapsed = time.monotonic() - started
+    _emit_atomic_stdout(f"[rank{rank}] [TD_STAGE_END] stage={stage}{tag} elapsed_s={elapsed:.3f}")
+
+
 class RuntimeModelBuilder(RuntimeProviderBuilder):
     """One captured graph, including provider-supplied communication nodes."""
 
@@ -145,13 +186,15 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                          tiling_options=TilingOptions(prune=prune), op_backends=op_backends,
                          world_size=world_size, rank=rank, plan_cache=plan_cache,
                          enable_static_fusion=self.runtime_plan.static_fusion,
-                         disable_communication=disable_communication)
+                         disable_communication=disable_communication,
+                         execution_backend=self.runtime_plan.execution_backend)
         self.context, self.communication = context, communication
         self.runtime_plan = runtime_plan or RuntimePlan()
         self.export_root = Path(export_root).resolve() if export_root is not None else None
         self.export_options = dict(export_options or {})
         self._compiled = False
         self._prepared_launch = None
+        self._descriptors_verified = False
 
     def _register_op(self, op_type, io_tensors, **kwargs):
         self._retain_reinterpreted_outputs(io_tensors)
@@ -195,6 +238,9 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
                 self.retain_output(self._graph._write_tensor(writers[-1]))
 
     def _configure_dispatch(self, *, fused_extend=False):
+        if self.runtime_plan.execution_backend == "decentralized":
+            self._callback_metadata = self.configure_inactive_expert_dispatch(False)
+            return
         plan = self.runtime_plan
         has_groups = bool(self._inactive_expert_groups)
         # The TD driver needs a callback even for a statically fused program.
@@ -260,6 +306,7 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
     def compile_pipeline(self, dump_dir=None, *, outputs=(), fused_extend=False):
         if self._compiled:
             return
+        backend = self.runtime_plan.execution_backend
         if not fused_extend:
             self._configure_dispatch()
         try:
@@ -268,15 +315,21 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             self._apply_fusion_groups()
             if fused_extend:
                 self._configure_dispatch(fused_extend=True)
-            self._compile_exported()
-            report = self.prepare(plan_only=True)
+            with _trace_pipeline_stage(self._rank, "compile_exported", backend=backend):
+                self._compile_exported()
+            with _trace_pipeline_stage(self._rank, "prepare_plan", backend=backend):
+                report = self.prepare(plan_only=True)
             if report["pools"]["ShmemPersistent"] or report["pools"]["ShmemRecyclable"]:
-                self.communication.bind(self)
-            self.prepare(device_id=self.context.device.index or 0)
-            self._prepare_session()
+                with _trace_pipeline_stage(self._rank, "shmem_bind", backend=backend):
+                    self.communication.bind(self)
+            with _trace_pipeline_stage(self._rank, "prepare_device", backend=backend):
+                self.prepare(device_id=self.context.device.index or 0)
+            with _trace_pipeline_stage(self._rank, "prepare_session", backend=backend):
+                self._prepare_session()
             # Golden finishes capture/Session construction before the first
             # submission. Replay itself stays asynchronous on the caller stream.
-            torch.npu.synchronize(self.context.device)
+            with _trace_pipeline_stage(self._rank, "sync", backend=backend):
+                torch.npu.synchronize(self.context.device)
             self._compiled = True
             if dump_dir:
                 root = Path(dump_dir)
@@ -297,13 +350,32 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             raise ValueError("retain public outputs before their first consumer")
         return tensor
 
+    def _verify_ready_descriptors_once(self):
+        if self._world_size <= 1 or self._descriptors_verified:
+            return
+        descriptors = ()
+        if self.runtime_plan.execution_backend == "decentralized":
+            descriptors = tuple(
+                self._runtime_session.runtime_report().get("collective_descriptors", ())
+            )
+        self.communication.verify_ready_descriptors(descriptors)
+        self._descriptors_verified = True
+
     def _prepare_session(self):
         """Create and validate the immutable native Session at capture time."""
         device_id = self.context.device.index or 0
-        callback = self.runtime_plan.resolve_callback()
+        is_dec = self.runtime_plan.execution_backend == "decentralized"
+        callback = None if is_dec else self.runtime_plan.resolve_callback()
+        if not is_dec:
+            # Host extension compilation/loading is part of rank readiness too.
+            # Finish it before the rendezvous, not after peers start collectives.
+            from ...driver import MegaKernelDriver
+            if self._runtime_session is None:
+                MegaKernelDriver()
         metadata = dict(num_experts=0, skip_steps=0, moe_experts_per_tile=1, inactive_expert_groups=())
         metadata.update(self._callback_metadata)
         self._prepare_runtime(callback, None, 2, device_id, **metadata)
+        self._verify_ready_descriptors_once()
         self._freeze_runtime()
         self._prepared_launch = (device_id, callback)
 
@@ -321,19 +393,23 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
         device, callback = self._prepared_launch
         if device_id != device:
             raise ValueError("device_id differs from the prepared session")
-        if callback_path is not None and self.runtime_plan.resolve_callback(callback_path) != callback:
+        if (self.runtime_plan.execution_backend != "decentralized" and
+                callback_path is not None and
+                self.runtime_plan.resolve_callback(callback_path) != callback):
             raise ValueError("callback_path differs from the prepared session")
+        self._verify_ready_descriptors_once()
         from torch_npu._C import _npu_getCurrentRawStream
         trace = os.environ.get("GLM52_TRACE_REPLAY") == "1"
         if trace:
-            # The pipeline closes this watchdog interval after its common
-            # Golden/TD completion wait. A trace must not make replay blocking.
-            print(f"[rank{self._rank}] [TD_REPLAY_BEGIN]", flush=True)
+            if synchronize:
+                _emit_atomic_stdout(f"[rank{self._rank}] [TD_REPLAY_BEGIN]")
+            else:
+                _emit_atomic_stdout(f"[rank{self._rank}] [TD_REPLAY_SUBMIT]")
         run_profiled_session(self._runtime_session, int(_npu_getCurrentRawStream(device_id)))
         if synchronize:
             self.synchronize()
             if trace:
-                print(f"[rank{self._rank}] [TD_REPLAY_END]", flush=True)
+                _emit_atomic_stdout(f"[rank{self._rank}] [TD_REPLAY_END]")
 
     def close(self):
         try:
@@ -345,6 +421,8 @@ class RuntimeModelBuilder(RuntimeProviderBuilder):
             self._session_quarantined = True
             raise
         self._compiled = False
+        self._prepared_launch = None
+        self._descriptors_verified = False
 
 
 def _tensor_signature(value):
@@ -852,8 +930,9 @@ class Glm52Runtime:
         """
         # Finish the driver's lazy host-extension build/load during startup,
         # without creating a native Session or allocating execution storage.
-        from ...driver import MegaKernelDriver
-        MegaKernelDriver()
+        if self.runtime_plan.execution_backend != "decentralized":
+            from ...driver import MegaKernelDriver
+            MegaKernelDriver()
         self._dispatch_frozen = True
 
     @contextmanager
