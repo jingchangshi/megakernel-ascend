@@ -86,7 +86,29 @@ diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
 index 9961a4e..14c25af 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
-@@ -747,8 +747,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -99,18 +99,20 @@ class DependenciesFinder(ast.NodeVisitor):
+     def _update_hash(self, func):
+         assert isinstance(func, JITCallable)
++        # Materialize the callee cache key before inspecting used_global_vals
++        # so cold and previously hashed helpers contribute identical globals.
++        func_key = func.cache_key
+         # Merge our used_global_vals with those of the called function,
+         # after checking that all overlapping values are consistent.
+         for k in self.used_global_vals.keys() & func.used_global_vals.keys():
+             var_name, _ = k
+             v1, _ = self.used_global_vals[k]
+             v2, _ = func.used_global_vals[k]
+             if v1 != v2:
+                 raise RuntimeError(
+                     f"Global variable {var_name} has value {v1} when compiling {self.name}, but inner kernel {func.__name__} has conflicting value {v2} from when it was first compiled.  This is not allowed."
+                 )
+         self.used_global_vals.update(func.used_global_vals)
+         # update hash
+-        func_key = func.cache_key
+         func_key += str(getattr(func, "noinline", False))
+         self.hasher.update(func_key.encode("utf-8"))
+ 
+@@ -747,8 +749,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
                  key = compute_cache_key(kernel_key_cache, specialization, options)
              kernel = kernel_cache.get(key, None)
 
@@ -97,7 +119,7 @@ index 9961a4e..14c25af 100644
              options, signature, constexprs, attrs = owner._pack_args(backend, kwargs, bound_args, specialization,
                                                                      options)
 
-@@ -881,8 +881,15 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -881,8 +883,15 @@ class JITFunction(JITCallable, KernelInterface[T]):
              env_vars = get_cache_invalidating_env_vars()
              cache_key = get_cache_key(src, backend, options, env_vars)
 
@@ -1084,12 +1106,12 @@ index 37c22db..3e1cebd 100644
          'create_copy_tensor',
          'create_fixpipe',
 diff --git a/third_party/ascend/language/cann/extension/core.py b/third_party/ascend/language/cann/extension/core.py
-index e7d952f..093d350 100644
+index e7d952f..4a17c14 100644
 --- a/third_party/ascend/language/cann/extension/core.py
 +++ b/third_party/ascend/language/cann/extension/core.py
 @@ -21,6 +21,7 @@
  # THE SOFTWARE.
-
+ 
  __all__ = [
 +    "physical_core_id", "set_cond", "dcci",
      "ascend_address_space",
@@ -1097,8 +1119,8 @@ index e7d952f..093d350 100644
      "CORE",
 @@ -220,6 +221,30 @@ def sub_vec_id(_semantic=None) -> tl.tensor:
      return semantic.sub_vec_id(_semantic)
-
-
+ 
+ 
 +@builtin
 +def physical_core_id(_semantic=None) -> tl.tensor:
 +    """
@@ -1197,13 +1219,13 @@ index 8c8f6c6..c922b19 100644
      return op
 
 diff --git a/third_party/ascend/language/cann/extension/semantic.py b/third_party/ascend/language/cann/extension/semantic.py
-index 43e0d5c..e9dc3c9 100644
+index 43e0d5c..7e30825 100644
 --- a/third_party/ascend/language/cann/extension/semantic.py
 +++ b/third_party/ascend/language/cann/extension/semantic.py
 @@ -99,6 +99,24 @@ def sub_vec_id(_semantic=None) -> tl.tensor:
      return tl.tensor(_semantic.builder._ascend_builder.create_get_sub_vec_id(), tl.int64)
-
-
+ 
+ 
 +def physical_core_id(_semantic=None):
 +    return tl.tensor(_semantic.builder._ascend_builder.create_physical_core_id(), tl.int64)
 +
@@ -1363,7 +1385,7 @@ index 6827e01..9cad97b 100644
    }
 
 diff --git a/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py b/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py
-index fd75fc9..6aaa1a4 100644
+index fd75fc9..6eae9da 100644
 --- a/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py
 +++ b/third_party/ascend/unittest/pytest_ut/test_compiler_layout_memory_contract.py
 @@ -567,7 +567,8 @@ def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op
@@ -1384,15 +1406,15 @@ index fd75fc9..6aaa1a4 100644
          block_batching_factor=1,
          target_arch="Ascend910B1",
          compile_on_910_95=False,
-@@ -758,7 +760,7 @@ def test_make_ttir_passes_canonical_compile_mode_to_graph_optimize(compiler_module, monkeypatch):
-
+@@ -756,7 +758,7 @@ def test_make_ttir_passes_canonical_compile_mode_to_graph_optimize(compiler_modu
+ 
+ 
  def test_make_ttir_disables_graph_pipeline(compiler_module, monkeypatch):
 -    options = SimpleNamespace(enable_graph_optimize=False, debug=False)
 +    options = SimpleNamespace(enable_graph_optimize=False, debug=False, device_function=False)
-      events, graph_calls = _run_make_ttir_with_recorded_graph_options(compiler_module, monkeypatch, options)
-      assert "graph_optimize" not in events
-      assert graph_calls == []
-
+     events, graph_calls = _run_make_ttir_with_recorded_graph_options(compiler_module, monkeypatch, options)
+     assert "graph_optimize" not in events
+     assert graph_calls == []
 diff --git a/third_party/ascend/unittest/pytest_ut/test_device_export.py b/third_party/ascend/unittest/pytest_ut/test_device_export.py
 new file mode 100644
 index 0000000..65126dc

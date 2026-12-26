@@ -46,6 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, fields, is_dataclass, replace
 import hashlib
+import io
 import json
 import math
 import os
@@ -178,6 +179,12 @@ def _parser():
     parser.add_argument("--rope-tables", type=Path, help="BF16 .pt dictionary: sin, cos, index_rope")
     parser.add_argument("--op-backends", default=None,
                         help="use runtime adapter routes by default; ascendc, td, or a JSON routing map overrides them; Golden is unchanged")
+    parser.add_argument(
+        "--execution-backend",
+        choices=("aicpu", "decentralized"),
+        default=os.environ.get("BLADE_EXECUTION_BACKEND", "aicpu"),
+        help="TD execution backend (default: BLADE_EXECUTION_BACKEND or aicpu)",
+    )
     parser.add_argument(
         "--td",
         action="append",
@@ -783,6 +790,53 @@ class _ExternalMemory:
             print(f"[MEMORY_SAMPLE_SAVE_FAILED] {error}", file=sys.stderr, flush=True)
 
 
+_REPLAY_EVENT_RANKED_RE = re.compile(
+    r"\[rank(\d+)\]\s*\[(TD_REPLAY_BEGIN|TD_REPLAY_END)(?:\s+seq=(\d+))?\]"
+)
+_REPLAY_EVENT_UNRANKED_RE = re.compile(
+    r"^\s*\[(TD_REPLAY_BEGIN|TD_REPLAY_END)(?:\s+seq=(\d+))?\]\s*$"
+)
+_REPLAY_RANK_PREFIX_RE = re.compile(r"\[rank\d+\]")
+_REPLAY_SEQ_LOCK = threading.Lock()
+_REPLAY_SEQ = {}
+
+
+def _emit_replay_marker(rank, kind, seq):
+    """Emit a complete framed watchdog marker in one atomic POSIX write when possible."""
+    record = f"[rank{rank}] [TD_REPLAY_{kind} seq={seq}]\n"
+    try:
+        sys.stdout.flush()
+        os.write(sys.stdout.fileno(), record.encode("utf-8"))
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        sys.stdout.write(record)
+        sys.stdout.flush()
+
+
+def _parse_replay_events(line, *, allow_unranked=True):
+    """Parse framed replay watchdog markers from one log line.
+
+    Returns a list of ``(rank_key, event_name, seq_or_none)`` tuples.
+    Concatenated multi-rank records on one line keep each rank paired with its
+    own marker. Diagnostic prose with an intervening prefix is ignored.
+    """
+    if _REPLAY_RANK_PREFIX_RE.search(line):
+        return [
+            (m.group(1), m.group(2), int(m.group(3)) if m.group(3) is not None else None)
+            for m in _REPLAY_EVENT_RANKED_RE.finditer(line)
+        ]
+    if allow_unranked:
+        match = _REPLAY_EVENT_UNRANKED_RE.match(line)
+        if match is not None:
+            return [
+                (
+                    "worker",
+                    match.group(1),
+                    int(match.group(2)) if match.group(2) is not None else None,
+                )
+            ]
+    return []
+
+
 def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, verbose=False,
                 memory_output=None, memory_interval=DEFAULT_MEMORY_SAMPLE_SECONDS, memory_devices=1):
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -803,71 +857,148 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, 
             start_new_session=True,
         )
         pending_launches = {}
+        overdue_violations = []
+        protocol_errors = []
         launch_lock = threading.Lock()
+        state_cv = threading.Condition(launch_lock)
+        child_rc = None
+        reader_error = None
+        allow_unranked = int(memory_devices) <= 1
+
+        def wait_child():
+            nonlocal child_rc
+            rc = child.wait()
+            with state_cv:
+                child_rc = rc
+                state_cv.notify_all()
 
         def relay():
-            for line in child.stdout:
-                if launch_timeout:
-                    rank = re.search(r"\[rank(\d+)\]", line)
-                    key = rank[1] if rank else "worker"
-                    with launch_lock:
-                        # Python markers bracket the synchronous TD facade.
-                        # Native C stdio can be buffered past the next capture.
-                        for event in re.finditer(r"TD_REPLAY_BEGIN|TD_REPLAY_END", line):
-                            if event[0] == "TD_REPLAY_BEGIN":
-                                pending_launches.setdefault(key, deque()).append(time.monotonic())
-                            elif key in pending_launches:
-                                pending_launches[key].popleft()
-                                if not pending_launches[key]:
-                                    del pending_launches[key]
-                output.write(line)
-                output.flush()
-                if verbose:
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
+            nonlocal reader_error
+            try:
+                for line in child.stdout:
+                    if launch_timeout:
+                        events = _parse_replay_events(line, allow_unranked=allow_unranked)
+                        if events:
+                            now = time.monotonic()
+                            with state_cv:
+                                for key, event_name, seq in events:
+                                    if event_name == "TD_REPLAY_BEGIN":
+                                        queue = pending_launches.setdefault(key, deque())
+                                        if seq is not None and any(s == seq for _, s in queue):
+                                            protocol_errors.append(f"duplicate BEGIN rank={key} seq={seq}")
+                                        else:
+                                            queue.append((now, seq))
+                                    else:
+                                        queue = pending_launches.get(key)
+                                        matched = None
+                                        if queue:
+                                            if seq is not None:
+                                                for idx, item in enumerate(queue):
+                                                    if item[1] == seq:
+                                                        matched = item
+                                                        del queue[idx]
+                                                        break
+                                            else:
+                                                matched = queue.popleft()
+                                            if not queue:
+                                                del pending_launches[key]
+                                        if matched is None:
+                                            protocol_errors.append(f"unmatched END rank={key} seq={seq}")
+                                        else:
+                                            elapsed_launch = now - matched[0]
+                                            if elapsed_launch >= launch_timeout:
+                                                overdue_violations.append(
+                                                    (key, matched[1], round(elapsed_launch, 6))
+                                                )
+                                state_cv.notify_all()
+                    output.write(line)
+                    output.flush()
+                    if verbose:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+            except BaseException as exc:
+                with state_cv:
+                    reader_error = exc
+                    state_cv.notify_all()
 
         reader = threading.Thread(target=relay, daemon=True)
+        waiter = threading.Thread(target=wait_child, daemon=True)
         reader.start()
+        waiter.start()
         start = time.monotonic()
+        next_heartbeat = start + interval
         finished = False
         descendants = {}
         try:
             memory.start(child.pid)
             while True:
                 descendants.update(_process_descendants(child.pid))
-                try:
-                    wait = min(interval, max(0.01, timeout - (time.monotonic() - start)))
-                    with launch_lock:
-                        if pending_launches:
-                            remaining = (
-                                min(starts[0] for starts in pending_launches.values())
-                                + launch_timeout
-                                - time.monotonic()
-                            )
-                            wait = min(wait, max(0.01, remaining))
-                    result = child.wait(timeout=wait)
-                    reader.join(timeout=10)
-                    if reader.is_alive():
-                        raise RuntimeError(f"child exited with descendants holding its output pipe; see {log}")
-                    finished = result == 0
-                    return result
-                except subprocess.TimeoutExpired:
-                    elapsed = time.monotonic() - start
-                    # Heartbeats are liveness diagnostics, not performance
-                    # output, so keep them visible even without --verbose.
-                    print(f"[HEARTBEAT] {log.stem} elapsed_s={elapsed:.1f} liveness_only=true", flush=True)
-                    with launch_lock:
+                with state_cv:
+                    now = time.monotonic()
+                    if reader_error is not None:
+                        raise reader_error
+                    if overdue_violations:
+                        raise TimeoutError(
+                            f"TD replay exceeded {launch_timeout}s; overdue={overdue_violations}; see {log}"
+                        )
+                    if launch_timeout and pending_launches:
                         overdue = {
                             rank: len(starts)
                             for rank, starts in pending_launches.items()
-                            if time.monotonic() - starts[0] >= launch_timeout
+                            if now - starts[0][0] >= launch_timeout
                         }
-                    if overdue:
-                        raise TimeoutError(
-                            f"TD replay exceeded {launch_timeout}s; pending={overdue}; see {log}"
-                        )
+                        if overdue:
+                            raise TimeoutError(
+                                f"TD replay exceeded {launch_timeout}s; pending={overdue}; see {log}"
+                            )
+                    if child_rc is not None:
+                        result = child_rc
+                        break
+                    elapsed = now - start
                     if elapsed >= timeout:
                         raise TimeoutError(f"deadline exceeded; see {log}")
+                    if now >= next_heartbeat:
+                        # Heartbeats are liveness diagnostics, not performance
+                        # output, so keep them visible even without --verbose.
+                        print(
+                            f"[HEARTBEAT] {log.stem} elapsed_s={elapsed:.1f} liveness_only=true",
+                            flush=True,
+                        )
+                        next_heartbeat = now + interval
+                    wait = min(
+                        max(0.005, next_heartbeat - now),
+                        max(0.005, timeout - elapsed),
+                    )
+                    if launch_timeout and pending_launches:
+                        remaining = (
+                            min(starts[0][0] for starts in pending_launches.values())
+                            + launch_timeout
+                            - now
+                        )
+                        wait = min(wait, max(0.001, remaining))
+                    state_cv.wait(timeout=wait)
+            reader.join(timeout=10)
+            waiter.join(timeout=5)
+            if reader.is_alive():
+                raise RuntimeError(f"child exited with descendants holding its output pipe; see {log}")
+            if reader_error is not None:
+                raise reader_error
+            if overdue_violations:
+                raise TimeoutError(
+                    f"TD replay exceeded {launch_timeout}s; overdue={overdue_violations}; see {log}"
+                )
+            if launch_timeout and result == 0:
+                if pending_launches:
+                    unclosed = {rank: len(starts) for rank, starts in pending_launches.items()}
+                    raise RuntimeError(
+                        f"TD worker exited with unclosed replay markers; pending={unclosed}; see {log}"
+                    )
+                if protocol_errors:
+                    raise RuntimeError(
+                        f"TD replay watchdog protocol error: {protocol_errors}; see {log}"
+                    )
+            finished = result == 0
+            return result
         finally:
             if not finished:
                 descendants.update(_process_descendants(child.pid))
@@ -886,6 +1017,7 @@ def _run_logged(command, cwd, env, log, timeout, interval, *, launch_timeout=0, 
                     child.wait()
                 _signal_descendants(descendants, signal.SIGKILL)
                 reader.join(timeout=10)
+                waiter.join(timeout=5)
                 if reader.is_alive():
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
@@ -951,6 +1083,7 @@ def _worker_command(args, kind, case, result, reference=None):
     if kind == "td":
         command += ["--precompile-dispatch" if args.precompile_dispatch
                     else "--no-precompile-dispatch"]
+        command += ["--execution-backend", args.execution_backend]
     if not args.performance:
         command += ["--no-performance"]
     return command
@@ -962,17 +1095,27 @@ def _worker_environment(args, kind, result):
     # Directory selection is explicit; compiler/library paths and the prepared
     # Conda environment are inherited without filtering or runtime switching.
     if kind == "blockrt":
+        artifact_home = _runtime_artifact_home(runtime_home)
         env.update(
             MEGA_RUNTIME_HOME=str(runtime_home),
-            MEGA_KERNEL_HOME=str(_runtime_artifact_home(runtime_home)),
+            MEGA_KERNEL_HOME=str(artifact_home),
             MEGA_KERNEL_DIR=str(runtime_home),
         )
-    elif not env.get("MEGA_KERNEL_HOME"):
-        raise RuntimeError("TD worker requires MEGA_KERNEL_HOME from its prepared TD environment")
-    if kind == "blockrt" and _uses_fused_mtp(args):
-        env.update(MK_FUSED_DRAFT="1", MK_FUSED_DRAFT_STEP_OPT="1")
+        runtime_ld = f"{artifact_home}{os.pathsep}{artifact_home / 'lib'}"
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = runtime_ld + (os.pathsep + prev_ld if prev_ld else "")
+        if _uses_fused_mtp(args):
+            env.update(MK_FUSED_DRAFT="1", MK_FUSED_DRAFT_STEP_OPT="1")
+    elif args.execution_backend != "decentralized":
+        td_home = env.get("MEGA_KERNEL_HOME", "").strip()
+        if not td_home:
+            raise RuntimeError("TD worker requires MEGA_KERNEL_HOME from its prepared TD environment")
+        td_ld = f"{td_home}{os.pathsep}{Path(td_home) / 'lib'}"
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = td_ld + (os.pathsep + prev_ld if prev_ld else "")
     if kind == "td":
         env["GLM52_TRACE_REPLAY"] = "0"  # Pipeline watchdog markers surround the timer.
+        env.setdefault("MK_STAGE_TIMING", "1")
     inherited = env.get("PYTHONPATH", "")
     if kind == "blockrt":
         runtime_python = str(runtime_home / "python")
@@ -1577,8 +1720,12 @@ class _Performance:
 
 def _device_timed_call(torch, call, *, enabled=True, trace_rank=None):
     """Synchronize *call*, optionally measuring it with two NPU events."""
+    seq = None
     if trace_rank is not None:
-        print(f"[rank{trace_rank}] [TD_REPLAY_BEGIN]", flush=True)
+        with _REPLAY_SEQ_LOCK:
+            seq = _REPLAY_SEQ.get(trace_rank, 0) + 1
+            _REPLAY_SEQ[trace_rank] = seq
+        _emit_replay_marker(trace_rank, "BEGIN", seq)
     event_type = getattr(torch.npu, "Event", None) if enabled else None
     if event_type is not None:
         begin = event_type(enable_timing=True)
@@ -1597,7 +1744,7 @@ def _device_timed_call(torch, call, *, enabled=True, trace_rank=None):
     else:
         elapsed, source = None, None
     if trace_rank is not None:
-        print(f"[rank{trace_rank}] [TD_REPLAY_END]", flush=True)
+        _emit_replay_marker(trace_rank, "END", seq)
     return value, elapsed, source
 
 
@@ -2141,6 +2288,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
     else:
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime as td_runtime
         Glm52Runtime = td_runtime.Glm52Runtime
+        RuntimePlan = td_runtime.RuntimePlan
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import ForwardBatchInfo
     if conditions["mtp_steps"]:
         _mtp_weight_loader(kind)
@@ -2186,6 +2334,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 capacity=conditions["capacity"],
                 rope_tables=request["rope"],
                 op_backends=_resolve_op_backends(args.op_backends),
+                runtime_plan=RuntimePlan(execution_backend=args.execution_backend),
                 export_root=output / "exports",
                 disable_communication=conditions.get("disable_communication", False),
             )
@@ -2267,6 +2416,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
             print(f"[TD_PRECOMPILE_READY] rank={rank} layouts={len(reports)} frozen=true", flush=True)
         performance.precompile_s = time.perf_counter() - precompile_started
         kv_storage = _kv_storage((info, first)) if schedule else ()
+        session_trace = []
         # Keep reference requests in memory so disk I/O does not occur in
         # the decode/MTP hot loop. Requests are persisted after inference.
         reference_decode = {}
@@ -2376,6 +2526,35 @@ def _worker(args, *, observer=None, audit_outputs=False):
                                 for name, value in _normalization_boundaries(kind, graph).items()})
                 outputs.update({prefix + name: value.detach().cpu().clone()
                                 for name, value in _indexer_boundaries(kind, graph).items()})
+            if conditions["decode_steps"] > 0:
+                kv_len = int(info.kv_seq_len[0].item())
+                for layer_idx, k_cache in enumerate(info.k_cache):
+                    if k_cache is None:
+                        continue
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.kv_cache_valid_bytes"] = (
+                        k_cache.view(torch.uint8).reshape(-1, k_cache.shape[-1])[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_valid_bytes"] = (
+                        info.index_k_buffer[layer_idx].view(torch.uint8)[:kv_len].detach().cpu().clone()
+                    )
+                    outputs[prefix + f"model.layers.{layer_idx}.self_attn.index_k_scale_valid"] = (
+                        info.index_k_scale_buffer[layer_idx][:kv_len].detach().cpu().clone()
+                    )
+            if kind == "td" and args.execution_backend == "decentralized":
+                active_experts_by_layer = {}
+                for layer_idx in range(conditions["layers"]):
+                    counts_key = prefix + f"model.layers.{layer_idx}.mlp.experts.counts"
+                    if counts_key in outputs:
+                        cum = outputs[counts_key].to(torch.int64).flatten()
+                        diffs = cum - torch.cat([torch.zeros((1,), dtype=torch.int64), cum[:-1]])
+                        active_experts_by_layer[str(layer_idx)] = int((diffs > 0).sum().item())
+                session_trace.append({
+                    "step": step,
+                    "phase": "prefill" if step == 0 else "decode",
+                    "kv_len": int(info.kv_seq_len[0].item()),
+                    "runtime_report": model.last_builder.runtime_report(),
+                    "active_experts_by_layer": active_experts_by_layer,
+                })
             if conditions["mtp_steps"]:
                 _, _, request_name = _mtp_names(step)
                 if use_reference:
@@ -2447,7 +2626,33 @@ def _worker(args, *, observer=None, audit_outputs=False):
             requests.append("kv-seed.pt")
         if audit_outputs:
             _audit_outputs(output, outputs)
+        if kind == "td" and args.execution_backend == "decentralized":
+            _json(output / "decentralized_session_trace.json", session_trace)
         _save_outputs(output, key, rank, outputs, requests)
+        if kind == "td" and args.execution_backend == "decentralized":
+            forbidden = (
+                "libaicpu_manager",
+                "libmega",
+                "libdefault_callback",
+                "libskip_inactive_callback",
+                "libprint_callback",
+            )
+            maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace")
+            matched = sorted({
+                line.strip().split()[-1]
+                for line in maps_text.splitlines()
+                if any(tok in line for tok in forbidden)
+            })
+            _json(output / "process_maps_audit.json", {
+                "pid": os.getpid(),
+                "execution_backend": args.execution_backend,
+                "forbidden_patterns": list(forbidden),
+                "forbidden_matches": matched,
+                "clean": len(matched) == 0,
+            })
+            if matched:
+                raise RuntimeError(f"Decentralized TD worker loaded forbidden AICPU/callback libs: {matched}")
+            print(f"[PROC_MAPS_AUDIT] rank={rank} clean=true forbidden_matches=0", flush=True)
         print(f"[OUTPUT_DONE] kind={kind} rank={rank} tensors={len(outputs)} output={output}", flush=True)
     finally:
         # Persist partial timings on failure too. Peak allocator stats include
