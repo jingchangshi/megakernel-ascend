@@ -16,6 +16,8 @@ CORE_TYPE = {
     # Per-worker diagnostics must execute on both halves of a mixed kernel.
     "dtile_profile_begin": "cube_or_vector",
     "dtile_profile_end": "cube_or_vector",
+    "dtile_profile_clock": "cube_or_vector",
+    "dtile_profile_record": "cube_or_vector",
     "dtile_profile_finish": "cube_or_vector",
     "dtile_ld_dev_u32": "cube_or_vector",
     "dtile_st_dev_u32": "cube_or_vector",
@@ -161,6 +163,19 @@ def profile_begin(metrics, index, op_id, tile_id, _semantic=None):
 def profile_end(metrics, index, _semantic=None):
     """Record the tile's end after the worker's completion synchronization."""
     return call("dtile_profile_end", [metrics, index], _semantic=_semantic)
+
+
+@builtin
+def profile_clock(_semantic=None):
+    """Read the same counter on each worker. The read is deliberately impure."""
+    return call("dtile_profile_clock", [], ret_dtype=tlc.int64, _semantic=_semantic)
+
+
+@builtin
+def profile_record(metrics, index, op_id, tile_id, begin, end, _semantic=None):
+    """Store both timestamps after the scheduler and dependent workers are notified."""
+    return call("dtile_profile_record", [metrics, index, op_id, tile_id, begin, end],
+                _semantic=_semantic)
 
 
 @builtin

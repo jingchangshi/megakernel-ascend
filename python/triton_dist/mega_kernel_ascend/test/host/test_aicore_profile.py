@@ -99,6 +99,36 @@ class AicoreProfileTest(unittest.TestCase):
                     self.assertEqual(calls[-1], ('dtile_' + name, values))
                     self.assertEqual(attrs[-1], ('distributed.core_type', 'cube_or_vector'))
 
+    def test_aligned_profile_record_follows_publication(self):
+        tree = ast.parse(GENERATOR.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if not (isinstance(node, ast.ImportFrom) and node.level)]
+        def fake_compute():
+            pass
+        registry = SimpleNamespace(get_codegen=lambda _: lambda task: 'fake_compute(ios, args)',
+                                   get_compute=lambda _: fake_compute)
+        scope = {'registry': registry, 'OpTask': object}
+        exec(compile(tree, str(GENERATOR), 'exec'), scope)
+        task = SimpleNamespace(op_type='fake', op_id=0, dispatch_type=0)
+        for pre in ('ON', 'OFF'):
+            with self.subTest(pre=pre), patch.dict('os.environ', {
+                    'ENABLE_PROFILE_AICORE': 'ON', 'TD_GLM52_ALIGNED_PROFILE': '1', 'ENABLE_PRE_DISPATCH': pre}):
+                source = scope['make_mega_kernel_src']({0: task})
+                ast.parse(source)
+                start = source.index('profile_start = profile_clock()')
+                op = source.index('fake_compute(ios, args)')
+                barrier = source.index('tl.debug_barrier()', op)
+                stop = source.index('profile_stop = profile_clock()')
+                notify = source.rindex('notify_downstream(' if pre == 'ON' else 'lctx.notify_cond(')
+                record = source.index('profile_record(')
+                order = [start, op, barrier, stop, notify, record, source.index('profile_finish(')]
+                self.assertEqual(order, sorted(order))
+                self.assertEqual(source.count('if profile_capture:'), 4)
+                self.assertNotIn('profile_begin(', source)
+                self.assertNotIn('profile_end(', source)
+                with patch.dict('os.environ', {'ENABLE_PROFILE_AICORE': 'OFF'}):
+                    plain = scope['make_mega_kernel_src']({0: task})
+                    self.assertNotIn('profile_', plain)
+
     def test_codegen_opt_in_and_publication_order(self):
         tree = ast.parse(GENERATOR.read_text())
         tree.body = [node for node in tree.body
@@ -270,6 +300,18 @@ int main() {
     buffer = std::make_unique<TdCoreMetrics>();
     _mlir_ciface_dtile_profile_finish(reinterpret_cast<uint64_t>(buffer.get()), 0);
     assert(buffer->taskCount == 0 && buffer->isMetricStop == 1);
+    buffer = std::make_unique<TdCoreMetrics>();
+    address = reinterpret_cast<uint64_t>(buffer.get());
+    int before = barriers;
+    auto start = _mlir_ciface_dtile_profile_clock();
+    auto stop = _mlir_ciface_dtile_profile_clock();
+    _mlir_ciface_dtile_profile_record(address, 0, 5, 7, start, stop);
+    _mlir_ciface_dtile_profile_record(address, 10000, 9, 9, 0, 0);
+    assert(barriers == before && buffer->taskCount == 0 && buffer->isMetricStop == 0);
+    assert(buffer->tasks[0].opId == 5 && buffer->tasks[0].tileId == 7);
+    assert(buffer->tasks[0].execStart == start && buffer->tasks[0].execEnd == stop);
+    _mlir_ciface_dtile_profile_finish(address, 1);
+    assert(buffer->taskCount == 1 && buffer->isMetricStop == 1);
 }
 '''
 

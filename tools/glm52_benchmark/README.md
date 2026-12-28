@@ -191,8 +191,8 @@ CPU 子进程中执行。父进程每 30 秒输出 `[SUITE_ANALYSIS_HEARTBEAT]`�
 和所有 rank 使用同一组选点；MTP 不将第 0 轮 bootstrap 计入这 10 次。
 八卡两种 provider 共 336 份采集文件，原先全量为 8032 份，减少约 95.8%。
 `--profile-samples N` 调整每阶段采样数，`0` 恢复全量采集；轮数不足 N 时保留全部正轮次。
-未选轮次跳过 Metrics D2H 和大 JSON 导出，设备侧插装仍保持开启，
-完整模型执行、精度比较和端到端计时仍覆盖 250 轮。
+预热和未选轮次跳过设备逐 Tile 读钟、写记录及 Metrics 回拷。选中的多卡调用在开始计时前同步各 Rank。
+完整模型执行、精度比较和端到端计时仍覆盖 250 轮。独立 Pipeline 和 Golden 不增加采样同步。
 算子累计时间与占比仅代表所列采样调用，不外推全量。采样数参与断点身份校验。
 旧结果离线分析默认沿用原采集范围，不会自动丢弃历史调用。
 
@@ -249,11 +249,10 @@ AscendC 运行生成全部 250 轮 Target Verify 的 token、位置及 MTP 输�
 之前的前缀用于计时外预热。设置 `--profile-samples 0` 可导出全部 502 次调用。
 AscendC 用同布局的占位输入预建 Session，正式输入写回固定缓冲。预编译、建图、MTP 的 KV 前缀填充和首次预热都在采集区间之外。
 
-复用 `ea6e276f` 提供的 TD dispatch `profile_begin/profile_end` 插装、
-`run_profiled_session()` 和原有 metadata writer。
-Session 完成后，在诊断进程内从 `runtime_report()['aic_context']` 读取同一份 Metrics。
-不新增 C++、不编译 observer、不添加 `LD_PRELOAD`，也不依赖 `msnpureport`。
-没有修改 Session 的原始执行或同步方法。
+沿用原有 benchmark 命令和 `--profile-samples`。更新代码后需重建 TD 的设备 bitcode 和 C++ Session。
+采样时，AI Core 复用任务完成屏障取时，先通知调度器和下游，再写入 TaskStat。
+Observer 在计时结束并完成设备同步后，从 `runtime_report()['aic_context']` 读取并校验 Metrics，
+直接保存含任务标签的 JSON，避免重复转储。
 
 Prefill 产物写在 `operator-profile/analysis/`，decode 和 MTP 产物写在其 `decode/` 和 `mtp_fused_extend/` 子目录。
 

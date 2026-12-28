@@ -386,6 +386,13 @@ class Context:
         return base + block_idx.to(tl.uint64) * PROFILE_METRICS_BYTES
 
     @triton.jit
+    def profile_capture_enabled(self):
+        # Lane zero's first reserved header word is set on the launch stream
+        # before any worker starts. Zero requests a capture (see driver.cpp).
+        base = tl.load((self.ctx_ptr + self.PROF_STS_OFFSET).to(tl.pointer_type(tl.uint64)))
+        return tl.load((base + 16).to(tl.pointer_type(tl.int64))) == 0
+
+    @triton.jit
     def counters_base(self):
         return tl.load(
             (self.ctx_ptr + self.COUNTERS_BASE_OFFSET).to(tl.pointer_type(tl.uint64))

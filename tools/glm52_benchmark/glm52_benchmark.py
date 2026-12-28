@@ -720,6 +720,9 @@ def workload_worker(api, args, opt):
     golden = opt.suite_worker == "golden"
     profile = opt.workload == "profile"
     instrumented = profile and not golden
+    # Select the device profiling path before loading providers or creating the
+    # observer. Golden and latency workers must ignore any inherited setting.
+    os.environ["TD_GLM52_ALIGNED_PROFILE"] = "1" if instrumented else "0"
     directory = args.result_dir / f"rank_{rank}"
     directory.mkdir(parents=True, exist_ok=True)
     result = dict(exit_code=0, errors=[], instrumentation=instrumented)

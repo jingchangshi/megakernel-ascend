@@ -50,6 +50,11 @@ static bool aicore_profiling_enabled() {
     return enabled && (!strcasecmp(enabled, "on") || !strcasecmp(enabled, "true") || !strcmp(enabled, "1"));
 }
 
+static bool benchmark_profile_enabled() {
+    const char *mode = std::getenv("TD_GLM52_ALIGNED_PROFILE");
+    return mode && !strcmp(mode, "1");
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // GraphContext + globals
 // ════════════════════════════════════════════════════════════════════════════
@@ -101,6 +106,7 @@ struct GraphContext {
     void *aicProfInitialHeader = nullptr;
     int profileLevel = 0;
     bool profileCore = false;
+    bool benchmarkProfile = false;
     std::shared_ptr<DeviceResources> device;
     std::shared_ptr<RegisteredKernel> kernel;
     uint64_t graphId = 0;
@@ -418,7 +424,9 @@ static void fill_aic_ctx_meta(AicCtx *ctx, const GraphContext &env, size_t opLen
     ctx->profileFlags = env.profileLevel > 0 ? MEGA_PROFILE_AICPU : 0;
     ctx->profileFilterLevel = env.profileLevel;
     if (env.profileCore) {
-        ctx->profileFlags |= MEGA_PROFILE_AICORE;
+        // The benchmark reads Metrics directly. Do not also make the AICPU
+        // format the same records into raw_profile_aicore_*.data on every replay.
+        if (!env.benchmarkProfile) ctx->profileFlags |= MEGA_PROFILE_AICORE;
         ctx->profSts = static_cast<Metrics *>(env.aicProfSts);
     }
     // countersBase = cbData + the serialized counters-segment offset;
@@ -1555,6 +1563,17 @@ static void allocate_core_profile(GraphContext &env) {
     }
 }
 
+static void prepare_benchmark_profile(GraphContext &env, bool capture) {
+    // The first reserved word of lane zero is the per-launch gate. A single
+    // ordered command arms the whole grid, without one H2D per worker.
+    static_assert(offsetof(Metrics, align) == 16 && offsetof(Metrics, tasks) == 64);
+    const size_t workers = env.device->aicDim + env.device->aivDim;
+    const size_t bytes = capture ? workers * sizeof(Metrics) : offsetof(Metrics, tasks);
+    // Zeroing a sampled buffer also clears completion flags. Only workers
+    // that actually finish this replay can publish a complete header.
+    MK_ASSERT(0 == aclrtMemsetAsync(env.aicProfSts, bytes, capture ? 0 : 1, bytes, env.device->aicStream));
+}
+
 static void reset_core_profile(GraphContext &env) {
     const size_t workers = env.device->aicDim + env.device->aivDim;
     const size_t bytes = workers * sizeof(Metrics);
@@ -1803,6 +1822,8 @@ public:
             init_graph(state->env, object_path, kernelType);
             state->env.profileLevel = profileLevel;
             state->env.profileCore = profileCore;
+            state->env.benchmarkProfile = profileCore && benchmark_profile_enabled();
+            if (state->env.benchmarkProfile) profileMetadata["benchmark_profile"] = true;
             if (profileCore) allocate_core_profile(state->env);
             prepare_context(state->env, state->plan, blockDim, tilingData);
             profileMetadata["schema_version"] = 1;
@@ -1842,6 +1863,9 @@ public:
         requireOpen();
         DeviceScope device(deviceId);
         auto &env = state->env;
+        if (env.benchmarkProfile != (profileCore && benchmark_profile_enabled()) ||
+            (env.benchmarkProfile && profileLevel != 0))
+            throw std::runtime_error("aligned profiling requires a fixed benchmark mode and PROFILE_FILTER_LEVEL=0");
         state->callerStream = reinterpret_cast<aclrtStream>(stream_address);
         bool computeStarted = false;
         try {
@@ -1858,7 +1882,10 @@ public:
             // occupies the cores, even when they are unrelated Torch kernels.
             MK_ASSERT(0 == aclrtRecordEvent(env.inputReadyEv, state->callerStream));
             MK_ASSERT(0 == aclrtStreamWaitEvent(env.device->aicStream, env.inputReadyEv));
-            if (profileCore) reset_core_profile(env);
+            if (env.benchmarkProfile)
+                prepare_benchmark_profile(env, !profile_metadata.is_none());
+            else if (profileCore)
+                reset_core_profile(env);
             if (profileLevel > 0)
                 printf("[AICPU_PROFILE] requested=1 level=%d\n", profileLevel);
             MK_ASSERT(0 == prepare_callback(env, callbackPath, state->callerStream));
@@ -1866,7 +1893,9 @@ public:
             MK_ASSERT(0 == launch_kernels_and_finish(env, blockDim, aicpuBlockDim,
                 state->callerStream, state->plan.serializedCbCtx.data(), 0, kernelType));
             state->doneRecorded = !kTensorDumpEnabled;
-            if (profileLevel > 0 || profileCore) {
+            // In benchmark mode the pipeline records its end event, waits
+            // for completion, then ProfileObserver validates every header.
+            if (profileLevel > 0 || (profileCore && !env.benchmarkProfile)) {
                 // Profiling output and header validation require completed work.
                 // Ordinary Session submissions retain their asynchronous behavior.
                 state->drain();
