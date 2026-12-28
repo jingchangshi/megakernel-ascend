@@ -166,11 +166,13 @@ def _placeholder_indent(template: str, placeholder: str = _DISPATCH_PLACEHOLDER)
     raise ValueError(f"{placeholder!r} not found in megakernel template")
 
 
-def _device_imports(pre_dispatch: bool, profile: bool) -> str:
+def _device_imports(pre_dispatch: bool, profile: bool, aligned: bool = False) -> str:
     names = []
     if pre_dispatch:
         names.extend(("mk_sync_wait", "notify_downstream"))
-    if profile:
+    if aligned:
+        names.extend(("profile_clock", "profile_record", "profile_finish"))
+    elif profile:
         names.extend(("profile_begin", "profile_end", "profile_finish"))
     if not names:
         return ""
@@ -220,11 +222,20 @@ def _completion_code(pre_dispatch: bool) -> str:
     """), "                ")
 
 
-def _profile_init(enabled: bool) -> str:
+def _profile_init(enabled: bool, aligned: bool = False) -> str:
     if not enabled:
         return ""
-    return ("    profile_metrics = ctx.profile_metrics_ref(block_idx)\n"
+    init = ("    profile_metrics = ctx.profile_metrics_ref(block_idx)\n"
             "    profile_count = tl.full((), 0, tl.int32)")
+    if aligned:
+        init += "\n    profile_capture = ctx.profile_capture_enabled()"
+    return init
+
+
+def _profile_tick(name: str) -> str:
+    return (f"                {name} = tl.full((), 0, tl.int64)\n"
+            f"                if profile_capture:\n"
+            f"                    {name} = profile_clock()")
 
 
 def _profile_begin(enabled: bool) -> str:
@@ -239,8 +250,13 @@ def _profile_end(enabled: bool) -> str:
             "                profile_count += 1")
 
 
-def _profile_finish(enabled: bool) -> str:
-    return "    profile_finish(profile_metrics, profile_count)" if enabled else ""
+def _profile_finish(enabled: bool, aligned: bool = False) -> str:
+    if not enabled:
+        return ""
+    finish = "    profile_finish(profile_metrics, profile_count)"
+    if aligned:
+        return "    if profile_capture:\n" + textwrap.indent(finish, "    ")
+    return finish
 
 
 def _normalize_op_table(op_table: Union[OpTable, list]) -> Dict[int, OpTask]:
@@ -360,20 +376,28 @@ def make_mega_kernel_src(op_table: Union[OpTable, list], fusion_entries=None, *,
     table = _normalize_op_table(op_table)
     pre_dispatch = pre_dispatch_enabled()
     profile = aicore_profile_enabled()
+    aligned = profile and os.getenv("TD_GLM52_ALIGNED_PROFILE") == "1"
+    completion = _completion_code(pre_dispatch)
+    if aligned:
+        # The ring slot may be reused after notify. Use only local scalars here.
+        completion += ("\n                if profile_capture:\n"
+                       "                    profile_record(profile_metrics, profile_count, op_id, tileid, "
+                       "profile_start, profile_stop)\n"
+                       "                    profile_count += 1")
     source = _MEGA_KERNEL_TEMPLATE.substitute(
-        DEVICE_IMPORTS=_device_imports(pre_dispatch, profile),
-        PROFILE_INIT=_profile_init(profile),
+        DEVICE_IMPORTS=_device_imports(pre_dispatch, profile, aligned),
+        PROFILE_INIT=_profile_init(profile, aligned),
         PREDISPATCH_INIT=_pre_dispatch_init(pre_dispatch),
         PREDISPATCH_WAIT=_mk_sync_wait(pre_dispatch),
-        PROFILE_BEGIN=_profile_begin(profile),
+        PROFILE_BEGIN=_profile_tick("profile_start") if aligned else _profile_begin(profile),
         DISPATCH_CODE=textwrap.indent(
             textwrap.dedent(_generate_dispatch_code(
                 table, fusion_entries, exported_calls=exported_calls)),
             "                ",
         ),
-        PROFILE_END=_profile_end(profile),
-        COMPLETION_CODE=_completion_code(pre_dispatch),
-        PROFILE_FINISH=_profile_finish(profile),
+        PROFILE_END=_profile_tick("profile_stop") if aligned else _profile_end(profile),
+        COMPLETION_CODE=completion,
+        PROFILE_FINISH=_profile_finish(profile, aligned),
     )
     # Resolve symbol/placement in ordinary Python. The JIT body only sees
     # bound builtin functions and runtime scalar IO, never constexpr metadata.

@@ -19,7 +19,7 @@ METRICS_BYTES = 64 + CAPACITY * 64
 
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(value, separators=(",", ":"), ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def install_routes(variant, changes):
@@ -82,6 +82,7 @@ class ProfileObserver:
         self.directory, self.variant, self.rank, self.ticks = directory, variant, rank, ticks
         directory.mkdir(parents=True, exist_ok=False)
         self.builder = None
+        self.armed = None
         self.tokens, self.decode_steps, self.mtp_steps = workload
         self.captured = set()
         self.expected = {("prefill", 0)}
@@ -113,7 +114,10 @@ class ProfileObserver:
         metrics = struct.unpack_from("<Q", context, 8)[0]
         flags, level = struct.unpack_from("<Ii", context, 16)
         ops, blocks, cubes, vectors, device = struct.unpack_from("<5H", context, 32)
-        if (not metrics or not flags & 2 or level != 0 or not 0 < ops < 32768
+        if not metadata.get("benchmark_profile"):
+            raise RuntimeError("direct Metrics collection requires a rebuilt TD driver and device bitcode")
+        # The observer reads profSts directly. The AICPU raw-file writer must be off.
+        if (not metrics or flags != 0 or level != 0 or not 0 < ops < 32768
                 or not 0 < blocks <= cubes or not 0 < cubes + vectors <= 128):
             raise RuntimeError("unsupported AicCtx ABI or profiling configuration")
         if metadata.get("platform") != "A5" or metadata.get("device_id") != device:
@@ -124,15 +128,25 @@ class ProfileObserver:
         tasks = self.builder._op_table
         if set(labels) != set(range(ops)) or len(metadata["ops"]) != ops:
             raise RuntimeError("graph/task IDs changed (fusion/reordering/ABI)")
+        # A full sorted mapping is built per call. Snapshot once per completed graph.
+        tilings = self.builder.tiling_table()
         for op in metadata["ops"]:
             task = tasks[op["id"]]
             if op["type"] != task.extra_params["opgraph_op_name"]:
                 raise RuntimeError("native operator order differs from capture labels")
-            labels[op["id"]]["tile_count"] = self.builder.tiling_table()[op["id"]].tilecnt
+            labels[op["id"]]["tile_count"] = tilings[op["id"]].tilecnt
+        if metadata["kernel_type"] != 2 or vectors != cubes * metadata["vector_companions"]:
+            raise RuntimeError("operator capture requires an A5 mixed worker grid")
+        active_workers = blocks * (1 + metadata["vector_companions"])
         rows, counts = [], []
         for worker in range(cubes + vectors):
             base = metrics + worker * METRICS_BYTES
             count, complete = struct.unpack("<qq", self.copy(base, 16))
+            if worker >= active_workers:
+                if count or complete:
+                    raise RuntimeError(f"unexpected Metrics on unused worker {worker}")
+                counts.append(0)
+                continue
             if not 0 <= count < CAPACITY or complete != 1:
                 raise RuntimeError(f"incomplete/saturated Metrics: worker={worker} count={count}")
             counts.append(count)
@@ -166,19 +180,44 @@ class ProfileObserver:
         self.changes = ExitStack()
         self.metadata = None
         try:
+            # Benchmark workers already selected the profiling path at startup.
+            # Keep the scoped fallback for standalone Pipeline API callers.
+            key = "TD_GLM52_ALIGNED_PROFILE"
+            if os.environ.get(key) != "1":
+                if key in os.environ:
+                    self.changes.callback(os.environ.__setitem__, key, os.environ[key])
+                else:
+                    self.changes.callback(os.environ.pop, key, None)
+                os.environ[key] = "1"
             install_routes(self.variant, changes=self.changes)
-            original_write = profile_metadata.write_profile_metadata
 
             def write_metadata(metadata):
-                path = original_write(metadata)
+                # The sampled Metrics JSON already includes these labels.
                 self.metadata = metadata
-                return path
 
+            # Session.run receives a metadata dictionary only for selected replays.
+            self.changes.enter_context(patch.object(
+                profile_metadata, "profiling_requested", lambda: self.armed is not None))
             self.changes.enter_context(patch.object(profile_metadata, "write_profile_metadata", write_metadata))
             return self
         except BaseException:
             self.changes.close()
             raise
+
+    def prepare_capture(self, torch, *, phase, step):
+        """Rendezvous physical ranks only before timing a selected replay."""
+        if (phase, step) not in self.expected:
+            return
+        if self.armed is not None:
+            raise RuntimeError("previous profile capture has not completed")
+        self.metadata = None
+        if torch.distributed.get_world_size() > 1:
+            # A slower rank may still be exporting the preceding capture.
+            # Do not charge that host skew to the model's first AllReduce.
+            torch.npu.synchronize()
+            torch.distributed.barrier()
+            torch.npu.synchronize()
+        self.armed = (phase, step)
 
     def target_complete(self, *, step, rows, builder):
         # The pipeline calls this after its completion wait and outside its
@@ -190,8 +229,11 @@ class ProfileObserver:
         self._complete("mtp_fused_extend", step, rows, builder)
 
     def _complete(self, phase, step, rows, builder):
-        if (phase, step) not in self.expected:
+        armed, self.armed = self.armed, None
+        if (phase, step) not in self.expected and armed is None:
             return  # Skip Metrics D2H and JSON serialization for unselected rounds.
+        if armed != (phase, step):
+            raise RuntimeError("profile capture does not match the scheduled replay")
         if builder.runtime_plan.static_fusion or builder.runtime_plan.fusion_groups:
             raise RuntimeError("static fusion is unsupported by the operator label map")
         if self.metadata is None:

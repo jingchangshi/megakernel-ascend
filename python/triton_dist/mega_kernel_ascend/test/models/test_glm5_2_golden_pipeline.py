@@ -1975,6 +1975,8 @@ def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, reque
             history.prepared(key, warm_graph)
             if previous is not None and previous != history.identities[key]:
                 raise AssertionError("fused extend did not use the prepared Session")
+        if hasattr(observer, "prepare_capture"):
+            observer.prepare_capture(torch, phase=FUSED_MTP_PHASE, step=step)
         draft, elapsed, source = _device_timed_call(
             torch, forward, enabled=performance.enabled, trace_rank=trace_rank)
     graph = _mtp_graph(kind, runner, draft.final_hidden_states, fused=True)
@@ -2495,10 +2497,12 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 with torch.no_grad():
                     _device_timed_call(torch, target_forward, enabled=False, trace_rank=trace_rank)
                 print(f"[PREFILL_PREPARED] kind={kind} rank={rank}/{size}", flush=True)
+            phase = "prefill" if step == 0 else "decode"
             with torch.no_grad():
+                if hasattr(observer, "prepare_capture"):
+                    observer.prepare_capture(torch, phase=phase, step=step)
                 (logits, ids, positions, info), elapsed_s, source = _device_timed_call(
                     torch, target_forward, enabled=performance.enabled, trace_rank=trace_rank)
-            phase = "prefill" if step == 0 else "decode"
             history.record(step, phase,
                            ("target", _batch_key(ids, info)),
                            model.last_builder if kind == "td" else model._last_graph)
@@ -3183,7 +3187,8 @@ class PipelineAPI:
     ``target_complete(*, step, rows, builder)``. It is notified once per target
     call after device completion, outside the timer, before any subsequent
     replay. An optional mtp_fused_extend_complete hook receives the same
-    arguments for fused MTP calls. Unmeasured warm-up launches do not notify it. Observer failures
+    arguments for fused MTP calls. Optional prepare_capture(torch, *, phase, step)
+    runs before the start event. Unmeasured warm-up launches do not notify it. Observer failures
     fail the workload and still execute the pipeline's ordinary teardown.
     Native builder handles are borrowed only for the duration of the callback.
     """

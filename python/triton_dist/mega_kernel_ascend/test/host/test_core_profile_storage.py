@@ -90,6 +90,16 @@ int main() {
     try { validate_core_profile(first); }
     catch (const std::runtime_error &) { rejectedIncomplete = true; }
     assert(rejectedIncomplete);
+    // Unselected replays only touch the gate. The next selected replay
+    // clears stale headers and waits for each active worker to publish.
+    metrics[0].tasks[0].execStart = 77;
+    metrics[2].isMetricStop = 1;
+    prepare_benchmark_profile(first, false);
+    assert(metrics[0].align[0] != 0 && metrics[0].tasks[0].execStart == 77);
+    assert(metrics[2].isMetricStop == 1 && resets == 4);
+    prepare_benchmark_profile(first, true);
+    assert(metrics[0].align[0] == 0 && metrics[0].tasks[0].execStart == 0);
+    assert(metrics[2].isMetricStop == 0 && resets == 5);
     for (auto *graph : {&first, &second}) {
         std::free(graph->aicProfSts);
         std::free(graph->aicProfInitialHeader);

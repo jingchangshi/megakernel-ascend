@@ -25,6 +25,27 @@ static_assert(sizeof(TdCoreTaskStat) == 64, "TaskStat ABI drift");
 static_assert(sizeof(TdCoreMetrics) == 640064, "Metrics ABI drift");
 
 extern "C" {
+// The benchmark worker already drains the preceding tile and synchronizes
+// the current tile before its end sample. Leave GM untouched between ticks.
+__aicore__ __attribute__((always_inline)) int64_t
+_mlir_ciface_dtile_profile_clock() {
+    return get_sys_cnt();
+}
+
+__aicore__ __attribute__((always_inline)) void
+_mlir_ciface_dtile_profile_record(uint64_t address, int32_t index,
+                                 int32_t opId, int32_t tileId,
+                                 int64_t begin, int64_t end) {
+    auto *metrics = reinterpret_cast<__gm__ TdCoreMetrics *>(address);
+    if (!metrics || index < 0 || index >= kTdCoreMaxTaskRecords) return;
+    // Only this worker owns this line. Publish the count once in finish.
+    auto *stat = &metrics->tasks[index];
+    stat->opId = static_cast<int16_t>(opId);
+    stat->tileId = static_cast<int16_t>(tileId);
+    stat->execStart = begin;
+    stat->execEnd = end;
+}
+
 __aicore__ __attribute__((always_inline)) void
 _mlir_ciface_dtile_profile_begin(uint64_t address, int32_t index,
                                 int32_t opId, int32_t tileId) {
