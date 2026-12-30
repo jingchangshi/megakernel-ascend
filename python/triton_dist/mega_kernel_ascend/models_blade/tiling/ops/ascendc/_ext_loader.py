@@ -62,7 +62,7 @@ def make_ctx(op_type: str, inputs, outputs, *, attrs=None, input_shape_overrides
     getter is exact-typed, so a mismatch would throw).
     """
     ext = load_op_tiling_ext(op_type)
-    from ....input_shapes import normalize_input_shapes, resolve_input_tensors
+    from ....target.tensor_utils import normalize_input_shapes, resolve_input_tensors
     inputs = resolve_input_tensors(inputs, normalize_input_shapes(inputs, input_shape_overrides))
     ctx = ext.OpTilingContext()
     ctx.type = op_type
@@ -83,7 +83,7 @@ def make_ctx(op_type: str, inputs, outputs, *, attrs=None, input_shape_overrides
 def _desc_tensor(ext, t):
     """torch tensor -> bound TensorDesc (only the fields tiling reads)."""
     from triton_dist.mega_triton_kernel.core.op_graph import _dtype_to_enum
-    from ....input_shapes import tensor_layout
+    from ....target.tensor_utils import tensor_layout
 
     d = ext.TensorDesc()
     d.shape = list(t.shape)

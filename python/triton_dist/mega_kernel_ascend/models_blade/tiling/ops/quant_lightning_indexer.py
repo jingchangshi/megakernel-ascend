@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
-from ...memory import tensors_overlap
+from ...target.tensor_utils import tensors_overlap
 
 from ..types import (
     PackedLayout,

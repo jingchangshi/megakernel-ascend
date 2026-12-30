@@ -5,7 +5,7 @@ from math import prod
 
 import torch
 
-from ...input_shapes import InputShapeView
+from ...target.tensor_utils import InputShapeView
 from ..types import TileFootprint, TilingContract
 from ._selection import fixed_inner_candidates, fixed_selection
 from ._primitive import FLOAT_DTYPES, tensors

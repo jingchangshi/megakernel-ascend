@@ -120,6 +120,8 @@ class ScatterUpdateSpec(RowTilingSpec):
         if role == "output" or index == 0:
             return None
         rows = int(resolved.runtime.args["TILE_ROWS"])
+        if len(tensor.shape) == 1:
+            return TileFootprint((int(tile_id) * rows,), (rows,))
         return TileFootprint((int(tile_id) * rows, 0),
                              (rows, int(tensor.shape[1])))
 

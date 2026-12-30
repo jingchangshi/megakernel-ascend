@@ -40,8 +40,8 @@ class Index3DSpec(RowTilingSpec):
             raise ValueError("index_3d idx0 and idx1 must have the same length")
         if tuple(y.shape) != (m, n):
             raise ValueError("index_3d output must have shape [M, N]")
-        if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            raise ValueError("index_3d x must be BF16, FP16, or FP32")
+        if x.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.int32):
+            raise ValueError("index_3d x must be BF16, FP16, FP32, or INT32")
         if y.dtype != x.dtype:
             raise ValueError("index_3d output dtype must match x")
         if idx0.dtype not in (torch.int32, torch.int64):

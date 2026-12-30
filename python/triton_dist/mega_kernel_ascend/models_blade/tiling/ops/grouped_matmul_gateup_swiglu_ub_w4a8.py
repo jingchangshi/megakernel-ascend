@@ -5,8 +5,7 @@ from types import MappingProxyType
 
 import torch
 
-from ...input_shapes import physical_tensor
-from ...memory import tensors_overlap
+from ...target.tensor_utils import physical_tensor, tensors_overlap
 from ..types import PackedLayout, ResourceEstimate, RuntimeTiling, TileFootprint, TilingContract, WorkEstimate, cdiv
 from ._base import FixedInnerBlockSpec
 from ._selection import fixed_inner_candidates, fixed_selection

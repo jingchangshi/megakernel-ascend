@@ -1,6 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Row tiling for column-concat all_gather (local stage + remote pull)."""
-import os
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -66,31 +65,8 @@ def _sync_words(world_size: int, tilecnt: int) -> int:
     return (world_size + tilecnt) * SYNC_FLAG_STRIDE
 
 
-def _max_reps_override() -> int:
-    """Diagnostic cap on REPS (0 = no cap).
-
-    Saturation is the untested regime: at tilecnt == resident budget every AIV
-    must be live at once, because a tile that never becomes resident leaves its
-    peer group blocked in signal_wait_until. TD_ALLGATHER_MAX_REPS lets a single
-    run bisect reps (1, 2, 3, 4, 7 at the GLM prefill shape -> tilecnt 4, 8, 12,
-    16, 28) without a rebuild.
-    """
-    raw = os.environ.get("TD_ALLGATHER_MAX_REPS", "").strip()
-    if not raw:
-        return 0
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"TD_ALLGATHER_MAX_REPS must be an integer, got {raw!r}"
-        ) from exc
-    if value < 1:
-        raise ValueError(f"TD_ALLGATHER_MAX_REPS must be >= 1, got {value}")
-    return value
-
-
 def all_gather_replication(
-    m: int, block_m: int, world_size: int, budget: int
+    m: int, block_m: int, world_size: int, budget: int, *, max_reps: int = 0
 ) -> int:
     """Blocks per peer: fill the resident budget without oversplitting.
 
@@ -105,9 +81,10 @@ def all_gather_replication(
     row_blocks = cdiv(int(m), int(block_m))
     share = max(1, int(budget)) // int(world_size)
     reps = max(1, min(share, row_blocks))
-    override = _max_reps_override()
-    if override:
-        reps = min(reps, override)
+    if max_reps:
+        if int(max_reps) < 1:
+            raise ValueError(f"max_reps must be >= 1, got {max_reps}")
+        reps = min(reps, int(max_reps))
     # Chunks are ceil-divided, so an arbitrary reps count leaves the tail
     # replicas with nothing to copy (15 row blocks over 14 blocks = 8 useful).
     # Drop to the number of chunks actually produced: every tile then copies
@@ -235,15 +212,9 @@ class AllGatherSpec(RowTilingSpec):
         # replicated over the peer's rows to fill the resident block budget.
         block_m = int(selection.inner_block["BLOCK_M"])
         limit = _resident_tile_limit(problem)
-        reps = all_gather_replication(m, block_m, world_size, limit)
+        max_reps = int((problem.semantic_attrs or {}).get("max_reps", 0))
+        reps = all_gather_replication(m, block_m, world_size, limit, max_reps=max_reps)
         tilecnt = world_size * reps if world_size > 1 else 1
-        if os.environ.get("TD_ALLGATHER_TILING_LOG"):
-            print(
-                f"[tiling] all_gather M={m} N={n} ws={world_size} "
-                f"block_m={block_m} limit={limit} reps={reps} "
-                f"tilecnt={tilecnt}",
-                flush=True,
-            )
         # tiles never wait on each other, only on their peer's stager, so a
         # tile that is not resident can deadlock the ones that are. Every
         # peer needs at least one tile, so tilecnt >= world_size and a

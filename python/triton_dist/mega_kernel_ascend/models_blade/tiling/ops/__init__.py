@@ -1,27 +1,103 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Deterministic discovery for Blade op tiling plugins."""
+"""Deterministic static discovery for Blade op tiling plugins (zero dynamic importlib)."""
 from __future__ import annotations
 
-import importlib
-import pkgutil
+from . import (
+    add,
+    add_rms_norm,
+    all_gather,
+    allreduce,
+    ascendc,
+    batchmatmul,
+    compact_active_experts,
+    concat_d,
+    dynamic_mx_quant,
+    dynamic_quant_v2,
+    equal,
+    gather_v2,
+    grouped_matmul_finalize_ub_w4a8,
+    grouped_matmul_gateup_swiglu_ub_w4a8,
+    grouped_matmul_w4a8,
+    grouped_matmul_w4a8_swiglu_quant,
+    index,
+    index_3d,
+    indexer_rope,
+    kv_quant_sparse_flash_attention,
+    layer_norm_v4,
+    matmul,
+    matmul_mxfp8,
+    matmul_rope,
+    matmul_transpose,
+    moe_finalize_routing_v2,
+    moe_gating_topk,
+    moe_init_routing,
+    moe_init_routing_v3,
+    moe_sort_expertidx,
+    quant_lightning_indexer,
+    reduction,
+    rms_norm,
+    rms_norm_dynamic_mxfp8,
+    rms_norm_rope_scatter,
+    scatter_update,
+    scatter_update_scalar,
+    select_v2,
+    shared_for_add,
+    silu_mul_up,
+    swiglu,
+    swiglu_group_quant,
+    zeros_like,
+)
+
+_PLUGIN_MODULES = (
+    add,
+    add_rms_norm,
+    all_gather,
+    allreduce,
+    ascendc,
+    batchmatmul,
+    compact_active_experts,
+    concat_d,
+    dynamic_mx_quant,
+    dynamic_quant_v2,
+    equal,
+    gather_v2,
+    grouped_matmul_finalize_ub_w4a8,
+    grouped_matmul_gateup_swiglu_ub_w4a8,
+    grouped_matmul_w4a8,
+    grouped_matmul_w4a8_swiglu_quant,
+    index,
+    index_3d,
+    indexer_rope,
+    kv_quant_sparse_flash_attention,
+    layer_norm_v4,
+    matmul,
+    matmul_mxfp8,
+    matmul_rope,
+    matmul_transpose,
+    moe_finalize_routing_v2,
+    moe_gating_topk,
+    moe_init_routing,
+    moe_init_routing_v3,
+    moe_sort_expertidx,
+    quant_lightning_indexer,
+    reduction,
+    rms_norm,
+    rms_norm_dynamic_mxfp8,
+    rms_norm_rope_scatter,
+    scatter_update,
+    scatter_update_scalar,
+    select_v2,
+    shared_for_add,
+    silu_mul_up,
+    swiglu,
+    swiglu_group_quant,
+    zeros_like,
+)
 
 
 def discover_modules():
-    """Import every public plugin module in stable module-name order."""
-    names = sorted(
-        info.name for info in pkgutil.iter_modules(__path__)
-        if not info.name.startswith("_")
-    )
-    modules = []
-    for name in names:
-        qualified = f"{__name__}.{name}"
-        try:
-            modules.append(importlib.import_module(qualified))
-        except Exception as exc:
-            raise ImportError(
-                f"failed to import tiling plugin module {qualified!r}: {exc}"
-            ) from exc
-    return tuple(modules)
+    """Return every public plugin module in deterministic sorted order."""
+    return _PLUGIN_MODULES
 
 
 __all__ = ["discover_modules"]

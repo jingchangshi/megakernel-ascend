@@ -1469,6 +1469,7 @@ def get_packages():
             "triton_dist/mega_kernel_ascend/models_blade",
             "triton_dist/mega_kernel_ascend/models_blade/target",
             "triton_dist/mega_kernel_ascend/models_blade/ir",
+            "triton_dist/mega_kernel_ascend/models_blade/operators",
             "triton_dist/mega_kernel_ascend/models_blade/op_builders",
             "triton_dist/mega_kernel_ascend/models_blade/op_builders/ascendc",
             "triton_dist/mega_kernel_ascend/models_blade/op_builders/td",

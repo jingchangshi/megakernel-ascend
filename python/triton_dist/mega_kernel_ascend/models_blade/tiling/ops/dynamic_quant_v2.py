@@ -6,8 +6,7 @@ from types import MappingProxyType
 from typing import Mapping, Optional
 
 import torch
-from ...memory import TensorRef, tensors_overlap
-from ...input_shapes import physical_tensor
+from ...target.tensor_utils import TensorRef, physical_tensor, tensors_overlap
 
 from ..types import (
     ResolvedTiling,

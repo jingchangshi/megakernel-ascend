@@ -7,8 +7,7 @@ from numbers import Integral, Real
 
 import torch
 from types import MappingProxyType
-from ...memory import storage_key, storage_offset, tensors_overlap
-from ...input_shapes import physical_tensor
+from ...target.tensor_utils import physical_tensor, storage_key, storage_offset, tensors_overlap
 from ..hardware import fits_hardware
 from ..types import (
     ResourceEstimate,

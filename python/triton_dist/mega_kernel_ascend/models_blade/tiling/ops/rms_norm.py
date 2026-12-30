@@ -4,7 +4,7 @@
 from dataclasses import dataclass, replace
 import torch
 import math
-from ...input_shapes import InputShapeView
+from ...target.tensor_utils import InputShapeView
 from .ascendc.ascendc_rms_norm import ASCENDC_RMS_NORM_ROWS
 from ..types import TileFootprint, TilingContract, cdiv
 from ._primitive import BoundedPrimitiveSpec, FLOAT_DTYPES, integer, real, tensors
