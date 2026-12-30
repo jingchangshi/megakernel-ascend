@@ -2403,12 +2403,18 @@ def _worker(args, *, observer=None, audit_outputs=False):
                     continue
                 setattr(first, name, [None] * mtp_args.num_hidden_layers + list(getattr(first, name)))
             if kind == "blockrt":
+                import inspect
                 from blockrt.models.glm_5_2.glm5_2 import Glm52MTPMegaKernel
 
                 mtp_weights["model.embed_tokens.weight"] = weights["model.embed_tokens.weight"]
-                draft_model = Glm52MTPMegaKernel(
-                    mtp_args, mtp_weights, tp_size=logical_tp, tp_rank=tp_rank,
-                    ep_size=ep_size, ep_rank=ep_rank)
+                mtp_init_params = inspect.signature(Glm52MTPMegaKernel.__init__).parameters
+                mtp_kwargs = {"tp_size": logical_tp, "tp_rank": tp_rank}
+                if "ep_size" in mtp_init_params:
+                    mtp_kwargs["ep_size"] = ep_size
+                    mtp_kwargs["ep_rank"] = ep_rank
+                elif ep_size != 1:
+                    raise RuntimeError(f"Glm52MTPMegaKernel does not support ep_size={ep_size}")
+                draft_model = Glm52MTPMegaKernel(mtp_args, mtp_weights, **mtp_kwargs)
                 if schedule:
                     if __package__:
                         from .glm52_golden_compat import _configure_golden_fused_pages

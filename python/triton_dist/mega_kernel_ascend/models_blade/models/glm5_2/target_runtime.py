@@ -153,6 +153,8 @@ class Glm52TargetRuntime:
         self._programs: dict[str, Program] = {}
         self._weights: dict[str, Any] = {}
         self._mtp_weights: dict[str, Any] = {}
+        self._merged_mtp_weights: Optional[dict[str, Any]] = None
+        self._entry_weight_source_ids: dict[str, set[int]] = {}
         self._mtp_args: Any = None
         self._mtp_cfg: Optional[Glm52Config] = None
         self._rope_tables: dict[str, Any] = {}
@@ -236,6 +238,12 @@ class Glm52TargetRuntime:
             raise KeyError(f"GLM 5.2 config.json missing required 'num_hidden_layers': {cfg_file}")
         ckpt_layers = int(raw_cfg["num_hidden_layers"])
         req_layers = int(layers if layers is not None else ckpt_layers)
+        if include_mtp and req_layers != ckpt_layers:
+            raise ValueError(
+                f"include_mtp=True requires requested layers == checkpoint num_hidden_layers "
+                f"(got layers={req_layers}, checkpoint num_hidden_layers={ckpt_layers}); "
+                f"for truncated or logically expanded checkpoints load NextN weights via mtp_load_weights()"
+            )
         load_layers = min(req_layers, ckpt_layers)
         cfg = Glm52Config.from_checkpoint_dict(
             raw_cfg,
@@ -328,6 +336,11 @@ class Glm52TargetRuntime:
         return self._mtp_cfg if self._mtp_cfg is not None else self.cfg
 
     def mtp_load_weights(self, weights: Mapping[str, Any], *, model_args: Any = None) -> None:
+        if self._merged_mtp_weights is not None:
+            old_id = id(self._merged_mtp_weights)
+            self._merged_mtp_weights = None
+            if not any(old_id in sids for sids in self._entry_weight_source_ids.values()):
+                self._weight_binder.evict_source_id(old_id)
         self._mtp_args = model_args
         self._mtp_weights = dict(weights)
         if model_args is not None:
@@ -354,6 +367,18 @@ class Glm52TargetRuntime:
             if inferred_start is not None and inferred_start != self.cfg.effective_mtp_layer_start:
                 self._mtp_cfg = replace(self.cfg, mtp_layer_start=inferred_start)
 
+    def _evict_binder_sources_for(self, evicted_entries: list[str]) -> None:
+        removed_ids: set[int] = set()
+        for entry_name in evicted_entries:
+            removed_ids.update(self._entry_weight_source_ids.pop(entry_name, ()))
+        if not removed_ids:
+            return
+        active_ids: set[int] = set()
+        for sids in self._entry_weight_source_ids.values():
+            active_ids.update(sids)
+        for sid in removed_ids - active_ids:
+            self._weight_binder.evict_source_id(sid)
+
     def clear_target_graph_cache(self) -> None:
         evict_names = [k for k in self._programs if not k.startswith("glm52_mtp_")]
         self._session.evict_entries(evict_names)
@@ -361,6 +386,7 @@ class Glm52TargetRuntime:
             self._programs.pop(k, None)
         for ck in [ck for ck in self._bucket_outputs if ck[0] in evict_names]:
             self._bucket_outputs.pop(ck, None)
+        self._evict_binder_sources_for(evict_names)
         if self._last_entry_name is not None and not self._last_entry_name.startswith("glm52_mtp_"):
             self._last_entry_name = None
 
@@ -369,8 +395,21 @@ class Glm52TargetRuntime:
         self._session.evict_entries(evict_names)
         for k in evict_names:
             self._programs.pop(k, None)
+        for ck in [ck for ck in self._bucket_outputs if ck[0] in evict_names]:
+            self._bucket_outputs.pop(ck, None)
+        self._evict_binder_sources_for(evict_names)
+        if self._merged_mtp_weights is not None:
+            merged_id = id(self._merged_mtp_weights)
+            self._merged_mtp_weights = None
+            if not any(merged_id in sids for sids in self._entry_weight_source_ids.values()):
+                self._weight_binder.evict_source_id(merged_id)
         if self._last_entry_name is not None and self._last_entry_name.startswith("glm52_mtp_"):
             self._last_entry_name = None
+
+    def clear_graph_cache(self) -> None:
+        self.clear_target_graph_cache()
+        self.clear_mtp_graph_cache()
+        self._weight_binder.clear()
 
     def runtime_report(self) -> dict[str, Any]:
         inst = self.last_prepared_image
@@ -409,7 +448,14 @@ class Glm52TargetRuntime:
         if prog.entry not in self._programs:
             self._session.register_program(prog)
             self._programs[prog.entry] = prog
-        resolved_weights = self._weight_binder.resolve(weight_buffers, prog.weights)
+        owned_weights = (
+            (self._weights is not None and weight_buffers is self._weights)
+            or (self._merged_mtp_weights is not None and weight_buffers is self._merged_mtp_weights)
+        )
+        resolved_weights = self._weight_binder.resolve(
+            weight_buffers, prog.weights, release_sources=owned_weights
+        )
+        self._entry_weight_source_ids.setdefault(prog.entry, set()).add(id(weight_buffers))
         req = CompileRequest(
             target=self.target,
             execution_backend=execution_backend or self.execution_backend,
@@ -433,7 +479,7 @@ class Glm52TargetRuntime:
             DType.INT64: torch.int64,
             DType.INT8: torch.int8,
             DType.UINT8: torch.uint8,
-            DType.FP8_E4M3: getattr(torch, "float8_e4m3fn", torch.uint8),
+            DType.FP8_E4M3: torch.float8_e4m3fn,
             DType.FP8_E8M0: torch.uint8,
         }
         return mapping[dt]
@@ -766,10 +812,12 @@ class Glm52TargetRuntime:
 
     def _mtp_weight_map(self, weight_buffers: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         if weight_buffers is not None:
-            return dict(weight_buffers)
-        merged = dict(self._weights)
-        merged.update(self._mtp_weights)
-        return merged
+            return weight_buffers
+        if self._merged_mtp_weights is None:
+            merged = dict(self._weights)
+            merged.update(self._mtp_weights)
+            self._merged_mtp_weights = merged
+        return self._merged_mtp_weights
 
     def _mtp_cache_buffers(
         self, info: Any, *, num_spec_steps: int = 1
@@ -1102,7 +1150,7 @@ class Glm52TargetRuntime:
             self._populate_capture_output_buffers(prog_m, io_buffers, device=device)
         res = self.forward(entry_name, named_buffers=io_buffers, stream_id=stream_id)
         return MtpDraftOutput(
-            token_ids=draft_tokens,
+            token_ids=draft_tokens.swapaxes(0, 1),
             final_hidden_states=res.outputs["final_hidden_states"].owner,
             final_positions=res.outputs["final_positions"].owner,
             first_topk_indices=res.outputs["first_topk_indices"].owner if "first_topk_indices" in res.outputs else None,
@@ -1222,7 +1270,7 @@ class Glm52TargetRuntime:
             self._populate_capture_output_buffers(prog_m, io_buffers, device=device)
         res = self.forward(entry_name, named_buffers=io_buffers, stream_id=stream_id)
         return MtpDraftOutput(
-            token_ids=draft_tokens,
+            token_ids=draft_tokens.swapaxes(0, 1),
             final_hidden_states=res.outputs["final_hidden_states"].owner,
             final_positions=res.outputs["final_positions"].owner,
             first_hidden_states=res.outputs["first_hidden_states"].owner,
@@ -1232,3 +1280,6 @@ class Glm52TargetRuntime:
 
     def close(self) -> None:
         self._session.close()
+        self._weight_binder.clear()
+        self._merged_mtp_weights = None
+        self._entry_weight_source_ids.clear()

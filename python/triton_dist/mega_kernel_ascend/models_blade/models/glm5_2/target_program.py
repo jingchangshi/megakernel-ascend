@@ -40,7 +40,7 @@ class Glm52Config:
     index_share_for_mtp_iteration: bool = True
     rms_norm_eps: float = 1e-5
     routed_scaling_factor: float = 2.5
-    max_position_embeddings: int = 131072
+    max_position_embeddings: int = 202752
     tp_size: int = 1
     tp_rank: int = 0
     ep_size: int = 1
@@ -86,7 +86,9 @@ class Glm52Config:
         mtp_layer_start: int | None = None,
     ) -> "Glm52Config":
         """Build a Glm52Config from a HuggingFace config.json mapping."""
-        ckpt_layers = int(data.get("num_hidden_layers", 78))
+        if "num_hidden_layers" not in data:
+            raise KeyError("checkpoint config mapping missing required 'num_hidden_layers'")
+        ckpt_layers = int(data["num_hidden_layers"])
         eff_layers = int(layers if layers is not None else ckpt_layers)
         eff_mtp_start = max(ckpt_layers, eff_layers) if mtp_layer_start is None else int(mtp_layer_start)
         return cls(
@@ -181,6 +183,14 @@ class Glm52WeightBinder:
         # Map id(raw_weights) -> (anchor_key, weakref_or_token, cached_bindings) so GC reuse of
         # an evicted raw_weights dict id() can NEVER serve stale MLA/converted weights.
         self._derived_by_source: dict[int, tuple[Optional[str], Any, dict[str, tuple[Any, tuple[int, int, Any]]]]] = {}
+
+    def clear(self) -> None:
+        """Drop all cached derived/converted weight bindings."""
+        self._derived_by_source.clear()
+
+    def evict_source_id(self, src_id: int) -> None:
+        """Drop cached derived/converted bindings associated with one source weight mapping id."""
+        self._derived_by_source.pop(int(src_id), None)
 
     def _as_binding(val: Any) -> tuple[int, int, Any]:
         if isinstance(val, tuple) and len(val) == 3:
@@ -317,11 +327,20 @@ class Glm52WeightBinder:
 
     def resolve(
         self,
-        raw_weights: dict[str, Any],
+        raw_weights: Mapping[str, Any],
         weight_specs: Mapping[str, WeightSpec],
+        *,
+        release_sources: bool = False,
     ) -> dict[str, tuple[int, int, Any]]:
+        """Resolve every weight in ``weight_specs`` to ``(ptr, nbytes, owner)`` without mutating caller dicts by default.
+
+        When ``release_sources=True`` (used only for runtime-owned checkpoint dicts), converted physical-layout
+        bindings replace their raw ND source tensors in-place and ``kv_b_proj.weight`` is popped once both ``w_kc``
+        and ``w_vc`` are derived, preventing 2x HBM residency on 16+ layer checkpoints.
+        """
         import weakref
 
+        can_release = bool(release_sources and isinstance(raw_weights, dict))
         src_id = id(raw_weights)
         prev_entry = self._derived_by_source.get(src_id)
         if prev_entry is not None and self._anchor_matches(raw_weights, prev_entry[0], prev_entry[1]):
@@ -332,7 +351,7 @@ class Glm52WeightBinder:
             self._derived_by_source[src_id] = (a_key, a_ref, source_cache)
 
         resolved: dict[str, tuple[int, int, Any]] = {}
-        consumed_by_src: dict[str, set[str]] = {}
+        derived_mla_sources: dict[str, set[str]] = {}
         for wname, wspec in weight_specs.items():
             if wspec.weight_layout in ("mla_kc", "mla_vc"):
                 if wname in raw_weights:
@@ -342,11 +361,14 @@ class Glm52WeightBinder:
                     else:
                         conv = Glm52WeightBinder._convert_weight_tensor(entry, wspec)
                         binding = Glm52WeightBinder._as_binding(conv)
-                        try:
-                            eref: Any = weakref.ref(entry)
-                        except TypeError:
-                            eref = entry
-                        source_cache[wname] = (eref, binding)
+                        if can_release:
+                            raw_weights[wname] = binding
+                        else:
+                            try:
+                                eref: Any = weakref.ref(entry)
+                            except TypeError:
+                                eref = entry
+                            source_cache[wname] = (eref, binding)
                         resolved[wname] = binding
                     continue
                 src_key = wname.rsplit(".", 1)[0] + ".kv_b_proj.weight"
@@ -358,30 +380,29 @@ class Glm52WeightBinder:
                         c_live = c_ref() if isinstance(c_ref, weakref.ReferenceType) else c_ref
                         if c_live is not None and c_live is src_obj:
                             resolved[wname] = c_bind
-                            consumed_by_src.setdefault(src_key, set()).add(wspec.weight_layout)
-                            if consumed_by_src[src_key] >= {"mla_kc", "mla_vc"} and src_key in raw_weights:
-                                del raw_weights[src_key]
+                            if can_release:
+                                raw_weights[wname] = c_bind
+                                derived_mla_sources.setdefault(src_key, set()).add(wspec.weight_layout)
                             continue
                     derived, src_key = _derive_mla_kv_b(raw_weights, wspec)
-                    try:
-                        sref: Any = weakref.ref(src_obj)
-                    except TypeError:
-                        sref = src_obj
-                    source_cache[wname] = (sref, derived)
+                    if can_release:
+                        raw_weights[wname] = derived
+                        derived_mla_sources.setdefault(src_key, set()).add(wspec.weight_layout)
+                    else:
+                        try:
+                            sref: Any = weakref.ref(src_obj)
+                        except TypeError:
+                            sref = src_obj
+                        source_cache[wname] = (sref, derived)
                     resolved[wname] = derived
-                    consumed_by_src.setdefault(src_key, set()).add(wspec.weight_layout)
-                    if consumed_by_src[src_key] >= {"mla_kc", "mla_vc"} and src_key in raw_weights:
-                        del raw_weights[src_key]
-                    continue
-                cached = source_cache.get(wname)
-                if cached is not None:
-                    resolved[wname] = cached[1]
                     continue
                 raise KeyError(f"missing shared MLA weight source {src_key!r} for {wname!r}")
+            raw_key = wname
             if wname in raw_weights:
                 raw_val = raw_weights[wname]
             elif wname.endswith(".weight_scale") and (wname + "_inv") in raw_weights:
-                raw_val = raw_weights[wname + "_inv"]
+                raw_key = wname + "_inv"
+                raw_val = raw_weights[raw_key]
             else:
                 raise KeyError(f"missing checkpoint weight {wname!r} (layout={wspec.weight_layout!r})")
             if isinstance(raw_val, tuple) and len(raw_val) == 3:
@@ -393,15 +414,30 @@ class Glm52WeightBinder:
                 c_live = c_ref() if isinstance(c_ref, weakref.ReferenceType) else c_ref
                 if c_live is not None and c_live is raw_val:
                     resolved[wname] = c_bind
+                    if can_release:
+                        raw_weights[wname] = c_bind
+                        if raw_key != wname:
+                            raw_weights.pop(raw_key, None)
                     continue
             conv = Glm52WeightBinder._convert_weight_tensor(raw_val, wspec)
             binding = Glm52WeightBinder._as_binding(conv)
-            try:
-                rref: Any = weakref.ref(raw_val)
-            except TypeError:
-                rref = raw_val
-            source_cache[wname] = (rref, binding)
+            if can_release:
+                raw_weights[wname] = binding
+                if raw_key != wname:
+                    raw_weights.pop(raw_key, None)
+                del raw_val
+                del conv
+            else:
+                try:
+                    rref: Any = weakref.ref(raw_val)
+                except TypeError:
+                    rref = raw_val
+                source_cache[wname] = (rref, binding)
             resolved[wname] = binding
+        if can_release and derived_mla_sources:
+            for src_key, layouts in derived_mla_sources.items():
+                if layouts >= {"mla_kc", "mla_vc"}:
+                    raw_weights.pop(src_key, None)
         return resolved
 
 
