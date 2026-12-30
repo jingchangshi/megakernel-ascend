@@ -33,87 +33,16 @@ def check_tensor_dump_support(runtime):
     return enabled
 
 
-def _dtype(dtype):
-    from triton_dist.mega_triton_kernel.core.op_graph import DType, dtype_size
-    names = {"float16": 0, "half": 0, "bfloat16": 1, "float32": 2, "float": 2,
-             "int32": 3, "int": 3, "int64": 4, "long": 4, "float8_e4m3fn": 5,
-             "float8_e8m0fnu": 6, "int8": 7, "uint8": 8, "bool": 8}
-    if str(dtype).removeprefix("torch.") == "float8_e4m3fnuz":
-        raise ValueError("float8_e4m3fnuz is not equivalent to FP8_E4M3 (float8_e4m3fn)")
-    value = dtype if isinstance(dtype, int) else names.get(str(dtype).removeprefix("torch."), -1)
-    dtype_size(value)
-    return DType(value)
-
-
-def _desc(shape, dtype, layout=0, strides=None):
-    from triton_dist.mega_triton_kernel.core.op_graph import LayoutTag, TensorDesc
-    layout = LayoutTag(layout)
-    shape = list(shape)
-    desc = TensorDesc(shape=shape, dtype=_dtype(dtype), layout=layout,
-                      stride=TensorDesc.default_stride(shape, layout) if strides is None else list(strides))
-    _validate_desc(desc)
-    return desc
-
-
-def _validate_desc(desc):
-    size = desc.bytes()
-    if int(desc.layout) not in (0, 1):
-        raise ValueError("invalid tensor layout")
-    if len(desc.stride) != len(desc.shape) or any(
-            type(s) is not int or not 0 <= s <= MAX_BYTES for s in desc.stride):
-        raise ValueError("tensor strides must match shape and be nonnegative int64 values")
-    return size
-
-
-@dataclass(frozen=True, eq=False)
-class TensorRef:
-    """Managed logical storage with no eager device allocation."""
-    name: str
-    shape: tuple
-    dtype: object
-    device: object
-    owner: object
-    layout: int = 0
-    strides: tuple = None
-    pool_hint: int = 1
-    init_data: bytes = None
-
-    def __post_init__(self):
-        desc = _desc(self.shape, self.dtype, self.layout, self.strides)
-        object.__setattr__(self, "shape", tuple(desc.shape))
-        object.__setattr__(self, "strides", tuple(desc.stride))
-        if int(self.pool_hint) not in (0, 1, 3, 4):
-            raise ValueError("TensorRef requires a managed GM or SHMEM pool")
-        if self.init_data is not None:
-            if int(self.pool_hint) in (3, 4):
-                raise ValueError("SHMEM initialization belongs to the borrowed heap, not tensor init_data")
-            if not isinstance(self.init_data, bytes) or len(self.init_data) > desc.bytes():
-                raise ValueError("init_data must be bytes within the tensor byte capacity")
-
-    @property
-    def ndim(self):
-        return len(self.shape)
-
-    def numel(self):
-        return math.prod(self.shape)
-
-    def element_size(self):
-        from triton_dist.mega_triton_kernel.core.op_graph import dtype_size
-        return dtype_size(_dtype(self.dtype))
-
-    @property
-    def nbytes(self):
-        return self.numel() * self.element_size()
-
-    def stride(self, dim=None):
-        return self.strides if dim is None else self.strides[dim]
-
-    def is_contiguous(self):
-        from triton_dist.mega_triton_kernel.core.op_graph import TensorDesc
-        return list(self.strides) == TensorDesc.default_stride(self.shape)
-
-    def data_ptr(self):
-        raise RuntimeError("TensorRef has no data_ptr; prepare() binds its storage")
+from .target.tensor_utils import (
+    TensorRef,
+    _desc,
+    _dtype,
+    _validate_desc,
+    canonical_tensor,
+    storage_key,
+    storage_offset,
+    tensors_overlap,
+)
 
 
 def metadata(tensor, *, released=False):
@@ -127,48 +56,6 @@ def metadata(tensor, *, released=False):
                                 address + desc.bytes() > MAX_BYTES):
         raise ValueError("invalid external tensor address")
     return tuple(desc.shape), tuple(desc.stride), str(tensor.dtype), str(tensor.device), address
-
-
-def canonical_tensor(tensor):
-    """Source capture identity: follow the complete Python _base chain."""
-    tensor = getattr(tensor, "_td_physical_tensor", tensor)
-    while getattr(tensor, "_base", None) is not None:
-        tensor = tensor._base
-    return tensor
-
-
-def storage_key(tensor):
-    tensor = getattr(tensor, "_td_physical_tensor", tensor)
-    if isinstance(tensor, TensorRef):
-        return ("logical", id(tensor))
-    storage = getattr(tensor, "untyped_storage", None)
-    return ("storage", storage()._cdata) if storage else ("object", id(canonical_tensor(tensor)))
-
-
-def storage_offset(tensor):
-    tensor = getattr(tensor, "_td_physical_tensor", tensor)
-    fn = getattr(tensor, "storage_offset", None)
-    return int(fn()) if fn else 0
-
-
-def tensors_overlap(a, b):
-    """Byte-range validation that also works after capture discards storage."""
-    a, b = getattr(a, "_td_physical_tensor", a), getattr(b, "_td_physical_tensor", b)
-    if a.device != b.device or not a.numel() or not b.numel():
-        return False
-    if isinstance(a, TensorRef) or isinstance(b, TensorRef):
-        return a is b
-    if hasattr(a, "untyped_storage") and hasattr(b, "untyped_storage"):
-        if storage_key(a) == storage_key(b):
-            a_start, b_start = storage_offset(a) * a.element_size(), storage_offset(b) * b.element_size()
-        elif not a.untyped_storage().nbytes() or not b.untyped_storage().nbytes():
-            return False
-        else:
-            a_start, b_start = a.data_ptr(), b.data_ptr()
-    else:
-        a_start, b_start = a.data_ptr(), b.data_ptr()
-    return (a_start < b_start + b.numel() * b.element_size() and
-            b_start < a_start + a.numel() * a.element_size())
 
 
 class CaptureState:
