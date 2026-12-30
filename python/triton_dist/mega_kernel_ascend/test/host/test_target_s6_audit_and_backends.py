@@ -5762,6 +5762,266 @@ print("CLEAN_CLOSURE_OK")
         self.assertEqual(tuple(q_sc.shape), (4, ((cfg.q_lora_rank + 63) // 64) * 2))
         rt_cap.close()
 
+    def test_q6r3_mtp_cfg_reset_replay_skip_and_multirank_barrier(self):
+        """Q6 R3 regressions: MTP _mtp_cfg reset on 78->base reload, zero static regen on frozen replay, and multi-rank caller barrier."""
+        import dataclasses
+        import importlib.util
+        import tempfile
+        import unittest.mock as mock
+        import torch
+
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import (
+            Glm52BucketSpec,
+            Glm52TargetRuntime,
+            build_glm52_mtp_hidden_only_program,
+            build_glm52_target_program,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.runtime import (
+            AsyncCompletionHandle,
+            DeviceBackendExecutor,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.serving import make_image_compiler
+        import triton_dist.mega_kernel_ascend.models_blade.runtime.executor as executor_mod
+
+        target = TargetSpec.ascend_950()
+
+        # --- Part 1: R2 #2 mtp_load_weights resets _mtp_cfg on 78 -> base reload ---
+        cfg_base = Glm52Config(
+            hidden_size=1024, vocab_size=2048, num_hidden_layers=2, first_k_dense_replace=2,
+            intermediate_size=1024, moe_intermediate_size=512, num_attention_heads=16,
+            q_lora_rank=256, kv_lora_rank=512, qk_nope_head_dim=192, qk_rope_head_dim=64,
+            v_head_dim=256, index_n_heads=32, index_head_dim=128, index_topk=128,
+            index_topk_freq=2, index_skip_topk_offset=1, max_position_embeddings=2048,
+            num_nextn_predict_layers=1, index_share_for_mtp_iteration=False,
+            disable_communication=True,
+        )
+        cfg_78 = dataclasses.replace(
+            cfg_base,
+            mtp_layer_start=78,
+            num_nextn_predict_layers=2,
+            index_share_for_mtp_iteration=True,
+        )
+
+        b_tgt = Glm52BucketSpec(tokens=4, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        p_tgt = build_glm52_target_program(
+            cfg_base, tokens=4, num_blocks=4, max_blocks=4, index_rope_table_len=256, entry=b_tgt.entry_name
+        )
+        io_tgt, w_tgt = _make_dummy_buffers_with_derivers(compile_program(p_tgt, CompileRequest(target=target)), cfg_base)
+
+        p_mtp_78 = build_glm52_mtp_hidden_only_program(
+            cfg_78, tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256
+        )
+        io_mtp_78, w_mtp_78 = _make_dummy_buffers_with_derivers(
+            compile_program(p_mtp_78, CompileRequest(target=target)), cfg_78
+        )
+        p_mtp_base = build_glm52_mtp_hidden_only_program(
+            cfg_base, tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256
+        )
+        io_mtp_base, w_mtp_base = _make_dummy_buffers_with_derivers(
+            compile_program(p_mtp_base, CompileRequest(target=target)), cfg_base
+        )
+        probe_b = torch.full((cfg_base.hidden_size,), 3.0, dtype=torch.bfloat16)
+        w_mtp_base["model.layers.2.enorm.weight"] = probe_b
+        ptr_b = int(probe_b.data_ptr())
+
+        @dataclasses.dataclass
+        class _OverrideMtpArgs:
+            num_hidden_layers: int = 78
+            num_nextn_predict_layers: int = 2
+            index_share_for_mtp_iteration: bool = True
+
+        rt = Glm52TargetRuntime(cfg_base, target=target, device="cpu", launch_hook=lambda *a, **k: None)
+        rt._weights = dict(w_tgt)
+        tgt_before = rt.prepare_bucket(b_tgt, io_tgt, weight_buffers=rt._weights)
+
+        rt.mtp_load_weights(w_mtp_78, model_args=_OverrideMtpArgs())
+        self.assertEqual(rt._effective_mtp_cfg().effective_mtp_layer_start, 78)
+        self.assertEqual(rt._effective_mtp_cfg().num_nextn_predict_layers, 2)
+        self.assertTrue(rt._effective_mtp_cfg().index_share_for_mtp_iteration)
+        prep_78 = rt.prepare_mtp(
+            "hidden_only", io_buffers=io_mtp_78, weight_buffers=rt._mtp_weight_map(),
+            tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256,
+        )
+        self.assertIn("mtp.layer.78.kv_cache", prep_78.plan.program.states)
+
+        # Reload with layer-2 weights and model_args=None: must reset _mtp_cfg completely back to cfg_base
+        rt.mtp_load_weights(w_mtp_base)
+        self.assertEqual(rt._effective_mtp_cfg().effective_mtp_layer_start, 2)
+        self.assertEqual(rt._effective_mtp_cfg().num_nextn_predict_layers, 1)
+        self.assertFalse(rt._effective_mtp_cfg().index_share_for_mtp_iteration)
+        self.assertIs(rt._session.get_prepared_entry(b_tgt.entry_name), tgt_before)
+
+        prep_base = rt.prepare_mtp(
+            "hidden_only", io_buffers=io_mtp_base, weight_buffers=rt._mtp_weight_map(),
+            tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256,
+        )
+        self.assertIn("mtp.layer.2.kv_cache", prep_base.plan.program.states)
+        self.assertNotIn("mtp.layer.78.kv_cache", prep_base.plan.program.states)
+        self.assertIn("model.layers.2.enorm.weight", prep_base.plan.program.weights)
+        vid_b = prep_base.plan.program.weights["model.layers.2.enorm.weight"].value_id
+        sid_b = prep_base.plan.memory.value_to_slot_id[vid_b]
+        self.assertEqual(prep_base.instance.bindings[sid_b].data_ptr, ptr_b)
+        self.assertIs(rt._session.get_prepared_entry(b_tgt.entry_name), tgt_before)
+        rt.close()
+
+        # --- Part 2: R2 #5b frozen replay skips worker_source regen & AICPU static graph serialization ---
+        g = GraphBuilder("frozen_replay_skip")
+        gx = g.input("x", (4, 16), DType.BF16)
+        gy = g.input("y", (4, 16), DType.BF16)
+        gz = g.op("add", (gx, gy), (("z", (4, 16), DType.BF16),))[0]
+        g.output("z", gz)
+        prog = g.finish()
+
+        class _FakeAicpuSession:
+            def __init__(self):
+                self.addr_updates = []
+                self.run_count = 0
+
+            def update_external_addrs(self, updates, owners=None):
+                self.addr_updates.append(dict(updates))
+
+            def run(self, stream_addr, meta_out):
+                self.run_count += 1
+                return AsyncCompletionHandle(query_fn=lambda: True, sync_fn=lambda: None)
+
+            def runtime_report(self):
+                return {"device_id": 0, "aic_context": 1, "aic_stream": 0}
+
+            def close(self):
+                pass
+
+        class _FakeAicpuLauncher:
+            def __init__(self, sess_box):
+                self._sess_box = sess_box
+
+            def build(self, **kwargs):
+                s = _FakeAicpuSession()
+                self._sess_box.append(s)
+                return s
+
+        class _FakeDecKernel:
+            def __init__(self):
+                self.launch_count = 0
+
+            def launch_async(self, grid, stream_id, *args):
+                self.launch_count += 1
+                return AsyncCompletionHandle(query_fn=lambda: True, sync_fn=lambda: None)
+
+        orig_gen = executor_mod.generate_backend_kernel_source
+        orig_og = executor_mod.serialize_launch_spec_opgraph
+        orig_tg = executor_mod.serialize_launch_spec_tilegraph
+
+        for backend in ("aicpu", "decentralized"):
+            counts = {"gen": 0, "og": 0, "tg": 0}
+            sess_box: list[_FakeAicpuSession] = []
+            dec_kernel = _FakeDecKernel()
+
+            def _count_gen(spec):
+                counts["gen"] += 1
+                return orig_gen(spec)
+
+            def _count_og(spec, ptrs):
+                counts["og"] += 1
+                return orig_og(spec, ptrs)
+
+            def _count_tg(spec):
+                counts["tg"] += 1
+                return orig_tg(spec)
+
+            def _fake_compile(ast_src, triton_target, opts, _backend=backend, _dec=dec_kernel):
+                return "/tmp/fake_q6r3.npubin" if _backend == "aicpu" else _dec
+
+            with (
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(executor_mod, "generate_backend_kernel_source", side_effect=_count_gen),
+                mock.patch.object(executor_mod, "serialize_launch_spec_opgraph", side_effect=_count_og),
+                mock.patch.object(executor_mod, "serialize_launch_spec_tilegraph", side_effect=_count_tg),
+            ):
+                exe = DeviceBackendExecutor(
+                    launcher_factory=(lambda: _FakeAicpuLauncher(sess_box)) if backend == "aicpu" else None,
+                    compile_fn=_fake_compile,
+                )
+                sess = Session(executor=exe, image_compiler=make_image_compiler(cache_dir=td))
+                sess.register_program(prog)
+                tx1 = torch.ones((4, 16), dtype=torch.bfloat16)
+                ty1 = torch.full((4, 16), 2.0, dtype=torch.bfloat16)
+                tz1 = torch.zeros((4, 16), dtype=torch.bfloat16)
+                bufs1 = {
+                    "x": (int(tx1.data_ptr()), tx1.numel() * tx1.element_size(), tx1),
+                    "y": (int(ty1.data_ptr()), ty1.numel() * ty1.element_size(), ty1),
+                    "z": (int(tz1.data_ptr()), tz1.numel() * tz1.element_size(), tz1),
+                }
+                sess.prepare(
+                    "frozen_replay_skip",
+                    CompileRequest(target=target, execution_backend=backend),
+                    bufs1,
+                )
+                self.assertEqual(counts["gen"], 1)
+                if backend == "aicpu":
+                    self.assertEqual(counts["og"], 1)
+                    self.assertEqual(counts["tg"], 1)
+                sess.freeze()
+                counts["gen"] = counts["og"] = counts["tg"] = 0
+
+                # Replay 1: identical addresses -> 0 regen, 0 graph serialization
+                sess.run("frozen_replay_skip", named_buffers=bufs1)
+                self.assertEqual(counts, {"gen": 0, "og": 0, "tg": 0})
+
+                # Replay 2: changed address -> still 0 worker_source regen & 0 static graph serialization,
+                # while new address reaches native session / lowered slot pointers!
+                tx2 = torch.full((4, 16), 5.0, dtype=torch.bfloat16)
+                bufs2 = dict(bufs1, x=(int(tx2.data_ptr()), tx2.numel() * tx2.element_size(), tx2))
+                self.assertNotEqual(int(tx2.data_ptr()), int(tx1.data_ptr()))
+                sess.run("frozen_replay_skip", named_buffers=bufs2)
+                self.assertEqual(counts, {"gen": 0, "og": 0, "tg": 0})
+                if backend == "aicpu":
+                    self.assertEqual(sess_box[0].run_count, 2)
+                    self.assertEqual(len(sess_box[0].addr_updates), 1)
+                    self.assertIn(int(tx2.data_ptr()), sess_box[0].addr_updates[0].values())
+                else:
+                    self.assertEqual(dec_kernel.launch_count, 2)
+                    self.assertIn(int(tx2.data_ptr()), exe.last_prepared_image.slot_pointers.values())
+                sess.close()
+
+        # --- Part 3: R2 #1 multi-rank caller barrier fires strictly after synchronize() ---
+        gp_path = Path(__file__).resolve().parents[1] / "models" / "test_glm5_2_golden_pipeline.py"
+        spec = importlib.util.spec_from_file_location("_q6r3_golden_pipeline_mod", gp_path)
+        assert spec is not None and spec.loader is not None
+        gp_mod = importlib.util.module_from_spec(spec)
+        gp_dir = str(gp_path.parent)
+        added_gp_dir = gp_dir not in sys.path
+        if added_gp_dir:
+            sys.path.insert(0, gp_dir)
+        try:
+            spec.loader.exec_module(gp_mod)
+        finally:
+            if added_gp_dir:
+                try:
+                    sys.path.remove(gp_dir)
+                except ValueError:
+                    pass
+
+        events: list[str] = []
+
+        class _FakeNpuMod:
+            @staticmethod
+            def synchronize():
+                events.append("sync")
+
+        class _FakeTorchMod:
+            npu = _FakeNpuMod()
+
+        with (
+            mock.patch.object(torch.distributed, "is_available", return_value=True),
+            mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+            mock.patch.object(torch.distributed, "barrier", side_effect=lambda: events.append("barrier")),
+        ):
+            gp_mod._device_timed_call(_FakeTorchMod(), lambda: events.append("call"), enabled=False, collective_barrier=False)
+            self.assertEqual(events, ["call", "sync"])
+            events.clear()
+            gp_mod._device_timed_call(_FakeTorchMod(), lambda: events.append("call"), enabled=False, collective_barrier=True)
+            self.assertEqual(events, ["call", "sync", "barrier"])
+
 
 if __name__ == "__main__":
     unittest.main()

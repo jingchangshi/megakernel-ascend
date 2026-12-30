@@ -342,6 +342,7 @@ class Glm52TargetRuntime:
                 "call clear_mtp_graph_cache() explicitly before reloading"
             )
         self.clear_mtp_graph_cache()
+        self._mtp_cfg = None
         self._mtp_args = model_args
         self._mtp_weights = dict(weights)
         if model_args is not None:

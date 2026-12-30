@@ -1238,11 +1238,14 @@ def lower_launch_spec(
     compiled_image: Any = None,
     ios_base_addr: Optional[int] = None,
     args_base_addr: Optional[int] = None,
+    worker_source: Optional[str] = None,
 ) -> PreparedLaunchImage:
     """Deterministically lower a LaunchSpec + BufferBindings into a complete PreparedLaunchImage."""
     layout = arena_layout if arena_layout is not None else allocate_host_arena_layout(launch_spec)
     slot_ptrs = resolve_all_slot_pointers(launch_spec, binding_table, layout)
-    worker_src = generate_backend_kernel_source(launch_spec)
+    worker_src = (
+        worker_source if worker_source is not None else generate_backend_kernel_source(launch_spec)
+    )
     if launch_spec.backend == "decentralized":
         eff_ios = (
             int(ios_base_addr)
@@ -1346,6 +1349,7 @@ def build_native_launch_payload(
     launch_spec: LaunchSpec,
     *,
     bindings: Optional[Mapping[int, BufferBinding]] = None,
+    skip_graph_serialization: bool = False,
 ) -> AicpuDriverLaunchPayload | DecentralizedLaunchPayload:
     """Project a validated PreparedLaunchImage into the exact native device submission payload."""
     exported_libs = tuple(
@@ -1372,8 +1376,14 @@ def build_native_launch_payload(
             if launch_spec.dynamic_expert_skip_ops
             else tuple(sorted({op_idx for (_prod, up, down) in skip_groups for op_idx in range(up, down + 1)}))
         )
-        opgraph_bytes = serialize_launch_spec_opgraph(launch_spec, prepared.slot_pointers)
-        tilegraph_bytes = serialize_launch_spec_tilegraph(launch_spec)
+        opgraph_bytes = (
+            b""
+            if skip_graph_serialization
+            else serialize_launch_spec_opgraph(launch_spec, prepared.slot_pointers)
+        )
+        tilegraph_bytes = (
+            b"" if skip_graph_serialization else serialize_launch_spec_tilegraph(launch_spec)
+        )
         callback_name = "libskip_inactive_callback.so" if skip_groups else "libdefault_callback.so"
         # Project ONLY logical tensor IDs actually referenced by OpHandle IOs (driver.cpp:1996-2009
         # rejects external address updates targeting unused output-only view tensors).
@@ -1514,6 +1524,7 @@ class DeviceBackendExecutor:
         compiled_image: Any = None,
         *,
         arena_layout: Optional[PoolArenaLayout] = None,
+        worker_source: Optional[str] = None,
     ) -> PreparedLaunchImage:
         layout = (
             arena_layout
@@ -1529,6 +1540,7 @@ class DeviceBackendExecutor:
             bindings,
             arena_layout=layout,
             compiled_image=compiled_image,
+            worker_source=worker_source,
         )
 
     @staticmethod
@@ -1649,13 +1661,40 @@ class DeviceBackendExecutor:
         payload = build_native_launch_payload(prepared, launch_spec, bindings=bindings)
         self._last_prepared_image = prepared
         self._last_native_payload = payload
-        return launcher.prepare_instance(
+        rep = launcher.prepare_instance(
             payload,
             int(stream_id),
             instance_state=state,
             launcher_factory=self._launcher_factory,
             compile_fn=self._compile_fn,
         )
+        state["worker_source"] = prepared.worker_source
+        state["prepared_launch_image"] = prepared
+        state["prepared_payload"] = payload
+        state["prepared_layout"] = cached_layout
+        state["prepared_binding_ptrs"] = {
+            sid: (int(b.data_ptr), int(b.nbytes)) for sid, b in bindings.items()
+        }
+        if (
+            launch_spec.backend == "decentralized"
+            and self._launch_hook is None
+            and self._launcher_factory is None
+            and self._compile_fn is None
+        ):
+            import torch
+
+            if (
+                hasattr(torch, "npu")
+                and callable(getattr(torch.npu, "is_initialized", None))
+                and torch.npu.is_initialized()
+            ):
+                dev_id = int(torch.npu.current_device())
+                cur_s = torch.npu.current_stream(dev_id)
+                ev = torch.npu.Event()
+                ev.record(cur_s)
+                state["last_stream_event"] = ev
+                state["last_eff_stream_id"] = int(cur_s.npu_stream)
+        return rep
 
     def _submit_native_ascend(
         self,
@@ -1827,24 +1866,59 @@ class DeviceBackendExecutor:
 
         state["_resolved_eff_stream_id"] = eff_stream_id
         state["_resolved_ext_stream"] = ext_stream
-        if ext_stream is not None:
-            import torch
-
-            with torch.npu.stream(ext_stream):
-                prepared = self.lower(
-                    launch_spec,
-                    bindings,
-                    compiled_image=compiled_image,
-                    arena_layout=active_layout,
-                )
-        else:
+        if self._launch_hook is not None:
             prepared = self.lower(
                 launch_spec,
                 bindings,
                 compiled_image=compiled_image,
                 arena_layout=active_layout,
             )
-        payload = build_native_launch_payload(prepared, launch_spec, bindings=bindings)
+            payload = build_native_launch_payload(prepared, launch_spec, bindings=bindings)
+        else:
+            cur_binding_ptrs = {
+                sid: (int(b.data_ptr), int(b.nbytes)) for sid, b in bindings.items()
+            }
+            if (
+                state.get("prepared_launch_image") is not None
+                and state.get("prepared_payload") is not None
+                and state.get("prepared_layout") is active_layout
+                and state.get("prepared_binding_ptrs") == cur_binding_ptrs
+            ):
+                prepared = state["prepared_launch_image"]
+                payload = state["prepared_payload"]
+            else:
+                has_native_session = state.get("native_session") is not None
+                cached_worker_src = state.get("worker_source")
+                if ext_stream is not None:
+                    import torch
+
+                    with torch.npu.stream(ext_stream):
+                        prepared = self.lower(
+                            launch_spec,
+                            bindings,
+                            compiled_image=compiled_image,
+                            arena_layout=active_layout,
+                            worker_source=cached_worker_src,
+                        )
+                else:
+                    prepared = self.lower(
+                        launch_spec,
+                        bindings,
+                        compiled_image=compiled_image,
+                        arena_layout=active_layout,
+                        worker_source=cached_worker_src,
+                    )
+                payload = build_native_launch_payload(
+                    prepared,
+                    launch_spec,
+                    bindings=bindings,
+                    skip_graph_serialization=(has_native_session and launch_spec.backend == "aicpu"),
+                )
+                state["worker_source"] = prepared.worker_source
+                state["prepared_launch_image"] = prepared
+                state["prepared_payload"] = payload
+                state["prepared_layout"] = active_layout
+                state["prepared_binding_ptrs"] = cur_binding_ptrs
         self._last_prepared_image = prepared
         self._last_native_payload = payload
         if self._launch_hook is not None:

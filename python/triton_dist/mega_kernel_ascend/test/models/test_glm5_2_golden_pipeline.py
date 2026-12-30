@@ -1741,7 +1741,7 @@ class _Performance:
         ))
 
 
-def _device_timed_call(torch, call, *, enabled=True, trace_rank=None):
+def _device_timed_call(torch, call, *, enabled=True, trace_rank=None, collective_barrier=False):
     """Synchronize *call*, optionally measuring it with two NPU events."""
     seq = None
     if trace_rank is not None:
@@ -1768,6 +1768,11 @@ def _device_timed_call(torch, call, *, enabled=True, trace_rank=None):
         elapsed, source = None, None
     if trace_rank is not None:
         _emit_replay_marker(trace_rank, "END", seq)
+    if collective_barrier:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
     return value, elapsed, source
 
 
@@ -1838,9 +1843,11 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
         return phase, ids, infos
 
     trace_rank = rank if kind == "td" else None
+    multi_rank = int(conditions.get("physical_tp_size", 1)) > 1
     with torch.no_grad():
         (phase, ids, infos), elapsed_s, source = _device_timed_call(
-            torch, phase_forward, enabled=performance.enabled, trace_rank=trace_rank)
+            torch, phase_forward, enabled=performance.enabled, trace_rank=trace_rank,
+            collective_barrier=multi_rank)
     key = graph_key(ids, infos, 1)
     graph = _mtp_graph(kind, runner, phase.hidden_states)
     history.record(step, phase_name, key, graph)
@@ -1865,7 +1872,8 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
 
     with torch.no_grad():
         (draft, ids, infos), elapsed_s, source = _device_timed_call(
-            torch, sequence_forward, enabled=performance.enabled, trace_rank=trace_rank)
+            torch, sequence_forward, enabled=performance.enabled, trace_rank=trace_rank,
+            collective_barrier=multi_rank)
     key = graph_key(ids, infos, spec_steps)
     graph = _mtp_graph(kind, runner, draft.final_hidden_states)
     history.record(step, "mtp_sequence", key, graph)
@@ -1979,6 +1987,7 @@ def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, reque
         return runner.forward_mtp_fused_extend(**options)
 
     trace_rank = rank if kind == "td" else None
+    multi_rank = int(conditions.get("physical_tp_size", 1)) > 1
     with torch.no_grad():
         if step == 0:
             prefix_dump = output / "mtp_prefix_graphs" if kind == "td" and retain_storage else None
@@ -1990,7 +1999,7 @@ def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, reque
                         runner, cache_info, rope, device, request, replay, invalidate,
                         prepare_only=False, dump_dir=prefix_dump,
                         capture_boundaries=(kind == "td" and retain_storage)),
-                    enabled=False, trace_rank=trace_rank)
+                    enabled=False, trace_rank=trace_rank, collective_barrier=multi_rank)
             if retain_storage and seed is not None:
                 seed_graph = _mtp_graph(kind, runner, seed.hidden_states)
                 seed_boundaries = _mtp_attention_boundaries(kind, seed_graph)
@@ -1999,7 +2008,8 @@ def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, reque
                 outputs.update({"mtp_prefill." + name: value.detach().cpu().clone()
                                 for name, value in seed_boundaries.items()})
             print(f"[MTP_FUSED_EXTEND_WARMUP] kind={kind} rank={rank}", flush=True)
-            warm, _, _ = _device_timed_call(torch, forward, enabled=False, trace_rank=trace_rank)
+            warm, _, _ = _device_timed_call(
+                torch, forward, enabled=False, trace_rank=trace_rank, collective_barrier=multi_rank)
             warm_graph = _mtp_graph(kind, runner, warm.final_hidden_states, fused=True)
             previous = history.identities.get(key)
             history.prepared(key, warm_graph)
@@ -2008,7 +2018,8 @@ def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, reque
         if hasattr(observer, "prepare_capture"):
             observer.prepare_capture(torch, phase=FUSED_MTP_PHASE, step=step)
         draft, elapsed, source = _device_timed_call(
-            torch, forward, enabled=performance.enabled, trace_rank=trace_rank)
+            torch, forward, enabled=performance.enabled, trace_rank=trace_rank,
+            collective_barrier=multi_rank)
     graph = _mtp_graph(kind, runner, draft.final_hidden_states, fused=True)
     history.record(step, FUSED_MTP_PHASE, key, graph)
     performance.record(elapsed, FUSED_MTP_PHASE, step, history.events[-1],
@@ -2529,14 +2540,17 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 # the Prefill metric free of cold preparation, this keeps all TP ranks on
                 # the same prepared-graph boundary before MTP can switch it.
                 with torch.no_grad():
-                    _device_timed_call(torch, target_forward, enabled=False, trace_rank=trace_rank)
+                    _device_timed_call(
+                        torch, target_forward, enabled=False, trace_rank=trace_rank,
+                        collective_barrier=(size > 1))
                 print(f"[PREFILL_PREPARED] kind={kind} rank={rank}/{size}", flush=True)
             phase = "prefill" if step == 0 else "decode"
             with torch.no_grad():
                 if hasattr(observer, "prepare_capture"):
                     observer.prepare_capture(torch, phase=phase, step=step)
                 (logits, ids, positions, info), elapsed_s, source = _device_timed_call(
-                    torch, target_forward, enabled=performance.enabled, trace_rank=trace_rank)
+                    torch, target_forward, enabled=performance.enabled, trace_rank=trace_rank,
+                    collective_barrier=(size > 1))
             history.record(step, phase,
                            ("target", _batch_key(ids, info)),
                            model.last_prepared_image if kind == "td" else model._last_graph)
