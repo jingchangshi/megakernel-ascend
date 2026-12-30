@@ -122,8 +122,8 @@ class IndexerRopeMetadataTests(unittest.TestCase):
     def test_builder_wrapper_validation_without_device(self):
         from types import SimpleNamespace
         root = Path(__file__).resolve().parents[2]
-        tree = ast.parse((root/'models_blade/model_builder.py').read_text(encoding='utf-8-sig'))
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'ModelBuilder')
+        tree = ast.parse((root/'models_blade/op_builders/td/norm_rope.py').read_text(encoding='utf-8-sig'))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'TDNormRopeBuilderMixin')
         fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'make_indexer_rope')
         # Exercise the real wrapper with metadata/storage doubles, not a copy.
         fn.returns = None

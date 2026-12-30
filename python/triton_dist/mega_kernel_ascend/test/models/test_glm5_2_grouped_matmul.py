@@ -156,7 +156,7 @@ class GroupedMatmulModelTests(unittest.TestCase):
         self.addCleanup(builder.close)
         # Host capture uses TD tiling and CPU storage; device placement is
         # checked by operator tests, while this case validates planned routing.
-        with patch("triton_dist.mega_kernel_ascend.models_blade.model_builder._assert_same_npu"), \
+        with patch("triton_dist.mega_kernel_ascend.models_blade.op_builders._checks._assert_same_npu"), \
              context.capture(builder):
             # Fusion before the expert chain must change execution IDs without
             # changing the registration IDs used by model contract validation.

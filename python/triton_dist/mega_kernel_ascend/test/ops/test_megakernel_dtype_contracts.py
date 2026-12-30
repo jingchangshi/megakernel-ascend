@@ -117,12 +117,16 @@ def function(path, name):
             spec.loader.exec_module(module)
         namespace["tensors_overlap"] = sys.modules[memory_name].tensors_overlap
     if name == "make_index":
-        namespace["_assert_no_io_overlap"] = function(
-            "models_blade/model_builder.py", "_assert_no_io_overlap"
+        namespace["_checks"] = SimpleNamespace(
+            _assert_no_io_overlap=function(
+                "models_blade/op_builders/_checks.py", "_assert_no_io_overlap"
+            )
         )
     if name == "make_rms_norm_rope_scatter":
-        namespace["_assert_same_npu"] = function(
-            "models_blade/model_builder.py", "_assert_same_npu"
+        namespace["_checks"] = SimpleNamespace(
+            _assert_same_npu=function(
+                "models_blade/op_builders/_checks.py", "_assert_same_npu"
+            )
         )
     exec(
         compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
@@ -163,7 +167,7 @@ class DtypeContracts(unittest.TestCase):
                 self.assertEqual(struct.unpack_from("<i", packed, 8)[0], 769)
                 recorder = SimpleNamespace(_register_op=lambda *a, **kw: (a, kw))
                 result = function(
-                    "models_blade/model_builder.py", "make_equal_scalar_1d"
+                    "models_blade/op_builders/td/elementwise.py", "make_equal_scalar_1d"
                 )(recorder, x, y, scalar)
                 self.assertEqual(result[1]["extra_params"]["scalar_value"], scalar)
 
@@ -173,9 +177,9 @@ class DtypeContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve(EQUAL, (x,), (y,), {"BLOCK_SIZE": 3}, {"scalar_value": scalar})
             with self.assertRaises(ValueError):
-                function("models_blade/model_builder.py", "make_equal_scalar_1d")(
-                    None, x, y, scalar
-                )
+                function(
+                    "models_blade/op_builders/td/elementwise.py", "make_equal_scalar_1d"
+                )(None, x, y, scalar)
         for tensor in (x, y):
             original = tensor.dtype
             tensor.dtype = "float64"
@@ -203,9 +207,9 @@ class DtypeContracts(unittest.TestCase):
                 self.assertIn(f"DTYPE=tl.{dtype}, INDEX_DTYPE=tl.{id_dtype}", source)
                 self.assertIn(f"ADD_ONE={int(count == 2)}", source)
                 recorder = SimpleNamespace(_register_op=lambda *a, **kw: (a, kw))
-                result = function("models_blade/model_builder.py", "make_index")(
-                    recorder, x, ids, *outputs
-                )
+                result = function(
+                    "models_blade/op_builders/td/index_gather_scatter.py", "make_index"
+                )(recorder, x, ids, *outputs)
                 self.assertEqual(len(result[0][1][1]), count)
         task = SimpleNamespace(
             io_tensors=[(TensorMetadata((7,), "int64"),), ()],
@@ -236,7 +240,7 @@ class DtypeContracts(unittest.TestCase):
             self.assertEqual(runtime.tilecnt, 4)
             recorder = SimpleNamespace(_register_op=lambda *a, **kw: (a, kw))
             result = function(
-                "models_blade/model_builder.py", "make_rms_norm_rope_scatter"
+                "models_blade/op_builders/td/norm_rope.py", "make_rms_norm_rope_scatter"
             )(recorder, *inputs, out)
             self.assertEqual(result[0][0], "rms_norm_rope_scatter")
 
@@ -251,9 +255,10 @@ class DtypeContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve(SCATTER, inputs, (out,), {"TILE_ROWS": 2})
             with self.assertRaises(AssertionError):
-                function("models_blade/model_builder.py", "make_rms_norm_rope_scatter")(
-                    None, *inputs, out
-                )
+                function(
+                    "models_blade/op_builders/td/norm_rope.py",
+                    "make_rms_norm_rope_scatter",
+                )(None, *inputs, out)
 
     def test_equal_abi_version_invalidates_old_plans(self):
         self.assertEqual(EQUAL.policy_version, "v2")
