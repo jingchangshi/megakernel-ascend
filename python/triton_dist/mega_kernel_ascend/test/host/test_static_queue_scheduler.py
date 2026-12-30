@@ -755,3 +755,31 @@ def test_compiled_decentralized_kernel_launch_requires_expected_gen_and_retains_
     kern.launch(sched, expected_gen=2, profile_buf=buf)
     assert kern._last_profile_buf is buf
     assert recorded[-1][-1] == 2
+
+
+import unittest
+
+
+class StaticQueueSchedulerHostTests(unittest.TestCase):
+    """Collect the pure-CPU static-queue scheduler tests under standard unittest discovery."""
+
+    def test_connected_mix_schedule_per_role_and_mix_leader(self):
+        test_connected_mix_schedule_per_role_and_mix_leader()
+
+    def test_pure_aiv_schedule_allows_empty_and_unbalanced_queues(self):
+        test_pure_aiv_schedule_allows_empty_and_unbalanced_queues()
+
+    def test_negative_schedule_validation(self):
+        test_negative_schedule_validation()
+
+    def test_generated_caller_contains_no_aicpu_scheduling(self):
+        test_generated_caller_contains_no_aicpu_scheduling()
+
+    def test_binary_tree_op_dispatch_generation(self):
+        test_binary_tree_op_dispatch_generation()
+
+    def test_fifo_frontier_dep_pruning_and_dedup_preserve_cross_role_per_role(self):
+        test_fifo_frontier_dep_pruning_and_dedup_preserve_cross_role_per_role()
+
+    def test_compiled_decentralized_kernel_launch_requires_expected_gen_and_retains_profile_buf(self):
+        test_compiled_decentralized_kernel_launch_requires_expected_gen_and_retains_profile_buf()

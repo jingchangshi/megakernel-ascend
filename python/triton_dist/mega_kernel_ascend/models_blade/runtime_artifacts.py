@@ -53,6 +53,10 @@ def device_bitcode_identity(directory=None):
     from triton.backends.ascend.device_object import file_digest
 
     if directory is None:
+        try:
+            import torch_npu  # noqa: F401 - ensure libtorch_npu.so is loaded before Triton Ascend driver probe
+        except ImportError:
+            pass
         arch = driver.active.get_current_target().arch
         from triton.backends.ascend.compiler import get_libdevice
 

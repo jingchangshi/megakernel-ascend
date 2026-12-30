@@ -173,7 +173,8 @@ elif is_hip():
 elif is_maca():
     from maca import macart
 elif is_ascend():
-    import torch_npu  # noqa: F401  registers torch.npu
+    if os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") != "0":
+        import torch_npu  # noqa: F401  registers torch.npu
     from .ascend_utils import (  # noqa: F401
         _npu_smi_index,
         get_max_gpu_clock_rate_in_khz,

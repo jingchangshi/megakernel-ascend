@@ -97,6 +97,10 @@ class MegaKernelUtils:
         from triton.backends.ascend.utils import get_ascend_arch_from_env
         arch = get_ascend_arch_from_env()
         if not arch:
+            try:
+                import torch_npu  # noqa: F401 - ensure libtorch_npu.so is loaded before Triton Ascend driver probe
+            except ImportError:
+                pass
             from triton.runtime.driver import driver
             arch = driver.active.get_current_target().arch
 

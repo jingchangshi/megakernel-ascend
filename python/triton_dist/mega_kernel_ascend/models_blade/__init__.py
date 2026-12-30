@@ -2,28 +2,41 @@
 #
 # Blade-based megakernel package.
 #
-# Compute kernels are written as @triton.jit, compiled to .o by Triton,
-# then launched via driver.launchMegakernel (C++ extension compiled on first use).
+# Exports resolve lazily on attribute access so importing target pure-Host
+# subpackages (target/ir/planning/scheduling/operators/serving) does not
+# eagerly load legacy ModelBuilder, device kernels, or Triton backend state.
+import importlib
 
-from .compiler import MEGA_BACKEND, MegaKernelBackend, ensure_mega_backend_registered, mega_target
-from .driver import MegaKernelDriver
-from .model_builder import ModelBuilder
-from .memory import TensorRef
-from .shmem import ShmemHeap
-from .graph_cache import GraphCache
+_LAZY_EXPORTS = {
+    "MEGA_BACKEND": ".compiler",
+    "MegaKernelBackend": ".compiler",
+    "ensure_mega_backend_registered": ".compiler",
+    "mega_target": ".compiler",
+    "MegaKernelDriver": ".driver",
+    "ModelBuilder": ".model_builder",
+    "TensorRef": ".memory",
+    "ShmemHeap": ".shmem",
+    "GraphCache": ".graph_cache",
+    "HardwareProfile": ".tiling",
+    "RuntimeTiling": ".tiling",
+    "TilingDecision": ".tiling",
+    "TilingOptions": ".tiling",
+    "TilingRequest": ".tiling",
+    "TilingSelection": ".tiling",
+}
 
 
-ensure_mega_backend_registered()
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        mod = importlib.import_module(_LAZY_EXPORTS[name], __name__)
+        if name == "ModelBuilder":
+            mod_compiler = importlib.import_module(".compiler", __name__)
+            mod_compiler.ensure_mega_backend_registered()
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-from . import tasks  # noqa: F401  (registers every op with core.registry)
-from .tiling import (
-    HardwareProfile,
-    RuntimeTiling,
-    TilingDecision,
-    TilingOptions,
-    TilingRequest,
-    TilingSelection,
-)
 
 __all__ = [
     "MEGA_BACKEND", "MegaKernelBackend", "MegaKernelDriver",

@@ -249,7 +249,9 @@ def fusion_device_objects(op_table, registry, entries):
     """Pin native children called by fusion bitcode, which are absent from the caller IR."""
     from triton.backends.ascend.device_object import cache_import
     from triton.language.extra.cann.extension.custom_op import _get_op_class
+    from ..kernels.ascendc.device import ensure_device_helpers_registered
 
+    ensure_device_helpers_registered()
     symbols = {registry.get_op_mapping(child.op_type).native_fusion_symbol
                for op_id in entries for child in op_table[op_id].fusion.tasks}
     return tuple(cache_import(_get_op_class(symbol))[0] for symbol in sorted(symbols)
@@ -319,6 +321,8 @@ class MegaKernelBackend(AscendBackend):
         bitcodes = tuple(opts.pop("mega_fusion_bitcodes", ()))
         objects = opts.pop("extern_device_objects", ())
         options = super().parse_options(opts)
+        from ..kernels.ascendc.device import ensure_device_helpers_registered
+        ensure_device_helpers_registered(options.arch)
         if objects:
             object.__setattr__(options, "extern_device_objects", objects)
         lib_dir = get_tritondist(options.arch)

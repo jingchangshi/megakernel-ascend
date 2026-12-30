@@ -75,9 +75,20 @@ CORE_TYPE = {
 }
 
 
-def _register_device_helpers():
-    arch = driver.active.get_current_target().arch
-    directory = Path(get_libdevice(arch)).parent
+_REGISTERED_ARCH: str | None = None
+
+
+def ensure_device_helpers_registered(arch: str | None = None) -> str:
+    """Register AscendC device custom ops lazily on first device compilation.
+
+    Never invoked at module import time so pure-Host compilation/IR paths do
+    not probe the active NPU driver.
+    """
+    global _REGISTERED_ARCH
+    resolved_arch = arch if arch else driver.active.get_current_target().arch
+    if _REGISTERED_ARCH == resolved_arch:
+        return resolved_arch
+    directory = Path(get_libdevice(resolved_arch)).parent
     for symbol, placement in CORE_TYPE.items():
         if symbol.startswith("dtile_ascendc_"):
             # A single declaration also covers MIX. BiSheng adds .cube or
@@ -86,9 +97,8 @@ def _register_device_helpers():
                 "core": al.CORE[placement.upper()], "pipe": al.PIPE.PIPE_S, "mode": al.MODE.SIMD,
                 "symbol": symbol, "object_file": directory / f"{symbol}.c310.o",
             }))
-
-
-_register_device_helpers()
+    _REGISTERED_ARCH = resolved_arch
+    return resolved_arch
 
 
 @builtin
@@ -111,6 +121,7 @@ def call(symbol, args, ret_dtype=None, is_pure=False, core_type=None, _semantic=
     if symbol.startswith("dtile_ascendc_"):
         if ret_dtype is not None or is_pure or len(dispatch_args) != 4:
             raise ValueError(f"{symbol} requires four scalar arguments and has side effects and no return value")
+        ensure_device_helpers_registered()
         return al.custom_semantic(symbol, *dispatch_args, _semantic=_semantic)
 
     ret_types = [] if ret_dtype is None else [ret_dtype]
