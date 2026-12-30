@@ -336,11 +336,12 @@ class Glm52TargetRuntime:
         return self._mtp_cfg if self._mtp_cfg is not None else self.cfg
 
     def mtp_load_weights(self, weights: Mapping[str, Any], *, model_args: Any = None) -> None:
-        if self._merged_mtp_weights is not None:
-            old_id = id(self._merged_mtp_weights)
-            self._merged_mtp_weights = None
-            if not any(old_id in sids for sids in self._entry_weight_source_ids.values()):
-                self._weight_binder.evict_source_id(old_id)
+        if self._session.is_frozen:
+            raise RuntimeError(
+                "cannot reload MTP weights while Session is frozen; "
+                "call clear_mtp_graph_cache() explicitly before reloading"
+            )
+        self.clear_mtp_graph_cache()
         self._mtp_args = model_args
         self._mtp_weights = dict(weights)
         if model_args is not None:

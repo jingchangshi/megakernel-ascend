@@ -5643,6 +5643,115 @@ print("CLEAN_CLOSURE_OK")
                 os.environ["ASH_MASTER_PORT"] = prev_port
         self.assertEqual(captured["ip_port"], "tcp://127.0.0.1:29876")
 
+    def test_q6r2_mtp_reload_invalidates_only_mtp_and_exported_symbol_options_isolated(self):
+        """Q6R2 (P1 #2 + P1 #3):
+        1. mtp_load_weights(B) invalidates prepared MTP entries (preserving target entry identity),
+           re-resolves same-bucket MTP weight slots to B, and rejects reload while Session is frozen.
+        2. Mixed matmul_colmajor + matmul_f32_bf16 with explicit exported_libraries objects compiles
+           outer worker options cleanly on both aicpu and decentralized with both objects linked.
+        """
+        import tempfile
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import (
+            Glm52BucketSpec,
+            Glm52TargetRuntime,
+            build_glm52_mtp_hidden_only_program,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.runtime.linker import collect_compile_options
+
+        target = TargetSpec.ascend_950()
+        cfg = Glm52Config(
+            hidden_size=1024, vocab_size=2048, num_hidden_layers=1, first_k_dense_replace=2,
+            intermediate_size=1024, moe_intermediate_size=512, num_attention_heads=16,
+            q_lora_rank=256, kv_lora_rank=512, qk_nope_head_dim=192, qk_rope_head_dim=64,
+            v_head_dim=256, index_n_heads=32, index_head_dim=128, index_topk=128,
+            index_topk_freq=2, index_skip_topk_offset=1, max_position_embeddings=2048,
+            num_nextn_predict_layers=1, disable_communication=True,
+        )
+
+        # --- Part 1: P1 #2 mtp_load_weights invalidates prepared MTP entries, preserves target ---
+        b_tgt = Glm52BucketSpec(tokens=4, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        p_tgt = build_glm52_target_program(cfg, tokens=4, num_blocks=4, max_blocks=4, index_rope_table_len=256, entry=b_tgt.entry_name)
+        io_tgt, w_tgt = _make_dummy_buffers_with_derivers(compile_program(p_tgt, CompileRequest(target=target)), cfg)
+        p_mtp = build_glm52_mtp_hidden_only_program(cfg, tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        io_mtp, w_mtp_a = _make_dummy_buffers_with_derivers(compile_program(p_mtp, CompileRequest(target=target)), cfg)
+        _, w_mtp_b = _make_dummy_buffers_with_derivers(compile_program(p_mtp, CompileRequest(target=target)), cfg)
+
+        # Pick a direct MTP weight key with two real distinct tensors A vs B
+        probe_key = next(k for k in w_mtp_a if k.startswith("model.layers.1.") and k.endswith("enorm.weight"))
+        t_a = torch.ones((cfg.hidden_size,), dtype=torch.bfloat16)
+        t_b = torch.full((cfg.hidden_size,), 2.0, dtype=torch.bfloat16)
+        w_mtp_a[probe_key] = t_a
+        w_mtp_b[probe_key] = t_b
+        ptr_a = int(t_a.data_ptr())
+        ptr_b = int(t_b.data_ptr())
+        self.assertNotEqual(ptr_a, ptr_b)
+
+        rt = Glm52TargetRuntime(cfg, target=target, device="cpu", launch_hook=lambda *a, **k: None)
+        rt._weights = dict(w_tgt)
+        tgt_prepared_before = rt.prepare_bucket(b_tgt, io_tgt, weight_buffers=rt._weights)
+        tgt_entry = b_tgt.entry_name
+        self.assertIs(rt._session.get_prepared_entry(tgt_entry), tgt_prepared_before)
+
+        rt.mtp_load_weights(w_mtp_a)
+        mtp_prepared_a = rt.prepare_mtp("hidden_only", io_buffers=io_mtp, weight_buffers=rt._mtp_weight_map(), tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        mtp_entry = mtp_prepared_a.entry
+        probe_vid = mtp_prepared_a.plan.program.weights[probe_key].value_id
+        probe_sid = mtp_prepared_a.plan.memory.value_to_slot_id[probe_vid]
+        self.assertEqual(mtp_prepared_a.instance.bindings[probe_sid].data_ptr, ptr_a)
+
+        # Reload with weights B: must evict stale MTP entry while keeping target entry identical
+        rt.mtp_load_weights(w_mtp_b)
+        self.assertIs(rt._session.get_prepared_entry(tgt_entry), tgt_prepared_before)
+        self.assertIsNone(rt._session.get_prepared_entry(mtp_entry))
+
+        # Re-preparing the same MTP bucket must now bind lowered weight slot directly to B
+        mtp_prepared_b = rt.prepare_mtp("hidden_only", io_buffers=io_mtp, weight_buffers=rt._mtp_weight_map(), tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        self.assertEqual(mtp_prepared_b.entry, mtp_entry)
+        self.assertEqual(mtp_prepared_b.instance.bindings[probe_sid].data_ptr, ptr_b)
+        self.assertIs(rt._session.get_prepared_entry(tgt_entry), tgt_prepared_before)
+
+        # Frozen session must reject mtp_load_weights atomically without dropping existing weights
+        rt.freeze()
+        with self.assertRaisesRegex(RuntimeError, "frozen"):
+            rt.mtp_load_weights(w_mtp_a)
+        cur_ptr = rt._mtp_weights[probe_key][0] if isinstance(rt._mtp_weights[probe_key], tuple) else int(rt._mtp_weights[probe_key].data_ptr())
+        self.assertEqual(cur_ptr, ptr_b)
+        rt.close()
+
+        # --- Part 2: P1 #3 explicit exported_symbol objects must not propagate op compile options ---
+        g = GraphBuilder("mix_exported_colmajor_f32")
+        x = g.input("x", (8, 512), DType.BF16)
+        w1 = g.weight("w1", (256, 512), DType.BF16)
+        w2 = g.weight("w2", (64, 512), DType.BF16)
+        y1 = g.op("matmul_colmajor", (x, w1), (("y1", (8, 256), DType.BF16),))[0]
+        y2 = g.op("matmul_f32_bf16", (x, w2), (("y2", (8, 64), DType.FP32),))[0]
+        g.output("y1", y1)
+        g.output("y2", y2)
+        prog = g.finish()
+
+        with tempfile.TemporaryDirectory() as td:
+            obj_cm = Path(td) / "matmul_colmajor.o"
+            obj_f32 = Path(td) / "matmul_f32_bf16.o"
+            obj_cm.write_bytes(b"\x7fELF_FAKE_COLMAJOR_OBJ")
+            obj_f32.write_bytes(b"\x7fELF_FAKE_F32_OBJ")
+            exported = {
+                "matmul_colmajor": str(obj_cm),
+                "matmul_f32_bf16": str(obj_f32),
+            }
+            for backend in ("aicpu", "decentralized"):
+                plan = compile_program(
+                    prog,
+                    CompileRequest(target=target, execution_backend=backend, exported_libraries=exported),
+                )
+                opts = collect_compile_options(plan.launch_spec)
+                self.assertTrue(opts["disable_auto_inject_block_sync"])
+                self.assertNotIn("unit_flag", opts)
+                self.assertNotIn("disable_hivm_auto_inject_sync", opts)
+                self.assertEqual(set(opts["extern_device_objects"]), {str(obj_cm), str(obj_f32)})
+                for art in plan.launch_spec.linked_artifacts:
+                    self.assertEqual(art.source_kind, "exported_symbol")
+                    self.assertEqual(dict(art.compiler_options), {})
+
 
 if __name__ == "__main__":
     unittest.main()

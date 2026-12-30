@@ -47,7 +47,7 @@ def collect_compile_options(launch_spec: LaunchSpec) -> dict[str, Any]:
     artifact_opts: dict[str, Any] = {}
     exported_objs: list[str] = []
     for art in launch_spec.linked_artifacts:
-        if art.source_kind != "inline_triton":
+        if art.source_kind not in ("inline_triton", "exported_symbol"):
             for key, value in art.compiler_options.items():
                 if key in artifact_opts and artifact_opts[key] != value:
                     raise ValueError(

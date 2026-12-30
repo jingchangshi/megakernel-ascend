@@ -505,7 +505,7 @@ def emit_artifact(
             source_kind="exported_symbol",
             required_symbols=(),
             constexprs=constexprs,
-            compiler_options=dict(_TD_COMPILER_OPTIONS.get(ref.op, {})),
+            compiler_options={},
             library_path=str(lib_path),
             dynamic_expert_skip=is_dyn_skip,
         )
