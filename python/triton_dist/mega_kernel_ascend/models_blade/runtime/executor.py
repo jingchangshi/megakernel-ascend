@@ -192,7 +192,8 @@ class SymmetricShmemArena:
         eff_endpoint = endpoint
         if eff_endpoint is None:
             if int(rank) == 0:
-                host = os.environ.get("ASH_MASTER_ADDR", os.environ.get("MASTER_ADDR", "127.0.0.1"))
+                raw_host = os.environ.get("ASH_MASTER_ADDR", os.environ.get("MASTER_ADDR", "127.0.0.1"))
+                host = socket.gethostbyname(raw_host)
                 port = os.environ.get("ASH_MASTER_PORT")
                 if not port:
                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -200,9 +201,19 @@ class SymmetricShmemArena:
                         port = sock.getsockname()[1]
                 eff_endpoint = f"tcp://{host}:{port}"
             if int(world_size) > 1 and dist.is_initialized():
-                obj = [eff_endpoint]
-                dist.broadcast_object_list(obj, src=0)
-                eff_endpoint = str(obj[0])
+                c10d = getattr(dist, "distributed_c10d", None)
+                get_store = getattr(c10d, "_get_default_store", None) if c10d is not None else None
+                store = get_store() if callable(get_store) else None
+                if store is not None:
+                    store_key = f"_mk_target_shmem_endpoint_{int(world_size)}"
+                    if int(rank) == 0:
+                        store.set(store_key, str(eff_endpoint).encode("utf-8"))
+                    else:
+                        eff_endpoint = store.get(store_key).decode("utf-8")
+                else:
+                    obj = [eff_endpoint]
+                    dist.broadcast_object_list(obj, src=0)
+                    eff_endpoint = str(obj[0])
 
         spec = cls.build_aclshmem_init_spec(
             rank, world_size, device, heap_bytes=heap_bytes, endpoint=eff_endpoint

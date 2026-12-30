@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Any, Callable, Mapping, Optional
 
@@ -46,14 +47,15 @@ def collect_compile_options(launch_spec: LaunchSpec) -> dict[str, Any]:
     artifact_opts: dict[str, Any] = {}
     exported_objs: list[str] = []
     for art in launch_spec.linked_artifacts:
-        for key, value in art.compiler_options.items():
-            if key in artifact_opts and artifact_opts[key] != value:
-                raise ValueError(
-                    f"conflicting compiler option {key!r} across linked artifacts: "
-                    f"{artifact_opts[key]!r} vs {value!r} ({art.variant_id!r})"
-                )
-            artifact_opts[key] = value
-            merged[key] = value
+        if art.source_kind != "inline_triton":
+            for key, value in art.compiler_options.items():
+                if key in artifact_opts and artifact_opts[key] != value:
+                    raise ValueError(
+                        f"conflicting compiler option {key!r} across linked artifacts: "
+                        f"{artifact_opts[key]!r} vs {value!r} ({art.variant_id!r})"
+                    )
+                artifact_opts[key] = value
+                merged[key] = value
         if art.source_kind == "exported_symbol" and art.library_path:
             if art.library_path not in exported_objs:
                 exported_objs.append(art.library_path)
@@ -63,6 +65,15 @@ def collect_compile_options(launch_spec: LaunchSpec) -> dict[str, Any]:
             p for p in exported_objs if p not in existing
         )
     return merged
+
+
+def _tla_export_dir(artifact_path: Optional[str], image_identity: str) -> Path:
+    """Resolve the per-op DeviceObject export directory, falling back to system tempdir when cache_dir=None."""
+    return (
+        Path(artifact_path).parent / "tla_exports"
+        if artifact_path
+        else Path(tempfile.gettempdir()) / f"mk_tla_exports_{image_identity[:16]}"
+    )
 
 
 def _device_bitcode_supports_symbol(arch: str, symbol: bytes) -> bool:
@@ -167,6 +178,7 @@ class NativeAscendLauncher:
         self._compiled_object_path: Optional[str] = None
         self._compiled_decentralized_kernel: Any = None
         self._compiled_artifact: Any = None
+        self._compiled_kernel_type: Optional[int] = None
         self._native_compile_count: int = 0
         self._native_enable_task_preload: Optional[bool] = None
         self._compile_lock = threading.RLock()
@@ -250,6 +262,17 @@ class NativeAscendLauncher:
         ])
         return tuple(args)
 
+    def _resolve_aicpu_kernel_type(self) -> int:
+        """Resolve exact driver.cpp kernel_type (0=aic, 1=aiv, 2=mix) matching compiled ELF magic."""
+        if self._compiled_kernel_type is not None:
+            return int(self._compiled_kernel_type)
+        modes = {a.core_mode for a in self.launch_spec.linked_artifacts}
+        if modes == {"aiv"}:
+            return 1
+        if modes == {"aic"}:
+            return 0
+        return 2
+
     def build_aicpu_driver_kwargs(
         self,
         payload: Any,
@@ -271,7 +294,7 @@ class NativeAscendLauncher:
             "graph_path": str(graph_path),
             "tilegraph_path": str(tilegraph_path),
             "callback_path": cb_name,
-            "kernel_type": 2,
+            "kernel_type": self._resolve_aicpu_kernel_type(),
             "tiling_data": tuple(payload.op_tiling_payloads),
             "op_kernel_types": tuple(payload.op_kernel_types),
             "dispatch_types": tuple(payload.dispatch_types),
@@ -335,11 +358,7 @@ class NativeAscendLauncher:
                 tla_bindings: dict[str, Any] = {}
                 rewritten_arts = list(self.launch_spec.linked_artifacts)
                 tla_rewritten = False
-                export_dir = (
-                    Path(self.artifact_path).parent / "tla_exports"
-                    if self.artifact_path
-                    else Path(tempfile.gettempdir()) / f"mk_tla_exports_{self.launch_spec.image_identity[:16]}"
-                )
+                export_dir = _tla_export_dir(self.artifact_path, self.launch_spec.image_identity)
                 from triton.runtime.driver import driver as _triton_driver
 
                 op_target = _triton_driver.active.get_current_target()
@@ -497,6 +516,9 @@ class NativeAscendLauncher:
             self._compiled_artifact = compiled
 
             if self.launch_spec.backend == "aicpu":
+                mix_mode = getattr(getattr(compiled, "metadata", None), "mix_mode", None)
+                if mix_mode in ("aic", "aiv", "mix"):
+                    self._compiled_kernel_type = {"aic": 0, "aiv": 1, "mix": 2}[str(mix_mode)]
                 meta_group = getattr(compiled, "metadata_group", None)
                 if isinstance(meta_group, Mapping):
                     npubin_path = next(

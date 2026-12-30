@@ -343,7 +343,7 @@ def resolve_region(problem: RegionProblem) -> Union[VariantSolution, Unsupported
 
 _TD_COMPILER_OPTIONS: Mapping[str, Mapping[str, object]] = {
     "matmul_colmajor": {"unit_flag": False, "disable_hivm_auto_inject_sync": True},
-    "matmul_f32_bf16": {"unit_flag": False, "disable_hivm_auto_inject_sync": True},
+    "matmul_f32_bf16": {"unit_flag": True, "disable_hivm_auto_inject_sync": False},
     "matmul_mxfp8": {"disable_hivm_auto_inject_sync": True},
     "matmul_mxfp8_colmajor": {"disable_hivm_auto_inject_sync": True},
     "grouped_matmul_w4a8": {"disable_hivm_auto_inject_sync": True},

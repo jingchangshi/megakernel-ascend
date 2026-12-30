@@ -33,7 +33,7 @@ def check_tensor_dump_support(runtime):
     return enabled
 
 
-from .target.tensor_utils import (
+from triton_dist.mega_kernel_ascend.models_blade.target.tensor_utils import (
     TensorRef,
     _desc,
     _dtype,

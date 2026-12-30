@@ -169,12 +169,11 @@ def resolve_mxfp8_matmul(
     nz = not colmajor_b
     bm = int(b_ib["BLOCK_SIZE_M"])
     bn = int(b_ib["BLOCK_SIZE_N"])
-    bk = int(b_ib["BLOCK_SIZE_K"])
     l1_k = int(b_ib["L1_BLOCK_SIZE_K"])
     constexprs: dict[str, Any] = {
         "BM": bm,
         "BN": bn,
-        "BK": bk,
+        "BK": l1_k,
         "M": m,
         "N": n,
         "K": k,
