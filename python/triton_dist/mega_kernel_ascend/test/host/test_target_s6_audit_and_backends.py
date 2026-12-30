@@ -128,31 +128,34 @@ def _make_dummy_buffers_with_derivers(
     return io_bufs, w_bufs
 
 
+def _clean_subprocess_env() -> dict[str, str]:
+    """Subprocess env inheriting the active Python/installed triton_dist resolution without worktree shadowing."""
+    env = dict(os.environ)
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env["ASCEND_RT_VISIBLE_DEVICES"] = ""
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
 class TargetS6AuditAndBackendsTests(unittest.TestCase):
     def test_triton_dist_jit_callable_under_both_import_orders_zero_npu_probe(self):
         """Importing triton_dist.jit before triton_dist must never shadow triton_dist.jit callable."""
-        with tempfile.TemporaryDirectory() as tmp:
-            os.symlink(str(REPO_PYTHON / "triton_dist"), str(Path(tmp) / "triton_dist"))
-            env = dict(os.environ)
-            env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-            env["ASCEND_RT_VISIBLE_DEVICES"] = ""
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            env["PYTHONPATH"] = tmp
-            for script in (
-                "from triton_dist.jit import get_shmem_extern_lib; import sys, triton_dist; "
-                "assert callable(triton_dist.jit), type(triton_dist.jit); "
-                "assert 'torch_npu' not in sys.modules",
-                "import sys, triton_dist; assert callable(triton_dist.jit), type(triton_dist.jit); "
-                "assert 'torch_npu' not in sys.modules",
-            ):
-                proc = subprocess.run(
-                    [sys.executable, "-B", "-c", script],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, f"failed script={script!r}: stderr={proc.stderr}")
+        env = _clean_subprocess_env()
+        for script in (
+            "from triton_dist.jit import get_shmem_extern_lib; import sys, triton_dist; "
+            "assert callable(triton_dist.jit), type(triton_dist.jit); "
+            "assert 'torch_npu' not in sys.modules",
+            "import sys, triton_dist; assert callable(triton_dist.jit), type(triton_dist.jit); "
+            "assert 'torch_npu' not in sys.modules",
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"failed script={script!r}: stderr={proc.stderr}")
 
     def test_partial_read_gm_reuse_cpu_replay_and_zero_consumer_transient_op(self):
         """4-Add partial-read GM reuse must produce bit-identical CPU replay and never overwrite live tiles."""
@@ -599,10 +602,14 @@ class TargetS6AuditAndBackendsTests(unittest.TestCase):
         self.assertIn("moe_finalize_routing_v2", [op.op for op in p_unf.ops])
 
         rt.prepare_bucket(b_dec, io_dec, weight_buffers=shared_w)
-        # kv_b_proj.weight was released on bucket 1; buckets 2 & 3 reuse L4 Glm52WeightBinder's same-source cache!
-        self.assertFalse(any(k.endswith(".kv_b_proj.weight") for k in shared_w))
+        # Caller shared_w is never mutated in place; buckets 2 & 3 reuse L4 Glm52WeightBinder's same-source cache,
+        # and a second runtime can bind the exact same weight dict cleanly.
+        self.assertTrue(any(k.endswith(".kv_b_proj.weight") for k in shared_w))
         rt.prepare_bucket(b_prefill_emb, io_emb, weight_buffers=shared_w)
         rt.prepare_bucket(b_unfused, io_unf, weight_buffers=shared_w, execution_backend="aicpu")
+        rt_second = Glm52TargetRuntime(cfg, target=TargetSpec.ascend_950(), execution_backend="decentralized", launch_hook=_host_hook)
+        rt_second.prepare_bucket(b_dec, io_dec, weight_buffers=shared_w)
+        rt_second.close()
 
         # Also prepare all 3 MTP forms on the same Glm52TargetRuntime.
         from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.mtp_program import (
@@ -636,27 +643,21 @@ class TargetS6AuditAndBackendsTests(unittest.TestCase):
         rt.close()
 
         # Fresh subprocess import isolation for Glm52TargetRuntime (zero legacy modules loaded).
-        with tempfile.TemporaryDirectory() as tmp:
-            os.symlink(str(REPO_PYTHON / "triton_dist"), str(Path(tmp) / "triton_dist"))
-            env = dict(os.environ)
-            env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-            env["ASCEND_RT_VISIBLE_DEVICES"] = ""
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            env["PYTHONPATH"] = tmp
-            proc = subprocess.run(
-                [
-                    sys.executable, "-B", "-c",
-                    "import sys; "
-                    "import triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.target_runtime as m; "
-                    "bad = [k for k in sys.modules if any(x in k for x in ('model_builder', 'op_builders', 'providers', 'models_blade.engine', 'decentralized_runner', 'torch_npu'))]; "
-                    "assert not bad, bad",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, f"target_runtime import leaked legacy modules: {proc.stderr}")
+        env = _clean_subprocess_env()
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", "-c",
+                "import sys; "
+                "import triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.target_runtime as m; "
+                "bad = [k for k in sys.modules if any(x in k for x in ('model_builder', 'op_builders', 'providers', 'models_blade.engine', 'decentralized_runner', 'torch_npu'))]; "
+                "assert not bad, bad",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"target_runtime import leaked legacy modules: {proc.stderr}")
 
     def test_q4_finding1_cross_page_index_rope_table_and_mtp_pos_zero_mask(self):
         """Q4 #1: Decode T=1 preserves full index_cos_sin_cache capacity P=4096; MTP hidden_only masks position==0."""
@@ -840,7 +841,7 @@ class TargetS6AuditAndBackendsTests(unittest.TestCase):
         w_b[kv_key] = torch.full_like(w_b[kv_key], 2.0)
 
         prep_a1 = rt.prepare_bucket(b1, io1, weight_buffers=w_a)
-        self.assertNotIn(kv_key, w_a)
+        self.assertIn(kv_key, w_a)
         # Same weight set A reuses cached derived w_kc/w_vc across buckets.
         prep_a2 = rt.prepare_bucket(b2, io2, weight_buffers=w_a)
         wkc_sid_1 = prep_a1.plan.memory.value_to_slot_id[prep_a1.plan.program.weights["model.layers.0.self_attn.w_kc"].value_id]
@@ -1525,7 +1526,7 @@ print("CLEAN_CLOSURE_OK")
             2,
             next_batch_infos=(_mk_info(1),),
         )
-        self.assertEqual(tuple(draft_seq.token_ids.shape), (2, 1))
+        self.assertEqual(tuple(draft_seq.token_ids.shape), (1, 2))
         self.assertEqual(tuple(draft_seq.final_hidden_states.shape), (1, 1024))
 
         prep = rt.forward_mtp_fused_extend(
@@ -1549,7 +1550,7 @@ print("CLEAN_CLOSURE_OK")
             next_batch_infos=(_mk_info(1),),
             return_step_logits=True,
         )
-        self.assertEqual(tuple(draft_fe.token_ids.shape), (2, 1))
+        self.assertEqual(tuple(draft_fe.token_ids.shape), (1, 2))
         self.assertEqual(len(draft_fe.step_logits), 2)
         self.assertEqual(len(seen), 3)
         rt.clear_mtp_graph_cache()
@@ -2531,31 +2532,25 @@ print("CLEAN_CLOSURE_OK")
         # 1. PipelineAPI.operator_backends("td") in fresh subprocess loads ZERO legacy runtime_adapters/model_builder.
         models_dir = Path(__file__).resolve().parents[1] / "models"
         golden_path = models_dir / "test_glm5_2_golden_pipeline.py"
-        with tempfile.TemporaryDirectory() as tmp:
-            os.symlink(str(REPO_PYTHON / "triton_dist"), str(Path(tmp) / "triton_dist"))
-            env = dict(os.environ)
-            env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-            env["ASCEND_RT_VISIBLE_DEVICES"] = ""
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            env["PYTHONPATH"] = tmp
-            proc = subprocess.run(
-                [
-                    sys.executable, "-B", "-c",
-                    f"import importlib.util, sys; "
-                    f"sys.path.insert(0, {str(models_dir)!r}); "
-                    f"spec = importlib.util.spec_from_file_location('golden_sub', {str(golden_path)!r}); "
-                    f"mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
-                    "b = mod.PipelineAPI.operator_backends('td'); "
-                    "assert 'add' in b and b['add'] == 'td'; "
-                    "bad = [k for k in sys.modules if any(x in k for x in ('runtime_adapters', 'model_builder', 'op_builders', 'models_blade.engine', 'torch_npu'))]; "
-                    "assert not bad, bad",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, f"PipelineAPI.operator_backends leaked legacy: {proc.stderr}")
+        env = _clean_subprocess_env()
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", "-c",
+                f"import importlib.util, sys; "
+                f"sys.path.insert(0, {str(models_dir)!r}); "
+                f"spec = importlib.util.spec_from_file_location('golden_sub', {str(golden_path)!r}); "
+                f"mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "b = mod.PipelineAPI.operator_backends('td'); "
+                "assert 'add' in b and b['add'] == 'td'; "
+                "bad = [k for k in sys.modules if any(x in k for x in ('runtime_adapters', 'model_builder', 'op_builders', 'models_blade.engine', 'torch_npu'))]; "
+                "assert not bad, bad",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"PipelineAPI.operator_backends leaked legacy: {proc.stderr}")
 
         # 2. Target RuntimeInstance.profile_labels -> ProfileObserver.save() -> real glm52_benchmark.launch_summary()!
         observers = load_module_from_path(
@@ -3322,12 +3317,7 @@ print("CLEAN_CLOSURE_OK")
         models_dir = Path(__file__).resolve().parents[1] / "models"
         golden_path = models_dir / "test_glm5_2_golden_pipeline.py"
         with tempfile.TemporaryDirectory() as tmp:
-            os.symlink(str(REPO_PYTHON / "triton_dist"), str(Path(tmp) / "triton_dist"))
-            env = dict(os.environ)
-            env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-            env["ASCEND_RT_VISIBLE_DEVICES"] = ""
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            env["PYTHONPATH"] = tmp
+            env = _clean_subprocess_env()
             mdir = Path(tmp) / "m"
             proc = subprocess.run(
                 [
@@ -3526,11 +3516,7 @@ print("CLEAN_CLOSURE_OK")
         from triton_dist.mega_kernel_ascend.models_blade.serving import Session
 
         # 1. Clean subprocess: registering npu-mega does NOT import legacy models_blade/__init__.py or model_builder!
-        env = dict(os.environ)
-        env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-        env["ASCEND_RT_VISIBLE_DEVICES"] = ""
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[5] / "python")
+        env = _clean_subprocess_env()
         probe = (
             "import sys; "
             "from triton_dist.mega_kernel_ascend.models_blade.runtime.native_backend import "
@@ -5415,7 +5401,247 @@ print("CLEAN_CLOSURE_OK")
             with self.assertRaises(KeyError):
                 Glm52TargetRuntime.from_checkpoint(root, target=TargetSpec.ascend_950())
         with self.assertRaises(KeyError):
+            Glm52Config.from_checkpoint_dict({"hidden_size": 256})
+        self.assertEqual(Glm52Config().max_position_embeddings, 202752)
+        with self.assertRaises(KeyError):
             Glm52TargetRuntime._torch_dtype_for_ir("not_a_dtype")  # type: ignore[arg-type]
+        self.assertIs(Glm52TargetRuntime._torch_dtype_for_ir(DType.FP8_E4M3), torch.float8_e4m3fn)
+        tr_src = (
+            Path(__file__).resolve().parents[2]
+            / "models_blade"
+            / "models"
+            / "glm5_2"
+            / "target_runtime.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("getattr(torch", tr_src)
+
+    def test_q6a_1_linker_tempfile_import_and_cache_dir_none_export(self):
+        """Q6A C-1: linker.py imports tempfile and resolves export_dir cleanly when artifact_path/cache_dir is None."""
+        import tempfile as _tf
+        from triton_dist.mega_kernel_ascend.models_blade.runtime import linker as _linker
+        from triton_dist.mega_kernel_ascend.models_blade.serving import make_image_compiler
+
+        self.assertIs(_linker.tempfile, _tf)
+        g = GraphBuilder("c1_add")
+        x = g.input("x", (8, 512), DType.BF16)
+        y = g.input("y", (8, 512), DType.BF16)
+        z = g.add(x, y, name="z")
+        g.output("z", z)
+        plan = compile_program(g.finish(), CompileRequest(target=TargetSpec.ascend_950()))
+        src = _linker.generate_backend_kernel_source(plan.launch_spec)
+        img = make_image_compiler(cache_dir=None)(plan.launch_spec, src)
+        self.assertIsNone(img.artifact_path)
+        expected_dir = Path(_tf.gettempdir()) / f"mk_tla_exports_{plan.launch_spec.image_identity[:16]}"
+        self.assertEqual(_linker._tla_export_dir(img.artifact_path, plan.launch_spec.image_identity), expected_dir)
+
+    def test_q6a_3_4_weight_binder_cache_eviction_and_non_mutating_resolve(self):
+        """Q6A C-3 & C-4: clear_*_graph_cache evicts binder cache (bounded across MTP buckets) and resolve never mutates caller dict."""
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import Glm52TargetRuntime
+
+        cfg = Glm52Config(
+            hidden_size=1024, vocab_size=2048, num_hidden_layers=1, first_k_dense_replace=2,
+            intermediate_size=1024, moe_intermediate_size=512, num_attention_heads=16,
+            q_lora_rank=256, kv_lora_rank=512, qk_nope_head_dim=192, qk_rope_head_dim=64,
+            v_head_dim=256, index_n_heads=32, index_head_dim=128, index_topk=128,
+            index_topk_freq=2, index_skip_topk_offset=1, max_position_embeddings=2048,
+            num_nextn_predict_layers=1, disable_communication=True,
+        )
+        target = TargetSpec.ascend_950()
+        rt1 = Glm52TargetRuntime(cfg, target=target, launch_hook=lambda _img, _sid: None)
+        rt2 = Glm52TargetRuntime(cfg, target=target, launch_hook=lambda _img, _sid: None)
+        b_tgt = Glm52BucketSpec(tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        p_tgt = build_glm52_target_program(cfg, tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256, entry=b_tgt.entry_name)
+        io_tgt, w_shared = _make_dummy_buffers_with_derivers(compile_program(p_tgt, CompileRequest(target=target)), cfg)
+        keys_before = set(w_shared.keys())
+        rt1.prepare_bucket(b_tgt, io_tgt, weight_buffers=w_shared)
+        self.assertEqual(set(w_shared.keys()), keys_before)
+        # Sequential second runtime on the exact same weight dict succeeds without KeyError.
+        rt2.prepare_bucket(b_tgt, io_tgt, weight_buffers=w_shared)
+        self.assertEqual(set(w_shared.keys()), keys_before)
+        rt2.close()
+        self.assertEqual(len(rt2._weight_binder._derived_by_source), 0)
+
+        # Prepare multiple MTP buckets using merged internal weights -> bounded at <= 2 source entries (target + 1 merged MTP).
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.mtp_program import build_glm52_mtp_hidden_only_program
+        rt1._weights = dict(w_shared)
+        p_m1 = build_glm52_mtp_hidden_only_program(cfg, tokens=2, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        io_m1, w_m = _make_dummy_buffers_with_derivers(compile_program(p_m1, CompileRequest(target=target)), cfg)
+        rt1.mtp_load_weights(w_m)
+        for tok in (2, 3, 4):
+            pm = build_glm52_mtp_hidden_only_program(cfg, tokens=tok, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+            iom, _ = _make_dummy_buffers_with_derivers(compile_program(pm, CompileRequest(target=target)), cfg)
+            rt1.prepare_mtp("hidden_only", io_buffers=iom, weight_buffers=rt1._mtp_weight_map(), tokens=tok, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        self.assertLessEqual(len(rt1._weight_binder._derived_by_source), 2)
+        rt1.clear_mtp_graph_cache()
+        self.assertEqual(len(rt1._weight_binder._derived_by_source), 1)
+        rt1.clear_graph_cache()
+        self.assertEqual(len(rt1._weight_binder._derived_by_source), 0)
+        rt1.close()
+
+    def test_q6a_5_from_checkpoint_rejects_include_mtp_on_layer_mismatch(self):
+        """Q6A C-5: from_checkpoint rejects include_mtp=True when requested layers != checkpoint num_hidden_layers (10->78 or 78->16)."""
+        import json, tempfile
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import Glm52TargetRuntime
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "config.json").write_text(
+                json.dumps({"num_hidden_layers": 10, "first_k_dense_replace": 3, "num_nextn_predict_layers": 1}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "include_mtp=True requires requested layers"):
+                Glm52TargetRuntime.from_checkpoint(root, target=TargetSpec.ascend_950(), layers=78, include_mtp=True)
+            with self.assertRaisesRegex(ValueError, "include_mtp=True requires requested layers"):
+                Glm52TargetRuntime.from_checkpoint(root, target=TargetSpec.ascend_950(), layers=4, include_mtp=True)
+
+    def test_q6b_1_moe_router_f32_compiler_options_mxfp8_bk_and_per_op_isolation(self):
+        """Q6B-1: matmul_f32_bf16 uses F32_COMPILER_OPTIONS (unit_flag=True, disable_hivm_auto_inject_sync=False),
+        matmul_mxfp8 passes BK=L1_BLOCK_SIZE_K, and collect_compile_options isolates per-op inline_triton options."""
+        from triton_dist.mega_kernel_ascend.kernels.matmul_f32_bf16 import F32_COMPILER_OPTIONS
+        from triton_dist.mega_kernel_ascend.models_blade.operators.catalog import (
+            _TD_COMPILER_OPTIONS,
+            resolve_region,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.operators.contracts import RegionProblem, RegionTensor
+        from triton_dist.mega_kernel_ascend.models_blade.runtime.linker import collect_compile_options
+
+        # 1. matmul_f32_bf16 compiler_options must match kernel's F32_COMPILER_OPTIONS (compiler-owned Cube sync).
+        self.assertEqual(dict(_TD_COMPILER_OPTIONS["matmul_f32_bf16"]), dict(F32_COMPILER_OPTIONS))
+        self.assertTrue(_TD_COMPILER_OPTIONS["matmul_f32_bf16"]["unit_flag"])
+        self.assertFalse(_TD_COMPILER_OPTIONS["matmul_f32_bf16"]["disable_hivm_auto_inject_sync"])
+
+        target = TargetSpec.ascend_950()
+        # 2. matmul_mxfp8_colmajor BK must equal L1_BLOCK_SIZE_K (not BLOCK_SIZE_K=256).
+        prob_mx = RegionProblem(
+            region_id="r_mx",
+            op="matmul_mxfp8_colmajor",
+            inputs=(
+                RegionTensor("a", (8, 6144), DType.FP8_E4M3, strides=(6144, 1)),
+                RegionTensor("b", (2048, 6144), DType.FP8_E4M3, strides=(6144, 1)),
+                RegionTensor("xs", (8, 192), DType.UINT8, strides=(192, 1)),
+                RegionTensor("ws", (2048, 192), DType.UINT8, strides=(192, 1)),
+            ),
+            outputs=(RegionTensor("out", (8, 2048), DType.BF16, strides=(2048, 1)),),
+            attrs={},
+            constraints={},
+            target=target,
+        )
+        sol_mx = resolve_region(prob_mx)
+        self.assertFalse(hasattr(sol_mx, "failed_predicate"), f"matmul_mxfp8_colmajor rejected: {sol_mx}")
+        self.assertGreater(int(sol_mx.ref.inner_block["BK"]), 256)
+
+        # 3. Graph mixing matmul_colmajor (unit_flag=False) and matmul_f32_bf16 (unit_flag=True) must plan &
+        # collect outer worker options cleanly because each inline_triton op compiles as an isolated DeviceObject.
+        g = GraphBuilder("mix_colmajor_f32")
+        x = g.input("x", (8, 512), DType.BF16)
+        w1 = g.weight("w1", (256, 512), DType.BF16)
+        w2 = g.weight("w2", (64, 512), DType.BF16)
+        y1 = g.op("matmul_colmajor", (x, w1), (("y1", (8, 256), DType.BF16),))[0]
+        y2 = g.op("matmul_f32_bf16", (x, w2), (("y2", (8, 64), DType.FP32),))[0]
+        g.output("y1", y1)
+        g.output("y2", y2)
+        plan = compile_program(g.finish(), CompileRequest(target=target))
+        opts = collect_compile_options(plan.launch_spec)
+        self.assertTrue(opts["disable_auto_inject_block_sync"])
+        self.assertNotIn("unit_flag", opts)
+        by_sym = {a.symbol: a for a in plan.launch_spec.linked_artifacts}
+        self.assertEqual(dict(by_sym["matmul_colmajor_compute"].compiler_options), {"unit_flag": False, "disable_hivm_auto_inject_sync": True})
+        self.assertEqual(dict(by_sym["matmul_f32_bf16_compute"].compiler_options), {"unit_flag": True, "disable_hivm_auto_inject_sync": False})
+
+        # 4. AICPU kernel_type matches compiled/artifact core mode (AIV-only -> 1, AIC-only -> 0, mixed -> 2).
+        from triton_dist.mega_kernel_ascend.models_blade.runtime.linker import (
+            compile_launch_spec_image,
+            generate_backend_kernel_source,
+        )
+        g_aiv = GraphBuilder("aiv_only_aicpu")
+        ax = g_aiv.input("x", (8, 256), DType.BF16)
+        ay = g_aiv.input("y", (8, 256), DType.BF16)
+        g_aiv.output("z", g_aiv.add(ax, ay, name="z"))
+        p_aiv = compile_program(g_aiv.finish(), CompileRequest(target=target, execution_backend="aicpu"))
+        img_aiv = compile_launch_spec_image(p_aiv.launch_spec, generate_backend_kernel_source(p_aiv.launch_spec), cache_root=None)
+        self.assertEqual(img_aiv.callable_handle._resolve_aicpu_kernel_type(), 1)
+        p_aic = compile_program(g.finish(), CompileRequest(target=target, execution_backend="aicpu"))
+        img_aic = compile_launch_spec_image(p_aic.launch_spec, generate_backend_kernel_source(p_aic.launch_spec), cache_root=None)
+        self.assertEqual(img_aic.callable_handle._resolve_aicpu_kernel_type(), 0)
+
+    def test_q6b_2_weight_binder_release_sources_and_shmem_endpoint_resolution(self):
+        """Q6B-2: Glm52WeightBinder.resolve defaults to non-destructive (release_sources=False) and only
+        evicts converted source tensors when release_sources=True; SymmetricShmemArena.create_aclshmem
+        resolves non-IPv4 MASTER_ADDR (e.g. localhost) and exchanges endpoint via c10d default store."""
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import Glm52WeightBinder
+        from triton_dist.mega_kernel_ascend.models_blade.runtime import SymmetricShmemArena
+
+        cfg = Glm52Config(
+            hidden_size=1024, vocab_size=2048, num_hidden_layers=1, first_k_dense_replace=2,
+            intermediate_size=1024, moe_intermediate_size=512, num_attention_heads=16,
+            q_lora_rank=256, kv_lora_rank=512, qk_nope_head_dim=192, qk_rope_head_dim=64,
+            v_head_dim=256, index_n_heads=32, index_head_dim=128, index_topk=128,
+            index_topk_freq=2, index_skip_topk_offset=1, max_position_embeddings=2048,
+        )
+        p = build_glm52_target_program(cfg, tokens=4, num_blocks=4, max_blocks=4, index_rope_table_len=256)
+        plan = compile_program(p, CompileRequest(target=TargetSpec.ascend_950()))
+        _, w_raw = _make_dummy_buffers_with_derivers(plan, cfg)
+        # Ensure kv_b_proj source key exists and triggers derived view materialization
+        self.assertIn("model.layers.0.self_attn.kv_b_proj.weight", w_raw)
+
+        w_specs = plan.program.weights
+        # Default release_sources=False preserves all caller keys untouched
+        w_keep = dict(w_raw)
+        binder_keep = Glm52WeightBinder()
+        binder_keep.resolve(w_keep, w_specs)
+        self.assertIn("model.layers.0.self_attn.kv_b_proj.weight", w_keep)
+
+        # Explicit release_sources=True (used only on runtime-owned checkpoint dicts) releases replaced source keys
+        w_owned = dict(w_raw)
+        binder_rel = Glm52WeightBinder()
+        binder_rel.resolve(w_owned, w_specs, release_sources=True)
+        self.assertNotIn("model.layers.0.self_attn.kv_b_proj.weight", w_owned)
+
+        # SymmetricShmemArena.create_aclshmem resolves localhost -> IPv4 literal
+        captured = {}
+
+        class _Opt:
+            data_op_engine_type = None
+
+        class _Attr:
+            def __init__(self):
+                self.my_rank = -1
+                self.n_ranks = -1
+                self.local_mem_size = 0
+                self.ip_port = ""
+                self.option_attr = _Opt()
+
+        class _Eng:
+            MTE = "MTE"
+
+        class _Ash:
+            InitAttr = _Attr
+            OpEngineType = _Eng
+            set_conf_store_tls = staticmethod(lambda e, c: 0)
+            aclshmem_init = staticmethod(lambda a: (captured.setdefault("ip_port", a.ip_port), 0)[1])
+            aclshmem_create_tensor = staticmethod(lambda s, *, dtype, device_id: torch.empty(s, dtype=dtype))
+            aclshmem_free_tensor = staticmethod(lambda t: None)
+            aclshmem_finalize = staticmethod(lambda: None)
+
+        prev_addr = os.environ.get("ASH_MASTER_ADDR")
+        prev_port = os.environ.get("ASH_MASTER_PORT")
+        try:
+            os.environ["ASH_MASTER_ADDR"] = "localhost"
+            os.environ["ASH_MASTER_PORT"] = "29876"
+            arena = SymmetricShmemArena.create_aclshmem(
+                rank=0, world_size=1, device="npu:0", heap_bytes=4096, endpoint=None, ash_module=_Ash
+            )
+            arena.close()
+        finally:
+            if prev_addr is None:
+                os.environ.pop("ASH_MASTER_ADDR", None)
+            else:
+                os.environ["ASH_MASTER_ADDR"] = prev_addr
+            if prev_port is None:
+                os.environ.pop("ASH_MASTER_PORT", None)
+            else:
+                os.environ["ASH_MASTER_PORT"] = prev_port
+        self.assertEqual(captured["ip_port"], "tcp://127.0.0.1:29876")
 
 
 if __name__ == "__main__":

@@ -480,9 +480,12 @@ class TargetS4ModelsTests(unittest.TestCase):
                 io_bufs,
                 weight_buffers=resolved_weights,
             )
-            # Every shared kv_b_proj.weight source was derived and released from checkpoint_weights!
+            # Shared kv_b_proj.weight sources are preserved in caller checkpoint_weights (no in-place del mutation)
+            # and a second Glm52WeightBinder can bind the exact same dict cleanly.
             for src_key in derived_layers:
-                self.assertNotIn(src_key, checkpoint_weights)
+                self.assertIn(src_key, checkpoint_weights)
+            resolved_second = Glm52WeightBinder().resolve(checkpoint_weights, prog.weights)
+            self.assertEqual(set(resolved_second.keys()), set(resolved_weights.keys()))
             kc_spec = prog.weights["model.layers.0.self_attn.w_kc"]
             vc_spec = prog.weights["model.layers.0.self_attn.w_vc"]
             self.assertEqual(
