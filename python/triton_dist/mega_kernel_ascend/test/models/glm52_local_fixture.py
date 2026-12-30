@@ -98,27 +98,6 @@ def _install_logical_local_loader(kind, checkpoint, target_path, logical_layers)
         weight_loader.load_glm5_2_weights = load
         return
 
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime
-
-    original_args = runtime.load_model_args
-    original_weights = runtime.load_glm5_2_weights
-
-    def load_args(path, *, layers=None, tp_size=1, tp_rank=0, ep_size=1, ep_rank=0):
-        if Path(path).resolve() != target_path:
-            return original_args(path, layers=layers, tp_size=tp_size, tp_rank=tp_rank,
-                                 ep_size=ep_size, ep_rank=ep_rank)
-        result = original_args(path, layers=base_layers, tp_size=tp_size, tp_rank=tp_rank,
-                               ep_size=ep_size, ep_rank=ep_rank)
-        result.num_hidden_layers = logical_layers
-        return result
-
-    def load_weights(path, model_args=None, **kwargs):
-        if Path(path).resolve() != target_path:
-            return original_weights(path, model_args, **kwargs)
-        reduced = copy.copy(model_args)
-        reduced.num_hidden_layers = base_layers
-        weights = original_weights(path, reduced, **kwargs)
-        return _expand_layer_weights(weights, base_layers, logical_layers)
-
-    runtime.load_model_args = load_args
-    runtime.load_glm5_2_weights = load_weights
+    raise ValueError(
+        f"_install_logical_local_loader is BlockRT-only (TD expands natively in Glm52TargetRuntime.from_checkpoint); got kind={kind!r}"
+    )

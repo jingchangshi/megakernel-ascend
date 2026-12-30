@@ -248,12 +248,11 @@ def _physical_world_size(*, tp_size, ep_size=1, disable_comm=False):
 def _resolve_op_backends(value):
     if value is None:
         return None
-    if value and value.lower() in ("td", "ascendc"):
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import ASCENDC_DEBUG_BACKENDS
-        return dict.fromkeys(ASCENDC_DEBUG_BACKENDS, value.lower())
+    if value and value.lower() in ("td", "ascendc", "auto"):
+        return {"*": value.lower()}
     backends = json.loads(value) if value else {}
     if not isinstance(backends, dict) or any(v not in ("auto", "td", "ascendc") for v in backends.values()):
-        raise ValueError("--op-backends must be ascendc, td, or a JSON operator routing map")
+        raise ValueError("--op-backends must be ascendc, td, auto, or a JSON operator routing map")
     return backends
 
 
@@ -1251,7 +1250,7 @@ def _mtp_request(ids, positions, hidden, logits):
 def _mtp_graph(kind, runner, hidden, *, fused=False):
     """Locate the graph that returned these outputs, including cache hits."""
     if kind == "td":
-        return runner.last_builder
+        return runner.last_prepared_image
     native = runner._fused_extend_graph_runner if fused else runner._mtp_graph_runner
     for key, output in native._outputs.items():
         if (key in native.graph_cache._cache
@@ -1260,14 +1259,26 @@ def _mtp_graph(kind, runner, hidden, *, fused=False):
     raise RuntimeError("MTP output has no matching live Golden graph")
 
 
+def _td_output_map(graph):
+    """Return logical-shape-restored output tensors from a target runtime or output mapping."""
+    if isinstance(graph, dict):
+        return graph
+    if hasattr(graph, "last_outputs"):
+        return graph.last_outputs
+    if hasattr(graph, "output_owners"):
+        return graph.output_owners
+    raise RuntimeError("TD target object missing logical output map for boundary capture")
+
+
 def _normalization_boundaries(kind, graph):
     """Read each captured norm's live inputs/outputs without adding DAG nodes."""
+    if kind == "td":
+        return {k: v for k, v in _td_output_map(graph).items() if k.startswith("normalization.")}
     if kind == "blockrt":
         nodes = ((node.op_name, node.inputs, node.outputs) for node in graph._nodes)
         resolve = lambda value: value
     else:
-        nodes = ((node.op_type, *node.io_tensors) for node in graph._graph._nodes)
-        resolve = graph.resolve
+        raise ValueError(f"unsupported Golden kind {kind!r}")
     result, index = {}, 0
     for name, inputs, outputs in nodes:
         if not name.endswith("rms_norm"):
@@ -1281,12 +1292,13 @@ def _normalization_boundaries(kind, graph):
 
 def _indexer_boundaries(kind, graph):
     """Persist actual Indexer operands, including paged cache bindings."""
+    if kind == "td":
+        return {k: v for k, v in _td_output_map(graph).items() if k.startswith("indexer.")}
     if kind == "blockrt":
         nodes = ((node.op_name, node.inputs, node.outputs) for node in graph._nodes)
         resolve = lambda value: value
     else:
-        nodes = ((node.op_type, *node.io_tensors) for node in graph._graph._nodes)
-        resolve = graph.resolve
+        raise ValueError(f"unsupported Golden kind {kind!r}")
     result, index = {}, 0
     names = ("query", "key", "weights", "query_scale", "key_scale", "query_lengths", "kv_lengths", "page_table")
     for name, inputs, _ in nodes:
@@ -1304,30 +1316,40 @@ def _mtp_attention_boundaries(kind, graph):
     Dump captures keep all intermediates alive, so read each captured node
     to expose the earlier steps without adding computations to either graph.
     """
+    if kind == "td":
+        owners = _td_output_map(graph)
+        result = {}
+        step = 0
+        while True:
+            prefix = f"mtp_attention.step_{step}."
+            if not all((prefix + label) in owners for label in MTP_ATTENTION_BOUNDARIES):
+                break
+            q = owners[prefix + "query"]
+            idx = owners[prefix + "indices"]
+            lat = owners[prefix + "latent"]
+            result[prefix + "query"] = q.reshape(-1, *q.shape[-2:])
+            result[prefix + "indices"] = idx.reshape(-1, idx.shape[-1])
+            result[prefix + "block_table"] = owners[prefix + "block_table"]
+            result[prefix + "query_lengths"] = owners[prefix + "query_lengths"]
+            result[prefix + "kv_lengths"] = owners[prefix + "kv_lengths"]
+            result[prefix + "latent"] = lat.reshape(-1, *lat.shape[-2:])
+            step += 1
+        return result
     if kind == "blockrt":
         nodes = ((node.op_name, node.inputs, node.outputs)
                  for node in graph._nodes)
         resolve = lambda value: value
     else:
-        builder = graph
-        nodes = ((node.op_type, *node.io_tensors)
-                 for node in builder._graph._nodes)
-        resolve = builder.resolve
+        raise ValueError(f"unsupported Golden kind {kind!r}")
     result = {}
     step = 0
     for name, inputs, outputs in nodes:
         if not name.endswith("kv_quant_sparse_flash_attention"):
             continue
-        if kind == "td" and name == "kv_quant_sparse_flash_attention":
-            query, indices, table, kv_lengths = (resolve(inputs[i]) for i in (2, 1, 4, 3))
-            # TD encodes a uniform query length in its BSND query shape.
-            query_lengths = kv_lengths.new_full(kv_lengths.shape, query.shape[1])
-            latent = resolve(outputs[-1])
-        else:
-            query, indices, table, query_lengths, kv_lengths = (
-                resolve(inputs[i]) for i in (0, 3, 4, 5, 6)
-            )
-            latent = resolve(outputs[0])
+        query, indices, table, query_lengths, kv_lengths = (
+            resolve(inputs[i]) for i in (0, 3, 4, 5, 6)
+        )
+        latent = resolve(outputs[0])
         values = (query.reshape(-1, *query.shape[-2:]),
                   indices.reshape(-1, indices.shape[-1]), table, query_lengths,
                   kv_lengths, latent.reshape(-1, *latent.shape[-2:]))
@@ -1360,8 +1382,9 @@ def _mtp_boundaries(kind, runner, bridge, args, count):
         for offset in range(int(args.num_nextn_predict_layers)):
             for suffix in names:
                 name = f"model.layers.{start + offset}.{suffix}"
-                if name in runner.last_outputs:
-                    result[name] = runner.last_outputs[name]
+                if name not in runner.last_outputs:
+                    raise KeyError(f"TD MTP boundary capture missing required boundary {name!r}")
+                result[name] = runner.last_outputs[name]
     return result
 
 
@@ -1785,14 +1808,18 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
     def boundaries(stage, key, graph, count, info):
         if not retain_storage:
             return
-        # Golden layer diagnostics describe the last capture. Save tensor
-        # views per graph so replay reads this graph's live storage instead.
-        boundary_key = (key, id(graph))
-        if boundary_key not in history.boundaries:
-            history.boundaries[boundary_key] = _mtp_boundaries(
-                kind, runner, bridge, mtp_args, count)
+        if kind == "td":
+            cur_boundaries = _mtp_boundaries(kind, runner, bridge, mtp_args, count)
+        else:
+            # Golden layer diagnostics describe the last capture. Save tensor
+            # views per graph so replay reads this graph's live storage instead.
+            boundary_key = (key, id(graph))
+            if boundary_key not in history.boundaries:
+                history.boundaries[boundary_key] = _mtp_boundaries(
+                    kind, runner, bridge, mtp_args, count)
+            cur_boundaries = history.boundaries[boundary_key]
         snapshot({stage + "." + name: value
-                  for name, value in history.boundaries[boundary_key].items()})
+                  for name, value in cur_boundaries.items()})
         snapshot({stage + "." + name: value
                   for name, value in _normalization_boundaries(kind, graph).items()})
         for offset in range(int(mtp_args.num_nextn_predict_layers)):
@@ -1801,14 +1828,13 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
                       info.k_cache[layer].view(torch.uint8)})
 
     info = _step_info(cache_info, rope, fixture["prefill_positions"], device)
-    options = ({"dump_dir": output / f"{prefix}{phase_name}_graphs"}
-               if kind == "td" and retain_storage else {})
     print(f"[MTP_PHASE] kind={kind} rank={rank} round={step} rows={fixture['prefill_ids'].numel()}", flush=True)
 
     def phase_forward():
         ids, positions, hidden, infos = prepare(
             fixture["prefill_ids"], fixture["prefill_positions"], fixture["prefill_hidden"], (info,), 1)
-        phase = runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **options)
+        extra = {"capture_boundaries": retain_storage} if kind == "td" else {}
+        phase = runner.forward_mtp_phase(phase_name, infos[0], ids, positions, hidden, **extra)
         return phase, ids, infos
 
     trace_rank = rank if kind == "td" else None
@@ -1825,17 +1851,16 @@ def _run_mtp_round(kind, rank, step, conditions, runner, mtp_args, cache_info,
     infos = tuple(_step_info(cache_info, rope, fixture["positions"] + index, device)
                   for index in range(conditions["mtp_steps"]))
     spec_steps = conditions["mtp_steps"]
-    options = ({"dump_dir": output / f"{prefix}mtp_sequence_graphs"}
-               if kind == "td" and retain_storage else {})
     print(f"[MTP_SEQUENCE] kind={kind} rank={rank} round={step} "
           f"rows={fixture['input_ids'].numel()} steps={spec_steps}", flush=True)
 
     def sequence_forward():
         ids, positions, hidden, fixed_infos = prepare(
             fixture["input_ids"], fixture["positions"], fixture["previous_hidden_states"], infos, spec_steps)
+        extra = {"capture_boundaries": retain_storage} if kind == "td" else {}
         draft = runner.forward_mtp_sequence(
             "mtp_decode", fixed_infos[0], ids, positions, hidden, spec_steps,
-            next_batch_infos=fixed_infos[1:], **options)
+            next_batch_infos=fixed_infos[1:], **extra)
         return draft, ids, fixed_infos
 
     with torch.no_grad():
@@ -1914,17 +1939,21 @@ def _prepare_fused_mtp_inputs(request, cache_info, rope, device, steps, replay, 
 
 
 def _prepare_fused_mtp_prefix(runner, cache_info, rope, device, request, replay, invalidate,
-                              *, prepare_only, dump_dir=None):
+                              *, prepare_only, dump_dir=None, capture_boundaries=False):
+    import torch
+
+    del dump_dir
     positions = request["seed_prefill_positions"]
     info = _step_info(cache_info, rope, positions, device)
     ids, positions, hidden, (info,) = replay.prepare_mtp(
         request["seed_prefill_ids"].to(device), positions.to(device),
         request["seed_prefill_hidden"].to(device), (info,), 1, invalidate=invalidate)
     if prepare_only:
-        return runner.prepare_mtp_sequence(
-            info, ids, positions, hidden, runner._mtp_sample_indices(ids), 1, dump_dir=dump_dir)
-    options = {"dump_dir": dump_dir} if dump_dir is not None else {}
-    return runner.forward_mtp_phase("mtp_prefill", info, ids, positions, hidden, **options)
+        sample_idx = torch.arange(ids.numel(), dtype=torch.int64, device=ids.device)
+        extra = {"capture_boundaries": capture_boundaries} if capture_boundaries else {}
+        return runner.prepare_mtp_sequence(info, ids, positions, hidden, sample_idx, 1, **extra)
+    extra = {"capture_boundaries": capture_boundaries} if capture_boundaries else {}
+    return runner.forward_mtp_phase("mtp_prefill", info, ids, positions, hidden, **extra)
 
 
 def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, request,
@@ -1943,8 +1972,8 @@ def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, reque
     retain_storage = conditions["scope"] == "boundaries"
     options = _prepare_fused_mtp_inputs(request, cache_info, rope, device, steps, replay, invalidate)
     options["return_step_logits"] = retain_storage
-    if kind == "td" and retain_storage:
-        options["dump_dir"] = output / "mtp_fused_extend_graphs"
+    if kind == "td":
+        options["capture_boundaries"] = retain_storage
 
     def forward():
         return runner.forward_mtp_fused_extend(**options)
@@ -1959,7 +1988,8 @@ def _run_fused_mtp_round(kind, rank, step, conditions, runner, cache_info, reque
                 seed, _, _ = _device_timed_call(
                     torch, lambda: _prepare_fused_mtp_prefix(
                         runner, cache_info, rope, device, request, replay, invalidate,
-                        prepare_only=False, dump_dir=prefix_dump),
+                        prepare_only=False, dump_dir=prefix_dump,
+                        capture_boundaries=(kind == "td" and retain_storage)),
                     enabled=False, trace_rank=trace_rank)
             if retain_storage and seed is not None:
                 seed_graph = _mtp_graph(kind, runner, seed.hidden_states)
@@ -2072,17 +2102,15 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
                 positions = torch.arange(start, start + width, dtype=positions.dtype, device=device)
             info = _step_info(info, rope, positions, device,
                               table_width=schedule.pages if schedule else None)
+        retain_storage = conditions["scope"] == "boundaries"
+
         def build_target():
             fixed_ids, fixed_positions, fixed_info = replay.prepare(
                 ids, positions, info, invalidate=model.clear_target_graph_cache)
-            dump_dir = dump_root / f"{prefix or 'prefill'}graphs" if dump_root is not None else None
             report = model.prepare_forward_graph(
-                fixed_ids, fixed_positions, info=fixed_info, dump_dir=dump_dir)
-            # TP graph keys are host-rendezvous identities, so the local
-            # cache key is not reconstructible from the rank-local inputs.
-            entry = next(reversed(model.cache.entries.values()))
+                fixed_ids, fixed_positions, info=fixed_info, capture_boundaries=retain_storage)
             return dict(**report, prepared_graph=history.prepared(
-                ("target", _batch_key(fixed_ids, fixed_info)), entry.builder))
+                ("target", _batch_key(fixed_ids, fixed_info)), model.last_prepared_image))
 
         prepare("target", ("target", str(ids.dtype), str(positions.dtype), _batch_key(ids, info)),
                 build_target)
@@ -2096,22 +2124,20 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
                 else:
                     hidden = torch.zeros((ids.numel(), model.mtp_args.hidden_size), dtype=torch.bfloat16)
                     request = _fused_mtp_request(ids, positions, hidden, None, steps)
-                prefix_dump = dump_root / "mtp_prefix_graphs" if dump_root is not None else None
                 if request["seed_prefill_ids"].numel():
                     prepare("mtp_prefix", ("mtp_prefix",), lambda: _prepare_fused_mtp_prefix(
                         model, mtp_info, rope, device, request, mtp_replay,
-                        model.clear_mtp_graph_cache, prepare_only=True, dump_dir=prefix_dump))
+                        model.clear_mtp_graph_cache, prepare_only=True,
+                        capture_boundaries=retain_storage))
 
                 def build_fused():
                     options = _prepare_fused_mtp_inputs(
                         request, mtp_info, rope, device, steps, mtp_replay, model.clear_mtp_graph_cache)
-                    dump_dir = dump_root / "mtp_fused_extend_graphs" if dump_root is not None else None
                     report = model.forward_mtp_fused_extend(
-                        **options, prepare_only=True, return_step_logits=conditions["scope"] == "boundaries",
-                        dump_dir=dump_dir)
-                    entry = next(reversed(model._mtp_fused_extend_runner.graph_cache.entries.values()))
+                        **options, prepare_only=True, return_step_logits=retain_storage,
+                        capture_boundaries=retain_storage)
                     key = ("mtp", FUSED_MTP_PHASE, steps)
-                    return dict(**report, prepared_graph=history.prepared(key, entry.builder))
+                    return dict(**report, prepared_graph=history.prepared(key, model.last_prepared_image))
 
                 prepare(FUSED_MTP_PHASE, (FUSED_MTP_PHASE, steps), build_fused)
             continue
@@ -2130,18 +2156,15 @@ def _precompile_td_dispatches(model, conditions, reference, rank, ids, positions
                 fixed_ids, fixed_positions, fixed_hidden, fixed_infos = mtp_replay.prepare_mtp(
                     mtp_ids, mtp_positions, hidden, infos, steps,
                     invalidate=model.clear_mtp_graph_cache)
-                graph_name = phase_name if label == "mtp_phase" else label
-                dump_dir = dump_root / f"{prefix}{graph_name}_graphs" if dump_root is not None else None
+                sample_idx = torch.arange(fixed_ids.numel(), dtype=torch.int64, device=fixed_ids.device)
                 report = model.prepare_mtp_sequence(
                     fixed_infos[0], fixed_ids, fixed_positions, fixed_hidden,
-                    model._mtp_sample_indices(fixed_ids), steps,
-                    next_batch_infos=fixed_infos[1:], dump_dir=dump_dir)
-                # prepare() leaves the cached graph unlaunched; identify it by
-                # the output owned by that graph, just as after inference.
-                entry = next(reversed(model._mtp_runner.graph_cache.entries.values()))
+                    sample_idx, steps,
+                    next_batch_infos=fixed_infos[1:],
+                    capture_boundaries=retain_storage)
                 key = ("mtp", fixed_ids.numel(), steps,
                        tuple(_batch_key(i.index_rope_positions, i) for i in fixed_infos))
-                return dict(**report, prepared_graph=history.prepared(key, entry.builder))
+                return dict(**report, prepared_graph=history.prepared(key, model.last_prepared_image))
 
             prepare(label, signature, build)
     return reports
@@ -2288,10 +2311,11 @@ def _worker(args, *, observer=None, audit_outputs=False):
         if conditions.get("disable_communication"):
             _disable_blockrt_communication()
     else:
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import runtime as td_runtime
-        Glm52Runtime = td_runtime.Glm52Runtime
-        RuntimePlan = td_runtime.RuntimePlan
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import ForwardBatchInfo
+        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import (
+            ForwardBatchInfo,
+            Glm52TargetRuntime,
+        )
+        from triton_dist.mega_kernel_ascend.models_blade.target import TargetSpec
     if conditions["mtp_steps"]:
         _mtp_weight_loader(kind)
     dist.init_process_group(
@@ -2304,6 +2328,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
     graph = info = first = None
     weights = mtp_weights = None
     shmem_initialized = False
+    td_shmem_arena = None
     try:
         if kind == "blockrt":
             if size > 1 and not conditions.get("disable_communication"):
@@ -2322,23 +2347,25 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 model_args, weights, tp_size=logical_tp, tp_rank=tp_rank,
                 ep_size=ep_size, ep_rank=ep_rank)
         else:
-            if logical_layers is not None:
-                _install_logical_local_loader(kind, checkpoint, args.model_path, logical_layers)
-            model = Glm52Runtime.from_checkpoint(
+            if size > 1 and not conditions.get("disable_communication"):
+                from triton_dist.mega_kernel_ascend.models_blade.runtime import SymmetricShmemArena
+
+                td_shmem_arena = SymmetricShmemArena.create_aclshmem(rank, size, device)
+            model = Glm52TargetRuntime.from_checkpoint(
                 str(args.model_path),
+                target=TargetSpec.from_name(args.hardware),
                 layers=conditions["layers"],
                 tp_size=logical_tp,
                 tp_rank=tp_rank,
                 ep_size=ep_size,
                 ep_rank=ep_rank,
                 device=device,
-                hardware=args.hardware,
-                capacity=conditions["capacity"],
+                execution_backend=args.execution_backend,
                 rope_tables=request["rope"],
-                op_backends=_resolve_op_backends(args.op_backends),
-                runtime_plan=RuntimePlan(execution_backend=args.execution_backend),
-                export_root=output / "exports",
                 disable_communication=conditions.get("disable_communication", False),
+                op_providers=_resolve_op_backends(args.op_backends),
+                shmem_heap=td_shmem_arena,
+                cache_dir=str(output / "exports"),
             )
         batch_request = {
             "input_ids": request["input_ids"],
@@ -2413,7 +2440,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
                     info, first if conditions["mtp_steps"] else None, device_rope, device,
                     replay_inputs, mtp_replay, history,
                     dump_root=output if conditions["scope"] == "boundaries" else None)
-            model.freeze_dispatch()
+            model.freeze()
             _json(output / "precompile.json", reports)
             print(f"[TD_PRECOMPILE_READY] rank={rank} layouts={len(reports)} frozen=true", flush=True)
         performance.precompile_s = time.perf_counter() - precompile_started
@@ -2486,7 +2513,8 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 if kind == "blockrt":
                     logits = model.forward(fixed_info, fixed_ids, fixed_positions, None, None)
                 else:
-                    logits = model.forward(fixed_ids, fixed_positions, info=fixed_info, dump_dir=graph_dump)
+                    logits = model.forward_batch(
+                        fixed_ids, fixed_positions, info=fixed_info, capture_boundaries=retain_storage)
                 return logits, fixed_ids, fixed_positions, fixed_info
 
             if step == 0 and args.performance:
@@ -2505,7 +2533,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
                     torch, target_forward, enabled=performance.enabled, trace_rank=trace_rank)
             history.record(step, phase,
                            ("target", _batch_key(ids, info)),
-                           model.last_builder if kind == "td" else model._last_graph)
+                           model.last_prepared_image if kind == "td" else model._last_graph)
             performance.record(elapsed_s, phase, step, history.events[-1],
                                rows=ids.numel(), timing_source=source)
             if schedule and performance.enabled:
@@ -2514,7 +2542,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
                                              accepted_tokens=schedule.accepted(step - 1) if step else 0)
             if observer is not None:
                 observer.target_complete(step=step, rows=ids.numel(),
-                                         builder=model.last_builder if kind == "td" else None)
+                                         builder=model.last_prepared_image if kind == "td" else None)
             hidden = model.last_hidden_states if kind == "blockrt" else model.last_outputs["final_hidden"]
             outputs[prefix + "logits"] = logits.detach().cpu().clone()
             outputs[prefix + "final_hidden"] = hidden.detach().cpu().clone()
@@ -2525,7 +2553,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
                     else model.last_outputs
                 )
                 outputs.update({prefix + name: value.detach().cpu().clone() for name, value in boundaries.items()})
-                graph = model.last_builder if kind == "td" else model._last_graph
+                graph = model if kind == "td" else model._last_graph
                 outputs.update({prefix + name: value.detach().cpu().clone()
                                 for name, value in _normalization_boundaries(kind, graph).items()})
                 outputs.update({prefix + name: value.detach().cpu().clone()
@@ -2556,7 +2584,7 @@ def _worker(args, *, observer=None, audit_outputs=False):
                     "step": step,
                     "phase": "prefill" if step == 0 else "decode",
                     "kv_len": int(info.kv_seq_len[0].item()),
-                    "runtime_report": model.last_builder.runtime_report(),
+                    "runtime_report": model.runtime_report(),
                     "active_experts_by_layer": active_experts_by_layer,
                 })
             if conditions["mtp_steps"]:
@@ -2680,6 +2708,8 @@ def _worker(args, *, observer=None, audit_outputs=False):
                 shmem.aclshmem_finalize()
         elif model is not None:
             model.close()
+        if td_shmem_arena is not None:
+            td_shmem_arena.close()
         dist.destroy_process_group()
 
 
@@ -3227,34 +3257,28 @@ class PipelineAPI:
 
     @staticmethod
     def operator_backends(provider):
-        """Resolve the runtime's current operator set without a client-side list."""
+        """Resolve the target operator catalog without importing legacy runtime_adapters."""
         if provider not in ("ascendc", "td"):
             raise ValueError("provider must be ascendc or td")
-        from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime_adapters import ASCENDC_DEBUG_BACKENDS
-        return dict.fromkeys(ASCENDC_DEBUG_BACKENDS, provider)
+        from triton_dist.mega_kernel_ascend.models_blade.operators import SUPPORTED_OPS
+        return dict.fromkeys(sorted(SUPPORTED_OPS), provider)
 
     @staticmethod
     def profile_observer(directory, provider, rank, ticks_per_us, *, workload=(120, 0, 0), captures=None):
-        """Collect completed Session Metrics using the repository's native ABI."""
-        return _observers().ProfileObserver(Path(directory), provider, rank, ticks_per_us, workload,
-                                            captures=captures)
+        """Collect completed target Session Metrics without legacy Builder patching."""
+        return _observers().ProfileObserver(
+            Path(directory), provider, rank, ticks_per_us, workload,
+            captures=captures, target_mode=True,
+        )
 
     @staticmethod
     def run_worker(args, *, observer=None, audit_outputs=False, reuse_exports=False):
-        """Run exactly the same worker as the pipeline CLI, including teardown."""
+        """Run exactly the same worker as the pipeline CLI, using target CompiledImageCache (no legacy exports patch)."""
+        del reuse_exports
         with ExitStack() as resources:
-            stats = None
-            if reuse_exports and args.worker == "td":
-                stats = _observers().reuse_device_exports(resources)
             if observer is not None:
                 resources.enter_context(observer)
-            try:
-                _worker(args, observer=observer, audit_outputs=audit_outputs)
-            finally:
-                if stats is not None:
-                    rank = int(os.environ.get("RANK", 0))
-                    _json(args.result_dir / f"rank_{rank}" / "device-exports.json", stats)
-                    print(f"[SUITE_EXPORT_CACHE] rank={rank} {json.dumps(stats)}", flush=True)
+            _worker(args, observer=observer, audit_outputs=audit_outputs)
         return 0
 
 

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence
 
-from .graph_builder import ShapeTensor
+if TYPE_CHECKING:
+    from .graph_builder import ShapeTensor
 
 
 @dataclass

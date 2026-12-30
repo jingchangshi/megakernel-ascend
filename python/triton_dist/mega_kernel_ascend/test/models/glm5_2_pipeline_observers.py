@@ -78,8 +78,9 @@ def install_routes(variant, changes):
 class ProfileObserver:
     """Read the completed TD Metrics before another replay overwrites them."""
 
-    def __init__(self, directory, variant, rank, ticks, workload, *, captures=None):
+    def __init__(self, directory, variant, rank, ticks, workload, *, captures=None, target_mode=False):
         self.directory, self.variant, self.rank, self.ticks = directory, variant, rank, ticks
+        self.target_mode = bool(target_mode)
         directory.mkdir(parents=True, exist_ok=False)
         self.builder = None
         self.armed = None
@@ -124,17 +125,36 @@ class ProfileObserver:
             raise RuntimeError("this collector supports the A5 Metrics layout only")
         if (runtime["device_id"], runtime["op_len"], runtime["block_dim"]) != (device, ops, blocks):
             raise RuntimeError("Session report differs from the profiled device context")
-        labels = {key: dict(value) for key, value in self.builder._perf_labels.items()}
-        tasks = self.builder._op_table
-        if set(labels) != set(range(ops)) or len(metadata["ops"]) != ops:
-            raise RuntimeError("graph/task IDs changed (fusion/reordering/ABI)")
-        # A full sorted mapping is built per call. Snapshot once per completed graph.
-        tilings = self.builder.tiling_table()
-        for op in metadata["ops"]:
-            task = tasks[op["id"]]
-            if op["type"] != task.extra_params["opgraph_op_name"]:
-                raise RuntimeError("native operator order differs from capture labels")
-            labels[op["id"]]["tile_count"] = tilings[op["id"]].tilecnt
+        if hasattr(self.builder, "_perf_labels") and hasattr(self.builder, "_op_table"):
+            labels = {key: dict(value) for key, value in self.builder._perf_labels.items()}
+            tasks = self.builder._op_table
+            if set(labels) != set(range(ops)) or len(metadata["ops"]) != ops:
+                raise RuntimeError("graph/task IDs changed (fusion/reordering/ABI)")
+            # A full sorted mapping is built per call. Snapshot once per completed graph.
+            tilings = self.builder.tiling_table()
+            for op in metadata["ops"]:
+                task = tasks[op["id"]]
+                if op["type"] != task.extra_params["opgraph_op_name"]:
+                    raise RuntimeError("native operator order differs from capture labels")
+                labels[op["id"]]["tile_count"] = tilings[op["id"]].tilecnt
+        elif hasattr(self.builder, "profile_labels") and self.builder.profile_labels:
+            if len(metadata["ops"]) != ops:
+                raise RuntimeError("graph/task IDs changed (fusion/reordering/ABI)")
+            labels = {}
+            for lbl in self.builder.profile_labels:
+                op_id = int(lbl["op_id"])
+                labels[op_id] = {
+                    "operator": str(lbl["operator"]),
+                    "invocation": int(lbl["invocation"]),
+                    "provider": str(lbl["provider"]),
+                    "requested_provider": str(lbl.get("requested_provider", lbl["provider"])),
+                    "tile_count": int(lbl["tile_count"]),
+                    "task_type": str(lbl.get("task_type", "")),
+                }
+            if set(labels) != set(range(ops)):
+                raise RuntimeError("target profile_labels op IDs do not match native ops count")
+        else:
+            raise RuntimeError("missing operator capture labels on model builder/instance")
         if metadata["kernel_type"] != 2 or vectors != cubes * metadata["vector_companions"]:
             raise RuntimeError("operator capture requires an A5 mixed worker grid")
         active_workers = blocks * (1 + metadata["vector_companions"])
@@ -176,7 +196,6 @@ class ProfileObserver:
               f"rank={self.rank} tasks={len(rows)}", flush=True)
 
     def __enter__(self):
-        from triton_dist.mega_kernel_ascend.models_blade import profile_metadata
         self.changes = ExitStack()
         self.metadata = None
         try:
@@ -189,6 +208,13 @@ class ProfileObserver:
                 else:
                     self.changes.callback(os.environ.pop, key, None)
                 os.environ[key] = "1"
+            if self.target_mode:
+                # Target runtime populates RuntimeInstance.profile_labels and native
+                # Completion.profile_record["profile_metadata"] directly without legacy patching.
+                return self
+
+            from triton_dist.mega_kernel_ascend.models_blade import profile_metadata
+
             install_routes(self.variant, changes=self.changes)
 
             def write_metadata(metadata):
@@ -234,8 +260,13 @@ class ProfileObserver:
             return  # Skip Metrics D2H and JSON serialization for unselected rounds.
         if armed != (phase, step):
             raise RuntimeError("profile capture does not match the scheduled replay")
-        if builder.runtime_plan.static_fusion or builder.runtime_plan.fusion_groups:
+        rplan = getattr(builder, "runtime_plan", None)
+        if rplan is not None and (rplan.static_fusion or rplan.fusion_groups):
             raise RuntimeError("static fusion is unsupported by the operator label map")
+        if self.metadata is None:
+            native_meta = getattr(builder, "last_profile_metadata", None)
+            if isinstance(native_meta, dict):
+                self.metadata = native_meta
         if self.metadata is None:
             raise RuntimeError("profiled replay did not publish native metadata")
         self.builder = builder

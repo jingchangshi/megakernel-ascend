@@ -274,12 +274,11 @@ def main(argv=None) -> int:
     import torch
     import torch_npu
     import torch.distributed as dist
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.model_args import (
+    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2 import (
         ForwardBatchInfo,
+        Glm52TargetRuntime,
     )
-    from triton_dist.mega_kernel_ascend.models_blade.models.glm5_2.runtime import (
-        Glm52Runtime,
-    )
+    from triton_dist.mega_kernel_ascend.models_blade.target import TargetSpec
 
     torch.npu.set_device(device_id)
     if args.performance:
@@ -302,20 +301,24 @@ def main(argv=None) -> int:
         world_size=world,
     )
     runtime = None
+    ep_shmem_arena = None
     try:
-        runtime = Glm52Runtime.from_checkpoint(
+        if world > 1:
+            from triton_dist.mega_kernel_ascend.models_blade.runtime import SymmetricShmemArena
+
+            ep_shmem_arena = SymmetricShmemArena.create_aclshmem(rank, ep_size, device)
+        runtime = Glm52TargetRuntime.from_checkpoint(
             str(args.model_path),
+            target=TargetSpec.from_name(args.hardware),
             layers=int(args.layers),
             tp_size=1,
             tp_rank=0,
             ep_size=ep_size,
             ep_rank=rank,
             device=device,
-            hardware=args.hardware,
-            capacity=max(
-                int(args.capacity),
-                int(request["positions"].max().item()) + int(args.decode_steps) + 1),
             rope_tables=request["rope"],
+            shmem_heap=ep_shmem_arena,
+            cache_dir=str(args.out_dir / "exports"),
         )
         batch_config = dict(checkpoint_config)
         batch_config["num_hidden_layers"] = int(args.layers)
@@ -336,11 +339,13 @@ def main(argv=None) -> int:
         outputs_meta = {}
 
         def current_hidden(step_logits):
-            value = runtime.last_outputs.get("final_hidden")
-            return step_logits if value is None else value
+            del step_logits
+            if "final_hidden" not in runtime.last_outputs:
+                raise KeyError("target runtime output contract violated: missing 'final_hidden'")
+            return runtime.last_outputs["final_hidden"]
 
         def current_graph():
-            return getattr(runtime, "last_builder", None)
+            return getattr(runtime, "last_prepared_image", None)
 
         def save_outputs(prefix, step_logits, step_hidden):
             logits_name = f"{prefix}_logits" if prefix else "logits"
@@ -357,7 +362,7 @@ def main(argv=None) -> int:
             }
 
         def forward_prefill():
-            return runtime.forward(ids, positions, info=info)
+            return runtime.forward_batch(ids, positions, info=info)
 
         performance.setup_s = time.perf_counter() - worker_started
         inference_started = time.perf_counter()
@@ -403,7 +408,7 @@ def main(argv=None) -> int:
                     prev_graph = current_graph()
                     logits, elapsed_s, source = _device_timed_call(
                         torch,
-                        lambda: runtime.forward(
+                        lambda: runtime.forward_batch(
                             decode_ids_dev, decode_positions_dev,
                             info=decode_info),
                         enabled=args.performance)
@@ -460,6 +465,8 @@ def main(argv=None) -> int:
     finally:
         if runtime is not None:
             runtime.close()
+        if ep_shmem_arena is not None:
+            ep_shmem_arena.close()
         if dist.is_initialized():
             dist.destroy_process_group()
     return 0
