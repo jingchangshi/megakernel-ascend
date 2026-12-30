@@ -602,7 +602,7 @@ def emit_glm52_decoder_layer(
         )
         q_scale_sem = g.view(
             q_scale,
-            shape=(tokens, (cfg.q_lora_rank + 63) // 64, 2),
+            shape=(tokens, ((cfg.q_lora_rank + 63) // 64) * 2),
             dtype=DType.FP8_E8M0,
             name=f"{attn_tap}.q_a_scale",
         )

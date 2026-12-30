@@ -5752,6 +5752,16 @@ print("CLEAN_CLOSURE_OK")
                     self.assertEqual(art.source_kind, "exported_symbol")
                     self.assertEqual(dict(art.compiler_options), {})
 
+        # --- Part 3: capture_boundaries exposes q_a_scale with 2D shape and torch.float8_e8m0fnu ---
+        b_cap = Glm52BucketSpec(tokens=4, num_blocks=4, max_blocks=4, index_rope_table_len=256, capture_boundaries=True)
+        rt_cap = Glm52TargetRuntime(cfg, target=target, device="cpu", launch_hook=lambda *a, **k: None)
+        rt_cap.prepare_bucket(b_cap, io_tgt, weight_buffers=w_tgt)
+        rt_cap.forward(b_cap.entry_name, named_buffers=io_tgt)
+        q_sc = rt_cap.last_outputs["model.layers.0.self_attn.q_a_scale"]
+        self.assertEqual(q_sc.dtype, torch.float8_e8m0fnu)
+        self.assertEqual(tuple(q_sc.shape), (4, ((cfg.q_lora_rank + 63) // 64) * 2))
+        rt_cap.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -481,7 +481,7 @@ class Glm52TargetRuntime:
             DType.INT8: torch.int8,
             DType.UINT8: torch.uint8,
             DType.FP8_E4M3: torch.float8_e4m3fn,
-            DType.FP8_E8M0: torch.uint8,
+            DType.FP8_E8M0: torch.float8_e8m0fnu,
         }
         return mapping[dt]
 
@@ -662,8 +662,12 @@ class Glm52TargetRuntime:
         for k, b in res.outputs.items():
             owner = b.owner
             if prog is not None and k in prog.outputs and owner is not None and hasattr(owner, "reshape"):
-                expected_shape = prog.values[prog.outputs[k]].type.concrete_shape()
-                if tuple(owner.shape) != expected_shape and int(owner.numel()) == int(prog.values[prog.outputs[k]].type.numel()):
+                vtype = prog.values[prog.outputs[k]].type
+                expected_dtype = self._torch_dtype_for_ir(vtype.dtype)
+                if owner.dtype != expected_dtype and owner.element_size() == expected_dtype.itemsize:
+                    owner = owner.view(expected_dtype)
+                expected_shape = vtype.concrete_shape()
+                if tuple(owner.shape) != expected_shape and int(owner.numel()) == int(vtype.numel()):
                     owner = owner.reshape(expected_shape)
             outs[k] = owner
         self._last_outputs = outs
